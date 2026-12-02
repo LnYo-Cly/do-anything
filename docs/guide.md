@@ -1336,6 +1336,14 @@ never print a secret there either. A value read through `${env:NAME}` is replace
 with `***` wherever the JSON or text path above carries it, including the
 percent-encoded and base64 forms `Secrets` already recognizes.
 
+#### Optional Windows background clicks
+
+The [Windows Cua prototype](../plugins/windows-cua/README.md) uses this plugin
+interface to request a background left-click in one explicitly authorized
+WinForms window. It does not change `desktop.click`. The prototype is built
+and enabled separately; its dispatch acknowledgment needs an independent
+application assertion.
+
 ### Classification and filtering
 
 A case may describe where it belongs, so one repository can hold interface,
