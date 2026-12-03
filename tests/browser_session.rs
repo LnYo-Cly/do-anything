@@ -5937,3 +5937,332 @@ fn extract_candidate_ref_for_repair(request_body: &str) -> String {
     }
     "e1".to_string()
 }
+
+#[cfg(feature = "live-preview")]
+#[test]
+fn playground_live_screencast_step_snapshot_takeover_and_export_e2e() {
+    use std::io::Read;
+    use std::net::TcpStream;
+
+    use do_anything::core::case;
+    use do_anything::core::registry::Registry;
+    use do_anything::drivers;
+    use do_anything::playground::{PlaygroundConfig, PlaygroundServer};
+    use tungstenite::Message;
+
+    let Some(_guard) = chrome_guard() else {
+        return;
+    };
+
+    let html = r#"<!doctype html><html><head><meta charset="utf-8"><title>Playground E2E</title></head>
+      <body style="font-family:sans-serif;padding:24px">
+        <h1>Playground Target</h1>
+        <button id="go" type="button" style="padding:12px 20px;font-size:16px">Launch Rocket</button>
+        <div id="out" style="margin-top:16px">Idle</div>
+        <script>
+          document.getElementById('go').addEventListener('click', () => {
+            document.getElementById('out').textContent = 'Launched!';
+          });
+        </script>
+      </body></html>"#;
+    let page_server = PageServer::start(BTreeMap::from([("/pg".to_string(), html.to_string())]));
+    let dir = TempDir::new("browser-playground-e2e");
+
+    let mut registry = Registry::new();
+    drivers::register(&mut registry).expect("register drivers");
+    drivers::register_observers(&mut registry).expect("register observers");
+
+    let mut pg = PlaygroundServer::start(
+        PlaygroundConfig {
+            sessions_dir: dir.path().join("sessions"),
+            session_id: None,
+            initial_url: Some(page_server.url("/pg")),
+            connect: None,
+            headless: true,
+            port: 0,
+            format: "jpeg".to_string(),
+            quality: 75,
+            max_width: Some(640),
+            max_height: Some(400),
+            model_hook: None,
+            model: None,
+            plugins: Vec::new(),
+            base_directory: dir.path().to_path_buf(),
+        },
+        registry,
+    )
+    .expect("start playground with headless Chrome");
+
+    let addr = pg.addr();
+    let auth_hdr = format!("Bearer {}", pg.token());
+
+    let api_call = |method: &str, path: &str, body: Option<&str>| -> (u16, Value) {
+        let mut stream = TcpStream::connect(addr).expect("connect playground");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .expect("timeout");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n"
+        );
+        if let Some(payload) = body {
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            ));
+        } else {
+            req.push_str("\r\n");
+        }
+        stream.write_all(req.as_bytes()).expect("write req");
+        stream.flush().expect("flush");
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw);
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, "{}"));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        (
+            code,
+            serde_json::from_str(resp_body).unwrap_or_else(|_| json!({ "raw": resp_body })),
+        )
+    };
+
+    // 1. Connect WebSocket `/ws`, authenticate via first-frame auth, and receive a real JPEG frame!
+    let (mut ws, _) = tungstenite::connect(pg.ws_url()).expect("connect playground ws");
+    ws.send(Message::Text(
+        json!({ "type": "auth", "token": pg.token() })
+            .to_string()
+            .into(),
+    ))
+    .expect("send ws auth");
+    let mut got_ready = false;
+    let mut got_frame = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline && (!got_ready || !got_frame) {
+        if let Ok(Message::Text(txt)) = ws.read()
+            && let Ok(val) = serde_json::from_str::<Value>(&txt)
+        {
+            match val.get("type").and_then(Value::as_str) {
+                Some("ready") => got_ready = true,
+                Some("frame") => {
+                    assert_eq!(val["format"], "jpeg");
+                    assert!(
+                        val["data"].as_str().is_some_and(|s| s.len() > 100),
+                        "expected non-empty base64 screencast frame"
+                    );
+                    got_frame = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(got_ready, "expected ready message on playground WS");
+    assert!(got_frame, "expected real CDP screencast frame from Chrome");
+
+    // 2. Take snapshot and find the "Launch Rocket" button ref in the returned AX tree.
+    let (st, snap) = api_call("POST", "/api/snapshot", Some("{}"));
+    assert_eq!(st, 200, "{snap}");
+    fn find_ref_by_role_and_name(node: &Value, role: &str, name: &str) -> Option<String> {
+        if let Some(items) = node.as_array() {
+            for item in items {
+                if let Some(found) = find_ref_by_role_and_name(item, role, name) {
+                    return Some(found);
+                }
+            }
+            return None;
+        }
+        if node.get("role").and_then(Value::as_str) == Some(role)
+            && node.get("name").and_then(Value::as_str) == Some(name)
+            && let Some(r) = node.get("ref").and_then(Value::as_str)
+        {
+            return Some(r.to_string());
+        }
+        if let Some(children) = node.get("children").and_then(Value::as_array) {
+            for child in children {
+                if let Some(found) = find_ref_by_role_and_name(child, role, name) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    let btn_ref = find_ref_by_role_and_name(&snap["snapshot"]["tree"], "button", "Launch Rocket")
+        .unwrap_or_else(|| panic!("find Launch Rocket button ref in snapshot: {snap}"));
+
+    // 3. Pause for human takeover -> agent step is immediately rejected; then resume -> step succeeds!
+    let (st, paused) = api_call("POST", "/api/pause", Some(r#"{"reason":"manual check"}"#));
+    assert_eq!(st, 200, "{paused}");
+    assert_eq!(paused["paused_for_human"], true);
+
+    let (st, blocked) = api_call(
+        "POST",
+        "/api/step",
+        Some(&json!({ "action": "browser.click", "args": { "ref": btn_ref } }).to_string()),
+    );
+    assert_ne!(st, 200, "step must be blocked while paused: {blocked}");
+
+    let (st, resumed) = api_call("POST", "/api/resume", Some("{}"));
+    assert_eq!(st, 200, "{resumed}");
+    assert_eq!(resumed["paused_for_human"], false);
+
+    let (st, clicked) = api_call(
+        "POST",
+        "/api/step",
+        Some(&json!({ "action": "browser.click", "args": { "ref": btn_ref } }).to_string()),
+    );
+    assert_eq!(st, 200, "click after resume failed: {clicked}");
+
+    // 4. Export deterministic YAML and verify it parses cleanly with `case::parse`.
+    let (st, exported) = api_call(
+        "POST",
+        "/api/export",
+        Some(r#"{"case_name":"Playground Exported Flow"}"#),
+    );
+    assert_eq!(st, 200, "export failed: {exported}");
+    let yaml = exported["yaml"].as_str().expect("exported yaml");
+    assert!(yaml.contains("Launch Rocket"), "{yaml}");
+    let parsed = case::parse(yaml).expect("exported YAML must parse cleanly");
+    assert_eq!(parsed.name, "Playground Exported Flow");
+    assert_eq!(parsed.steps.len(), 2);
+
+    let _ = ws.close(None);
+    pg.shutdown();
+}
+
+#[cfg(feature = "live-preview")]
+#[test]
+fn playground_attached_to_existing_session_inherits_browser_options_on_api_open() {
+    use do_anything::core::registry::Registry;
+    use do_anything::drivers;
+    use do_anything::playground::{PlaygroundConfig, PlaygroundServer};
+    use do_anything::session::{self, SessionRequest, StepInput};
+    use std::io::Read;
+    use std::net::TcpStream;
+
+    let Some(_guard) = chrome_guard() else {
+        return;
+    };
+
+    let page_server = PageServer::start(BTreeMap::from([
+        (
+            "/one".to_string(),
+            "<!doctype html><html><head><title>Page One</title></head><body><h1>One</h1></body></html>"
+                .to_string(),
+        ),
+        (
+            "/two".to_string(),
+            "<!doctype html><html><head><title>Page Two</title></head><body><h1>Two</h1></body></html>"
+                .to_string(),
+        ),
+    ]));
+    let dir = TempDir::new("browser-playground-attach-opts");
+    let sessions_dir = dir.path().join("sessions");
+
+    let mut registry = Registry::new();
+    drivers::register(&mut registry).expect("register drivers");
+    drivers::register_observers(&mut registry).expect("register observers");
+
+    // 1. Start an existing session and open `/one` with custom viewport dimensions (960x640).
+    let start_resp = session::handle(
+        SessionRequest::Start {
+            sessions_dir: sessions_dir.clone(),
+            idle_timeout_ms: 60_000,
+            observe: Vec::new(),
+            model_hook: None,
+            model: None,
+            plugins: Vec::new(),
+            preview_frames: false,
+        },
+        &registry,
+    );
+    let session_id = start_resp.payload["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_string();
+    let open1 = session::handle(
+        SessionRequest::Step {
+            sessions_dir: sessions_dir.clone(),
+            id: session_id.clone(),
+            base_directory: dir.path().to_path_buf(),
+            step: StepInput::Flags {
+                action: "browser.open".to_string(),
+                with_raw: Some(
+                    json!({
+                        "url": page_server.url("/one"),
+                        "headless": true,
+                        "width": 960,
+                        "height": 640
+                    })
+                    .to_string(),
+                ),
+                args: Vec::new(),
+                save: Vec::new(),
+            },
+        },
+        &registry,
+    );
+    assert_eq!(open1.payload["ok"], true, "{}", open1.payload);
+
+    // 2. Attach Playground to the existing session without repeating width/height.
+    let mut pg_registry = Registry::new();
+    drivers::register(&mut pg_registry).expect("register drivers");
+    drivers::register_observers(&mut pg_registry).expect("register observers");
+    let mut pg = PlaygroundServer::start(
+        PlaygroundConfig {
+            sessions_dir: sessions_dir.clone(),
+            session_id: Some(session_id.clone()),
+            initial_url: None,
+            connect: None,
+            headless: true,
+            port: 0,
+            format: "jpeg".to_string(),
+            quality: 75,
+            max_width: None,
+            max_height: None,
+            model_hook: None,
+            model: None,
+            plugins: Vec::new(),
+            base_directory: dir.path().to_path_buf(),
+        },
+        pg_registry,
+    )
+    .expect("attach playground to existing session");
+
+    // 3. Call `POST /api/open` with only `{"url": ...}`: must inherit 960x640 and succeed!
+    let addr = pg.addr();
+    let payload = json!({ "url": page_server.url("/two") }).to_string();
+    let mut stream = TcpStream::connect(addr).expect("connect playground");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .expect("timeout");
+    let req = format!(
+        "POST /api/open HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        pg.token(),
+        payload.len()
+    );
+    stream.write_all(req.as_bytes()).expect("write req");
+    stream.flush().expect("flush");
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw);
+    let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, "{}"));
+    assert!(
+        head.starts_with("HTTP/1.1 200 OK"),
+        "POST /api/open on attached custom-viewport session must succeed: {head}\n{resp_body}"
+    );
+    let resp_json: Value = serde_json::from_str(resp_body).expect("parse open response");
+    assert_eq!(resp_json["ok"], true, "{resp_json}");
+
+    pg.shutdown();
+    // Clean up externally owned session.
+    let _ = session::handle(
+        SessionRequest::Stop {
+            sessions_dir,
+            id: session_id,
+        },
+        &registry,
+    );
+}

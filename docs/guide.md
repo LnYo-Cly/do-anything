@@ -102,9 +102,11 @@ machine with an Android device: build it with `cargo build --features android`.
 The `desktop` feature provides the [`desktop.*` steps](#desktop-steps) and is
 also off by default, because it drives a local graphical desktop session: build
 it with `cargo build --features desktop`. The `live-preview` feature (`browser`
-required) adds the opt-in `127.0.0.1` loopback CDP Screencast & human-takeover
-bridge (`da session preview-bridge`) and is also off by default to keep the
-default binary surface unchanged: build it with `cargo build --features live-preview`.
+required) adds the `127.0.0.1` loopback CDP Screencast & human-takeover bridge
+(`da session preview-bridge`), the single-file interactive `da playground` UI,
+and the MV3 Chrome extension bridge (`da browser-bridge`) with zero extra
+crates; it is enabled in the default build (and can be omitted with
+`--no-default-features --features browser`).
 The `browser` feature adds about 0.5 MiB to the release
 binary and needs a Chrome or Chromium installed on the machine; it never
 downloads a browser. The `mcp` feature adds about 54 KiB to a build with no
@@ -1124,15 +1126,28 @@ model to spend extra tokens on `browser.screenshot` calls:
    a lock-free `paused.json` marker so in-flight `act` loops and queued agent
    steps are immediately refused (`error.kind = "paused_for_human"`). Call MCP
    `resume` (or `da session resume <id>`) to hand control back to the agent.
-4. **Opt-in loopback CDP screencast & input bridge (`--features live-preview`):**
-   Compiled only when `--features live-preview` is enabled (`da session
-   preview-bridge <id> [--port 0] [--format jpeg|png] [--quality 80]`), the
-   bridge binds strictly to `127.0.0.1` (remote IDE setups must tunnel over
-   SSH/TLS), requires `Authorization: Bearer <token>` on every HTTP and
-   WebSocket request, refuses non-loopback `Origin` headers with `403`, streams
-   `Page.startScreencast` frames over `/ws`, forwards `mouse`/`key`/`insert_text`
-   strictly to the session's owned CDP `target_id` (refusing arbitrary raw CDP
-   methods), and exposes `GET /status`, `POST /pause`, and `POST /resume`.
+4. **Loopback CDP screencast, `da playground`, and MV3 Chrome bridge (`live-preview`, enabled by default):**
+   Included in default builds (`live-preview = ["browser"]`, zero extra crates):
+   - `da session preview-bridge <id> [--port 0] [--format jpeg|png] [--quality 80]`
+     binds strictly to `127.0.0.1` (remote IDE setups must tunnel over SSH/TLS),
+     requires `Authorization: Bearer <token>` on every HTTP and WebSocket route,
+     and relays CDP screencast + human input strictly for the session's owned tab.
+   - `da playground [--session <id>] [--url <URL>] [--connect <ENDPOINT>] [--port 0] [--model ...]`
+     serves an offline single-file HTML Playground on `127.0.0.1` with live
+     screencast canvas, direct mouse/keyboard human takeover + Pause/Resume,
+     deterministic step & snapshot `ref` inspector, AI `act` / `locate`
+     (`--som`, `--deep-think`) / `extract` / `wait-for`, step telemetry, and
+     one-click deterministic YAML export. The bearer token is passed in the URL
+     fragment (`/#token=...`), scrubbed immediately with `history.replaceState`,
+     and sent only via `Authorization: Bearer` / WS first-frame `auth`.
+   - `da browser-bridge [--port 9224] [--token <TOKEN>]` pairs with the
+     zero-build Manifest V3 Chrome extension in `extensions/chrome-bridge/`
+     (load unpacked via `chrome://extensions`) so `browser.open: { connect: "http://127.0.0.1:9224" }`
+     or `DA_BROWSER_CONNECT=http://127.0.0.1:9224` (`connect: "auto"`) can drive
+     tabs in your regular Chrome profile without `--remote-debugging-port`.
+   All three servers refuse non-loopback `Origin` headers with `403` (allowing
+   `chrome-extension://` only on `da browser-bridge`'s `/extension` uplink) and
+   never expose arbitrary raw CDP methods on `preview-bridge` or `playground`.
    *Security boundary:* secrets typed manually by a human during takeover do not
    originate from `${env:NAME}` and cannot be retroactively redacted by
    `Secrets`, matching the same trust boundary as `browser.open(connect)`.
