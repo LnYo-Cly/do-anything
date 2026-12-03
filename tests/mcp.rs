@@ -398,6 +398,8 @@ fn the_handshake_lists_the_six_tools_and_answers_ping() {
             "session_start",
             "step",
             "snapshot",
+            "freeze_context",
+            "unfreeze_context",
             "pause_for_human",
             "resume",
             "export",
@@ -482,7 +484,7 @@ fn content_length_frames_are_answered_with_content_length_frames() {
         listed["result"]["tools"]
             .as_array()
             .map(|tools| tools.len()),
-        Some(8)
+        Some(10)
     );
 
     // The next message can still be line framed: the stream is not switched.
@@ -915,6 +917,8 @@ fn mcp_with_model_hook_exposes_model_tools_redacts_secrets_and_omits_from_export
             "session_start",
             "step",
             "snapshot",
+            "freeze_context",
+            "unfreeze_context",
             "pause_for_human",
             "resume",
             "select_ref",
@@ -922,6 +926,7 @@ fn mcp_with_model_hook_exposes_model_tools_redacts_secrets_and_omits_from_export
             "judge",
             "extract",
             "act",
+            "wait_for",
             "export",
             "run",
             "session_stop"
@@ -1234,6 +1239,8 @@ mod ai_mcp_tests {
                 "session_start",
                 "step",
                 "snapshot",
+                "freeze_context",
+                "unfreeze_context",
                 "pause_for_human",
                 "resume",
                 "select_ref",
@@ -1241,6 +1248,7 @@ mod ai_mcp_tests {
                 "judge",
                 "extract",
                 "act",
+                "wait_for",
                 "export",
                 "run",
                 "session_stop"
@@ -1367,10 +1375,13 @@ mod ai_mcp_tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert_eq!(names.len(), 13, "{names:?}");
+        assert_eq!(names.len(), 16, "{names:?}");
         assert!(names.contains(&"judge"));
         assert!(names.contains(&"extract"));
         assert!(names.contains(&"act"));
+        assert!(names.contains(&"wait_for"));
+        assert!(names.contains(&"freeze_context"));
+        assert!(names.contains(&"unfreeze_context"));
 
         let started = payload(&server.call_tool(2, "session_start", json!({})));
         let session_id = started["session_id"].as_str().unwrap().to_string();

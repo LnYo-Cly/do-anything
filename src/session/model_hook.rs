@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::core::secrets::Secrets;
-use crate::core::session::MaskedViewportCapture;
+use crate::core::session::{MaskedSomMark, MaskedViewportCapture};
 use crate::exit::ExitCode;
 use crate::report::base64_encode;
 
@@ -58,10 +58,99 @@ pub const STEP_ACTION_EXTRACT: &str = "model.extract";
 /// Action name recorded in `steps.jsonl` for bounded `act` loop summaries.
 pub const STEP_ACTION_ACT: &str = "model.act";
 
+/// Action name recorded in `steps.jsonl` for exploration-time `wait-for` loops.
+pub const STEP_ACTION_WAIT_FOR: &str = "model.wait_for";
+
 /// Accepted reasoning effort keywords forwarded to the built-in `genai` model layer.
 pub const VALID_REASONING_EFFORTS: &[&str] = &[
     "none", "zero", "minimal", "low", "medium", "high", "xhigh", "max",
 ];
+
+/// Accepted coordinate mode keywords for visual grounding adapters.
+pub const VALID_COORD_MODES: &[&str] = &[
+    "auto",
+    "pixels",
+    "norm1000",
+    "norm1",
+    "bbox-pixels",
+    "bbox-1000",
+];
+
+/// Coordinate system used to prompt and decode visual grounding models.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CoordMode {
+    /// Infer coordinate family from model name (`bbox-1000` for DeepSeek/Qwen/Doubao/GLM/Gemini/UI-TARS, `pixels` otherwise).
+    #[default]
+    Auto,
+    /// Viewport CSS pixels (`0 <= x < width`, `0 <= y < height`).
+    Pixels,
+    /// Normalized `0..=1000` point or bounding-box coordinates.
+    Norm1000,
+    /// Normalized `0.0..=1.0` point or bounding-box coordinates.
+    Norm1,
+    /// `[x1, y1, x2, y2]` bounding box in viewport CSS pixels.
+    BboxPixels,
+    /// `[x1, y1, x2, y2]` bounding box on a `0..=1000` grid.
+    Bbox1000,
+}
+
+impl CoordMode {
+    /// Parses a CLI or JSON coordinate-mode keyword.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "pixels" | "pixel" | "px" => Ok(Self::Pixels),
+            "norm1000" | "norm-1000" | "norm_1000" | "0..1000" => Ok(Self::Norm1000),
+            "norm1" | "norm-1" | "norm_1" | "0..1" => Ok(Self::Norm1),
+            "bbox-pixels" | "bbox_pixels" | "bbox-px" => Ok(Self::BboxPixels),
+            "bbox-1000" | "bbox_1000" | "bbox" => Ok(Self::Bbox1000),
+            _ => Err(format!(
+                "unsupported coord mode `{raw}`; expected one of: {}",
+                VALID_COORD_MODES.join(", ")
+            )),
+        }
+    }
+
+    /// Canonical kebab-case keyword for reports and serialization.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Pixels => "pixels",
+            Self::Norm1000 => "norm1000",
+            Self::Norm1 => "norm1",
+            Self::BboxPixels => "bbox-pixels",
+            Self::Bbox1000 => "bbox-1000",
+        }
+    }
+
+    /// Resolves `Auto` to a concrete coordinate family for the target model name.
+    pub fn resolve_for_model(self, model: &str) -> Self {
+        if self != Self::Auto {
+            return self;
+        }
+        let lower = model.to_ascii_lowercase();
+        if [
+            "deepseek", "qwen", "doubao", "seed", "glm", "gemini", "ui-tars", "uitars", "internvl",
+            "minicpm",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+        {
+            Self::Bbox1000
+        } else {
+            Self::Pixels
+        }
+    }
+
+    /// Resolves `Auto` for external JSON-RPC hooks (preserving pixel compatibility).
+    pub fn resolve_for_hook(self) -> Self {
+        match self {
+            Self::Auto => Self::Pixels,
+            other => other,
+        }
+    }
+}
 
 /// Normalizes and validates a `reasoning_effort` keyword (`none`/`zero`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`).
 pub fn validate_reasoning_effort(raw: &str) -> Result<String, String> {
@@ -111,6 +200,9 @@ pub struct BuiltinModelSpec {
     /// Optional reasoning effort keyword (`none`, `zero`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// Optional default coordinate mode for visual grounding (`auto`, `pixels`, `norm1000`, `norm1`, `bbox-pixels`, `bbox-1000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coord_mode: Option<CoordMode>,
 }
 
 /// Categorized failure from invoking or validating an external model hook.
@@ -173,6 +265,9 @@ pub struct LocateParams<'a> {
     pub masked_png: &'a [u8],
     pub width: u32,
     pub height: u32,
+    pub coord_mode: CoordMode,
+    pub som_marks: Option<&'a [MaskedSomMark]>,
+    pub crop_hint: Option<&'a str>,
 }
 
 /// Validated response from [`METHOD_LOCATE`].
@@ -180,6 +275,9 @@ pub struct LocateParams<'a> {
 pub struct LocateOutcome {
     pub x: f64,
     pub y: f64,
+    pub bbox: Option<[f64; 4]>,
+    pub som_id: Option<usize>,
+    pub effective_coord_mode: CoordMode,
     pub audit: ModelAudit,
 }
 
@@ -231,6 +329,8 @@ pub struct ActStepParams<'a> {
     pub snapshot: Option<&'a Value>,
     pub evidence: Option<&'a Value>,
     pub masked_capture: Option<&'a MaskedViewportCapture>,
+    pub coord_mode: CoordMode,
+    pub som_marks: Option<&'a [MaskedSomMark]>,
 }
 
 /// Decision status returned by [`METHOD_ACT_STEP`].
@@ -374,8 +474,9 @@ pub fn call_locate(
             "cannot call `model/locate` with a zero-sized viewport".to_string(),
         ));
     }
+    let effective_mode = params.coord_mode.resolve_for_hook();
     let image_base64 = base64_encode(params.masked_png);
-    let rpc_params = json!({
+    let mut rpc_params = json!({
         "session_id": secrets.redact(params.session_id),
         "session_kind": secrets.redact(params.session_kind),
         "query": secrets.redact(params.query),
@@ -385,14 +486,88 @@ pub fn call_locate(
             "width": params.width,
             "height": params.height,
         },
+        "coord_mode": effective_mode.as_str(),
     });
+    if let Some(marks) = params.som_marks
+        && let Some(map) = rpc_params.as_object_mut()
+    {
+        map.insert("som_marks".to_string(), som_legend_json(marks, secrets));
+    }
+    if let Some(hint) = params.crop_hint
+        && let Some(map) = rpc_params.as_object_mut()
+    {
+        map.insert("crop_hint".to_string(), Value::String(secrets.redact(hint)));
+    }
 
     let (result, elapsed_ms) =
         invoke_jsonrpc(hook, timeout_ms, METHOD_LOCATE, rpc_params, secrets)?;
     let obj = expect_result_object(&result, METHOD_LOCATE, secrets)?;
-    let (x, y) = validate_locate_coords(obj, params.width, params.height)?;
+    let decoded = decode_locate_response(
+        obj,
+        params.width,
+        params.height,
+        effective_mode,
+        params.som_marks,
+        METHOD_LOCATE,
+    )?;
     let audit = parse_audit(obj, METHOD_LOCATE, elapsed_ms, secrets)?;
-    Ok(LocateOutcome { x, y, audit })
+    Ok(LocateOutcome {
+        x: decoded.x,
+        y: decoded.y,
+        bbox: decoded.bbox,
+        som_id: decoded.som_id,
+        effective_coord_mode: effective_mode,
+        audit,
+    })
+}
+
+/// Builds a compact redacted Set-of-Mark legend array suitable for prompts and RPC payloads.
+pub(crate) fn som_legend_json(marks: &[MaskedSomMark], secrets: &Secrets) -> Value {
+    let items: Vec<Value> = marks
+        .iter()
+        .map(|mark| {
+            let mut obj = Map::new();
+            obj.insert("id".to_string(), json!(mark.id));
+            obj.insert("role".to_string(), json!(mark.role));
+            if !mark.label.is_empty() {
+                obj.insert("label".to_string(), json!(secrets.redact(&mark.label)));
+            }
+            if let Some(ref_id) = &mark.ref_id {
+                obj.insert("ref".to_string(), json!(ref_id));
+            }
+            obj.insert(
+                "bbox".to_string(),
+                json!([mark.x, mark.y, mark.x + mark.width, mark.y + mark.height]),
+            );
+            Value::Object(obj)
+        })
+        .collect();
+    Value::Array(items)
+}
+
+/// Sums numeric token/counter fields across two optional usage JSON objects.
+pub(crate) fn merge_usage(acc: Option<Value>, next: Option<&Value>) -> Option<Value> {
+    match (acc, next) {
+        (None, None) => None,
+        (Some(existing), None) => Some(existing),
+        (None, Some(incoming)) => Some(incoming.clone()),
+        (Some(Value::Object(mut left)), Some(Value::Object(right))) => {
+            for (k, v) in right {
+                if let (Some(a), Some(b)) = (left.get(k).and_then(Value::as_u64), v.as_u64()) {
+                    left.insert(k.clone(), json!(a.saturating_add(b)));
+                } else if let (Some(a), Some(b)) = (left.get(k).and_then(Value::as_f64), v.as_f64())
+                    && a.is_finite()
+                    && b.is_finite()
+                {
+                    left.insert(k.clone(), json!(a + b));
+                } else if !left.contains_key(k) {
+                    left.insert(k.clone(), v.clone());
+                }
+            }
+            Some(Value::Object(left))
+        }
+        (Some(existing), Some(_)) => Some(existing),
+    }
 }
 
 fn insert_optional_json(map: &mut Map<String, Value>, key: &str, val: Option<&Value>) {
@@ -537,14 +712,36 @@ pub fn call_act_step(
     params: ActStepParams<'_>,
     secrets: &Secrets,
 ) -> Result<ActStepOutcome, HookError> {
+    let effective_mode = if params.masked_capture.is_some() {
+        params.coord_mode.resolve_for_hook()
+    } else {
+        CoordMode::Pixels
+    };
     let mut redacted_params = build_act_step_payload(&params, secrets);
     attach_masked_capture(&mut redacted_params, params.masked_capture, METHOD_ACT_STEP)?;
+    if let Some(marks) = params.som_marks
+        && let Some(map) = redacted_params.as_object_mut()
+    {
+        map.insert("som_marks".to_string(), som_legend_json(marks, secrets));
+    }
+    if params.masked_capture.is_some()
+        && effective_mode != CoordMode::Pixels
+        && let Some(map) = redacted_params.as_object_mut()
+    {
+        map.insert("coord_mode".to_string(), json!(effective_mode.as_str()));
+    }
 
     let (result, elapsed_ms) =
         invoke_jsonrpc(hook, timeout_ms, METHOD_ACT_STEP, redacted_params, secrets)?;
     let obj = expect_result_object(&result, METHOD_ACT_STEP, secrets)?;
     let viewport = params.masked_capture.map(|c| (c.width, c.height));
-    let (status, summary, reason, action) = validate_act_step_fields(obj, viewport, secrets)?;
+    let (status, summary, reason, action) = validate_act_step_fields_with_mode(
+        obj,
+        viewport,
+        effective_mode,
+        params.som_marks,
+        secrets,
+    )?;
     let audit = parse_audit(obj, METHOD_ACT_STEP, elapsed_ms, secrets)?;
     Ok(ActStepOutcome {
         status,
@@ -584,15 +781,176 @@ pub(crate) fn validate_point_in_viewport(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(crate) fn validate_locate_coords(
     obj: &Map<String, Value>,
     width: u32,
     height: u32,
 ) -> Result<(f64, f64), HookError> {
-    let x = required_finite_f64(obj, "x", METHOD_LOCATE)?;
-    let y = required_finite_f64(obj, "y", METHOD_LOCATE)?;
-    validate_point_in_viewport(x, y, width, height, METHOD_LOCATE)?;
-    Ok((x, y))
+    let decoded =
+        decode_locate_response(obj, width, height, CoordMode::Pixels, None, METHOD_LOCATE)?;
+    Ok((decoded.x, decoded.y))
+}
+
+/// Decoded logical viewport coordinates and optional bbox/SoM mark ID from a visual grounding response.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct DecodedLocate {
+    pub x: f64,
+    pub y: f64,
+    pub bbox: Option<[f64; 4]>,
+    pub som_id: Option<usize>,
+}
+
+/// Decodes a locate response supporting `som_id`, `[x1, y1, x2, y2]` `bbox`, or
+/// `(x, y)` points across all [`CoordMode`] adapters into logical viewport pixels.
+pub(crate) fn decode_locate_response(
+    obj: &Map<String, Value>,
+    width: u32,
+    height: u32,
+    mode: CoordMode,
+    som_marks: Option<&[MaskedSomMark]>,
+    method: &str,
+) -> Result<DecodedLocate, HookError> {
+    let w = f64::from(width);
+    let h = f64::from(height);
+    let max_x = (w - 0.001).max(0.0);
+    let max_y = (h - 0.001).max(0.0);
+
+    if let Some(som_val) = obj.get("som_id").filter(|v| !v.is_null()) {
+        let raw_id = som_val.as_u64().ok_or_else(|| {
+            HookError::Environment(format!(
+                "model `{method}` field `som_id` must be a positive integer"
+            ))
+        })?;
+        let id = usize::try_from(raw_id).map_err(|_| {
+            HookError::Environment(format!("model `{method}` field `som_id` is out of range"))
+        })?;
+        let marks = som_marks.ok_or_else(|| {
+            HookError::Environment(format!(
+                "model `{method}` returned `som_id` ({id}), but Set-of-Mark overlays were not active"
+            ))
+        })?;
+        let mark = marks.iter().find(|m| m.id == id).ok_or_else(|| {
+            HookError::Environment(format!(
+                "model `{method}` returned `som_id` ({id}) not present in the active SoM legend"
+            ))
+        })?;
+        let cx = (mark.x + mark.width / 2.0).clamp(0.0, max_x);
+        let cy = (mark.y + mark.height / 2.0).clamp(0.0, max_y);
+        let bbox = [
+            mark.x.clamp(0.0, w),
+            mark.y.clamp(0.0, h),
+            (mark.x + mark.width).clamp(0.0, w),
+            (mark.y + mark.height).clamp(0.0, h),
+        ];
+        return Ok(DecodedLocate {
+            x: cx,
+            y: cy,
+            bbox: Some(bbox),
+            som_id: Some(id),
+        });
+    }
+
+    if let Some(bbox_val) = obj.get("bbox").filter(|v| !v.is_null()) {
+        let arr = bbox_val.as_array().ok_or_else(|| {
+            HookError::Environment(format!(
+                "model `{method}` field `bbox` must be an array `[x1, y1, x2, y2]`"
+            ))
+        })?;
+        if arr.len() != 4 {
+            return Err(HookError::Environment(format!(
+                "model `{method}` field `bbox` must contain exactly 4 numbers `[x1, y1, x2, y2]`"
+            )));
+        }
+        let mut raw = [0.0_f64; 4];
+        for (i, item) in arr.iter().enumerate() {
+            raw[i] = item.as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
+                HookError::Environment(format!(
+                    "model `{method}` field `bbox[{i}]` must be a finite number"
+                ))
+            })?;
+        }
+        let [rx1, ry1, rx2, ry2] = raw;
+        if rx1 > rx2 || ry1 > ry2 {
+            return Err(HookError::Environment(format!(
+                "model `{method}` returned inverted `bbox` [{rx1}, {ry1}, {rx2}, {ry2}]"
+            )));
+        }
+        let (px1, py1, px2, py2) = match mode {
+            CoordMode::Norm1000 | CoordMode::Bbox1000 => {
+                if rx1 < 0.0 || ry1 < 0.0 || rx2 > 1000.0 || ry2 > 1000.0 {
+                    return Err(HookError::Environment(format!(
+                        "model `{method}` returned `bbox` [{rx1}, {ry1}, {rx2}, {ry2}] outside 0..=1000"
+                    )));
+                }
+                (
+                    rx1 * w / 1000.0,
+                    ry1 * h / 1000.0,
+                    rx2 * w / 1000.0,
+                    ry2 * h / 1000.0,
+                )
+            }
+            CoordMode::Norm1 => {
+                if rx1 < 0.0 || ry1 < 0.0 || rx2 > 1.0 || ry2 > 1.0 {
+                    return Err(HookError::Environment(format!(
+                        "model `{method}` returned `bbox` [{rx1}, {ry1}, {rx2}, {ry2}] outside 0..=1"
+                    )));
+                }
+                (rx1 * w, ry1 * h, rx2 * w, ry2 * h)
+            }
+            CoordMode::Auto | CoordMode::Pixels | CoordMode::BboxPixels => {
+                if rx1 < 0.0 || ry1 < 0.0 || rx2 > w || ry2 > h {
+                    return Err(HookError::Environment(format!(
+                        "model `{method}` returned `bbox` [{rx1}, {ry1}, {rx2}, {ry2}] outside the {width}x{height} viewport"
+                    )));
+                }
+                (rx1, ry1, rx2, ry2)
+            }
+        };
+        let cx = ((px1 + px2) / 2.0).clamp(0.0, max_x);
+        let cy = ((py1 + py2) / 2.0).clamp(0.0, max_y);
+        validate_point_in_viewport(cx, cy, width, height, method)?;
+        return Ok(DecodedLocate {
+            x: cx,
+            y: cy,
+            bbox: Some([px1, py1, px2, py2]),
+            som_id: None,
+        });
+    }
+
+    let rx = required_finite_f64(obj, "x", method)?;
+    let ry = required_finite_f64(obj, "y", method)?;
+    let (px, py) = match mode {
+        CoordMode::Norm1000 | CoordMode::Bbox1000 => {
+            if !(0.0..=1000.0).contains(&rx) || !(0.0..=1000.0).contains(&ry) {
+                return Err(HookError::Environment(format!(
+                    "model `{method}` returned coordinates ({rx}, {ry}) outside 0..=1000"
+                )));
+            }
+            (
+                (rx * w / 1000.0).clamp(0.0, max_x),
+                (ry * h / 1000.0).clamp(0.0, max_y),
+            )
+        }
+        CoordMode::Norm1 => {
+            if !(0.0..=1.0).contains(&rx) || !(0.0..=1.0).contains(&ry) {
+                return Err(HookError::Environment(format!(
+                    "model `{method}` returned coordinates ({rx}, {ry}) outside 0..=1"
+                )));
+            }
+            ((rx * w).clamp(0.0, max_x), (ry * h).clamp(0.0, max_y))
+        }
+        CoordMode::Auto | CoordMode::Pixels | CoordMode::BboxPixels => {
+            validate_point_in_viewport(rx, ry, width, height, method)?;
+            (rx, ry)
+        }
+    };
+    Ok(DecodedLocate {
+        x: px,
+        y: py,
+        bbox: None,
+        som_id: None,
+    })
 }
 
 pub(crate) fn validate_judge_fields(
@@ -627,9 +985,20 @@ pub(crate) fn validate_extract_fields(
     Ok(secrets.redact_json(data))
 }
 
+#[allow(dead_code)]
 pub(crate) fn validate_act_step_fields(
     obj: &Map<String, Value>,
     viewport: Option<(u32, u32)>,
+    secrets: &Secrets,
+) -> Result<(ActStepStatus, String, Option<String>, Option<ActStepAction>), HookError> {
+    validate_act_step_fields_with_mode(obj, viewport, CoordMode::Pixels, None, secrets)
+}
+
+pub(crate) fn validate_act_step_fields_with_mode(
+    obj: &Map<String, Value>,
+    viewport: Option<(u32, u32)>,
+    coord_mode: CoordMode,
+    som_marks: Option<&[MaskedSomMark]>,
     secrets: &Secrets,
 ) -> Result<(ActStepStatus, String, Option<String>, Option<ActStepAction>), HookError> {
     let status_raw = required_non_empty_str(obj, "status", METHOD_ACT_STEP, secrets)?;
@@ -678,7 +1047,8 @@ pub(crate) fn validate_act_step_fields(
                     "model `{METHOD_ACT_STEP}` must carry an `action` object when `status` is `continue`"
                 ))
             })?;
-            let action = parse_act_step_action(action_obj, viewport, secrets)?;
+            let action =
+                parse_act_step_action(action_obj, viewport, coord_mode, som_marks, secrets)?;
             Ok((status, summary, reason, Some(action)))
         }
     }
@@ -687,6 +1057,8 @@ pub(crate) fn validate_act_step_fields(
 fn parse_act_step_action(
     action_obj: &Map<String, Value>,
     viewport: Option<(u32, u32)>,
+    coord_mode: CoordMode,
+    som_marks: Option<&[MaskedSomMark]>,
     secrets: &Secrets,
 ) -> Result<ActStepAction, HookError> {
     let kind = required_non_empty_str(action_obj, "kind", METHOD_ACT_STEP, secrets)?;
@@ -705,15 +1077,42 @@ fn parse_act_step_action(
             Ok(ActStepAction::Step { use_action, with })
         }
         "locate_click" | "locate_type" => {
-            let x = required_finite_f64(action_obj, "x", METHOD_ACT_STEP)?;
-            let y = required_finite_f64(action_obj, "y", METHOD_ACT_STEP)?;
-            if let Some((w, h)) = viewport {
-                validate_point_in_viewport(x, y, w, h, METHOD_ACT_STEP)?;
-            } else if x < 0.0 || y < 0.0 {
-                return Err(HookError::Environment(format!(
-                    "model `{METHOD_ACT_STEP}` coordinates ({x}, {y}) must be non-negative"
-                )));
-            }
+            let (x, y) = if let Some((w, h)) = viewport {
+                let decoded = decode_locate_response(
+                    action_obj,
+                    w,
+                    h,
+                    coord_mode,
+                    som_marks,
+                    METHOD_ACT_STEP,
+                )?;
+                (decoded.x, decoded.y)
+            } else {
+                if action_obj.get("som_id").is_some_and(|v| !v.is_null())
+                    || action_obj.get("bbox").is_some_and(|v| !v.is_null())
+                {
+                    return Err(HookError::Environment(format!(
+                        "model `{METHOD_ACT_STEP}` returned `bbox` or `som_id` without an active screenshot viewport; re-run with `--screenshot` or `--som`"
+                    )));
+                }
+                if matches!(
+                    coord_mode,
+                    CoordMode::Bbox1000 | CoordMode::Norm1000 | CoordMode::Norm1
+                ) {
+                    return Err(HookError::Environment(format!(
+                        "model `{METHOD_ACT_STEP}` coordinate mode `{}` requires an active screenshot viewport; re-run with `--screenshot`",
+                        coord_mode.as_str()
+                    )));
+                }
+                let x = required_finite_f64(action_obj, "x", METHOD_ACT_STEP)?;
+                let y = required_finite_f64(action_obj, "y", METHOD_ACT_STEP)?;
+                if x < 0.0 || y < 0.0 {
+                    return Err(HookError::Environment(format!(
+                        "model `{METHOD_ACT_STEP}` coordinates ({x}, {y}) must be non-negative"
+                    )));
+                }
+                (x, y)
+            };
             if kind.trim() == "locate_click" {
                 Ok(ActStepAction::LocateClick { x, y })
             } else {
@@ -1354,5 +1753,193 @@ mod tests {
         assert_eq!(status, ActStepStatus::Done);
         assert_eq!(reason.as_deref(), Some("Order confirmed"));
         assert_eq!(action, None);
+    }
+
+    #[test]
+    fn coord_mode_parsing_auto_inference_and_decoding_cover_all_families() {
+        assert_eq!(CoordMode::parse("auto"), Ok(CoordMode::Auto));
+        assert_eq!(CoordMode::parse("pixels"), Ok(CoordMode::Pixels));
+        assert_eq!(CoordMode::parse("norm1000"), Ok(CoordMode::Norm1000));
+        assert_eq!(CoordMode::parse("0..1000"), Ok(CoordMode::Norm1000));
+        assert_eq!(CoordMode::parse("norm1"), Ok(CoordMode::Norm1));
+        assert_eq!(CoordMode::parse("0..1"), Ok(CoordMode::Norm1));
+        assert_eq!(CoordMode::parse("bbox-pixels"), Ok(CoordMode::BboxPixels));
+        assert_eq!(CoordMode::parse("bbox-1000"), Ok(CoordMode::Bbox1000));
+        assert!(CoordMode::parse("polar").is_err());
+
+        assert_eq!(
+            CoordMode::Auto.resolve_for_model("auto/deepseek-v4.1-flash"),
+            CoordMode::Bbox1000
+        );
+        assert_eq!(
+            CoordMode::Auto.resolve_for_model("qwen3-vl-plus"),
+            CoordMode::Bbox1000
+        );
+        assert_eq!(
+            CoordMode::Auto.resolve_for_model("gemini-2.5-pro"),
+            CoordMode::Bbox1000
+        );
+        assert_eq!(
+            CoordMode::Auto.resolve_for_model("openai::gpt-4o"),
+            CoordMode::Pixels
+        );
+        assert_eq!(
+            CoordMode::Pixels.resolve_for_model("auto/deepseek-v4.1-flash"),
+            CoordMode::Pixels
+        );
+
+        let b1000 = json!({ "bbox": [100, 200, 300, 400] });
+        let decoded = decode_locate_response(
+            b1000.as_object().expect("obj"),
+            1000,
+            500,
+            CoordMode::Bbox1000,
+            None,
+            METHOD_LOCATE,
+        )
+        .expect("bbox-1000 decode");
+        assert!((decoded.x - 200.0).abs() < 1e-6);
+        assert!((decoded.y - 150.0).abs() < 1e-6);
+        assert_eq!(decoded.bbox, Some([100.0, 100.0, 300.0, 200.0]));
+        assert_eq!(decoded.som_id, None);
+
+        let norm1 = json!({ "x": 0.5, "y": 0.25 });
+        let decoded = decode_locate_response(
+            norm1.as_object().expect("obj"),
+            1280,
+            800,
+            CoordMode::Norm1,
+            None,
+            METHOD_LOCATE,
+        )
+        .expect("norm1 decode");
+        assert!((decoded.x - 640.0).abs() < 1e-6);
+        assert!((decoded.y - 200.0).abs() < 1e-6);
+
+        let marks = vec![MaskedSomMark {
+            id: 3,
+            ref_id: Some("e7".to_string()),
+            role: "button".to_string(),
+            label: "Retry".to_string(),
+            x: 100.0,
+            y: 50.0,
+            width: 12.0,
+            height: 12.0,
+        }];
+        let som_resp = json!({ "som_id": 3 });
+        let decoded = decode_locate_response(
+            som_resp.as_object().expect("obj"),
+            1280,
+            800,
+            CoordMode::Bbox1000,
+            Some(&marks),
+            METHOD_LOCATE,
+        )
+        .expect("som decode");
+        assert!((decoded.x - 106.0).abs() < 1e-6);
+        assert!((decoded.y - 56.0).abs() < 1e-6);
+        assert_eq!(decoded.bbox, Some([100.0, 50.0, 112.0, 62.0]));
+        assert_eq!(decoded.som_id, Some(3));
+
+        for (bad, mode, som) in [
+            (
+                json!({ "bbox": [400, 100, 200, 200] }),
+                CoordMode::Bbox1000,
+                None,
+            ),
+            (
+                json!({ "bbox": [0, 0, 1001, 500] }),
+                CoordMode::Bbox1000,
+                None,
+            ),
+            (json!({ "x": 1.2, "y": 0.5 }), CoordMode::Norm1, None),
+            (
+                json!({ "som_id": 99 }),
+                CoordMode::Pixels,
+                Some(marks.as_slice()),
+            ),
+            (json!({ "som_id": 3 }), CoordMode::Pixels, None),
+        ] {
+            assert!(
+                decode_locate_response(
+                    bad.as_object().expect("obj"),
+                    1280,
+                    800,
+                    mode,
+                    som,
+                    METHOD_LOCATE,
+                )
+                .is_err(),
+                "must reject {bad} under {mode:?}"
+            );
+        }
+
+        let merged = merge_usage(
+            Some(json!({ "prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120 })),
+            Some(&json!({ "prompt_tokens": 150, "completion_tokens": 30, "total_tokens": 180 })),
+        );
+        assert_eq!(
+            merged,
+            Some(json!({ "prompt_tokens": 250, "completion_tokens": 50, "total_tokens": 300 }))
+        );
+
+        // Without an active screenshot viewport, `act_step` must reject `bbox`, `som_id`, and
+        // normalized coordinate modes rather than treating them as raw CSS pixels.
+        let secrets = Secrets::new();
+        for (bad_act, mode) in [
+            (
+                json!({
+                    "status": "continue",
+                    "summary": "click via bbox without screenshot",
+                    "action": { "kind": "locate_click", "bbox": [100, 100, 200, 200] }
+                }),
+                CoordMode::Pixels,
+            ),
+            (
+                json!({
+                    "status": "continue",
+                    "summary": "click via som_id without screenshot",
+                    "action": { "kind": "locate_click", "som_id": 1 }
+                }),
+                CoordMode::Pixels,
+            ),
+            (
+                json!({
+                    "status": "continue",
+                    "summary": "click via norm1000 without screenshot",
+                    "action": { "kind": "locate_click", "x": 500, "y": 500 }
+                }),
+                CoordMode::Bbox1000,
+            ),
+        ] {
+            assert!(
+                validate_act_step_fields_with_mode(
+                    bad_act.as_object().expect("obj"),
+                    None,
+                    mode,
+                    None,
+                    &secrets,
+                )
+                .is_err(),
+                "must reject {bad_act} without viewport under {mode:?}"
+            );
+        }
+        let ok_raw = json!({
+            "status": "continue",
+            "summary": "click raw pixels without screenshot",
+            "action": { "kind": "locate_click", "x": 120, "y": 45 }
+        });
+        let (_, _, _, action) = validate_act_step_fields_with_mode(
+            ok_raw.as_object().expect("obj"),
+            None,
+            CoordMode::Pixels,
+            None,
+            &secrets,
+        )
+        .expect("raw pixels without viewport");
+        assert_eq!(
+            action,
+            Some(ActStepAction::LocateClick { x: 120.0, y: 45.0 })
+        );
     }
 }

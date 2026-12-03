@@ -105,25 +105,36 @@ between commands and prints JSON by default.
      - `da session select-ref <id> --query "Save button" --act browser.click`
        asks `model/select_ref` to pick a snapshot `ref` and synthesizes its
        deterministic locator;
-     - `da session locate <id> --query "Chart node" --click` sends an
-       input-masked PNG + `viewport` to `model/locate`, reverse-synthesizes a
-       deterministic locator when an HTML/UIA control is hit (`0` lint warnings),
-       and falls back to viewport-checked `at: { x, y, viewport }` only on
-       opaque `<canvas>`;
+     - `da session locate <id> --query "Chart node" --click` (optional
+       `--deep-think` for two-stage CDP `clip + scale` zoom on tiny icons,
+       `--som` for non-occluding Set-of-Mark badges with safe static labels over
+       `#000000`-masked inputs, and `--coord-mode auto|pixels|norm1000|norm1|bbox-pixels|bbox-1000`)
+       sends an input-masked PNG + `viewport` to `model/locate`,
+       reverse-synthesizes a deterministic locator when an HTML/UIA control is
+       hit (`0` lint warnings), and falls back to viewport-checked
+       `at: { x, y, viewport }` only on opaque `<canvas>`;
      - `da session judge <id> --rubric "No error banner"` (add `--screenshot` to
        attach a 1:1 input-masked viewport/window PNG on visual sessions) runs an
        exploration-time `model/judge` check over `Secrets`-redacted evidence
        (recorded in `steps.jsonl`, never exported to YAML);
+     - `da session wait-for <id> --assertion "Report ready"` (optional
+       `--timeout-ms 15000`, `--interval-ms 1000`, `--screenshot`) polls live
+       state during exploration, skipping unchanged page fingerprints until true
+       or timeout (omitted from `export`);
+     - `da session freeze-context <id>` / `unfreeze-context <id>` caches one
+       redacted snapshot + masked screenshot for consecutive read-only
+       `snapshot`/`select-ref`/`judge`/`extract`/`locate` queries and
+       auto-invalidates on mutating steps;
      - `da session extract <id> --query "Order ID and total"` (optional
        `--schema`, `--screenshot`, `--save VAR`) extracts structured JSON via
        `model/extract` and optionally stores it into a session variable without
        exporting a `model.extract` step;
      - `da session act <id> --goal "Fill coupon and submit"` (optional
-       `--max-steps N`, default `8`, max `50`; `--screenshot`) runs bounded
-       autonomous `model/act_step` iterations that execute real steps
-       (`step`, `locate_click`, `locate_type`) and synthesize deterministic
-       locators so `da session export` compiles them cleanly into model-free
-       YAML.
+       `--max-steps N`, default `8`, max `50`; `--screenshot`, `--som`,
+       `--coord-mode`) runs bounded autonomous `model/act_step` iterations that
+       execute real steps (`step`, `locate_click`, `locate_type`) and synthesize
+       deterministic locators so `da session export` compiles them cleanly into
+       model-free YAML.
 3. `da session export <id> -o cases/flow.yaml --name "Create a note"` writes a
    100% deterministic, model-free case; transient refs (including both endpoints
    of `browser.drag` and `browser.scroll`/`browser.hover` targets),

@@ -14,6 +14,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::core::registry::is_allowed_name_character;
@@ -196,6 +197,36 @@ pub trait Session: Send + AsAny {
         Ok(None)
     }
 
+    /// Captures an input-masked PNG frame cropped to the logical sub-rectangle
+    /// `(x, y, width, height)` at rasterization scale `scale` (for example `2.0`).
+    ///
+    /// The returned [`MaskedViewportCapture`] carries the cropped PNG and its
+    /// actual raster pixel `(width, height)` (typically
+    /// `round(width * scale) x round(height * scale)`), so pixel-space grounding
+    /// models and external hooks operate 1:1 on the PNG grid while the caller
+    /// scales coordinates back into the logical `(width, height)` region.
+    /// Sessions without region-crop support return `Ok(None)`.
+    fn masked_region_capture(
+        &mut self,
+        x: f64,
+        y: f64,
+        width: u32,
+        height: u32,
+        scale: f64,
+    ) -> Result<Option<MaskedViewportCapture>, String> {
+        let _ = (x, y, width, height, scale);
+        Ok(None)
+    }
+
+    /// Captures an input-masked PNG frame annotated with Set-of-Mark (SoM)
+    /// visual badges over interactive elements, alongside safe non-value mark
+    /// metadata.
+    ///
+    /// Sessions that do not support SoM overlays return `Ok(None)`.
+    fn masked_som_capture(&mut self) -> Result<Option<MaskedSomCapture>, String> {
+        Ok(None)
+    }
+
     /// Synthesizes a stable target descriptor for a snapshot `ref` without
     /// executing a step on it.
     fn synthesize_ref(&mut self, ref_id: &str) -> Result<Option<SynthesizedTarget>, String> {
@@ -223,6 +254,39 @@ pub struct MaskedViewportCapture {
     pub width: u32,
     /// Logical surface height in pixels.
     pub height: u32,
+}
+
+/// One Set-of-Mark (SoM) badge drawn on a masked capture for an interactive target.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MaskedSomMark {
+    /// 1-based badge number rendered visually next to the target.
+    pub id: usize,
+    /// Optional snapshot `ref` identifier associated with the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_id: Option<String>,
+    /// Semantic UI role (for example `button`, `link`, `textbox`).
+    pub role: String,
+    /// Safe static label (`aria-label`, `<label>`, `placeholder`, or non-editable text).
+    /// Must never contain live editable field values.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// Logical bounding box left edge in viewport coordinates.
+    pub x: f64,
+    /// Logical bounding box top edge in viewport coordinates.
+    pub y: f64,
+    /// Logical bounding box width in viewport coordinates.
+    pub width: f64,
+    /// Logical bounding box height in viewport coordinates.
+    pub height: f64,
+}
+
+/// An input-masked PNG frame annotated with Set-of-Mark overlays and legend entries.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaskedSomCapture {
+    /// Annotated input-masked PNG and logical viewport dimensions.
+    pub capture: MaskedViewportCapture,
+    /// Ordered visual marks drawn on `capture`.
+    pub marks: Vec<MaskedSomMark>,
 }
 
 /// A deterministic target descriptor synthesized from a live session element.
@@ -550,6 +614,54 @@ impl Sessions {
         for entry in &mut self.entries {
             if entry.kind == expected_kind {
                 return entry.session.masked_viewport_capture();
+            }
+        }
+        Ok(None)
+    }
+
+    /// Captures a cropped, scaled input-masked PNG from the open session matching
+    /// `expected_kind`.
+    pub fn collect_masked_region_capture_for(
+        &mut self,
+        expected_kind: &str,
+        x: f64,
+        y: f64,
+        width: u32,
+        height: u32,
+        scale: f64,
+    ) -> Result<Option<MaskedViewportCapture>, String> {
+        for entry in &mut self.entries {
+            if entry.kind == expected_kind {
+                return entry
+                    .session
+                    .masked_region_capture(x, y, width, height, scale);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Captures a Set-of-Mark annotated input-masked PNG and mark legend from the
+    /// first open session that supports SoM capture.
+    pub fn collect_masked_som_capture(
+        &mut self,
+    ) -> Result<Option<(String, MaskedSomCapture)>, String> {
+        for entry in &mut self.entries {
+            if let Some(som) = entry.session.masked_som_capture()? {
+                return Ok(Some((entry.kind.to_string(), som)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Captures a Set-of-Mark annotated input-masked PNG and mark legend strictly
+    /// from the open session whose `kind` matches `expected_kind`.
+    pub fn collect_masked_som_capture_for(
+        &mut self,
+        expected_kind: &str,
+    ) -> Result<Option<MaskedSomCapture>, String> {
+        for entry in &mut self.entries {
+            if entry.kind == expected_kind {
+                return entry.session.masked_som_capture();
             }
         }
         Ok(None)

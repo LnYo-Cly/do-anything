@@ -13,6 +13,7 @@ use serde_json::Value;
 use crate::core::paths;
 use crate::core::registry::Registry;
 use crate::core::secrets::Secrets;
+use crate::core::session::MaskedViewportCapture;
 use crate::session::model_hook::{BuiltinModelSpec, ModelHookSpec};
 
 pub const STATE_FILE: &str = "state.json";
@@ -21,6 +22,25 @@ pub const LOCK_FILE: &str = "lock";
 pub const PREVIEW_IMAGE_FILE: &str = "preview.png";
 pub const PREVIEW_META_FILE: &str = "preview.json";
 pub const PAUSE_FILE: &str = "paused.json";
+pub const FROZEN_CONTEXT_FILE: &str = "frozen_context.json";
+pub const FROZEN_SCREENSHOT_FILE: &str = "frozen_context.png";
+
+/// Redacted exploration context frozen by `da session freeze-context` so
+/// consecutive read-only `snapshot`, `select-ref`, `judge`, `extract`, and
+/// `locate` queries reuse one captured state without extra browser round-trips.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FrozenContext {
+    pub session_kind: String,
+    pub frozen_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_only_reason: Option<String>,
+}
 
 /// Lock-free atomic emergency-stop marker stored in `paused.json` so a human
 /// takeover pause takes effect immediately even while a long-running `act` loop
@@ -79,6 +99,10 @@ pub struct SessionState {
     pub paused_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_at_ms: Option<u64>,
+    /// When true, `frozen_context.json` (and optional `frozen_context.png`) holds a
+    /// cached redacted page state reused by consecutive read-only exploration queries.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub context_frozen: bool,
 }
 
 /// One expectation stored in the step log for deterministic YAML export.
@@ -333,6 +357,100 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
         return Err(error.to_string());
     }
     Ok(())
+}
+
+/// Atomically persists a redacted [`FrozenContext`] and optional input-masked
+/// PNG screenshot inside `session_dir`.
+pub fn save_frozen_context(
+    session_dir: &Path,
+    context: &FrozenContext,
+    masked_capture: Option<&MaskedViewportCapture>,
+    secrets: &Secrets,
+) -> Result<(), String> {
+    let mut sanitized = context.clone();
+    sanitized.session_kind = secrets.redact(&sanitized.session_kind);
+    if let Some(snap) = &mut sanitized.snapshot {
+        *snap = secrets.redact_json(snap);
+    }
+    if let Some(reason) = &mut sanitized.local_only_reason {
+        *reason = secrets.redact(reason);
+    }
+
+    let png_path = session_dir.join(FROZEN_SCREENSHOT_FILE);
+    match masked_capture {
+        Some(capture) => {
+            sanitized.screenshot_width = Some(capture.width);
+            sanitized.screenshot_height = Some(capture.height);
+            atomic_write_bytes(&png_path, &capture.png).map_err(|error| {
+                format!(
+                    "could not write frozen screenshot `{}`: {error}",
+                    paths::display(&png_path)
+                )
+            })?;
+        }
+        None => {
+            sanitized.screenshot_width = None;
+            sanitized.screenshot_height = None;
+            let _ = fs::remove_file(&png_path);
+        }
+    }
+
+    let meta_path = session_dir.join(FROZEN_CONTEXT_FILE);
+    let json = serde_json::to_string_pretty(&sanitized)
+        .map_err(|error| format!("could not serialize frozen context: {error}"))?;
+    atomic_write_bytes(&meta_path, format!("{json}\n").as_bytes()).map_err(|error| {
+        format!(
+            "could not write frozen context `{}`: {error}",
+            paths::display(&meta_path)
+        )
+    })
+}
+
+/// Loads any persisted [`FrozenContext`] (and optional input-masked screenshot)
+/// from `session_dir`.
+pub fn load_frozen_context(
+    session_dir: &Path,
+) -> Result<Option<(FrozenContext, Option<MaskedViewportCapture>)>, String> {
+    let meta_path = session_dir.join(FROZEN_CONTEXT_FILE);
+    let text = match fs::read_to_string(&meta_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "could not read frozen context `{}`: {err}",
+                paths::display(&meta_path)
+            ));
+        }
+    };
+    let ctx: FrozenContext = serde_json::from_str(&text).map_err(|error| {
+        format!(
+            "could not parse frozen context `{}`: {error}",
+            paths::display(&meta_path)
+        )
+    })?;
+    let capture = match (ctx.screenshot_width, ctx.screenshot_height) {
+        (Some(width), Some(height)) => {
+            let png_path = session_dir.join(FROZEN_SCREENSHOT_FILE);
+            match fs::read(&png_path) {
+                Ok(png) => Some(MaskedViewportCapture { png, width, height }),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => {
+                    return Err(format!(
+                        "could not read frozen screenshot `{}`: {err}",
+                        paths::display(&png_path)
+                    ));
+                }
+            }
+        }
+        _ => None,
+    };
+    Ok(Some((ctx, capture)))
+}
+
+/// Removes persisted frozen context files from `session_dir` if present.
+pub fn clear_frozen_context(session_dir: &Path) {
+    let _ = fs::remove_file(session_dir.join(FROZEN_CONTEXT_FILE));
+    let _ = fs::remove_file(session_dir.join(FROZEN_SCREENSHOT_FILE));
 }
 
 /// Atomically writes input-masked `preview.png` first, then redacted `preview.json`
@@ -988,6 +1106,7 @@ mod tests {
             paused_for_human: false,
             paused_reason: None,
             paused_at_ms: None,
+            context_frozen: false,
         };
         let mut secrets = Secrets::new();
         secrets.record("tok-secret-999");

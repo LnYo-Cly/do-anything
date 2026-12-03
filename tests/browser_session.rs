@@ -5164,3 +5164,444 @@ fn session_persists_browser_mock_and_emulation_across_detached_steps() {
     let stop = run_da_in(dir.path(), &["session", "stop", &id]);
     assert_eq!(stop.status.code(), Some(0), "{stop:?}");
 }
+
+#[cfg(feature = "ai")]
+#[test]
+fn session_wave2_som_masks_secrets_deep_think_crops_wait_for_and_freeze_context() {
+    use std::io::Read;
+    use std::net::TcpListener;
+    let Some(_guard) = chrome_guard() else {
+        return;
+    };
+    let dir = TempDir::new("browser-session-wave2");
+
+    let page_html = r#"<!doctype html><html><head><title>Wave 2 Fixture</title><style>
+      body { margin: 0; padding: 16px; font-family: sans-serif; }
+      .icon-btn { width: 12px; height: 12px; padding: 0; border: 1px solid #333; background: #eee; cursor: pointer; display: inline-block; }
+    </style></head><body>
+      <input id="secret-token" type="password" placeholder="API Token" />
+      <label style="display:block;margin-top:8px;">Notes <textarea id="notes-ta">UNREG_SECRET_TA</textarea></label>
+      <label style="display:block;margin-top:8px;">Card <select id="card-sel"><option selected>UNREG_SECRET_OPT1</option><option>UNREG_SECRET_OPT2</option></select></label>
+      <label style="display:block;margin-top:8px;">Bio <span contenteditable="true">UNREG_SECRET_LABEL_CE</span><input id="bio-in" type="text" value="UNREG_SECRET_INPUT" /></label>
+      <div id="hdr-ce" style="margin-top:8px;">Edit <span contenteditable="true">UNREG_SECRET_LBLBY_CE</span></div>
+      <input id="lblby-in" aria-labelledby="hdr-ce" />
+      <button id="wrap-btn" type="button" style="display:block;margin-top:8px;">Wrap <span contenteditable="true">UNREG_SECRET_BTN_CE</span></button>
+      <div style="margin-top: 24px;">
+        <button id="retry-icon" class="icon-btn" aria-label="Retry" onclick="document.getElementById('out').textContent = 'RETRY_CLICKED'"></button>
+        <button id="upvote-icon" class="icon-btn" aria-label="Upvote" style="margin-left: 48px;" onclick="document.getElementById('out').textContent = 'UPVOTE_CLICKED'"></button>
+      </div>
+      <button id="start-async" style="margin-top: 24px;" onclick="setTimeout(function(){ document.getElementById('async-banner').textContent = 'REPORT READY'; }, 650)">Start Async</button>
+      <p id="out">idle</p>
+      <p id="async-banner">loading</p>
+      <p id="leftover-count">unknown</p>
+      <button id="check-leftovers" onclick="document.getElementById('leftover-count').textContent = String(document.querySelectorAll('[data-da-som-badge],[data-da-screenshot-mask]').length)">Check Leftovers</button>
+    </body></html>"#;
+
+    let server = PageServer::start(BTreeMap::from([("/".to_string(), page_html.to_string())]));
+
+    // Minimal OpenAI-compatible mock VLM server for testing real Chrome SoM, deep-think, and wait-for.
+    let vlm_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock vlm");
+    let vlm_port = vlm_listener.local_addr().unwrap().port();
+    vlm_listener.set_nonblocking(true).unwrap();
+    let vlm_stop = Arc::new(AtomicBool::new(false));
+    let vlm_stop_thread = Arc::clone(&vlm_stop);
+    let vlm_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let vlm_requests_thread = Arc::clone(&vlm_requests);
+
+    let vlm_thread = thread::spawn(move || {
+        while !vlm_stop_thread.load(Ordering::Relaxed) {
+            match vlm_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut raw = Vec::new();
+                    let mut buf = [0_u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                raw.extend_from_slice(&buf[..n]);
+                                if header_end.is_none()
+                                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    header_end = Some(pos + 4);
+                                    let headers = String::from_utf8_lossy(&raw[..pos]);
+                                    for line in headers.lines() {
+                                        if let Some((k, v)) = line.split_once(':')
+                                            && k.trim().eq_ignore_ascii_case("content-length")
+                                        {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                                if let Some(end) = header_end
+                                    && raw.len() >= end + content_len
+                                {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let body = header_end
+                        .map(|end| String::from_utf8_lossy(&raw[end..]).to_string())
+                        .unwrap_or_default();
+                    if let Ok(mut guard) = vlm_requests_thread.lock() {
+                        guard.push(body.clone());
+                    }
+
+                    let reply_content = if body.contains("\\\"rubric\\\"")
+                        || body.contains("\"rubric\"")
+                    {
+                        let mut banner_ready = false;
+                        if let Ok(parsed) = serde_json::from_str::<Value>(&body)
+                            && let Some(msgs) = parsed["messages"].as_array()
+                        {
+                            for msg in msgs {
+                                if let Some(txt) = msg["content"].as_str()
+                                    && let Ok(inner) = serde_json::from_str::<Value>(txt)
+                                    && inner["snapshot"].to_string().contains("REPORT READY")
+                                {
+                                    banner_ready = true;
+                                }
+                            }
+                        }
+                        if banner_ready {
+                            json!({
+                                "passed": true,
+                                "rationale": "Banner now displays REPORT READY",
+                                "confidence": 0.99
+                            })
+                            .to_string()
+                        } else {
+                            json!({
+                                "passed": false,
+                                "rationale": "Still loading",
+                                "confidence": 0.90
+                            })
+                            .to_string()
+                        }
+                    } else if body.contains("som_marks") {
+                        // Extract som_marks from the user text JSON and pick the "Retry" mark id.
+                        let mut retry_id = 2_u64;
+                        if let Ok(parsed) = serde_json::from_str::<Value>(&body)
+                            && let Some(msgs) = parsed["messages"].as_array()
+                        {
+                            for msg in msgs {
+                                if let Some(parts) = msg["content"].as_array() {
+                                    for part in parts {
+                                        if let Some(txt) = part["text"].as_str()
+                                            && let Ok(inner) = serde_json::from_str::<Value>(txt)
+                                            && let Some(marks) = inner["som_marks"].as_array()
+                                        {
+                                            for m in marks {
+                                                if m["label"].as_str() == Some("Retry")
+                                                    && let Some(mid) = m["id"].as_u64()
+                                                {
+                                                    retry_id = mid;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        json!({ "som_id": retry_id, "confidence": 0.98 }).to_string()
+                    } else if body.contains("zoomed_region") {
+                        json!({ "bbox": [480, 480, 520, 520], "confidence": 0.99 }).to_string()
+                    } else {
+                        // Stage 1 coarse bbox in 0..1000 normalized grid.
+                        json!({ "bbox": [40, 60, 120, 120], "confidence": 0.91 }).to_string()
+                    };
+
+                    let resp_body = json!({
+                        "id": "cmpl-wave2",
+                        "object": "chat.completion",
+                        "created": 1700000000,
+                        "model": "deepseek-wave2-mock",
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": reply_content },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {
+                            "prompt_tokens": 120,
+                            "completion_tokens": 20,
+                            "total_tokens": 140
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let vlm_endpoint = format!("http://127.0.0.1:{vlm_port}/v1");
+    let start = run_da_in(
+        dir.path(),
+        &[
+            "session",
+            "start",
+            "--model",
+            "deepseek-wave2-mock",
+            "--model-adapter",
+            "omlx",
+            "--model-endpoint",
+            &vlm_endpoint,
+        ],
+    );
+    assert_eq!(start.status.code(), Some(0), "{start:?}");
+    let id = json_stdout(&start)["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let open = run_da_in(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &id,
+            "browser.open",
+            "--arg",
+            &format!("url={}", server.url("/")),
+        ],
+    );
+    assert_eq!(open.status.code(), Some(0), "{open:?}");
+
+    // Type a real secret into the password field before running SoM!
+    let secret = "wave2-super-secret-xyz";
+    let mut type_cmd = Command::new(da());
+    type_cmd
+        .current_dir(dir.path())
+        .args([
+            "session",
+            "step",
+            &id,
+            "--step",
+            r##"{"browser.type":{"css":"#secret-token","text":"${env:DA_TEST_SOM_SECRET}"}}"##,
+        ])
+        .env("DA_TEST_SOM_SECRET", secret);
+    let typed = type_cmd.output().unwrap();
+    assert_eq!(typed.status.code(), Some(0), "{typed:?}");
+
+    // 1. Locate tiny 12x12 Retry icon with --som --click: must click Retry and never leak secret!
+    let som_loc = run_da_in(
+        dir.path(),
+        &[
+            "session",
+            "locate",
+            &id,
+            "--query",
+            "Retry icon",
+            "--som",
+            "--click",
+        ],
+    );
+    assert_eq!(som_loc.status.code(), Some(0), "{som_loc:?}");
+    let som_json = json_stdout(&som_loc);
+    assert!(som_json["som_id"].as_u64().is_some(), "{som_json}");
+    assert_eq!(som_json["coord_mode"], json!("bbox-1000"));
+    assert_eq!(
+        som_json["synthesized_locator"],
+        json!({ "role": "button", "name": "Retry" })
+    );
+    let read_out = run_da_in(
+        dir.path(),
+        &["session", "step", &id, "browser.read", "--arg", "css=#out"],
+    );
+    assert_eq!(read_out.status.code(), Some(0), "{read_out:?}");
+    assert_eq!(
+        json_stdout(&read_out)["step"]["result"]["text"],
+        json!("RETRY_CLICKED")
+    );
+
+    // 2. Locate with --deep-think (two-stage CDP clip+scale crop): must run 2 stages and sum usage!
+    let dt_loc = run_da_in(
+        dir.path(),
+        &[
+            "session",
+            "locate",
+            &id,
+            "--query",
+            "Upvote icon",
+            "--deep-think",
+        ],
+    );
+    assert_eq!(dt_loc.status.code(), Some(0), "{dt_loc:?}");
+    let dt_json = json_stdout(&dt_loc);
+    assert_eq!(dt_json["deep_think"]["stages"], json!(2), "{dt_json}");
+    assert_eq!(dt_json["deep_think"]["scale"], json!(2.0), "{dt_json}");
+    let dt_crop_w = dt_json["deep_think"]["crop"]["width"].as_u64().unwrap();
+    let dt_crop_h = dt_json["deep_think"]["crop"]["height"].as_u64().unwrap();
+    assert_eq!(
+        dt_json["deep_think"]["crop"]["image_width"].as_u64(),
+        Some(dt_crop_w * 2),
+        "Stage-2 raster width must match 2x CDP capture: {dt_json}"
+    );
+    assert_eq!(
+        dt_json["deep_think"]["crop"]["image_height"].as_u64(),
+        Some(dt_crop_h * 2),
+        "Stage-2 raster height must match 2x CDP capture: {dt_json}"
+    );
+    assert_eq!(dt_json["usage"]["total_tokens"], json!(280), "{dt_json}");
+
+    // Verify 0 leftover SoM badges or input masks remain in the live DOM.
+    let chk = run_da_in(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &id,
+            "browser.click",
+            "--arg",
+            "css=#check-leftovers",
+        ],
+    );
+    assert_eq!(chk.status.code(), Some(0), "{chk:?}");
+    let leftovers = run_da_in(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &id,
+            "browser.read",
+            "--arg",
+            "css=#leftover-count",
+        ],
+    );
+    assert_eq!(
+        json_stdout(&leftovers)["step"]["result"]["text"],
+        json!("0")
+    );
+
+    // 3. freeze-context -> snapshot reuses frozen state -> mutating step invalidates -> unfreeze-context!
+    let frozen = run_da_in(dir.path(), &["session", "freeze-context", &id]);
+    assert_eq!(frozen.status.code(), Some(0), "{frozen:?}");
+    let frozen_json = json_stdout(&frozen);
+    assert_eq!(frozen_json["frozen"], json!(true));
+    assert_eq!(frozen_json["has_snapshot"], json!(true));
+    assert_eq!(frozen_json["has_screenshot"], json!(true));
+
+    let cached_snap = run_da_in(dir.path(), &["session", "snapshot", &id]);
+    assert_eq!(cached_snap.status.code(), Some(0), "{cached_snap:?}");
+    assert_eq!(
+        json_stdout(&cached_snap)["from_frozen_context"],
+        json!(true)
+    );
+
+    // Mutating step triggers async banner update AND invalidates frozen context!
+    let start_async = run_da_in(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &id,
+            "browser.click",
+            "--arg",
+            "css=#start-async",
+        ],
+    );
+    assert_eq!(start_async.status.code(), Some(0), "{start_async:?}");
+
+    let live_snap = run_da_in(dir.path(), &["session", "snapshot", &id]);
+    assert_eq!(live_snap.status.code(), Some(0), "{live_snap:?}");
+    assert!(
+        json_stdout(&live_snap).get("from_frozen_context").is_none(),
+        "mutating step must invalidate frozen context"
+    );
+
+    // 4. wait-for polls until REPORT READY appears, skipping unchanged polls!
+    let waited = run_da_in(
+        dir.path(),
+        &[
+            "session",
+            "wait-for",
+            &id,
+            "--assertion",
+            "Banner displays REPORT READY",
+            "--timeout-ms",
+            "5000",
+            "--interval-ms",
+            "120",
+        ],
+    );
+    assert_eq!(waited.status.code(), Some(0), "{waited:?}");
+    let waited_json = json_stdout(&waited);
+    assert_eq!(waited_json["passed"], json!(true), "{waited_json}");
+    assert!(
+        waited_json["checks"].as_u64().unwrap_or(0) >= 1,
+        "{waited_json}"
+    );
+
+    let unfreeze = run_da_in(dir.path(), &["session", "unfreeze-context", &id]);
+    assert_eq!(unfreeze.status.code(), Some(0), "{unfreeze:?}");
+    assert_eq!(json_stdout(&unfreeze)["frozen"], json!(false));
+
+    // Export YAML must omit exploration-only model.wait_for / model.locate diagnostics.
+    let exp = run_da_in(dir.path(), &["session", "export", &id, "--yaml"]);
+    assert_eq!(exp.status.code(), Some(0), "{exp:?}");
+    let yaml = String::from_utf8_lossy(&exp.stdout);
+    assert!(!yaml.contains("model.wait_for"), "{yaml}");
+    assert!(!yaml.contains("model.locate"), "{yaml}");
+    assert!(!yaml.contains(secret), "secret must never appear in export");
+
+    // Inspect recorded VLM requests: registered and unregistered editable secrets must never leak
+    // into `som_marks`, safe static labels must be preserved, and deep-think stage 2 must crop!
+    let reqs = vlm_requests.lock().unwrap().clone();
+    for (idx, body) in reqs.iter().enumerate() {
+        assert!(
+            !body.contains(secret),
+            "VLM request #{idx} must NEVER leak registered editable input secret"
+        );
+    }
+    let som_reqs: Vec<&String> = reqs
+        .iter()
+        .filter(|b| b.contains("\\\"som_marks\\\":"))
+        .collect();
+    assert_eq!(som_reqs.len(), 1, "expected exactly one SoM locate request");
+    for (idx, body) in som_reqs.iter().enumerate() {
+        for forbidden in [
+            "UNREG_SECRET_TA",
+            "UNREG_SECRET_OPT1",
+            "UNREG_SECRET_OPT2",
+            "UNREG_SECRET_LABEL_CE",
+            "UNREG_SECRET_INPUT",
+            "UNREG_SECRET_LBLBY_CE",
+            "UNREG_SECRET_BTN_CE",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "SoM request #{idx} must NEVER leak unregistered editable content `{forbidden}`: {body}"
+            );
+        }
+        for safe in ["API Token", "Notes", "Card", "Bio", "Edit", "Wrap"] {
+            assert!(
+                body.contains(safe),
+                "SoM legend #{idx} must preserve safe static label `{safe}`"
+            );
+        }
+    }
+    assert!(
+        reqs.iter().any(|b| b.contains("zoomed_region")),
+        "deep-think must invoke stage 2 with zoomed_region crop_hint"
+    );
+
+    let stop = run_da_in(dir.path(), &["session", "stop", &id]);
+    assert_eq!(stop.status.code(), Some(0), "{stop:?}");
+
+    vlm_stop.store(true, Ordering::Relaxed);
+    let _ = vlm_thread.join();
+}

@@ -34,16 +34,17 @@ use crate::exit::ExitCode;
 
 use self::export::ExportOptions;
 use self::model_hook::{
-    ActStepAction, ActStepParams, ActStepStatus, BuiltinModelSpec, ExtractParams, HookError,
-    JudgeOutcome, JudgeParams, LocateOutcome, LocateParams, ModelAudit, ModelHookSpec,
+    ActStepAction, ActStepParams, ActStepStatus, BuiltinModelSpec, CoordMode, ExtractParams,
+    HookError, JudgeOutcome, JudgeParams, LocateOutcome, LocateParams, ModelAudit, ModelHookSpec,
     STEP_ACTION_ACT, STEP_ACTION_EXTRACT, STEP_ACTION_JUDGE, STEP_ACTION_LOCATE,
-    STEP_ACTION_SELECT_REF, SelectRefOutcome, SelectRefParams, validate_point_in_viewport,
-    validate_reasoning_effort,
+    STEP_ACTION_SELECT_REF, STEP_ACTION_WAIT_FOR, SelectRefOutcome, SelectRefParams, merge_usage,
+    validate_point_in_viewport, validate_reasoning_effort,
 };
 use self::store::{
-    LockError, SessionLock, SessionState, StepRecord, StoredExpectation, StoredObservation,
+    FrozenContext, LockError, SessionLock, SessionState, StepRecord, StoredExpectation,
+    StoredObservation,
 };
-use crate::core::session::{MaskedViewportCapture, SynthesizedTarget};
+use crate::core::session::{MaskedSomMark, MaskedViewportCapture, SynthesizedTarget};
 
 /// Default directory relative to the working directory for session storage.
 pub const DEFAULT_SESSIONS_DIR: &str = ".da/sessions";
@@ -56,6 +57,18 @@ pub const DEFAULT_ACT_MAX_STEPS: usize = 8;
 
 /// Hard upper bound on `--max-steps` per [`SessionRequest::Act`] invocation.
 pub const MAX_ACT_MAX_STEPS: usize = 50;
+
+/// Default total wait budget for [`SessionRequest::WaitFor`], in milliseconds.
+pub const DEFAULT_WAIT_FOR_TIMEOUT_MS: u64 = 15_000;
+
+/// Hard upper bound on `--timeout-ms` for [`SessionRequest::WaitFor`], in milliseconds.
+pub const MAX_WAIT_FOR_TIMEOUT_MS: u64 = 300_000;
+
+/// Default poll interval for [`SessionRequest::WaitFor`], in milliseconds.
+pub const DEFAULT_WAIT_FOR_INTERVAL_MS: u64 = 1_000;
+
+/// Minimum poll interval for [`SessionRequest::WaitFor`], in milliseconds.
+pub const MIN_WAIT_FOR_INTERVAL_MS: u64 = 100;
 
 /// How a caller supplies one step to [`SessionRequest::Step`].
 #[derive(Debug, Clone)]
@@ -107,6 +120,9 @@ pub struct LocateRequest {
     pub hook_override: Option<ModelHookSpec>,
     pub model_override: Option<BuiltinModelSpec>,
     pub reasoning_effort_override: Option<String>,
+    pub coord_mode: Option<CoordMode>,
+    pub deep_think: bool,
+    pub som: bool,
     pub timeout_ms: u64,
     pub click: bool,
 }
@@ -153,10 +169,29 @@ pub struct ActRequest {
     pub max_steps: usize,
     pub evidence: Option<Value>,
     pub screenshot: bool,
+    pub som: bool,
+    pub coord_mode: Option<CoordMode>,
     pub hook_override: Option<ModelHookSpec>,
     pub model_override: Option<BuiltinModelSpec>,
     pub reasoning_effort_override: Option<String>,
     pub timeout_ms: u64,
+}
+
+/// Request arguments for [`SessionRequest::WaitFor`].
+#[derive(Debug, Clone)]
+pub struct WaitForRequest {
+    pub sessions_dir: PathBuf,
+    pub id: String,
+    pub base_directory: PathBuf,
+    pub assertion: String,
+    pub timeout_ms: u64,
+    pub interval_ms: u64,
+    pub evidence: Option<Value>,
+    pub screenshot: bool,
+    pub hook_override: Option<ModelHookSpec>,
+    pub model_override: Option<BuiltinModelSpec>,
+    pub reasoning_effort_override: Option<String>,
+    pub call_timeout_ms: u64,
 }
 
 /// A transport-neutral session command request.
@@ -198,6 +233,17 @@ pub enum SessionRequest {
     Judge(JudgeRequest),
     Extract(ExtractRequest),
     Act(ActRequest),
+    WaitFor(WaitForRequest),
+    FreezeContext {
+        sessions_dir: PathBuf,
+        id: String,
+        base_directory: PathBuf,
+        screenshot: bool,
+    },
+    UnfreezeContext {
+        sessions_dir: PathBuf,
+        id: String,
+    },
     Export {
         sessions_dir: PathBuf,
         id: String,
@@ -277,6 +323,16 @@ pub fn handle(request: SessionRequest, registry: &Registry) -> SessionResponse {
         SessionRequest::Judge(req) => handle_judge(req, registry),
         SessionRequest::Extract(req) => handle_extract(req, registry),
         SessionRequest::Act(req) => handle_act(req, registry),
+        SessionRequest::WaitFor(req) => handle_wait_for(req, registry),
+        SessionRequest::FreezeContext {
+            sessions_dir,
+            id,
+            base_directory,
+            screenshot,
+        } => handle_freeze_context(&sessions_dir, &id, &base_directory, screenshot, registry),
+        SessionRequest::UnfreezeContext { sessions_dir, id } => {
+            handle_unfreeze_context(&sessions_dir, &id)
+        }
         SessionRequest::Export {
             sessions_dir,
             id,
@@ -430,6 +486,7 @@ fn handle_start(
         paused_for_human: false,
         paused_reason: None,
         paused_at_ms: None,
+        context_frozen: false,
     };
     if let Err(message) = store::save_state(&session_dir, &state, &secrets) {
         let _ = store::remove_session_dir(&session_dir);
@@ -582,6 +639,13 @@ fn reattach_sessions(
     Ok(sessions)
 }
 
+fn invalidate_frozen_context(session_dir: &Path, state: &mut SessionState) {
+    if state.context_frozen {
+        store::clear_frozen_context(session_dir);
+        state.context_frozen = false;
+    }
+}
+
 fn handle_step(
     sessions_dir: &Path,
     id: &str,
@@ -598,6 +662,7 @@ fn handle_step(
     if sync_pause_from_disk(&session_dir, &mut state, &secrets) {
         return paused_rejection_response(&state, &secrets);
     }
+    invalidate_frozen_context(&session_dir, &mut state);
     let effective_registry = match resolve_target_session_registry(&state.plugins, registry) {
         Ok(reg) => reg,
         Err((code, kind, message)) => return error_response(code, kind, secrets.redact(&message)),
@@ -775,6 +840,29 @@ fn handle_snapshot(
     };
 
     let secrets = store::secrets_from_env_names(&state.env_names);
+    if state.context_frozen
+        && scope_ref.is_none()
+        && max_depth.is_none()
+        && max_nodes.is_none()
+        && let Ok(Some((frozen, _))) = store::load_frozen_context(&session_dir)
+        && let Some(snapshot) = frozen.snapshot
+    {
+        state.last_active_ms = store::now_ms();
+        let _ = store::save_state(&session_dir, &state, &secrets);
+        let payload = json!({
+            "ok": true,
+            "session_id": state.id,
+            "paused_for_human": state.paused_for_human,
+            "from_frozen_context": true,
+            "snapshot": snapshot,
+        });
+        return SessionResponse {
+            exit_code: ExitCode::Success,
+            payload: secrets.redact_json(&payload),
+            raw_yaml: None,
+            raw_text: None,
+        };
+    }
     let effective_registry = match resolve_target_session_registry(&state.plugins, registry) {
         Ok(reg) => reg,
         Err((code, kind, message)) => return error_response(code, kind, secrets.redact(&message)),
@@ -929,6 +1017,7 @@ pub fn resume_session_dir(
     state.paused_reason = None;
     state.paused_at_ms = None;
     state.last_active_ms = now;
+    invalidate_frozen_context(session_dir, &mut state);
     store::save_state(session_dir, &state, &secrets)
         .map_err(|msg| (ExitCode::Environment, "environment", secrets.redact(&msg)))?;
     let _ = store::update_preview_paused(session_dir, false, None, now, &secrets);
@@ -1222,12 +1311,14 @@ pub fn builtin_model_from_env() -> Option<BuiltinModelSpec> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     };
+    let coord_mode = read_opt("DA_MODEL_COORD_MODE").and_then(|raw| CoordMode::parse(&raw).ok());
     Some(BuiltinModelSpec {
         model,
         adapter: read_opt("DA_MODEL_ADAPTER"),
         endpoint: read_opt("DA_MODEL_ENDPOINT"),
         api_key_env: read_opt("DA_MODEL_API_KEY_ENV"),
         reasoning_effort: read_opt("DA_MODEL_REASONING_EFFORT"),
+        coord_mode,
     })
 }
 
@@ -1595,6 +1686,9 @@ fn handle_select_ref(req: SelectRefRequest, registry: &Registry) -> SessionRespo
     if sync_pause_from_disk(&session_dir, &mut state, &secrets) {
         return paused_rejection_response(&state, &secrets);
     }
+    if req.act.is_some() {
+        invalidate_frozen_context(&session_dir, &mut state);
+    }
     let backend = match resolve_model_backend(
         req.hook_override.as_ref(),
         req.model_override.as_ref(),
@@ -1615,6 +1709,108 @@ fn handle_select_ref(req: SelectRefRequest, registry: &Registry) -> SessionRespo
             );
         }
     };
+
+    // Fast path: reuse frozen snapshot candidates when read-only and unscoped.
+    if req.act.is_none()
+        && state.context_frozen
+        && req.scope_ref.is_none()
+        && req.max_depth.is_none()
+        && req.max_nodes.is_none()
+        && let Ok(Some((frozen, _))) = store::load_frozen_context(&session_dir)
+        && let Some(snapshot) = frozen.snapshot
+    {
+        let started_at_ms = store::now_ms();
+        let session_kind = frozen.session_kind;
+        let candidates = model_hook::extract_snapshot_candidates(&snapshot);
+        if candidates.is_empty() {
+            return error_response(
+                ExitCode::TestFailure,
+                "execution",
+                "frozen snapshot contains no addressable element refs; use `da session locate` for surfaces without accessibility nodes",
+            );
+        }
+        let outcome = match invoke_select_ref(
+            &backend,
+            req.timeout_ms,
+            SelectRefParams {
+                session_id: &state.id,
+                session_kind: &session_kind,
+                query: &expanded_query,
+                candidates: &candidates,
+            },
+            &mut secrets,
+        ) {
+            Ok(outcome) => outcome,
+            Err(hook_err) => {
+                let (code, kind, msg) = hook_err.into_code_and_kind();
+                return error_response(code, kind, secrets.redact(&msg));
+            }
+        };
+        let chosen_candidate = candidates
+            .iter()
+            .find(|c| c.get("ref").and_then(Value::as_str) == Some(outcome.selected_ref.as_str()))
+            .cloned();
+        let diag_duration_ms = store::now_ms().saturating_sub(started_at_ms);
+        let diag_result = json!({
+            "ref": outcome.selected_ref,
+            "candidate": chosen_candidate,
+            "from_frozen_context": true,
+            "confidence": outcome.audit.confidence,
+            "model": outcome.audit.model,
+            "latency_ms": outcome.audit.latency_ms,
+            "usage": outcome.audit.usage,
+            "trace_id": outcome.audit.trace_id,
+        });
+        let existing_steps = store::load_steps(&session_dir).unwrap_or_default();
+        let diag_record = build_model_diagnostic_record(
+            ModelDiagnosticSpec {
+                index: existing_steps.len() + 1,
+                action: STEP_ACTION_SELECT_REF,
+                raw_args: json!({ "query": secrets.redact(&req.query) }),
+                status: "passed",
+                error: None,
+                used_ref: Some(outcome.selected_ref.clone()),
+                synthesized_locator: None,
+                fragile: false,
+                observed_viewport: None,
+                started_at_ms,
+                duration_ms: diag_duration_ms,
+                result: diag_result,
+            },
+            &outcome.audit,
+        );
+        state.last_active_ms = store::now_ms();
+        if let Err(err) = store::append_step(&session_dir, &diag_record, &secrets) {
+            return error_response(ExitCode::Environment, "environment", secrets.redact(&err));
+        }
+        if let Err(err) = store::save_state(&session_dir, &state, &secrets) {
+            return error_response(ExitCode::Environment, "environment", secrets.redact(&err));
+        }
+        let mut payload = json!({
+            "ok": true,
+            "session_id": state.id,
+            "session_kind": session_kind,
+            "paused_for_human": state.paused_for_human,
+            "from_frozen_context": true,
+            "ref": outcome.selected_ref,
+            "candidate": chosen_candidate,
+            "confidence": outcome.audit.confidence,
+            "model": outcome.audit.model,
+            "latency_ms": outcome.audit.latency_ms,
+            "usage": outcome.audit.usage,
+            "trace_id": outcome.audit.trace_id,
+        });
+        if let Some(reason) = frozen.local_only_reason {
+            payload["local_only"] = json!(true);
+            payload["local_only_reason"] = json!(reason);
+        }
+        return SessionResponse {
+            exit_code: ExitCode::Success,
+            payload: secrets.redact_json(&payload),
+            raw_yaml: None,
+            raw_text: None,
+        };
+    }
 
     let effective_registry = match resolve_target_session_registry(&state.plugins, registry) {
         Ok(reg) => reg,
@@ -1895,6 +2091,90 @@ fn handle_select_ref(req: SelectRefRequest, registry: &Registry) -> SessionRespo
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DeepThinkCrop {
+    x: f64,
+    y: f64,
+    width: u32,
+    height: u32,
+    scale: f64,
+}
+
+/// Computes the Stage-2 zoomed CDP crop rectangle centered on Stage-1 `(cx, cy)`
+/// (expanded from Stage-1 `bbox` when available) and clamped strictly inside
+/// the logical viewport `[0, vp_w] x [0, vp_h]`.
+fn compute_deep_think_crop(
+    vp_w: u32,
+    vp_h: u32,
+    cx: f64,
+    cy: f64,
+    stage1_bbox: Option<[f64; 4]>,
+) -> DeepThinkCrop {
+    let w = f64::from(vp_w.max(1));
+    let h = f64::from(vp_h.max(1));
+    let (crop_w_f, crop_h_f) = match stage1_bbox {
+        Some([x1, y1, x2, y2]) => {
+            let bw = (x2 - x1).abs().max(16.0);
+            let bh = (y2 - y1).abs().max(16.0);
+            let min_w = (w * 0.45).clamp(320.0_f64.min(w), 640.0_f64.min(w));
+            let min_h = (h * 0.30).clamp(220.0_f64.min(h), 320.0_f64.min(h));
+            let max_w = (w * 0.65).max(min_w).min(w);
+            let max_h = (h * 0.50).max(min_h).min(h);
+            (
+                (bw * 6.0).clamp(min_w, max_w),
+                (bh * 6.0).clamp(min_h, max_h),
+            )
+        }
+        None => (
+            (w * 0.45).clamp(320.0_f64.min(w), 640.0_f64.min(w)),
+            (h * 0.35).clamp(220.0_f64.min(h), 360.0_f64.min(h)),
+        ),
+    };
+    let crop_w = (crop_w_f.round() as u32).clamp(1, vp_w.max(1));
+    let crop_h = (crop_h_f.round() as u32).clamp(1, vp_h.max(1));
+    let max_x = (w - f64::from(crop_w)).max(0.0);
+    let max_y = (h - f64::from(crop_h)).max(0.0);
+    let crop_x = (cx - f64::from(crop_w) / 2.0).clamp(0.0, max_x).floor();
+    let crop_y = (cy - f64::from(crop_h) / 2.0).clamp(0.0, max_y).floor();
+    DeepThinkCrop {
+        x: crop_x,
+        y: crop_y,
+        width: crop_w,
+        height: crop_h,
+        scale: 2.0,
+    }
+}
+
+/// Maps Stage-2 coordinates decoded in `region`'s raster pixel space (`region_w x region_h`)
+/// back into logical viewport coordinates inside `[0, vp_w] x [0, vp_h]`.
+fn map_deep_think_stage2(
+    viewport: (u32, u32),
+    crop: DeepThinkCrop,
+    region_size: (u32, u32),
+    stage2_point: (f64, f64),
+    stage2_bbox: Option<[f64; 4]>,
+) -> (f64, f64, Option<[f64; 4]>) {
+    let (vp_w, vp_h) = viewport;
+    let (region_w, region_h) = region_size;
+    let (stage2_x, stage2_y) = stage2_point;
+    let inv_x = f64::from(crop.width) / f64::from(region_w.max(1));
+    let inv_y = f64::from(crop.height) / f64::from(region_h.max(1));
+    let max_x = (f64::from(vp_w) - 0.001).max(0.0);
+    let max_y = (f64::from(vp_h) - 0.001).max(0.0);
+    let final_x = (crop.x + stage2_x * inv_x).clamp(0.0, max_x);
+    let final_y = (crop.y + stage2_y * inv_y).clamp(0.0, max_y);
+    let final_bbox = stage2_bbox.map(|[bx1, by1, bx2, by2]| {
+        [
+            (crop.x + bx1 * inv_x).clamp(0.0, f64::from(vp_w)),
+            (crop.y + by1 * inv_y).clamp(0.0, f64::from(vp_h)),
+            (crop.x + bx2 * inv_x).clamp(0.0, f64::from(vp_w)),
+            (crop.y + by2 * inv_y).clamp(0.0, f64::from(vp_h)),
+        ]
+    });
+    (final_x, final_y, final_bbox)
+}
+
+#[allow(clippy::too_many_lines)]
 fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
     if req.query.trim().is_empty() {
         return error_response(ExitCode::Usage, "usage", "`--query` must not be empty");
@@ -1919,6 +2199,9 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
     if sync_pause_from_disk(&session_dir, &mut state, &secrets) {
         return paused_rejection_response(&state, &secrets);
     }
+    if req.click {
+        invalidate_frozen_context(&session_dir, &mut state);
+    }
     let backend = match resolve_model_backend(
         req.hook_override.as_ref(),
         req.model_override.as_ref(),
@@ -1940,6 +2223,122 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
         }
     };
 
+    let coord_mode = req.coord_mode.unwrap_or_default();
+    let started_at_ms = store::now_ms();
+
+    // Fast path: reuse frozen masked screenshot for read-only, single-stage, non-SoM locate.
+    if !req.click
+        && !req.deep_think
+        && !req.som
+        && state.context_frozen
+        && let Ok(Some((frozen, Some(capture)))) = store::load_frozen_context(&session_dir)
+    {
+        let session_kind = frozen.session_kind;
+        let outcome = match invoke_locate(
+            &backend,
+            req.timeout_ms,
+            LocateParams {
+                session_id: &state.id,
+                session_kind: &session_kind,
+                query: &expanded_query,
+                masked_png: &capture.png,
+                width: capture.width,
+                height: capture.height,
+                coord_mode,
+                som_marks: None,
+                crop_hint: None,
+            },
+            &mut secrets,
+        ) {
+            Ok(outcome) => outcome,
+            Err(hook_err) => {
+                let (code, kind, msg) = hook_err.into_code_and_kind();
+                return error_response(code, kind, secrets.redact(&msg));
+            }
+        };
+        let (viewport, at_value, x_val, y_val) = build_at_value(
+            &session_kind,
+            outcome.x,
+            outcome.y,
+            capture.width,
+            capture.height,
+        );
+        let diag_duration_ms = store::now_ms().saturating_sub(started_at_ms);
+        let diag_result = json!({
+            "x": x_val,
+            "y": y_val,
+            "viewport": viewport,
+            "at": at_value,
+            "synthesized_locator": Value::Null,
+            "fragile": true,
+            "coord_mode": outcome.effective_coord_mode.as_str(),
+            "bbox": outcome.bbox,
+            "from_frozen_context": true,
+            "confidence": outcome.audit.confidence,
+            "model": outcome.audit.model,
+            "latency_ms": outcome.audit.latency_ms,
+            "usage": outcome.audit.usage,
+            "trace_id": outcome.audit.trace_id,
+        });
+        let existing_steps = store::load_steps(&session_dir).unwrap_or_default();
+        let diag_record = build_model_diagnostic_record(
+            ModelDiagnosticSpec {
+                index: existing_steps.len() + 1,
+                action: STEP_ACTION_LOCATE,
+                raw_args: json!({ "query": secrets.redact(&req.query) }),
+                status: "passed",
+                error: None,
+                used_ref: None,
+                synthesized_locator: None,
+                fragile: true,
+                observed_viewport: Some(viewport.clone()),
+                started_at_ms,
+                duration_ms: diag_duration_ms,
+                result: diag_result,
+            },
+            &outcome.audit,
+        );
+        state.last_active_ms = store::now_ms();
+        if let Err(err) = store::append_step(&session_dir, &diag_record, &secrets) {
+            return error_response(ExitCode::Environment, "environment", secrets.redact(&err));
+        }
+        if let Err(err) = store::save_state(&session_dir, &state, &secrets) {
+            return error_response(ExitCode::Environment, "environment", secrets.redact(&err));
+        }
+        let mut payload = json!({
+            "ok": true,
+            "session_id": state.id,
+            "session_kind": session_kind,
+            "paused_for_human": state.paused_for_human,
+            "from_frozen_context": true,
+            "x": x_val,
+            "y": y_val,
+            "viewport": viewport,
+            "at": at_value,
+            "synthesized_locator": Value::Null,
+            "fragile": true,
+            "coord_mode": outcome.effective_coord_mode.as_str(),
+            "confidence": outcome.audit.confidence,
+            "model": outcome.audit.model,
+            "latency_ms": outcome.audit.latency_ms,
+            "usage": outcome.audit.usage,
+            "trace_id": outcome.audit.trace_id,
+        });
+        if let Some(bbox) = outcome.bbox {
+            payload["bbox"] = json!(bbox);
+        }
+        if let Some(reason) = frozen.local_only_reason {
+            payload["local_only"] = json!(true);
+            payload["local_only_reason"] = json!(reason);
+        }
+        return SessionResponse {
+            exit_code: ExitCode::Success,
+            payload: secrets.redact_json(&payload),
+            raw_yaml: None,
+            raw_text: None,
+        };
+    }
+
     let effective_registry = match resolve_target_session_registry(&state.plugins, registry) {
         Ok(reg) => reg,
         Err((code, kind, message)) => return error_response(code, kind, secrets.redact(&message)),
@@ -1957,28 +2356,66 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
             }
         };
 
-    let started_at_ms = store::now_ms();
-    let (session_kind, capture) = match sessions.collect_masked_viewport_capture() {
-        Ok(Some(pair)) => pair,
-        Ok(None) => {
-            let _ = detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
-            return error_response(
-                ExitCode::Environment,
-                "environment",
-                "no active visual session; run `browser.open` or `desktop.launch` before `da session locate`",
-            );
+    let (session_kind, capture, som_marks): (
+        String,
+        MaskedViewportCapture,
+        Option<Vec<MaskedSomMark>>,
+    ) = if req.som {
+        match sessions.collect_masked_som_capture() {
+            Ok(Some((kind, som))) => (kind, som.capture, Some(som.marks)),
+            Ok(None) => match sessions.collect_masked_viewport_capture() {
+                Ok(Some((kind, cap))) => (kind, cap, None),
+                Ok(None) => {
+                    let _ =
+                        detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
+                    return error_response(
+                        ExitCode::Environment,
+                        "environment",
+                        "no active visual session; run `browser.open` or `desktop.launch` before `da session locate`",
+                    );
+                }
+                Err(message) => {
+                    let _ =
+                        detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
+                    return error_response(
+                        ExitCode::Environment,
+                        "environment",
+                        secrets.redact(&message),
+                    );
+                }
+            },
+            Err(message) => {
+                let _ = detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
+                return error_response(
+                    ExitCode::Environment,
+                    "environment",
+                    secrets.redact(&message),
+                );
+            }
         }
-        Err(message) => {
-            let _ = detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
-            return error_response(
-                ExitCode::Environment,
-                "environment",
-                secrets.redact(&message),
-            );
+    } else {
+        match sessions.collect_masked_viewport_capture() {
+            Ok(Some((kind, cap))) => (kind, cap, None),
+            Ok(None) => {
+                let _ = detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
+                return error_response(
+                    ExitCode::Environment,
+                    "environment",
+                    "no active visual session; run `browser.open` or `desktop.launch` before `da session locate`",
+                );
+            }
+            Err(message) => {
+                let _ = detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
+                return error_response(
+                    ExitCode::Environment,
+                    "environment",
+                    secrets.redact(&message),
+                );
+            }
         }
     };
 
-    let outcome = match invoke_locate(
+    let stage1 = match invoke_locate(
         &backend,
         req.timeout_ms,
         LocateParams {
@@ -1988,6 +2425,9 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
             masked_png: &capture.png,
             width: capture.width,
             height: capture.height,
+            coord_mode,
+            som_marks: som_marks.as_deref(),
+            crop_hint: None,
         },
         &mut secrets,
     ) {
@@ -1997,6 +2437,117 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
             let (code, kind, msg) = hook_err.into_code_and_kind();
             return error_response(code, kind, secrets.redact(&msg));
         }
+    };
+
+    let mut deep_think_meta: Option<Value> = None;
+    let outcome = if req.deep_think && stage1.som_id.is_none() {
+        let crop = compute_deep_think_crop(
+            capture.width,
+            capture.height,
+            stage1.x,
+            stage1.y,
+            stage1.bbox,
+        );
+        match sessions.collect_masked_region_capture_for(
+            &session_kind,
+            crop.x,
+            crop.y,
+            crop.width,
+            crop.height,
+            crop.scale,
+        ) {
+            Ok(Some(region)) => {
+                let stage2 = match invoke_locate(
+                    &backend,
+                    req.timeout_ms,
+                    LocateParams {
+                        session_id: &state.id,
+                        session_kind: &session_kind,
+                        query: &expanded_query,
+                        masked_png: &region.png,
+                        width: region.width,
+                        height: region.height,
+                        coord_mode,
+                        som_marks: None,
+                        crop_hint: Some("zoomed_region"),
+                    },
+                    &mut secrets,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(hook_err) => {
+                        let _ = detach_and_persist_handles(
+                            &session_dir,
+                            &mut state,
+                            sessions,
+                            &secrets,
+                        );
+                        let (code, kind, msg) = hook_err.into_code_and_kind();
+                        return error_response(code, kind, secrets.redact(&msg));
+                    }
+                };
+                let (final_x, final_y, final_bbox) = map_deep_think_stage2(
+                    (capture.width, capture.height),
+                    crop,
+                    (region.width, region.height),
+                    (stage2.x, stage2.y),
+                    stage2.bbox,
+                );
+                let merged_audit = ModelAudit {
+                    model: stage2.audit.model,
+                    confidence: stage2.audit.confidence.or(stage1.audit.confidence),
+                    latency_ms: stage1
+                        .audit
+                        .latency_ms
+                        .saturating_add(stage2.audit.latency_ms),
+                    usage: merge_usage(stage1.audit.usage, stage2.audit.usage.as_ref()),
+                    trace_id: stage2.audit.trace_id.or(stage1.audit.trace_id),
+                };
+                deep_think_meta = Some(json!({
+                    "stages": 2,
+                    "scale": crop.scale,
+                    "stage1": { "x": stage1.x, "y": stage1.y },
+                    "crop": {
+                        "x": crop.x,
+                        "y": crop.y,
+                        "width": crop.width,
+                        "height": crop.height,
+                        "image_width": region.width,
+                        "image_height": region.height,
+                    },
+                }));
+                LocateOutcome {
+                    x: final_x,
+                    y: final_y,
+                    bbox: final_bbox,
+                    som_id: None,
+                    effective_coord_mode: stage2.effective_coord_mode,
+                    audit: merged_audit,
+                }
+            }
+            Ok(None) => {
+                deep_think_meta = Some(json!({
+                    "stages": 1,
+                    "fallback": "region_capture_unsupported",
+                }));
+                stage1
+            }
+            Err(message) => {
+                let _ = detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
+                return error_response(
+                    ExitCode::Environment,
+                    "environment",
+                    secrets.redact(&message),
+                );
+            }
+        }
+    } else {
+        if req.deep_think && stage1.som_id.is_some() {
+            deep_think_meta = Some(json!({
+                "stages": 1,
+                "reason": "som_matched",
+            }));
+        }
+        stage1
     };
 
     let synth_target = match sessions.synthesize_at_point(Some(&session_kind), outcome.x, outcome.y)
@@ -2028,26 +2579,56 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
     };
     let diag_duration_ms = store::now_ms().saturating_sub(started_at_ms);
 
-    let diag_result = json!({
+    let mut diag_result = json!({
         "x": x_val,
         "y": y_val,
         "viewport": viewport,
         "at": at_value,
         "synthesized_locator": synth_locator,
         "fragile": fragile,
+        "coord_mode": outcome.effective_coord_mode.as_str(),
         "confidence": outcome.audit.confidence,
         "model": outcome.audit.model,
         "latency_ms": outcome.audit.latency_ms,
         "usage": outcome.audit.usage,
         "trace_id": outcome.audit.trace_id,
     });
+    if let Some(bbox) = outcome.bbox {
+        diag_result["bbox"] = json!(bbox);
+    }
+    if let Some(som_id) = outcome.som_id {
+        diag_result["som_id"] = json!(som_id);
+    }
+    if let Some(marks) = &som_marks {
+        diag_result["som_marks_count"] = json!(marks.len());
+    }
+    if let Some(dt) = &deep_think_meta {
+        diag_result["deep_think"] = dt.clone();
+    }
 
     let existing_steps = store::load_steps(&session_dir).unwrap_or_default();
+    let mut raw_args = Map::new();
+    raw_args.insert(
+        "query".to_string(),
+        Value::String(secrets.redact(&req.query)),
+    );
+    if req.deep_think {
+        raw_args.insert("deep_think".to_string(), Value::Bool(true));
+    }
+    if req.som {
+        raw_args.insert("som".to_string(), Value::Bool(true));
+    }
+    if let Some(mode) = req.coord_mode {
+        raw_args.insert(
+            "coord_mode".to_string(),
+            Value::String(mode.as_str().to_string()),
+        );
+    }
     let mut diag_record = build_model_diagnostic_record(
         ModelDiagnosticSpec {
             index: existing_steps.len() + 1,
             action: STEP_ACTION_LOCATE,
-            raw_args: json!({ "query": secrets.redact(&req.query) }),
+            raw_args: Value::Object(raw_args),
             status: "passed",
             error: None,
             used_ref: None,
@@ -2148,12 +2729,25 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
         "at": at_value,
         "synthesized_locator": synth_locator,
         "fragile": fragile,
+        "coord_mode": outcome.effective_coord_mode.as_str(),
         "confidence": outcome.audit.confidence,
         "model": outcome.audit.model,
         "latency_ms": outcome.audit.latency_ms,
         "usage": outcome.audit.usage,
         "trace_id": outcome.audit.trace_id,
     });
+    if let Some(bbox) = outcome.bbox {
+        payload["bbox"] = json!(bbox);
+    }
+    if let Some(som_id) = outcome.som_id {
+        payload["som_id"] = json!(som_id);
+    }
+    if let Some(marks) = &som_marks {
+        payload["som_marks_count"] = json!(marks.len());
+    }
+    if let Some(dt) = deep_think_meta {
+        payload["deep_think"] = dt;
+    }
     click_preview.apply_to_payload(&mut payload);
 
     if let Some((report, post_snap, step_rec)) = click_outcome_opt {
@@ -2262,6 +2856,7 @@ struct VisualContext {
     masked_capture: Option<MaskedViewportCapture>,
     detach_errors: Vec<String>,
     local_only_reason: Option<String>,
+    from_frozen_context: bool,
 }
 
 fn resolve_session_evidence(
@@ -2314,6 +2909,19 @@ fn capture_snapshot_and_screenshot(
     op_name: &str,
     secrets: &Secrets,
 ) -> Result<VisualContext, Box<SessionResponse>> {
+    if state.context_frozen
+        && let Ok(Some((frozen, frozen_capture))) = store::load_frozen_context(session_dir)
+        && (!screenshot || frozen_capture.is_some())
+    {
+        return Ok(VisualContext {
+            session_kind: frozen.session_kind,
+            snapshot: frozen.snapshot,
+            masked_capture: if screenshot { frozen_capture } else { None },
+            detach_errors: Vec::new(),
+            local_only_reason: frozen.local_only_reason,
+            from_frozen_context: true,
+        });
+    }
     if screenshot && state.handles.is_empty() {
         return Err(Box::new(error_response(
             ExitCode::Environment,
@@ -2330,6 +2938,7 @@ fn capture_snapshot_and_screenshot(
             masked_capture: None,
             detach_errors: Vec::new(),
             local_only_reason: None,
+            from_frozen_context: false,
         });
     }
 
@@ -2412,6 +3021,7 @@ fn capture_snapshot_and_screenshot(
         masked_capture,
         detach_errors: detached.errors,
         local_only_reason,
+        from_frozen_context: false,
     })
 }
 
@@ -2618,6 +3228,9 @@ fn handle_judge(req: JudgeRequest, registry: &Registry) -> SessionResponse {
         "usage": outcome.audit.usage,
         "trace_id": outcome.audit.trace_id,
     });
+    if visual.from_frozen_context {
+        payload["from_frozen_context"] = json!(true);
+    }
     if let Some(cap) = &visual.masked_capture {
         payload["screenshot"] = json!(true);
         payload["viewport"] = json!({ "width": cap.width, "height": cap.height });
@@ -2858,6 +3471,9 @@ fn handle_extract(req: ExtractRequest, registry: &Registry) -> SessionResponse {
         "usage": outcome.audit.usage,
         "trace_id": outcome.audit.trace_id,
     });
+    if visual.from_frozen_context {
+        payload["from_frozen_context"] = json!(true);
+    }
     if let Some(cap) = &visual.masked_capture {
         payload["screenshot"] = json!(true);
         payload["viewport"] = json!({ "width": cap.width, "height": cap.height });
@@ -2992,6 +3608,7 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
     if sync_pause_from_disk(&session_dir, &mut state, &secrets) {
         return paused_rejection_response(&state, &secrets);
     }
+    invalidate_frozen_context(&session_dir, &mut state);
     let backend = match resolve_model_backend(
         req.hook_override.as_ref(),
         req.model_override.as_ref(),
@@ -3013,11 +3630,11 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
         }
     };
 
-    if req.screenshot && state.handles.is_empty() {
+    if (req.screenshot || req.som) && state.handles.is_empty() {
         return error_response(
             ExitCode::Environment,
             "environment",
-            "no active visual session; run `browser.open` or `desktop.launch` before calling `act` with `--screenshot`",
+            "no active visual session; run `browser.open` or `desktop.launch` before calling `act` with `--screenshot` or `--som`",
         );
     }
 
@@ -3101,14 +3718,74 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
             }
             Ok(None) | Err(_) => (final_session_kind.clone(), None),
         };
-        let masked_capture = if req.screenshot {
+        let (masked_capture, som_marks): (
+            Option<MaskedViewportCapture>,
+            Option<Vec<MaskedSomMark>>,
+        ) = if req.som {
+            match sessions.collect_masked_som_capture() {
+                Ok(Some((cap_kind, som))) => {
+                    if session_kind == "session" {
+                        session_kind = cap_kind;
+                    }
+                    last_viewport = Some(json!({
+                        "width": som.capture.width,
+                        "height": som.capture.height,
+                    }));
+                    (Some(som.capture), Some(som.marks))
+                }
+                Ok(None) => match sessions.collect_masked_viewport_capture() {
+                    Ok(Some((cap_kind, cap))) => {
+                        if session_kind == "session" {
+                            session_kind = cap_kind;
+                        }
+                        last_viewport = Some(json!({ "width": cap.width, "height": cap.height }));
+                        (Some(cap), None)
+                    }
+                    Ok(None) => {
+                        let _ = detach_and_persist_handles(
+                            &session_dir,
+                            &mut state,
+                            sessions,
+                            &secrets,
+                        );
+                        return error_response(
+                            ExitCode::Environment,
+                            "environment",
+                            "active session has no visual surface for `--som`",
+                        );
+                    }
+                    Err(message) => {
+                        let _ = detach_and_persist_handles(
+                            &session_dir,
+                            &mut state,
+                            sessions,
+                            &secrets,
+                        );
+                        return error_response(
+                            ExitCode::Environment,
+                            "environment",
+                            secrets.redact(&message),
+                        );
+                    }
+                },
+                Err(message) => {
+                    let _ =
+                        detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
+                    return error_response(
+                        ExitCode::Environment,
+                        "environment",
+                        secrets.redact(&message),
+                    );
+                }
+            }
+        } else if req.screenshot {
             match sessions.collect_masked_viewport_capture() {
                 Ok(Some((cap_kind, cap))) => {
                     if session_kind == "session" {
                         session_kind = cap_kind;
                     }
                     last_viewport = Some(json!({ "width": cap.width, "height": cap.height }));
-                    Some(cap)
+                    (Some(cap), None)
                 }
                 Ok(None) => {
                     let _ =
@@ -3130,7 +3807,7 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
                 }
             }
         } else {
-            None
+            (None, None)
         };
         final_session_kind = session_kind.clone();
 
@@ -3157,6 +3834,8 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
                 snapshot: snapshot.as_ref(),
                 evidence: dyn_evidence.as_ref(),
                 masked_capture: masked_capture.as_ref(),
+                coord_mode: req.coord_mode.unwrap_or_default(),
+                som_marks: som_marks.as_deref(),
             },
             &mut secrets,
         ) {
@@ -3628,6 +4307,513 @@ impl ActUsageAccumulator {
             map.insert("reasoning_tokens".to_string(), json!(self.reasoning_tokens));
         }
         Some(Value::Object(map))
+    }
+}
+
+/// Computes a deterministic 64-bit FNV-1a fingerprint over redacted snapshot
+/// JSON and optional masked PNG bytes so `wait-for` skips redundant VLM calls
+/// while the page state is unchanged.
+fn state_fingerprint(snapshot: Option<&Value>, capture: Option<&MaskedViewportCapture>) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    let mut hash = FNV_OFFSET;
+    let mut absorb = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    };
+    if let Some(snap) = snapshot {
+        absorb(b"S:");
+        if let Ok(bytes) = serde_json::to_vec(snap) {
+            absorb(&bytes);
+        }
+    }
+    if let Some(cap) = capture {
+        absorb(b"I:");
+        absorb(&cap.width.to_le_bytes());
+        absorb(&cap.height.to_le_bytes());
+        absorb(&cap.png);
+    }
+    hash
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_wait_for(req: WaitForRequest, registry: &Registry) -> SessionResponse {
+    if req.assertion.trim().is_empty() {
+        return error_response(ExitCode::Usage, "usage", "`--assertion` must not be empty");
+    }
+    if req.timeout_ms == 0 || req.timeout_ms > MAX_WAIT_FOR_TIMEOUT_MS {
+        return error_response(
+            ExitCode::Usage,
+            "usage",
+            format!("`--timeout-ms` must be between 1 and {MAX_WAIT_FOR_TIMEOUT_MS}"),
+        );
+    }
+    if req.interval_ms < MIN_WAIT_FOR_INTERVAL_MS {
+        return error_response(
+            ExitCode::Usage,
+            "usage",
+            format!("`--interval-ms` must be at least {MIN_WAIT_FOR_INTERVAL_MS}"),
+        );
+    }
+    if req.call_timeout_ms == 0 {
+        return error_response(
+            ExitCode::Usage,
+            "usage",
+            "`--call-timeout-ms` must be at least 1",
+        );
+    }
+
+    let (session_dir, _lock, mut state) = match acquire_existing(&req.sessions_dir, &req.id) {
+        Ok(found) => found,
+        Err(resp) => return *resp,
+    };
+
+    state
+        .env_names
+        .extend(case::env_references(&Value::String(req.assertion.clone())));
+    if let Some(ev) = &req.evidence {
+        state.env_names.extend(case::env_references(ev));
+    }
+
+    let mut secrets = store::secrets_from_env_names(&state.env_names);
+    if sync_pause_from_disk(&session_dir, &mut state, &secrets) {
+        return paused_rejection_response(&state, &secrets);
+    }
+    let backend = match resolve_model_backend(
+        req.hook_override.as_ref(),
+        req.model_override.as_ref(),
+        req.reasoning_effort_override.as_deref(),
+        &mut state,
+        &mut secrets,
+    ) {
+        Ok(backend) => backend,
+        Err(resp) => return *resp,
+    };
+    let expanded_assertion = match case::expand_env(&req.assertion, &mut secrets) {
+        Ok(a) => a,
+        Err(msg) => {
+            return error_response(
+                ExitCode::InvalidCase,
+                "invalid_input",
+                secrets.redact(&format!("`--assertion`: {msg}")),
+            );
+        }
+    };
+    if req.screenshot && state.handles.is_empty() {
+        return error_response(
+            ExitCode::Environment,
+            "environment",
+            "no active visual session; run `browser.open` or `desktop.launch` before calling `wait-for` with `--screenshot`",
+        );
+    }
+
+    let existing_steps = match store::load_steps(&session_dir) {
+        Ok(steps) => steps,
+        Err(message) => {
+            return error_response(
+                ExitCode::Environment,
+                "environment",
+                secrets.redact(&message),
+            );
+        }
+    };
+    let resolved_evidence = match resolve_session_evidence(
+        req.evidence.as_ref(),
+        "--evidence",
+        &existing_steps,
+        &state,
+        &mut secrets,
+    ) {
+        Ok(ev) => ev,
+        Err(resp) => return *resp,
+    };
+
+    let effective_registry = match resolve_target_session_registry(&state.plugins, registry) {
+        Ok(reg) => reg,
+        Err((code, kind, message)) => return error_response(code, kind, secrets.redact(&message)),
+    };
+    let mut sessions =
+        match reattach_sessions(&state, &req.base_directory, effective_registry.as_ref()) {
+            Ok(s) => s,
+            Err(message) => {
+                return error_response(
+                    ExitCode::Environment,
+                    "environment",
+                    secrets.redact(&message),
+                );
+            }
+        };
+
+    let started_at_ms = store::now_ms();
+    let started_instant = std::time::Instant::now();
+    let deadline = started_instant + std::time::Duration::from_millis(req.timeout_ms);
+    let mut session_kind = state
+        .handles
+        .keys()
+        .next()
+        .cloned()
+        .unwrap_or_else(|| "session".to_string());
+    let mut last_fingerprint: Option<u64> = None;
+    let mut checks: usize = 0;
+    let mut skipped_unchanged: usize = 0;
+    let mut passed = false;
+    let mut rationale = format!("assertion did not become true within {} ms", req.timeout_ms);
+    let mut total_latency_ms: u64 = 0;
+    let mut last_audit: Option<ModelAudit> = None;
+    let mut merged_usage: Option<Value> = None;
+    let mut last_viewport: Option<Value> = None;
+
+    loop {
+        if sync_pause_from_disk(&session_dir, &mut state, &secrets) {
+            let _ = detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
+            return paused_rejection_response(&state, &secrets);
+        }
+        let snapshot = match sessions.collect_snapshot(None, None, None) {
+            Ok(Some((kind, snap))) => {
+                session_kind = kind;
+                Some(secrets.redact_json(&snap))
+            }
+            Err(message) if is_allowed_origins_error(&message) => {
+                let _ = detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
+                return error_response(
+                    ExitCode::Environment,
+                    "environment",
+                    secrets.redact(&message),
+                );
+            }
+            Ok(None) | Err(_) => None,
+        };
+        let masked_capture = if req.screenshot {
+            match sessions.collect_masked_viewport_capture() {
+                Ok(Some((cap_kind, cap))) => {
+                    if session_kind == "session" {
+                        session_kind = cap_kind;
+                    }
+                    last_viewport = Some(json!({ "width": cap.width, "height": cap.height }));
+                    Some(cap)
+                }
+                Ok(None) => {
+                    let _ =
+                        detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
+                    return error_response(
+                        ExitCode::Environment,
+                        "environment",
+                        "active session has no visual surface for `--screenshot`",
+                    );
+                }
+                Err(message) => {
+                    let _ =
+                        detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
+                    return error_response(
+                        ExitCode::Environment,
+                        "environment",
+                        secrets.redact(&message),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+
+        let fp = state_fingerprint(snapshot.as_ref(), masked_capture.as_ref());
+        let state_changed = last_fingerprint != Some(fp);
+        if state_changed {
+            last_fingerprint = Some(fp);
+            checks += 1;
+            if checks > 1 {
+                invalidate_frozen_context(&session_dir, &mut state);
+            }
+            let remaining_ms = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis() as u64;
+            let call_budget = req.call_timeout_ms.min(remaining_ms.max(1_000));
+            let outcome = match invoke_judge(
+                &backend,
+                call_budget,
+                JudgeParams {
+                    session_id: &state.id,
+                    session_kind: &session_kind,
+                    rubric: &expanded_assertion,
+                    snapshot: snapshot.as_ref(),
+                    evidence: resolved_evidence.as_ref(),
+                    masked_capture: masked_capture.as_ref(),
+                },
+                &mut secrets,
+            ) {
+                Ok(outcome) => outcome,
+                Err(hook_err) => {
+                    let _ =
+                        detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
+                    let (code, kind, msg) = hook_err.into_code_and_kind();
+                    return error_response(code, kind, secrets.redact(&msg));
+                }
+            };
+            total_latency_ms = total_latency_ms.saturating_add(outcome.audit.latency_ms);
+            merged_usage = merge_usage(merged_usage, outcome.audit.usage.as_ref());
+            rationale = outcome.rationale;
+            passed = outcome.passed;
+            last_audit = Some(outcome.audit);
+            if passed {
+                break;
+            }
+        } else {
+            skipped_unchanged += 1;
+        }
+
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let sleep_ms = req
+            .interval_ms
+            .min(deadline.saturating_duration_since(now).as_millis() as u64);
+        let mut slept = 0_u64;
+        while slept < sleep_ms {
+            let chunk = (sleep_ms - slept).min(100);
+            std::thread::sleep(std::time::Duration::from_millis(chunk));
+            slept += chunk;
+            if sync_pause_from_disk(&session_dir, &mut state, &secrets) {
+                let _ = detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
+                return paused_rejection_response(&state, &secrets);
+            }
+        }
+    }
+
+    let local_only_reason = sessions.local_only_reason();
+    let detached = sessions.detach_all();
+    state.handles = detached.handles;
+    state.last_active_ms = store::now_ms();
+
+    let elapsed_ms = store::now_ms().saturating_sub(started_at_ms);
+    let summary_audit = ModelAudit {
+        model: last_audit
+            .as_ref()
+            .map(|a| a.model.clone())
+            .unwrap_or_else(|| "unknown".to_string()),
+        confidence: last_audit.as_ref().and_then(|a| a.confidence),
+        latency_ms: total_latency_ms,
+        usage: merged_usage.clone(),
+        trace_id: last_audit.and_then(|a| a.trace_id),
+    };
+    let diag_result = json!({
+        "passed": passed,
+        "rationale": rationale,
+        "checks": checks,
+        "skipped_unchanged": skipped_unchanged,
+        "elapsed_ms": elapsed_ms,
+        "confidence": summary_audit.confidence,
+        "model": summary_audit.model,
+        "latency_ms": summary_audit.latency_ms,
+        "usage": summary_audit.usage,
+        "trace_id": summary_audit.trace_id,
+    });
+    let mut raw_args = Map::new();
+    raw_args.insert(
+        "assertion".to_string(),
+        Value::String(secrets.redact(&req.assertion)),
+    );
+    raw_args.insert("timeout_ms".to_string(), json!(req.timeout_ms));
+    raw_args.insert("interval_ms".to_string(), json!(req.interval_ms));
+    if req.screenshot {
+        raw_args.insert("screenshot".to_string(), Value::Bool(true));
+    }
+    let diag_record = build_model_diagnostic_record(
+        ModelDiagnosticSpec {
+            index: existing_steps.len() + 1,
+            action: STEP_ACTION_WAIT_FOR,
+            raw_args: Value::Object(raw_args),
+            status: if passed { "passed" } else { "failed" },
+            error: if passed {
+                None
+            } else {
+                Some(rationale.clone())
+            },
+            used_ref: None,
+            synthesized_locator: None,
+            fragile: false,
+            observed_viewport: last_viewport.clone(),
+            started_at_ms,
+            duration_ms: elapsed_ms,
+            result: diag_result,
+        },
+        &summary_audit,
+    );
+
+    if let Err(err) = store::append_step(&session_dir, &diag_record, &secrets) {
+        return error_response(ExitCode::Environment, "environment", secrets.redact(&err));
+    }
+    if let Err(err) = store::save_state(&session_dir, &state, &secrets) {
+        return error_response(ExitCode::Environment, "environment", secrets.redact(&err));
+    }
+
+    let ok = passed && detached.errors.is_empty();
+    let exit_code = if !detached.errors.is_empty() && passed {
+        ExitCode::Environment
+    } else if passed {
+        ExitCode::Success
+    } else {
+        ExitCode::Timeout
+    };
+    let mut payload = json!({
+        "ok": ok,
+        "session_id": state.id,
+        "session_kind": session_kind,
+        "passed": passed,
+        "rationale": rationale,
+        "checks": checks,
+        "skipped_unchanged": skipped_unchanged,
+        "elapsed_ms": elapsed_ms,
+        "confidence": summary_audit.confidence,
+        "model": summary_audit.model,
+        "latency_ms": summary_audit.latency_ms,
+        "usage": summary_audit.usage,
+        "trace_id": summary_audit.trace_id,
+    });
+    if let Some(vp) = last_viewport {
+        payload["screenshot"] = json!(true);
+        payload["viewport"] = vp;
+    }
+    if !detached.errors.is_empty() {
+        payload["detach_errors"] = json!(detached.errors);
+    }
+    if let Some(reason) = local_only_reason {
+        payload["local_only"] = json!(true);
+        payload["local_only_reason"] = json!(reason);
+    }
+    let text = format!(
+        "wait-for: {} (checks: {}, skipped_unchanged: {}, elapsed_ms: {})\nrationale: {}\n",
+        if passed { "passed" } else { "timed_out" },
+        checks,
+        skipped_unchanged,
+        elapsed_ms,
+        rationale
+    );
+    SessionResponse {
+        exit_code,
+        payload: secrets.redact_json(&payload),
+        raw_yaml: None,
+        raw_text: Some(secrets.redact(&text)),
+    }
+}
+
+fn handle_freeze_context(
+    sessions_dir: &Path,
+    id: &str,
+    base_directory: &Path,
+    screenshot: bool,
+    registry: &Registry,
+) -> SessionResponse {
+    let (session_dir, _lock, mut state) = match acquire_existing(sessions_dir, id) {
+        Ok(found) => found,
+        Err(resp) => return *resp,
+    };
+    let secrets = store::secrets_from_env_names(&state.env_names);
+    if sync_pause_from_disk(&session_dir, &mut state, &secrets) {
+        return paused_rejection_response(&state, &secrets);
+    }
+    if state.handles.is_empty() {
+        return error_response(
+            ExitCode::Environment,
+            "environment",
+            "no active session resource to freeze; run a step such as `browser.open` first",
+        );
+    }
+    // Always capture fresh live state when freezing.
+    invalidate_frozen_context(&session_dir, &mut state);
+
+    let visual = match capture_snapshot_and_screenshot(
+        &session_dir,
+        &mut state,
+        base_directory,
+        registry,
+        screenshot,
+        "freeze-context",
+        &secrets,
+    ) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let frozen_at_ms = store::now_ms();
+    let frozen = FrozenContext {
+        session_kind: visual.session_kind.clone(),
+        frozen_at_ms,
+        snapshot: visual.snapshot.clone(),
+        screenshot_width: visual.masked_capture.as_ref().map(|c| c.width),
+        screenshot_height: visual.masked_capture.as_ref().map(|c| c.height),
+        local_only_reason: visual.local_only_reason.clone(),
+    };
+    if let Err(err) = store::save_frozen_context(
+        &session_dir,
+        &frozen,
+        visual.masked_capture.as_ref(),
+        &secrets,
+    ) {
+        return error_response(ExitCode::Environment, "environment", secrets.redact(&err));
+    }
+    state.context_frozen = true;
+    state.last_active_ms = frozen_at_ms;
+    if let Err(err) = store::save_state(&session_dir, &state, &secrets) {
+        return error_response(ExitCode::Environment, "environment", secrets.redact(&err));
+    }
+
+    let ok = visual.detach_errors.is_empty();
+    let mut payload = json!({
+        "ok": ok,
+        "session_id": state.id,
+        "session_kind": visual.session_kind,
+        "frozen": true,
+        "frozen_at_ms": frozen_at_ms,
+        "has_snapshot": visual.snapshot.is_some(),
+        "has_screenshot": visual.masked_capture.is_some(),
+    });
+    if let Some(cap) = &visual.masked_capture {
+        payload["viewport"] = json!({ "width": cap.width, "height": cap.height });
+    }
+    if !visual.detach_errors.is_empty() {
+        payload["detach_errors"] = json!(visual.detach_errors);
+    }
+    if let Some(reason) = visual.local_only_reason {
+        payload["local_only"] = json!(true);
+        payload["local_only_reason"] = json!(reason);
+    }
+    SessionResponse {
+        exit_code: if ok {
+            ExitCode::Success
+        } else {
+            ExitCode::Environment
+        },
+        payload: secrets.redact_json(&payload),
+        raw_yaml: None,
+        raw_text: None,
+    }
+}
+
+fn handle_unfreeze_context(sessions_dir: &Path, id: &str) -> SessionResponse {
+    let (session_dir, _lock, mut state) = match acquire_existing(sessions_dir, id) {
+        Ok(found) => found,
+        Err(resp) => return *resp,
+    };
+    let secrets = store::secrets_from_env_names(&state.env_names);
+    let was_frozen = state.context_frozen;
+    store::clear_frozen_context(&session_dir);
+    state.context_frozen = false;
+    state.last_active_ms = store::now_ms();
+    if let Err(err) = store::save_state(&session_dir, &state, &secrets) {
+        return error_response(ExitCode::Environment, "environment", secrets.redact(&err));
+    }
+    let payload = json!({
+        "ok": true,
+        "session_id": state.id,
+        "frozen": false,
+        "was_frozen": was_frozen,
+    });
+    SessionResponse {
+        exit_code: ExitCode::Success,
+        payload: secrets.redact_json(&payload),
+        raw_yaml: None,
+        raw_text: None,
     }
 }
 
@@ -4436,6 +5622,7 @@ mod tests {
             paused_for_human: false,
             paused_reason: None,
             paused_at_ms: None,
+            context_frozen: false,
         };
         let secrets = Secrets::new();
 
@@ -4591,5 +5778,65 @@ mod tests {
         assert_eq!(final_meta["step_seq"], json!(2));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deep_think_crop_and_state_fingerprint_behave_deterministically() {
+        let crop = compute_deep_think_crop(1280, 800, 12.0, 10.0, Some([6.0, 4.0, 18.0, 16.0]));
+        assert_eq!(crop.x, 0.0);
+        assert_eq!(crop.y, 0.0);
+        assert!(crop.width >= 240 && crop.width <= 1280);
+        assert!(crop.height >= 180 && crop.height <= 800);
+        assert_eq!(crop.scale, 2.0);
+
+        let edge = compute_deep_think_crop(1280, 800, 1275.0, 795.0, None);
+        assert!(edge.x + f64::from(edge.width) <= 1280.0);
+        assert!(edge.y + f64::from(edge.height) <= 800.0);
+
+        // Stage-2 2x raster back-mapping (`Pixels`, `BboxPixels`, `Bbox1000`) maps identically into logical viewport space.
+        let stage_crop = DeepThinkCrop {
+            x: 200.0,
+            y: 100.0,
+            width: 500,
+            height: 240,
+            scale: 2.0,
+        };
+        let raster_w = 1000_u32;
+        let raster_h = 480_u32;
+        // 2x PNG pixel (750, 360) is 75% across the 1000x480 raster (> 1x logical crop 500x240)
+        // and must back-map to logical (200 + 375, 100 + 180) = (575, 280).
+        let (px_x, px_y, px_bbox) = map_deep_think_stage2(
+            (1280, 800),
+            stage_crop,
+            (raster_w, raster_h),
+            (750.0, 360.0),
+            Some([740.0, 350.0, 760.0, 370.0]),
+        );
+        assert!((px_x - 575.0).abs() < 1e-6, "px_x={px_x}");
+        assert!((px_y - 280.0).abs() < 1e-6, "px_y={px_y}");
+        assert_eq!(px_bbox, Some([570.0, 275.0, 580.0, 285.0]));
+
+        let s1 = json!({ "tree": [{ "role": "button", "name": "Loading" }] });
+        let s2 = json!({ "tree": [{ "role": "button", "name": "Ready" }] });
+        let fp1 = state_fingerprint(Some(&s1), None);
+        let fp1_again = state_fingerprint(Some(&s1), None);
+        let fp2 = state_fingerprint(Some(&s2), None);
+        assert_eq!(fp1, fp1_again);
+        assert_ne!(fp1, fp2);
+
+        let cap_a = MaskedViewportCapture {
+            png: vec![1, 2, 3],
+            width: 100,
+            height: 100,
+        };
+        let cap_b = MaskedViewportCapture {
+            png: vec![1, 2, 4],
+            width: 100,
+            height: 100,
+        };
+        assert_ne!(
+            state_fingerprint(Some(&s1), Some(&cap_a)),
+            state_fingerprint(Some(&s1), Some(&cap_b))
+        );
     }
 }

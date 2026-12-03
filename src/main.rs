@@ -23,12 +23,12 @@ use do_anything::exit::ExitCode as DaExitCode;
 use do_anything::report as html_report;
 use do_anything::session::export::ExportOptions;
 use do_anything::session::model_hook::{
-    BuiltinModelSpec, DEFAULT_HOOK_TIMEOUT_MS, ModelHookSpec, validate_reasoning_effort,
+    BuiltinModelSpec, CoordMode, DEFAULT_HOOK_TIMEOUT_MS, ModelHookSpec, validate_reasoning_effort,
 };
 use do_anything::session::{
     self, ActRequest, DEFAULT_ACT_MAX_STEPS, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_SESSIONS_DIR,
-    ExtractRequest, JudgeRequest, LocateRequest, SelectRefAction, SelectRefRequest, SessionRequest,
-    StepInput,
+    DEFAULT_WAIT_FOR_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS, ExtractRequest, JudgeRequest,
+    LocateRequest, SelectRefAction, SelectRefRequest, SessionRequest, StepInput, WaitForRequest,
 };
 
 /// An agent-friendly, cross-layer testing tool.
@@ -137,11 +137,14 @@ struct ModelStartArgs {
     /// Optional reasoning effort level for `--model` (`none`/`zero`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`).
     #[arg(long, value_name = "LEVEL")]
     model_reasoning_effort: Option<String>,
+    /// Optional default coordinate mode for visual grounding (`auto`/`pixels`/`norm1000`/`norm1`/`bbox-pixels`/`bbox-1000`).
+    #[arg(long, alias = "coord-mode", value_name = "MODE")]
+    model_coord_mode: Option<String>,
 }
 
-/// Shared per-call model override and timeout flags for `da session` AI commands.
+/// Shared per-call model override flags (without `--timeout-ms`).
 #[derive(Debug, Args)]
-struct ModelCallArgs {
+struct ModelCallBaseArgs {
     /// Override the session's model hook executable for this call.
     #[arg(long, value_name = "EXECUTABLE")]
     hook: Option<String>,
@@ -163,6 +166,13 @@ struct ModelCallArgs {
     /// Optional reasoning effort level (`none`/`zero`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`).
     #[arg(long, alias = "model-reasoning-effort", value_name = "LEVEL")]
     reasoning_effort: Option<String>,
+}
+
+/// Shared per-call model override and timeout flags for `da session` AI commands.
+#[derive(Debug, Args)]
+struct ModelCallArgs {
+    #[command(flatten)]
+    base: ModelCallBaseArgs,
     /// Maximum model/hook runtime per call/iteration in milliseconds. Defaults to 30000.
     #[arg(long, value_name = "MS", default_value_t = DEFAULT_HOOK_TIMEOUT_MS)]
     timeout_ms: u64,
@@ -370,6 +380,15 @@ struct SessionLocateArgs {
     /// Visual grounding query (redacted via `Secrets`).
     #[arg(long, value_name = "TEXT")]
     query: String,
+    /// Coordinate adapter override (`auto`, `pixels`, `norm1000`, `norm1`, `bbox-pixels`, `bbox-1000`).
+    #[arg(long, value_name = "MODE")]
+    coord_mode: Option<String>,
+    /// Enable two-stage coarse-to-fine CDP `clip + scale` crop locate for tiny icons and dense UIs.
+    #[arg(long)]
+    deep_think: bool,
+    /// Draw Set-of-Mark (SoM) badges over interactive elements (safe non-value labels over `#000000`-masked inputs).
+    #[arg(long)]
+    som: bool,
     #[command(flatten)]
     model: ModelCallArgs,
     /// Immediately click the located target and record the step for `da session export`.
@@ -433,8 +452,49 @@ struct SessionActArgs {
     /// Capture and attach an input-masked PNG screenshot on every iteration.
     #[arg(long)]
     screenshot: bool,
+    /// Draw Set-of-Mark (SoM) badges on each iteration's masked screenshot (implies `--screenshot`).
+    #[arg(long)]
+    som: bool,
+    /// Coordinate adapter override for visual actions (`auto`, `pixels`, `norm1000`, `norm1`, `bbox-pixels`, `bbox-1000`).
+    #[arg(long, value_name = "MODE")]
+    coord_mode: Option<String>,
     #[command(flatten)]
     model: ModelCallArgs,
+}
+
+#[derive(Debug, Args)]
+struct SessionWaitForArgs {
+    /// Session identifier returned by `da session start`.
+    id: String,
+    /// Semantic condition to wait for until true (redacted via `Secrets`).
+    #[arg(long, value_name = "TEXT")]
+    assertion: String,
+    /// Total wait timeout in milliseconds (`1..=300000`). Defaults to 15000.
+    #[arg(long, value_name = "MS", default_value_t = DEFAULT_WAIT_FOR_TIMEOUT_MS)]
+    timeout_ms: u64,
+    /// Polling interval in milliseconds (`>= 100`). Defaults to 1000.
+    #[arg(long, value_name = "MS", default_value_t = DEFAULT_WAIT_FOR_INTERVAL_MS)]
+    interval_ms: u64,
+    /// Optional custom evidence as YAML or JSON supplied on each check.
+    #[arg(long, value_name = "YAML_OR_JSON")]
+    evidence: Option<String>,
+    /// Capture and attach an input-masked PNG screenshot on each changed poll.
+    #[arg(long)]
+    screenshot: bool,
+    /// Maximum model/hook runtime per individual check in milliseconds. Defaults to 30000.
+    #[arg(long, value_name = "MS", default_value_t = DEFAULT_HOOK_TIMEOUT_MS)]
+    call_timeout_ms: u64,
+    #[command(flatten)]
+    model: ModelCallBaseArgs,
+}
+
+#[derive(Debug, Args)]
+struct SessionFreezeContextArgs {
+    /// Session identifier returned by `da session start`.
+    id: String,
+    /// Skip capturing an input-masked screenshot and freeze only the accessibility snapshot.
+    #[arg(long)]
+    no_screenshot: bool,
 }
 
 #[derive(Debug, Args)]
@@ -511,6 +571,15 @@ enum SessionCommand {
     Extract(Box<SessionExtractArgs>),
     /// Run a bounded autonomous observe → decide → execute loop toward `--goal`, recording deterministic UI steps.
     Act(Box<SessionActArgs>),
+    /// Poll a semantic `--assertion` during exploration until true (skipping unchanged polls) or timed out.
+    WaitFor(Box<SessionWaitForArgs>),
+    /// Freeze the current redacted snapshot and masked screenshot for repeated read-only exploration queries.
+    FreezeContext(Box<SessionFreezeContextArgs>),
+    /// Clear any frozen exploration context on the session.
+    UnfreezeContext {
+        /// Session identifier returned by `da session start`.
+        id: String,
+    },
     /// Export successful steps as a deterministic, replayable YAML case.
     Export(Box<SessionExportArgs>),
     /// Close all resources and delete the session directory.
@@ -742,6 +811,7 @@ struct CliModelFlags<'a> {
     endpoint_flag: &'a str,
     api_key_env_flag: &'a str,
     reasoning_effort_flag: &'a str,
+    coord_mode_flag: &'a str,
 }
 
 const START_CLI_MODEL_FLAGS: CliModelFlags<'static> = CliModelFlags {
@@ -752,6 +822,7 @@ const START_CLI_MODEL_FLAGS: CliModelFlags<'static> = CliModelFlags {
     endpoint_flag: "--model-endpoint",
     api_key_env_flag: "--model-api-key-env",
     reasoning_effort_flag: "--model-reasoning-effort",
+    coord_mode_flag: "--model-coord-mode",
 };
 
 const CALL_CLI_MODEL_FLAGS: CliModelFlags<'static> = CliModelFlags {
@@ -762,6 +833,7 @@ const CALL_CLI_MODEL_FLAGS: CliModelFlags<'static> = CliModelFlags {
     endpoint_flag: "--endpoint",
     api_key_env_flag: "--api-key-env",
     reasoning_effort_flag: "--reasoning-effort",
+    coord_mode_flag: "--coord-mode",
 };
 
 struct CliModelInputs {
@@ -772,6 +844,7 @@ struct CliModelInputs {
     endpoint: Option<String>,
     api_key_env: Option<String>,
     reasoning_effort: Option<String>,
+    coord_mode: Option<String>,
 }
 
 impl ModelStartArgs {
@@ -785,6 +858,7 @@ impl ModelStartArgs {
                 endpoint: self.model_endpoint,
                 api_key_env: self.model_api_key_env,
                 reasoning_effort: self.model_reasoning_effort,
+                coord_mode: self.model_coord_mode,
             },
             &START_CLI_MODEL_FLAGS,
             true,
@@ -792,10 +866,9 @@ impl ModelStartArgs {
     }
 }
 
-impl ModelCallArgs {
-    fn resolve(self) -> Result<(ResolvedCliModelConfig, u64), String> {
-        let timeout_ms = self.timeout_ms;
-        let resolved = resolve_cli_model_config(
+impl ModelCallBaseArgs {
+    fn resolve(self) -> Result<ResolvedCliModelConfig, String> {
+        resolve_cli_model_config(
             CliModelInputs {
                 hook: self.hook,
                 hook_args: self.hook_args,
@@ -804,10 +877,18 @@ impl ModelCallArgs {
                 endpoint: self.endpoint,
                 api_key_env: self.api_key_env,
                 reasoning_effort: self.reasoning_effort,
+                coord_mode: None,
             },
             &CALL_CLI_MODEL_FLAGS,
             false,
-        )?;
+        )
+    }
+}
+
+impl ModelCallArgs {
+    fn resolve(self) -> Result<(ResolvedCliModelConfig, u64), String> {
+        let timeout_ms = self.timeout_ms;
+        let resolved = self.base.resolve()?;
         Ok((resolved, timeout_ms))
     }
 }
@@ -850,6 +931,10 @@ fn build_cli_model_spec(
         Some(raw) => Some(validate_reasoning_effort(&raw)?),
         None => None,
     };
+    let parsed_coord_mode = match inputs.coord_mode {
+        Some(raw) => Some(CoordMode::parse(&raw)?),
+        None => None,
+    };
     match inputs.model {
         Some(m) => {
             if m.trim().is_empty() {
@@ -862,6 +947,7 @@ fn build_cli_model_spec(
                     endpoint: inputs.endpoint,
                     api_key_env: inputs.api_key_env,
                     reasoning_effort: normalized_effort,
+                    coord_mode: parsed_coord_mode,
                 }),
                 None,
             ))
@@ -875,6 +961,7 @@ fn build_cli_model_spec(
                     require_model_for_effort && normalized_effort.is_some(),
                     flags.reasoning_effort_flag,
                 ),
+                (parsed_coord_mode.is_some(), flags.coord_mode_flag),
             ] {
                 if present {
                     return Err(format!("`{flag}` requires `{} <MODEL>`", flags.model_flag));
@@ -1051,6 +1138,10 @@ fn run_session(
                 Ok(models) => models,
                 Err(message) => return session_usage_error(format, &message),
             };
+            let coord_mode = match args.coord_mode.as_deref().map(CoordMode::parse).transpose() {
+                Ok(mode) => mode,
+                Err(message) => return session_usage_error(format, &message),
+            };
             let base_directory = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             SessionRequest::Locate(LocateRequest {
                 sessions_dir,
@@ -1060,6 +1151,9 @@ fn run_session(
                 hook_override: resolved_models.hook,
                 model_override: resolved_models.model,
                 reasoning_effort_override: resolved_models.reasoning_effort,
+                coord_mode,
+                deep_think: args.deep_think,
+                som: args.som,
                 timeout_ms,
                 click: args.click,
             })
@@ -1124,6 +1218,10 @@ fn run_session(
                 Ok(models) => models,
                 Err(message) => return session_usage_error(format, &message),
             };
+            let coord_mode = match args.coord_mode.as_deref().map(CoordMode::parse).transpose() {
+                Ok(mode) => mode,
+                Err(message) => return session_usage_error(format, &message),
+            };
             let parsed_evidence = match parse_optional_session_json(args.evidence, "--evidence") {
                 Ok(val) => val,
                 Err(message) => return session_usage_error(format, &message),
@@ -1137,11 +1235,52 @@ fn run_session(
                 max_steps: args.max_steps,
                 evidence: parsed_evidence,
                 screenshot: args.screenshot,
+                som: args.som,
+                coord_mode,
                 hook_override: resolved_models.hook,
                 model_override: resolved_models.model,
                 reasoning_effort_override: resolved_models.reasoning_effort,
                 timeout_ms,
             })
+        }
+        SessionCommand::WaitFor(args) => {
+            let args = *args;
+            let resolved_models = match args.model.resolve() {
+                Ok(models) => models,
+                Err(message) => return session_usage_error(format, &message),
+            };
+            let parsed_evidence = match parse_optional_session_json(args.evidence, "--evidence") {
+                Ok(val) => val,
+                Err(message) => return session_usage_error(format, &message),
+            };
+            let base_directory = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            SessionRequest::WaitFor(WaitForRequest {
+                sessions_dir,
+                id: args.id,
+                base_directory,
+                assertion: args.assertion,
+                timeout_ms: args.timeout_ms,
+                interval_ms: args.interval_ms,
+                evidence: parsed_evidence,
+                screenshot: args.screenshot,
+                hook_override: resolved_models.hook,
+                model_override: resolved_models.model,
+                reasoning_effort_override: resolved_models.reasoning_effort,
+                call_timeout_ms: args.call_timeout_ms,
+            })
+        }
+        SessionCommand::FreezeContext(args) => {
+            let args = *args;
+            let base_directory = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            SessionRequest::FreezeContext {
+                sessions_dir,
+                id: args.id,
+                base_directory,
+                screenshot: !args.no_screenshot,
+            }
+        }
+        SessionCommand::UnfreezeContext { id } => {
+            SessionRequest::UnfreezeContext { sessions_dir, id }
         }
         SessionCommand::Export(args) => {
             let args = *args;

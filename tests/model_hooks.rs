@@ -242,7 +242,8 @@ fn run_da_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
         .env_remove("DA_MODEL_ADAPTER")
         .env_remove("DA_MODEL_ENDPOINT")
         .env_remove("DA_MODEL_API_KEY_ENV")
-        .env_remove("DA_MODEL_REASONING_EFFORT");
+        .env_remove("DA_MODEL_REASONING_EFFORT")
+        .env_remove("DA_MODEL_COORD_MODE");
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -859,6 +860,9 @@ fn select_ref_and_locate_write_back_deterministic_locators_and_canvas_coordinate
             hook_override: None,
             model_override: None,
             reasoning_effort_override: None,
+            coord_mode: None,
+            deep_think: false,
+            som: false,
             timeout_ms: 5_000,
             click: true,
         }),
@@ -900,6 +904,9 @@ fn select_ref_and_locate_write_back_deterministic_locators_and_canvas_coordinate
             hook_override: None,
             model_override: None,
             reasoning_effort_override: None,
+            coord_mode: None,
+            deep_think: false,
+            som: false,
             timeout_ms: 5_000,
             click: false,
         }),
@@ -927,6 +934,9 @@ fn select_ref_and_locate_write_back_deterministic_locators_and_canvas_coordinate
             hook_override: None,
             model_override: None,
             reasoning_effort_override: None,
+            coord_mode: None,
+            deep_think: false,
+            som: false,
             timeout_ms: 5_000,
             click: true,
         }),
@@ -1147,6 +1157,9 @@ fn hung_crashed_and_malformed_hooks_fail_cleanly_with_zero_orphan_processes() {
             }),
             model_override: None,
             reasoning_effort_override: None,
+            coord_mode: None,
+            deep_think: false,
+            som: false,
             timeout_ms: 1000,
             click: false,
         }),
@@ -1498,6 +1511,8 @@ fn hook_extract_and_act_record_deterministic_steps_and_omit_model_diagnostics() 
             max_steps: 5,
             evidence: None,
             screenshot: true,
+            som: false,
+            coord_mode: None,
             hook_override: None,
             model_override: None,
             reasoning_effort_override: None,
@@ -1532,6 +1547,8 @@ fn hook_extract_and_act_record_deterministic_steps_and_omit_model_diagnostics() 
             max_steps: 2,
             evidence: None,
             screenshot: false,
+            som: false,
+            coord_mode: None,
             hook_override: None,
             model_override: None,
             reasoning_effort_override: None,
@@ -1557,6 +1574,8 @@ fn hook_extract_and_act_record_deterministic_steps_and_omit_model_diagnostics() 
             max_steps: 3,
             evidence: None,
             screenshot: false,
+            som: false,
+            coord_mode: None,
             hook_override: None,
             model_override: None,
             reasoning_effort_override: None,
@@ -2163,6 +2182,7 @@ mod ai_tests {
             endpoint: Some(srv.endpoint("/v1")),
             api_key_env: None,
             reasoning_effort: None,
+            coord_mode: None,
         };
 
         let started = session::handle(
@@ -2262,6 +2282,9 @@ mod ai_tests {
                 hook_override: None,
                 model_override: None,
                 reasoning_effort_override: None,
+                coord_mode: None,
+                deep_think: false,
+                som: false,
                 timeout_ms: 5_000,
                 click: true,
             }),
@@ -2296,6 +2319,9 @@ mod ai_tests {
                 hook_override: None,
                 model_override: None,
                 reasoning_effort_override: None,
+                coord_mode: None,
+                deep_think: false,
+                som: false,
                 timeout_ms: 5_000,
                 click: false,
             }),
@@ -2560,6 +2586,7 @@ mod ai_tests {
             endpoint: Some(server.endpoint("/v1")),
             api_key_env: None,
             reasoning_effort: Some("low".to_string()),
+            coord_mode: None,
         };
         let started = session::handle(
             SessionRequest::Start {
@@ -2627,6 +2654,8 @@ mod ai_tests {
                 max_steps: 5,
                 evidence: None,
                 screenshot: true,
+                som: false,
+                coord_mode: None,
                 hook_override: None,
                 model_override: None,
                 reasoning_effort_override: None,
@@ -2721,6 +2750,7 @@ mod ai_tests {
                     endpoint: Some(server2.endpoint("/v1")),
                     api_key_env: None,
                     reasoning_effort: Some("low".to_string()),
+                    coord_mode: None,
                 }),
                 plugins: Vec::new(),
                 preview_frames: false,
@@ -2788,6 +2818,8 @@ mod ai_tests {
                 max_steps: 1,
                 evidence: None,
                 screenshot: false,
+                som: false,
+                coord_mode: None,
                 hook_override: None,
                 model_override: None,
                 reasoning_effort_override: None,
@@ -2853,5 +2885,735 @@ mod ai_tests {
         assert_eq!(fail_act_json["summary"], "Blocked while handling ***");
         assert_eq!(fail_act_json["reason"], "Missing field for ***");
         let _ = run_da_env(dir.path(), &["session", "stop", &fail_act_id], &[]);
+    }
+
+    #[test]
+    fn wave2_coord_mode_deep_think_som_wait_for_and_freeze_context() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use do_anything::core::session::{MaskedSomCapture, MaskedSomMark};
+        use do_anything::session::WaitForRequest;
+        use do_anything::session::model_hook::CoordMode;
+
+        static SNAPSHOT_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static CAPTURE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static REGION_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static SOM_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static READY: AtomicBool = AtomicBool::new(false);
+
+        SNAPSHOT_CALLS.store(0, Ordering::SeqCst);
+        CAPTURE_CALLS.store(0, Ordering::SeqCst);
+        REGION_CALLS.store(0, Ordering::SeqCst);
+        SOM_CALLS.store(0, Ordering::SeqCst);
+        READY.store(false, Ordering::SeqCst);
+
+        #[derive(Default)]
+        struct FakeWave2Session {
+            step_meta: Option<Value>,
+        }
+
+        impl Session for FakeWave2Session {
+            fn close(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn detach(&mut self) -> Result<Option<Value>, String> {
+                Ok(Some(json!({ "alive": true })))
+            }
+
+            fn snapshot(
+                &mut self,
+                _scope_ref: Option<&str>,
+                _max_depth: Option<usize>,
+                _max_nodes: Option<usize>,
+            ) -> Result<Option<Value>, String> {
+                SNAPSHOT_CALLS.fetch_add(1, Ordering::SeqCst);
+                let status = if READY.load(Ordering::SeqCst) {
+                    "Build #992 READY"
+                } else {
+                    "Compiling..."
+                };
+                Ok(Some(json!({
+                    "title": "Wave 2 Fake",
+                    "status": status,
+                    "tree": [
+                        { "ref": "e1", "role": "button", "name": "Retry" },
+                        { "ref": "e2", "role": "status", "name": status }
+                    ]
+                })))
+            }
+
+            fn snapshot_after_step(&mut self) -> Result<Option<Value>, String> {
+                self.snapshot(None, None, None)
+            }
+
+            fn take_step_metadata(&mut self) -> Option<Value> {
+                self.step_meta.take()
+            }
+
+            fn masked_viewport_capture(&mut self) -> Result<Option<MaskedViewportCapture>, String> {
+                CAPTURE_CALLS.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(MaskedViewportCapture {
+                    png: large_masked_png(),
+                    width: 1000,
+                    height: 800,
+                }))
+            }
+
+            fn masked_region_capture(
+                &mut self,
+                _x: f64,
+                _y: f64,
+                width: u32,
+                height: u32,
+                scale: f64,
+            ) -> Result<Option<MaskedViewportCapture>, String> {
+                REGION_CALLS.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(MaskedViewportCapture {
+                    png: large_masked_png(),
+                    width: (f64::from(width.max(1)) * scale).round().max(1.0) as u32,
+                    height: (f64::from(height.max(1)) * scale).round().max(1.0) as u32,
+                }))
+            }
+
+            fn masked_som_capture(&mut self) -> Result<Option<MaskedSomCapture>, String> {
+                SOM_CALLS.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(MaskedSomCapture {
+                    capture: MaskedViewportCapture {
+                        png: large_masked_png(),
+                        width: 1000,
+                        height: 800,
+                    },
+                    marks: vec![
+                        MaskedSomMark {
+                            id: 1,
+                            ref_id: Some("e1".to_string()),
+                            role: "button".to_string(),
+                            label: "Retry".to_string(),
+                            x: 120.0,
+                            y: 200.0,
+                            width: 12.0,
+                            height: 12.0,
+                        },
+                        MaskedSomMark {
+                            id: 2,
+                            ref_id: None,
+                            role: "button".to_string(),
+                            label: "Upvote".to_string(),
+                            x: 200.0,
+                            y: 200.0,
+                            width: 10.0,
+                            height: 10.0,
+                        },
+                    ],
+                }))
+            }
+
+            fn synthesize_at_point(
+                &mut self,
+                x: f64,
+                y: f64,
+            ) -> Result<Option<SynthesizedTarget>, String> {
+                if ((110.0..=145.0).contains(&x) && (190.0..=225.0).contains(&y))
+                    || ((480.0..=520.0).contains(&x) && (380.0..=420.0).contains(&y))
+                {
+                    Ok(Some(SynthesizedTarget {
+                        locator: json!({ "testid": "retry-4104" }),
+                        fragile: false,
+                    }))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+
+        let mut registry = Registry::new();
+        registry
+            .register_session(SessionDefinition {
+                kind: "browser",
+                reattach: |_handle| Ok(Box::new(FakeWave2Session::default())),
+                dispose_handle: |_| Ok(()),
+            })
+            .expect("register browser");
+        registry
+            .register(StepDefinition {
+                name: "browser.open",
+                description: "open fake wave2 page",
+                args_schema: json!({
+                    "type": "object",
+                    "required": ["url"],
+                    "properties": { "url": { "type": "string" } }
+                }),
+                validate: |_| Ok(()),
+                check_retry: disallow_retry,
+                lint_warnings: no_lint_warnings,
+                run: |args, sessions| {
+                    sessions
+                        .get_or_create("browser", || Ok(FakeWave2Session::default()))
+                        .map_err(StepError::Environment)?;
+                    Ok(json!({ "url": args["url"] }))
+                },
+            })
+            .expect("register browser.open");
+        registry
+            .register(StepDefinition {
+                name: "browser.click",
+                description: "click fake wave2 target",
+                args_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "testid": { "type": "string" },
+                        "at": { "type": "object" }
+                    }
+                }),
+                validate: |_| Ok(()),
+                check_retry: disallow_retry,
+                lint_warnings: no_lint_warnings,
+                run: |args, _sessions| Ok(json!({ "clicked": args })),
+            })
+            .expect("register browser.click");
+
+        let dir = TempDir::new("wave2-model-features");
+        let sessions_dir = dir.path().join(".da/sessions");
+        let server = MockModelServer::start();
+
+        // DeepSeek model name auto-infers `CoordMode::Bbox1000`.
+        let started = session::handle(
+            SessionRequest::Start {
+                sessions_dir: sessions_dir.clone(),
+                idle_timeout_ms: 60_000,
+                observe: Vec::new(),
+                model_hook: None,
+                model: Some(BuiltinModelSpec {
+                    model: "auto/deepseek-v4.1-flash".to_string(),
+                    adapter: Some("omlx".to_string()),
+                    endpoint: Some(server.endpoint("/v1")),
+                    api_key_env: None,
+                    reasoning_effort: None,
+                    coord_mode: Some(CoordMode::Auto),
+                }),
+                plugins: Vec::new(),
+                preview_frames: false,
+            },
+            &registry,
+        );
+        assert_eq!(started.exit_code, ExitCode::Success, "{}", started.payload);
+        let id = started.payload["session_id"].as_str().unwrap().to_string();
+
+        let opened = session::handle(
+            SessionRequest::Step {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                step: StepInput::Text(
+                    r#"{"use":"browser.open","with":{"url":"http://127.0.0.1/wave2"}}"#.to_string(),
+                ),
+            },
+            &registry,
+        );
+        assert_eq!(opened.exit_code, ExitCode::Success);
+
+        // 1. Two-stage `deep_think` locate with `Bbox1000` auto-inference -> back-maps crop to (500, 400).
+        server.push_reply(MockReply::chat_json(
+            "auto/deepseek-v4.1-flash",
+            json!({ "bbox": [485, 485, 515, 515], "confidence": 0.72 }),
+        ));
+        server.push_reply(MockReply::chat_json(
+            "auto/deepseek-v4.1-flash",
+            json!({ "bbox": [480, 480, 520, 520], "confidence": 0.96 }),
+        ));
+        let dt_loc = session::handle(
+            SessionRequest::Locate(LocateRequest {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                query: "Retry icon on row 4104".to_string(),
+                hook_override: None,
+                model_override: None,
+                reasoning_effort_override: None,
+                coord_mode: None,
+                deep_think: true,
+                som: false,
+                timeout_ms: 5_000,
+                click: false,
+            }),
+            &registry,
+        );
+        assert_eq!(dt_loc.exit_code, ExitCode::Success, "{}", dt_loc.payload);
+        assert_eq!(dt_loc.payload["deep_think"]["stages"], 2);
+        assert_eq!(dt_loc.payload["deep_think"]["scale"], 2.0);
+        assert_eq!(dt_loc.payload["coord_mode"], "bbox-1000");
+        assert_eq!(REGION_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            dt_loc.payload["synthesized_locator"]["testid"],
+            "retry-4104"
+        );
+        assert_eq!(dt_loc.payload["usage"]["prompt_tokens"], 34);
+        let _ = server.take_requests();
+
+        // 1b. Two-stage `deep_think` locate under `CoordMode::Pixels` and `CoordMode::BboxPixels`:
+        // Stage 2 receives 2x raster dimensions (`900x480` for `450x240` logical crop), accepts
+        // bottom-right 2x pixels (`> 1x` logical bounds), and divides back to logical viewport space.
+        server.push_reply(MockReply::chat_json(
+            "openai::gpt-4o",
+            json!({ "x": 500, "y": 400, "confidence": 0.8 }),
+        ));
+        server.push_reply(MockReply::chat_json(
+            "openai::gpt-4o",
+            json!({ "x": 675, "y": 360, "confidence": 0.95 }),
+        ));
+        let dt_px = session::handle(
+            SessionRequest::Locate(LocateRequest {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                query: "Tiny icon in pixel mode".to_string(),
+                hook_override: None,
+                model_override: Some(BuiltinModelSpec {
+                    model: "openai::gpt-4o".to_string(),
+                    adapter: Some("omlx".to_string()),
+                    endpoint: Some(server.endpoint("/v1")),
+                    api_key_env: None,
+                    reasoning_effort: None,
+                    coord_mode: Some(CoordMode::Auto),
+                }),
+                reasoning_effort_override: None,
+                coord_mode: None,
+                deep_think: true,
+                som: false,
+                timeout_ms: 5_000,
+                click: false,
+            }),
+            &registry,
+        );
+        assert_eq!(dt_px.exit_code, ExitCode::Success, "{}", dt_px.payload);
+        assert_eq!(dt_px.payload["coord_mode"], "pixels");
+        let crop_x = dt_px.payload["deep_think"]["crop"]["x"].as_f64().unwrap();
+        let crop_y = dt_px.payload["deep_think"]["crop"]["y"].as_f64().unwrap();
+        let crop_w = dt_px.payload["deep_think"]["crop"]["width"]
+            .as_u64()
+            .unwrap();
+        let crop_h = dt_px.payload["deep_think"]["crop"]["height"]
+            .as_u64()
+            .unwrap();
+        let img_w = dt_px.payload["deep_think"]["crop"]["image_width"]
+            .as_u64()
+            .unwrap();
+        let img_h = dt_px.payload["deep_think"]["crop"]["image_height"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(img_w, crop_w * 2);
+        assert_eq!(img_h, crop_h * 2);
+        assert!(
+            (dt_px.payload["x"].as_f64().unwrap() - (crop_x + 337.5)).abs() < 1e-6,
+            "{}",
+            dt_px.payload
+        );
+        assert!(
+            (dt_px.payload["y"].as_f64().unwrap() - (crop_y + 180.0)).abs() < 1e-6,
+            "{}",
+            dt_px.payload
+        );
+        let px_reqs = server.take_requests();
+        assert_eq!(px_reqs.len(), 2);
+        assert!(
+            px_reqs[1].body.contains(&format!("{img_w}x{img_h}")),
+            "Stage-2 pixel prompt must match 2x raster dimensions {img_w}x{img_h}: {}",
+            px_reqs[1].body
+        );
+
+        server.push_reply(MockReply::chat_json(
+            "auto/deepseek-v4.1-flash",
+            json!({ "bbox": [480, 380, 520, 420], "confidence": 0.8 }),
+        ));
+        server.push_reply(MockReply::chat_json(
+            "auto/deepseek-v4.1-flash",
+            json!({ "bbox": [665, 350, 685, 370], "confidence": 0.95 }),
+        ));
+        let dt_bpx = session::handle(
+            SessionRequest::Locate(LocateRequest {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                query: "Tiny icon in bbox-pixels mode".to_string(),
+                hook_override: None,
+                model_override: None,
+                reasoning_effort_override: None,
+                coord_mode: Some(CoordMode::BboxPixels),
+                deep_think: true,
+                som: false,
+                timeout_ms: 5_000,
+                click: false,
+            }),
+            &registry,
+        );
+        assert_eq!(dt_bpx.exit_code, ExitCode::Success, "{}", dt_bpx.payload);
+        assert_eq!(dt_bpx.payload["coord_mode"], "bbox-pixels");
+        let bpx_crop_x = dt_bpx.payload["deep_think"]["crop"]["x"].as_f64().unwrap();
+        let bpx_crop_y = dt_bpx.payload["deep_think"]["crop"]["y"].as_f64().unwrap();
+        assert!(
+            (dt_bpx.payload["x"].as_f64().unwrap() - (bpx_crop_x + 337.5)).abs() < 1e-6,
+            "{}",
+            dt_bpx.payload
+        );
+        assert!(
+            (dt_bpx.payload["y"].as_f64().unwrap() - (bpx_crop_y + 180.0)).abs() < 1e-6,
+            "{}",
+            dt_bpx.payload
+        );
+        let _ = server.take_requests();
+
+        // 1c. `act` without `--screenshot` on a `bbox-1000`-auto model must NOT prompt `0..1000` or `bbox`.
+        server.push_reply(MockReply::chat_json(
+            "auto/deepseek-v4.1-flash",
+            json!({
+                "status": "done",
+                "summary": "Verified snapshot without screenshot",
+                "reason": "Retry button visible",
+                "action": null,
+                "confidence": 0.99
+            }),
+        ));
+        let act_no_shot = session::handle(
+            SessionRequest::Act(ActRequest {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                goal: "Check Retry button".to_string(),
+                max_steps: 2,
+                evidence: None,
+                screenshot: false,
+                som: false,
+                coord_mode: Some(CoordMode::Bbox1000),
+                hook_override: None,
+                model_override: None,
+                reasoning_effort_override: None,
+                timeout_ms: 5_000,
+            }),
+            &registry,
+        );
+        assert_eq!(
+            act_no_shot.exit_code,
+            ExitCode::Success,
+            "{}",
+            act_no_shot.payload
+        );
+        let act_no_shot_reqs = server.take_requests();
+        assert_eq!(act_no_shot_reqs.len(), 1);
+        assert!(
+            !act_no_shot_reqs[0].body.contains("0..1000"),
+            "act without screenshot must not prompt 0..1000 grid: {}",
+            act_no_shot_reqs[0].body
+        );
+        assert!(
+            !act_no_shot_reqs[0].body.contains("\\\"bbox\\\":"),
+            "act without screenshot must not prompt bbox coordinates: {}",
+            act_no_shot_reqs[0].body
+        );
+
+        // 2. `--som` locate resolves `som_id: 1` to exact mark center (126, 206) and synthesizes locator.
+        server.push_reply(MockReply::chat_json(
+            "auto/deepseek-v4.1-flash",
+            json!({ "som_id": 1, "confidence": 0.98 }),
+        ));
+        let som_loc = session::handle(
+            SessionRequest::Locate(LocateRequest {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                query: "Retry button".to_string(),
+                hook_override: None,
+                model_override: None,
+                reasoning_effort_override: None,
+                coord_mode: None,
+                deep_think: false,
+                som: true,
+                timeout_ms: 5_000,
+                click: false,
+            }),
+            &registry,
+        );
+        assert_eq!(som_loc.exit_code, ExitCode::Success, "{}", som_loc.payload);
+        assert_eq!(som_loc.payload["som_marks_count"], 2);
+        assert_eq!(som_loc.payload["som_id"], 1);
+        assert_eq!(som_loc.payload["x"], 126.0);
+        assert_eq!(som_loc.payload["y"], 206.0);
+        assert_eq!(SOM_CALLS.load(Ordering::SeqCst), 1);
+        let som_reqs = server.take_requests();
+        assert_eq!(som_reqs.len(), 1);
+        assert!(som_reqs[0].body.contains("som_marks"));
+
+        // 3. `freeze-context` reuses frozen snapshot/screenshot across `snapshot`, `extract`, `judge`, and read-only `locate`.
+        let frozen = session::handle(
+            SessionRequest::FreezeContext {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                screenshot: true,
+            },
+            &registry,
+        );
+        assert_eq!(frozen.exit_code, ExitCode::Success, "{}", frozen.payload);
+        assert_eq!(frozen.payload["frozen"], true);
+        assert_eq!(frozen.payload["has_screenshot"], true);
+
+        let snap_before = SNAPSHOT_CALLS.load(Ordering::SeqCst);
+        let cap_before = CAPTURE_CALLS.load(Ordering::SeqCst);
+
+        let f_snap = session::handle(
+            SessionRequest::Snapshot {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                scope_ref: None,
+                max_depth: None,
+                max_nodes: None,
+            },
+            &registry,
+        );
+        assert_eq!(f_snap.exit_code, ExitCode::Success);
+        assert_eq!(f_snap.payload["from_frozen_context"], true);
+
+        server.push_reply(MockReply::chat_json(
+            "auto/deepseek-v4.1-flash",
+            json!({ "data": { "state": "Compiling..." }, "confidence": 0.9 }),
+        ));
+        let f_ext = session::handle(
+            SessionRequest::Extract(ExtractRequest {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                query: "Read build status".to_string(),
+                schema: None,
+                evidence: None,
+                screenshot: true,
+                save: None,
+                hook_override: None,
+                model_override: None,
+                reasoning_effort_override: None,
+                timeout_ms: 5_000,
+            }),
+            &registry,
+        );
+        assert_eq!(f_ext.exit_code, ExitCode::Success, "{}", f_ext.payload);
+        assert_eq!(f_ext.payload["from_frozen_context"], true);
+
+        server.push_reply(MockReply::chat_json(
+            "auto/deepseek-v4.1-flash",
+            json!({ "passed": true, "rationale": "Compiling badge visible", "confidence": 0.9 }),
+        ));
+        let f_judge = session::handle(
+            SessionRequest::Judge(JudgeRequest {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                rubric: "Is build compiling?".to_string(),
+                evidence: None,
+                screenshot: true,
+                hook_override: None,
+                model_override: None,
+                reasoning_effort_override: None,
+                timeout_ms: 5_000,
+            }),
+            &registry,
+        );
+        assert_eq!(f_judge.exit_code, ExitCode::Success, "{}", f_judge.payload);
+        assert_eq!(f_judge.payload["from_frozen_context"], true);
+
+        server.push_reply(MockReply::chat_json(
+            "auto/deepseek-v4.1-flash",
+            json!({ "bbox": [120, 250, 132, 265], "confidence": 0.9 }),
+        ));
+        let f_loc = session::handle(
+            SessionRequest::Locate(LocateRequest {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                query: "Retry icon".to_string(),
+                hook_override: None,
+                model_override: None,
+                reasoning_effort_override: None,
+                coord_mode: None,
+                deep_think: false,
+                som: false,
+                timeout_ms: 5_000,
+                click: false,
+            }),
+            &registry,
+        );
+        assert_eq!(f_loc.exit_code, ExitCode::Success, "{}", f_loc.payload);
+        assert_eq!(f_loc.payload["from_frozen_context"], true);
+        assert_eq!(
+            SNAPSHOT_CALLS.load(Ordering::SeqCst),
+            snap_before,
+            "frozen reads must not invoke live snapshot()"
+        );
+        assert_eq!(
+            CAPTURE_CALLS.load(Ordering::SeqCst),
+            cap_before,
+            "frozen reads must not invoke live masked_viewport_capture()"
+        );
+        let _ = server.take_requests();
+
+        // Any mutating `step` automatically invalidates frozen context.
+        let mut_step = session::handle(
+            SessionRequest::Step {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                step: StepInput::Text(
+                    r#"{"use":"browser.click","with":{"testid":"retry-4104"}}"#.to_string(),
+                ),
+            },
+            &registry,
+        );
+        assert_eq!(mut_step.exit_code, ExitCode::Success);
+        let state_after_mut = store::load_state(&sessions_dir.join(&id)).unwrap();
+        assert!(!state_after_mut.context_frozen);
+
+        // Explicit `unfreeze-context` is idempotent.
+        let unfrozen = session::handle(
+            SessionRequest::UnfreezeContext {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+            },
+            &registry,
+        );
+        assert_eq!(unfrozen.exit_code, ExitCode::Success);
+        assert_eq!(unfrozen.payload["frozen"], false);
+
+        // 4. `wait-for`: skips unchanged state via FNV-1a fingerprint, then passes when state flips.
+        server.push_reply(MockReply::chat_json(
+            "auto/deepseek-v4.1-flash",
+            json!({ "passed": false, "rationale": "Still compiling", "confidence": 0.9 }),
+        ));
+        server.push_reply(MockReply::chat_json(
+            "auto/deepseek-v4.1-flash",
+            json!({ "passed": true, "rationale": "Build #992 READY visible", "confidence": 0.99 }),
+        ));
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(380));
+            READY.store(true, Ordering::SeqCst);
+        });
+        let waited = session::handle(
+            SessionRequest::WaitFor(WaitForRequest {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                assertion: "Build #992 READY is displayed".to_string(),
+                timeout_ms: 4_000,
+                interval_ms: 100,
+                evidence: None,
+                screenshot: false,
+                hook_override: None,
+                model_override: None,
+                reasoning_effort_override: None,
+                call_timeout_ms: 5_000,
+            }),
+            &registry,
+        );
+        flipper.join().unwrap();
+        assert_eq!(waited.exit_code, ExitCode::Success, "{}", waited.payload);
+        assert_eq!(waited.payload["passed"], true);
+        assert_eq!(waited.payload["checks"], 2);
+        assert!(
+            waited.payload["skipped_unchanged"].as_u64().unwrap_or(0) >= 1,
+            "unchanged polls should skip redundant VLM calls: {}",
+            waited.payload
+        );
+        assert_eq!(server.take_requests().len(), 2);
+
+        // 5. `wait-for` timeout returns `ExitCode::Timeout` (5) after skipping unchanged repeats.
+        READY.store(false, Ordering::SeqCst);
+        server.push_reply(MockReply::chat_json(
+            "auto/deepseek-v4.1-flash",
+            json!({ "passed": false, "rationale": "Never ready", "confidence": 0.95 }),
+        ));
+        let timed_out = session::handle(
+            SessionRequest::WaitFor(WaitForRequest {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                assertion: "Impossible state".to_string(),
+                timeout_ms: 350,
+                interval_ms: 100,
+                evidence: None,
+                screenshot: false,
+                hook_override: None,
+                model_override: None,
+                reasoning_effort_override: None,
+                call_timeout_ms: 5_000,
+            }),
+            &registry,
+        );
+        assert_eq!(
+            timed_out.exit_code,
+            ExitCode::Timeout,
+            "{}",
+            timed_out.payload
+        );
+        assert_eq!(timed_out.payload["checks"], 1);
+
+        // 6. Export omits `model.wait_for` and all model diagnostic entries.
+        let exported = session::handle(
+            SessionRequest::Export {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                options: ExportOptions {
+                    case_name: Some("Wave 2 model-free export".to_string()),
+                    include_reads: false,
+                },
+                out_path: None,
+            },
+            &registry,
+        );
+        assert_eq!(
+            exported.exit_code,
+            ExitCode::Success,
+            "{}",
+            exported.payload
+        );
+        let yaml = exported.raw_yaml.unwrap();
+        assert!(!yaml.contains("model.wait_for"), "{yaml}");
+        assert!(!yaml.contains("model.locate"), "{yaml}");
+        assert!(!yaml.contains("model.judge"), "{yaml}");
+        assert!(!yaml.contains("model.extract"), "{yaml}");
+        assert!(yaml.contains("testid: retry-4104"), "{yaml}");
+
+        // 7. `wait-for` while `paused_for_human` fails with `paused_for_human` rejection.
+        let paused = session::handle(
+            SessionRequest::Pause {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                reason: Some("CAPTCHA".to_string()),
+            },
+            &registry,
+        );
+        assert_eq!(paused.exit_code, ExitCode::Success);
+        let paused_wait = session::handle(
+            SessionRequest::WaitFor(WaitForRequest {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                assertion: "Anything".to_string(),
+                timeout_ms: 500,
+                interval_ms: 100,
+                evidence: None,
+                screenshot: false,
+                hook_override: None,
+                model_override: None,
+                reasoning_effort_override: None,
+                call_timeout_ms: 5_000,
+            }),
+            &registry,
+        );
+        assert_eq!(
+            paused_wait.exit_code,
+            ExitCode::TestFailure,
+            "{}",
+            paused_wait.payload
+        );
+        assert_eq!(paused_wait.payload["error"]["kind"], "paused_for_human");
+
+        let _ = session::handle(SessionRequest::Stop { sessions_dir, id }, &registry);
     }
 }

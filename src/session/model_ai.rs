@@ -26,12 +26,13 @@ use crate::core::session::MaskedViewportCapture;
 use crate::report::base64_encode;
 
 use super::model_hook::{
-    ActStepOutcome, ActStepParams, BuiltinModelSpec, ExtractOutcome, ExtractParams, HookError,
-    JudgeOutcome, JudgeParams, LocateOutcome, LocateParams, METHOD_ACT_STEP, METHOD_EXTRACT,
-    METHOD_JUDGE, METHOD_LOCATE, METHOD_SELECT_REF, ModelAudit, SelectRefOutcome, SelectRefParams,
-    build_act_step_payload, build_extract_payload, build_judge_payload, extract_confidence,
-    validate_act_step_fields, validate_extract_fields, validate_judge_fields,
-    validate_locate_coords, validate_reasoning_effort, validate_select_ref_choice,
+    ActStepOutcome, ActStepParams, BuiltinModelSpec, CoordMode, ExtractOutcome, ExtractParams,
+    HookError, JudgeOutcome, JudgeParams, LocateOutcome, LocateParams, METHOD_ACT_STEP,
+    METHOD_EXTRACT, METHOD_JUDGE, METHOD_LOCATE, METHOD_SELECT_REF, ModelAudit, SelectRefOutcome,
+    SelectRefParams, build_act_step_payload, build_extract_payload, build_judge_payload,
+    decode_locate_response, extract_confidence, som_legend_json,
+    validate_act_step_fields_with_mode, validate_extract_fields, validate_judge_fields,
+    validate_reasoning_effort, validate_select_ref_choice,
 };
 
 const VALID_ADAPTER_HINT: &str = "use a `genai` adapter name such as `openai`, `openai_resp`, `anthropic`, `gemini`, `gemini_ix`, `deepseek`, `ollama`, `ollama_cloud`, `omlx`, `open_router`, or `genai_<n>`";
@@ -150,7 +151,7 @@ pub(crate) fn call_select_ref(
     })
 }
 
-/// Grounds a visual query on an input-masked PNG via `genai` and validates `(x, y)` bounds.
+/// Grounds a visual query on an input-masked PNG via `genai` and validates bounds.
 pub(crate) fn call_locate(
     spec: &BuiltinModelSpec,
     timeout_ms: u64,
@@ -162,52 +163,215 @@ pub(crate) fn call_locate(
             "cannot call `model/locate` with a zero-sized viewport".to_string(),
         ));
     }
+    let requested_mode = if params.coord_mode != CoordMode::Auto {
+        params.coord_mode
+    } else {
+        spec.coord_mode.unwrap_or_default()
+    };
+    let effective_mode = requested_mode.resolve_for_model(&spec.model);
     let capture = MaskedViewportCapture {
         png: params.masked_png.to_vec(),
         width: params.width,
         height: params.height,
     };
-    let payload = secrets.redact_json(&json!({
+    let has_som = params.som_marks.is_some_and(|m| !m.is_empty());
+    let mut raw_payload = json!({
         "session_id": params.session_id,
         "session_kind": params.session_kind,
         "query": params.query,
-        "viewport": {
-            "width": params.width,
-            "height": params.height,
-        },
-    }));
-    let system_prompt = format!(
-        "You locate UI targets on the attached {}x{} screenshot (sensitive fields are masked in solid black). Return the target center pixel coordinates within 0 <= x < {} and 0 <= y < {}. Reply ONLY with JSON matching {{\"x\": <number>, \"y\": <number>, \"confidence\": <number 0.0..=1.0 or null>}}.",
-        params.width, params.height, params.width, params.height
-    );
-    let schema = json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["x", "y", "confidence"],
-        "properties": {
-            "x": { "type": "number" },
-            "y": { "type": "number" },
-            "confidence": { "type": ["number", "null"] }
-        }
+        "coord_mode": effective_mode.as_str(),
     });
+    let is_normalized_crop = params.crop_hint.is_some()
+        && matches!(
+            effective_mode,
+            CoordMode::Bbox1000 | CoordMode::Norm1000 | CoordMode::Norm1
+        );
+    if !is_normalized_crop && let Some(map) = raw_payload.as_object_mut() {
+        map.insert(
+            "viewport".to_string(),
+            json!({
+                "width": params.width,
+                "height": params.height,
+            }),
+        );
+    }
+    if let Some(marks) = params.som_marks
+        && !marks.is_empty()
+        && let Some(map) = raw_payload.as_object_mut()
+    {
+        map.insert("som_marks".to_string(), som_legend_json(marks, secrets));
+    }
+    if let Some(hint) = params.crop_hint
+        && let Some(map) = raw_payload.as_object_mut()
+    {
+        map.insert("crop_hint".to_string(), json!(hint));
+    }
+    let payload = secrets.redact_json(&raw_payload);
+
+    let crop_prefix = if params.crop_hint.is_some() {
+        "This image is a zoomed high-resolution crop centered on the coarse Stage-1 candidate target. Measure coordinates strictly relative to THIS cropped image's edges, and tightly refine the exact clickable target near the crop center rather than re-counting global row numbers that may have been cropped out. "
+    } else {
+        ""
+    };
+    let screenshot_desc = if is_normalized_crop {
+        "the attached zoomed screenshot".to_string()
+    } else {
+        format!("the attached {}x{} screenshot", params.width, params.height)
+    };
+    let (system_prompt, response_format) = if has_som {
+        let coord_desc = match effective_mode {
+            CoordMode::Bbox1000 | CoordMode::Norm1000 => {
+                "normalized 0..1000 coordinates (`bbox`: [x1, y1, x2, y2] or `x`/`y` where 0 is left/top and 1000 is right/bottom)"
+            }
+            CoordMode::Norm1 => {
+                "normalized 0.0..1.0 coordinates (`bbox`: [x1, y1, x2, y2] or `x`/`y`)"
+            }
+            CoordMode::BboxPixels => {
+                "viewport pixel `bbox`: [x1, y1, x2, y2] within image width/height"
+            }
+            CoordMode::Auto | CoordMode::Pixels => {
+                "viewport pixel `x`, `y` within 0 <= x < width and 0 <= y < height"
+            }
+        };
+        (
+            format!(
+                "{crop_prefix}You locate UI targets on {screenshot_desc} (sensitive fields are masked in solid black). Interactive elements have red outlines and numbered yellow Set-of-Mark badges matching `som_marks`. If the target matches a marked element, reply ONLY with JSON {{\"som_id\": <integer id from som_marks>, \"confidence\": <0.0..=1.0 or null>}}. Otherwise (for unmarked canvas/graphics), omit `som_id` and return {coord_desc} plus `confidence`."
+            ),
+            StructuredFormat::JsonMode,
+        )
+    } else {
+        match effective_mode {
+            CoordMode::Bbox1000 => (
+                format!(
+                    "{crop_prefix}You locate UI targets on {screenshot_desc} (sensitive fields are masked in solid black). Return the tight bounding box [x1, y1, x2, y2] of the exact clickable target on a 0 to 1000 normalized grid (0 = left/top edge, 1000 = right/bottom edge, x1 <= x2, y1 <= y2). Reply ONLY with JSON matching {{\"bbox\": [x1, y1, x2, y2], \"confidence\": <number 0.0..=1.0 or null>}}."
+                ),
+                StructuredFormat::JsonSpec {
+                    name: "locate_bbox_1000_outcome",
+                    schema: json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["bbox", "confidence"],
+                        "properties": {
+                            "bbox": {
+                                "type": "array",
+                                "minItems": 4,
+                                "maxItems": 4,
+                                "items": { "type": "number" }
+                            },
+                            "confidence": { "type": ["number", "null"] }
+                        }
+                    }),
+                },
+            ),
+            CoordMode::Norm1000 => (
+                format!(
+                    "{crop_prefix}You locate UI targets on {screenshot_desc} (sensitive fields are masked in solid black). Return the target center on a 0 to 1000 normalized grid (0 = left/top edge, 1000 = right/bottom edge). Reply ONLY with JSON matching {{\"x\": <0..1000>, \"y\": <0..1000>, \"confidence\": <number 0.0..=1.0 or null>}}."
+                ),
+                StructuredFormat::JsonSpec {
+                    name: "locate_norm1000_outcome",
+                    schema: json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["x", "y", "confidence"],
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "confidence": { "type": ["number", "null"] }
+                        }
+                    }),
+                },
+            ),
+            CoordMode::Norm1 => (
+                format!(
+                    "{crop_prefix}You locate UI targets on {screenshot_desc} (sensitive fields are masked in solid black). Return the target center on a 0.0 to 1.0 normalized grid (0.0 = left/top edge, 1.0 = right/bottom edge). Reply ONLY with JSON matching {{\"x\": <0..1>, \"y\": <0..1>, \"confidence\": <number 0.0..=1.0 or null>}}."
+                ),
+                StructuredFormat::JsonSpec {
+                    name: "locate_norm1_outcome",
+                    schema: json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["x", "y", "confidence"],
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "confidence": { "type": ["number", "null"] }
+                        }
+                    }),
+                },
+            ),
+            CoordMode::BboxPixels => (
+                format!(
+                    "{crop_prefix}You locate UI targets on the attached {}x{} screenshot (sensitive fields are masked in solid black). Return the tight bounding box [x1, y1, x2, y2] in pixel coordinates (0 <= x1 <= x2 <= {}, 0 <= y1 <= y2 <= {}). Reply ONLY with JSON matching {{\"bbox\": [x1, y1, x2, y2], \"confidence\": <number 0.0..=1.0 or null>}}.",
+                    params.width, params.height, params.width, params.height
+                ),
+                StructuredFormat::JsonSpec {
+                    name: "locate_bbox_pixels_outcome",
+                    schema: json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["bbox", "confidence"],
+                        "properties": {
+                            "bbox": {
+                                "type": "array",
+                                "minItems": 4,
+                                "maxItems": 4,
+                                "items": { "type": "number" }
+                            },
+                            "confidence": { "type": ["number", "null"] }
+                        }
+                    }),
+                },
+            ),
+            CoordMode::Auto | CoordMode::Pixels => (
+                format!(
+                    "{crop_prefix}You locate UI targets on the attached {}x{} screenshot (sensitive fields are masked in solid black). Return the target center pixel coordinates within 0 <= x < {} and 0 <= y < {}. Reply ONLY with JSON matching {{\"x\": <number>, \"y\": <number>, \"confidence\": <number 0.0..=1.0 or null>}}.",
+                    params.width, params.height, params.width, params.height
+                ),
+                StructuredFormat::JsonSpec {
+                    name: "locate_outcome",
+                    schema: json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["x", "y", "confidence"],
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "confidence": { "type": ["number", "null"] }
+                        }
+                    }),
+                },
+            ),
+        }
+    };
 
     let (obj, audit) = exec_structured_op(
         spec,
         timeout_ms,
         StructuredOp {
             method: METHOD_LOCATE,
-            response_format: StructuredFormat::JsonSpec {
-                name: "locate_outcome",
-                schema,
-            },
+            response_format,
             system_prompt: &system_prompt,
             user_text: payload.to_string(),
             image: Some(&capture),
         },
         secrets,
     )?;
-    let (x, y) = validate_locate_coords(&obj, params.width, params.height)?;
-    Ok(LocateOutcome { x, y, audit })
+    let decoded = decode_locate_response(
+        &obj,
+        params.width,
+        params.height,
+        effective_mode,
+        params.som_marks,
+        METHOD_LOCATE,
+    )?;
+    Ok(LocateOutcome {
+        x: decoded.x,
+        y: decoded.y,
+        bbox: decoded.bbox,
+        som_id: decoded.som_id,
+        effective_coord_mode: effective_mode,
+        audit,
+    })
 }
 
 fn prepare_viewport_payload(
@@ -344,26 +508,71 @@ pub(crate) fn call_act_step(
     params: ActStepParams<'_>,
     secrets: &mut Secrets,
 ) -> Result<ActStepOutcome, HookError> {
+    let requested_mode = if params.coord_mode != CoordMode::Auto {
+        params.coord_mode
+    } else {
+        spec.coord_mode.unwrap_or_default()
+    };
+    let has_capture = params.masked_capture.is_some();
+    let effective_mode = if has_capture {
+        requested_mode.resolve_for_model(&spec.model)
+    } else {
+        CoordMode::Pixels
+    };
     let mut payload = build_act_step_payload(&params, secrets);
     prepare_viewport_payload(&mut payload, params.masked_capture, METHOD_ACT_STEP)?;
+    if let Some(marks) = params.som_marks
+        && !marks.is_empty()
+        && let Some(map) = payload.as_object_mut()
+    {
+        map.insert("som_marks".to_string(), som_legend_json(marks, secrets));
+    }
+    if has_capture && let Some(map) = payload.as_object_mut() {
+        map.insert("coord_mode".to_string(), json!(effective_mode.as_str()));
+    }
 
-    let has_visual =
-        params.masked_capture.is_some() || matches!(params.session_kind, "browser" | "desktop");
+    let has_visual = has_capture || matches!(params.session_kind, "browser" | "desktop");
+    let has_som = has_capture && params.som_marks.is_some_and(|m| !m.is_empty());
+    let visual_coord_hint = if !has_capture {
+        "OR visual pixel grounding (non-negative viewport pixel `x`, `y`; pass `--screenshot` to use normalized or `bbox` coordinates)"
+    } else {
+        match effective_mode {
+            CoordMode::Bbox1000 | CoordMode::Norm1000 => {
+                "OR visual grounding on a 0..1000 normalized grid (0=left/top, 1000=right/bottom; pass `\"bbox\":[x1,y1,x2,y2]` or `\"x\"`/`\"y\"`)"
+            }
+            CoordMode::Norm1 => {
+                "OR visual grounding on a 0.0..1.0 normalized grid (pass `\"bbox\":[x1,y1,x2,y2]` or `\"x\"`/`\"y\"`)"
+            }
+            CoordMode::BboxPixels => {
+                "OR visual pixel grounding (pass `\"bbox\":[x1,y1,x2,y2]` or `\"x\"`/`\"y\"` within viewport bounds)"
+            }
+            CoordMode::Auto | CoordMode::Pixels => {
+                "OR visual pixel grounding (strictly 0 <= x < viewport.width, 0 <= y < viewport.height when `viewport` is present)"
+            }
+        }
+    };
+    let som_hint = if has_som {
+        "\n         Set-of-Mark badges are drawn on the screenshot matching `som_marks`: `locate_click` / `locate_type` may also pass `\"som_id\": <integer>` to click or type at a numbered badge's center."
+    } else {
+        ""
+    };
     let system_prompt = if has_visual {
-        "You drive one step of a bounded interactive automation loop to accomplish `goal` (see `step_index` of `max_steps`, `snapshot`, `history`, `available_actions`, and optional masked screenshot). Reply ONLY with a JSON object.\n\
+        format!(
+            "You drive one step of a bounded interactive automation loop to accomplish `goal` (see `step_index` of `max_steps`, `snapshot`, `history`, `available_actions`, and optional masked screenshot). Reply ONLY with a JSON object.\n\
          When another action is needed, set `status` to \"continue\" and return ONE `action`:\n\
-         - {\"status\":\"continue\",\"summary\":\"<short step note>\",\"action\":{\"kind\":\"step\",\"use\":\"<action from available_actions>\",\"with\":{...}},\"confidence\":<0..1 or null>}\n\
-         - OR visual pixel grounding (strictly 0 <= x < viewport.width, 0 <= y < viewport.height when `viewport` is present):\n\
-           {\"status\":\"continue\",\"summary\":\"<short note>\",\"action\":{\"kind\":\"locate_click\",\"x\":<number>,\"y\":<number>},\"confidence\":<0..1 or null>}\n\
-           OR {\"status\":\"continue\",\"summary\":\"<short note>\",\"action\":{\"kind\":\"locate_type\",\"x\":<number>,\"y\":<number>,\"text\":\"<text>\"},\"confidence\":<0..1 or null>}\n\
-         Action conventions for `step`: pass top-level `ref` from `snapshot` when available (e.g. `browser.click` with `{\"ref\":\"e1\"}` plus optional `\"button\":\"left\"|\"right\"|\"middle\"` and `\"count\":1|2`, `browser.type` with `{\"ref\":\"e2\",\"text\":\"...\"}`, `browser.select` with `{\"ref\":\"e3\",\"value\":\"...\"}` or `\"label\"`/`\"index\"`, `browser.press` with `{\"key\":\"Enter\"}` or chords like `\"Control+s\"`/`\"Ctrl+Shift+Z\"`); never nest arguments under a `target` field.\n\
-         When `goal` is complete and verified, return {\"status\":\"done\",\"summary\":\"<what succeeded>\",\"reason\":\"<evidence>\",\"action\":null,\"confidence\":<0..1 or null>}.\n\
-         If `goal` cannot succeed, return {\"status\":\"failed\",\"summary\":\"<what blocked progress>\",\"reason\":\"<details>\",\"action\":null,\"confidence\":<0..1 or null>}."
+         - {{\"status\":\"continue\",\"summary\":\"<short step note>\",\"action\":{{\"kind\":\"step\",\"use\":\"<action from available_actions>\",\"with\":{{...}}}},\"confidence\":<0..1 or null>}}\n\
+         - {visual_coord_hint}:\n\
+           {{\"status\":\"continue\",\"summary\":\"<short note>\",\"action\":{{\"kind\":\"locate_click\",\"x\":<number>,\"y\":<number>}},\"confidence\":<0..1 or null>}}\n\
+           OR {{\"status\":\"continue\",\"summary\":\"<short note>\",\"action\":{{\"kind\":\"locate_type\",\"x\":<number>,\"y\":<number>,\"text\":\"<text>\"}},\"confidence\":<0..1 or null>}}{som_hint}\n\
+         Action conventions for `step`: pass top-level `ref` from `snapshot` when available (e.g. `browser.click` with `{{\"ref\":\"e1\"}}` plus optional `\"button\":\"left\"|\"right\"|\"middle\"` and `\"count\":1|2`, `browser.type` with `{{\"ref\":\"e2\",\"text\":\"...\"}}`, `browser.select` with `{{\"ref\":\"e3\",\"value\":\"...\"}}` or `\"label\"`/`\"index\"`, `browser.press` with `{{\"key\":\"Enter\"}}` or chords like `\"Control+s\"`/`\"Ctrl+Shift+Z\"`); never nest arguments under a `target` field.\n\
+         When `goal` is complete and verified, return {{\"status\":\"done\",\"summary\":\"<what succeeded>\",\"reason\":\"<evidence>\",\"action\":null,\"confidence\":<0..1 or null>}}.\n\
+         If `goal` cannot succeed, return {{\"status\":\"failed\",\"summary\":\"<what blocked progress>\",\"reason\":\"<details>\",\"action\":null,\"confidence\":<0..1 or null>}}."
+        )
     } else {
         "You drive one step of a bounded interactive automation loop to accomplish `goal` (see `step_index` of `max_steps`, `history`, `available_actions`, and `evidence`). Reply ONLY with a JSON object:\n\
          - Next step: {\"status\":\"continue\",\"summary\":\"<short note>\",\"action\":{\"kind\":\"step\",\"use\":\"<action from available_actions>\",\"with\":{...}},\"confidence\":<0..1 or null>}\n\
          - Complete: {\"status\":\"done\",\"summary\":\"<what succeeded>\",\"reason\":\"<evidence>\",\"action\":null,\"confidence\":<0..1 or null>}\n\
-         - Impossible/blocked: {\"status\":\"failed\",\"summary\":\"<what failed>\",\"reason\":\"<details>\",\"action\":null,\"confidence\":<0..1 or null>}."
+         - Impossible/blocked: {\"status\":\"failed\",\"summary\":\"<what failed>\",\"reason\":\"<details>\",\"action\":null,\"confidence\":<0..1 or null>}.".to_string()
     };
 
     let (obj, audit) = exec_structured_op(
@@ -372,14 +581,20 @@ pub(crate) fn call_act_step(
         StructuredOp {
             method: METHOD_ACT_STEP,
             response_format: StructuredFormat::JsonMode,
-            system_prompt,
+            system_prompt: &system_prompt,
             user_text: payload.to_string(),
             image: params.masked_capture,
         },
         secrets,
     )?;
     let viewport = params.masked_capture.map(|c| (c.width, c.height));
-    let (status, summary, reason, action) = validate_act_step_fields(&obj, viewport, secrets)?;
+    let (status, summary, reason, action) = validate_act_step_fields_with_mode(
+        &obj,
+        viewport,
+        effective_mode,
+        params.som_marks,
+        secrets,
+    )?;
     Ok(ActStepOutcome {
         status,
         summary,
@@ -1040,6 +1255,7 @@ mod tests {
             endpoint: Some("http://127.0.0.1:8000/v1".to_string()),
             api_key_env: None,
             reasoning_effort: None,
+            coord_mode: None,
         };
         assert_eq!(
             select_adapter_kind(&spec, Some(&ep)).expect("adapter"),
@@ -1058,6 +1274,7 @@ mod tests {
             endpoint: Some("http://127.0.0.1:8000/v1".to_string()),
             api_key_env: None,
             reasoning_effort: None,
+            coord_mode: None,
         };
         assert_eq!(
             select_adapter_kind(&explicit, Some(&ep)).expect("adapter"),
@@ -1090,6 +1307,7 @@ mod tests {
             endpoint: Some("${env:MY_ENDPOINT}".to_string()),
             api_key_env: Some("MY_KEY".to_string()),
             reasoning_effort: Some("low".to_string()),
+            coord_mode: Some(CoordMode::Bbox1000),
         };
         assert!(validate_spec(&ok_spec).is_ok());
 
@@ -1099,6 +1317,7 @@ mod tests {
             endpoint: None,
             api_key_env: None,
             reasoning_effort: Some("turbo".to_string()),
+            coord_mode: None,
         };
         assert!(validate_spec(&bad_effort).is_err());
 
@@ -1108,6 +1327,7 @@ mod tests {
             endpoint: None,
             api_key_env: None,
             reasoning_effort: None,
+            coord_mode: None,
         };
         assert!(validate_spec(&bad_adapter).is_err());
 
@@ -1117,6 +1337,7 @@ mod tests {
             endpoint: Some("ftp://127.0.0.1/v1".to_string()),
             api_key_env: None,
             reasoning_effort: None,
+            coord_mode: None,
         };
         assert!(validate_spec(&bad_url).is_err());
 
@@ -1126,6 +1347,7 @@ mod tests {
             endpoint: None,
             api_key_env: Some("KEY=literal".to_string()),
             reasoning_effort: None,
+            coord_mode: None,
         };
         assert!(validate_spec(&bad_env).is_err());
     }

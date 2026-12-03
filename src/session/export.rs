@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 use crate::core::case;
 use crate::session::model_hook::{
     STEP_ACTION_ACT, STEP_ACTION_EXTRACT, STEP_ACTION_JUDGE, STEP_ACTION_LOCATE,
-    STEP_ACTION_SELECT_REF,
+    STEP_ACTION_SELECT_REF, STEP_ACTION_WAIT_FOR,
 };
 use crate::session::store::{StepRecord, StoredObservation};
 
@@ -53,6 +53,7 @@ pub fn export_session(
                 | STEP_ACTION_JUDGE
                 | STEP_ACTION_EXTRACT
                 | STEP_ACTION_ACT
+                | STEP_ACTION_WAIT_FOR
         ) {
             skipped_steps.push(json!({
                 "index": record.index,
