@@ -131,7 +131,8 @@ const INSPECT_NODE_TEMPLATE: &str = r#"var testidAttr = __DA_TESTID_ATTR__;
     depth++;
   }
 
-  var root = document.body || document.documentElement;
+  var doc = this.ownerDocument || document;
+  var root = doc.body || doc.documentElement;
   var structural = this === root ? (root.tagName ? root.tagName.toLowerCase() : 'body') : ((root.tagName ? root.tagName.toLowerCase() : 'body') + ' > ' + pathBetween(root, this));
 
   return {
@@ -140,6 +141,7 @@ const INSPECT_NODE_TEMPLATE: &str = r#"var testidAttr = __DA_TESTID_ATTR__;
     id: (this.id || '').trim(),
     classes: classes,
     name_attr: (this.getAttribute('name') || '').trim(),
+    title_attr: (this.getAttribute('title') || '').trim(),
     type_attr: (this.getAttribute('type') || '').trim(),
     aria_label: (this.getAttribute('aria-label') || '').trim(),
     placeholder: (this.getAttribute('placeholder') || '').trim(),
@@ -149,6 +151,15 @@ const INSPECT_NODE_TEMPLATE: &str = r#"var testidAttr = __DA_TESTID_ATTR__;
     ancestors: ancestors,
     structural_path: structural
   };"#;
+
+const ENCLOSING_FRAME_ELEMENT_BODY: &str = r#"function () {
+  var doc = this && (this.nodeType === 9 ? this : this.ownerDocument);
+  var win = doc && doc.defaultView;
+  try {
+    if (win && win !== win.top && win.frameElement) return win.frameElement;
+  } catch (e) {}
+  return null;
+}"#;
 
 #[derive(Debug, Deserialize)]
 struct AncestorDomInfo {
@@ -167,6 +178,8 @@ struct NodeDomInfo {
     id: String,
     classes: Vec<String>,
     name_attr: String,
+    #[serde(default)]
+    title_attr: String,
     type_attr: String,
     aria_label: String,
     placeholder: String,
@@ -183,7 +196,9 @@ struct Candidate {
     fragile: bool,
 }
 
-/// Synthesizes and live-verifies a deterministic locator for `object_id`.
+/// Synthesizes and live-verifies a deterministic locator for `object_id`,
+/// automatically wrapping elements inside accessible same-origin iframes in
+/// nested `within` locators.
 pub fn synthesize_for_object(
     session: &mut BrowserSession,
     object_id: &str,
@@ -208,7 +223,107 @@ pub fn synthesize_for_object(
         RemoteResult::Value(_) => object_id.to_string(),
     };
 
-    let (ax_role, ax_name) = query_ax_info(session, &norm_id, deadline, dialog)?;
+    let enclosing_frames = collect_enclosing_frame_objects(session, &norm_id, deadline, dialog)?;
+    let mut frame_within: Option<(Value, ElementTarget, bool)> = None;
+    for frame_obj_id in enclosing_frames {
+        let (frame_json, frame_target, frame_fragile) = synthesize_single_node(
+            session,
+            &frame_obj_id,
+            frame_within.as_ref(),
+            deadline,
+            dialog,
+        )?;
+        frame_within = Some((frame_json, frame_target, frame_fragile));
+    }
+
+    let (locator, _target, fragile) =
+        synthesize_single_node(session, &norm_id, frame_within.as_ref(), deadline, dialog)?;
+
+    Ok(SynthesizedLocator {
+        locator,
+        fragile,
+        object_id: norm_id,
+    })
+}
+
+/// Walks enclosing same-origin `<iframe>`/`<frame>` elements from `object_id` up
+/// to the top document, returning their resolved `objectId`s ordered outermost
+/// to innermost.
+fn collect_enclosing_frame_objects(
+    session: &mut BrowserSession,
+    object_id: &str,
+    deadline: Deadline,
+    dialog: &mut DialogContext,
+) -> Result<Vec<String>, StepError> {
+    let mut frames = Vec::new();
+    let mut current_id = object_id.to_string();
+    let scope = session.scope();
+    for _ in 0..16 {
+        let remote = {
+            let connection = session.connection_mut()?;
+            page_call_function_remote(
+                connection,
+                &scope,
+                &current_id,
+                ENCLOSING_FRAME_ELEMENT_BODY,
+                deadline,
+                dialog,
+            )
+            .map_err(|failure| failure.environment("could not inspect enclosing frame chain"))?
+        };
+        let RemoteResult::Object(raw_frame_id) = remote else {
+            break;
+        };
+        // Re-resolve through backendNodeId so the handle belongs to the parent document's own JS world.
+        let own_frame_id = {
+            let connection = session.connection_mut()?;
+            let described = page_call(
+                connection,
+                &scope,
+                "DOM.describeNode",
+                json!({ "objectId": raw_frame_id, "depth": 0 }),
+                deadline,
+                dialog,
+            )
+            .ok();
+            match described
+                .as_ref()
+                .and_then(|d| d.pointer("/node/backendNodeId"))
+                .and_then(Value::as_i64)
+            {
+                Some(backend_id) => page_call(
+                    connection,
+                    &scope,
+                    "DOM.resolveNode",
+                    json!({ "backendNodeId": backend_id }),
+                    deadline,
+                    dialog,
+                )
+                .ok()
+                .and_then(|r| {
+                    r.pointer("/object/objectId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or(raw_frame_id),
+                None => raw_frame_id,
+            }
+        };
+        frames.push(own_frame_id.clone());
+        current_id = own_frame_id;
+    }
+    frames.reverse();
+    Ok(frames)
+}
+
+fn synthesize_single_node(
+    session: &mut BrowserSession,
+    node_id: &str,
+    outer_within: Option<&(Value, ElementTarget, bool)>,
+    deadline: Deadline,
+    dialog: &mut DialogContext,
+) -> Result<(Value, ElementTarget, bool), StepError> {
+    let (target_backend_id, ax_role, ax_name) = query_ax_info(session, node_id, deadline, dialog)?;
 
     let inspect_script = INSPECT_NODE_TEMPLATE.replace(
         "__DA_TESTID_ATTR__",
@@ -216,7 +331,7 @@ pub fn synthesize_for_object(
     );
     let info_val = session.call_function_on(
         "target element",
-        &norm_id,
+        node_id,
         &inspect_script,
         "inspect for locator synthesis",
         deadline,
@@ -228,7 +343,16 @@ pub fn synthesize_for_object(
         ))
     })?;
 
-    let candidates = build_candidates(&info, &ax_role, &ax_name);
+    let raw_candidates = build_candidates(&info, &ax_role, &ax_name);
+    let candidates: Vec<Candidate> = match outer_within {
+        Some((outer_json, outer_target, outer_fragile)) => raw_candidates
+            .into_iter()
+            .map(|candidate| {
+                wrap_candidate_with_outer(candidate, outer_json, outer_target, *outer_fragile)
+            })
+            .collect(),
+        None => raw_candidates,
+    };
     let verify_budget = Duration::from_millis(800);
 
     for candidate in candidates {
@@ -238,33 +362,120 @@ pub fn synthesize_for_object(
         else {
             continue;
         };
-        let same = {
-            let scope = session.scope();
-            let connection = session.connection_mut()?;
-            page_call_function_with_object(
-                connection,
-                &scope,
-                &norm_id,
-                &found_id,
-                "function (other) { return this === other; }",
-                check_deadline,
-                dialog,
-            )
-        };
-        if matches!(same, Ok(Value::Bool(true))) {
-            return Ok(SynthesizedLocator {
-                locator: candidate.locator_json,
-                fragile: candidate.fragile,
-                object_id: norm_id,
-            });
+        if same_dom_node(
+            session,
+            node_id,
+            target_backend_id,
+            &found_id,
+            outer_within.is_some(),
+            check_deadline,
+            dialog,
+        )? {
+            return Ok((candidate.locator_json, candidate.target, candidate.fragile));
         }
     }
 
-    Ok(SynthesizedLocator {
-        locator: json!({ "css": info.structural_path }),
-        fragile: true,
-        object_id: norm_id,
-    })
+    let fallback_json = json!({ "css": info.structural_path });
+    let fallback_target = ElementTarget {
+        locator: Locator::Css(info.structural_path),
+        within: None,
+        nth: None,
+    };
+    match outer_within {
+        Some((outer_json, outer_target, _)) => Ok((
+            attach_outer_within_json(fallback_json, outer_json),
+            attach_outer_within_target(fallback_target, outer_target),
+            true,
+        )),
+        None => Ok((fallback_json, fallback_target, true)),
+    }
+}
+
+fn same_dom_node(
+    session: &mut BrowserSession,
+    target_id: &str,
+    target_backend_id: Option<i64>,
+    found_id: &str,
+    cross_frame: bool,
+    deadline: Deadline,
+    dialog: &mut DialogContext,
+) -> Result<bool, StepError> {
+    let scope = session.scope();
+    if !cross_frame {
+        let connection = session.connection_mut()?;
+        let same = page_call_function_with_object(
+            connection,
+            &scope,
+            target_id,
+            found_id,
+            "function (other) { return this === other; }",
+            deadline,
+            dialog,
+        );
+        if matches!(same, Ok(Value::Bool(true))) {
+            return Ok(true);
+        }
+        if matches!(same, Ok(Value::Bool(false))) {
+            return Ok(false);
+        }
+    }
+    let Some(expected_backend_id) = target_backend_id else {
+        return Ok(false);
+    };
+    let connection = session.connection_mut()?;
+    let Ok(described) = page_call(
+        connection,
+        &scope,
+        "DOM.describeNode",
+        json!({ "objectId": found_id, "depth": 0 }),
+        deadline,
+        dialog,
+    ) else {
+        return Ok(false);
+    };
+    Ok(described
+        .pointer("/node/backendNodeId")
+        .and_then(Value::as_i64)
+        == Some(expected_backend_id))
+}
+
+fn wrap_candidate_with_outer(
+    candidate: Candidate,
+    outer_json: &Value,
+    outer_target: &ElementTarget,
+    outer_fragile: bool,
+) -> Candidate {
+    Candidate {
+        locator_json: attach_outer_within_json(candidate.locator_json, outer_json),
+        target: attach_outer_within_target(candidate.target, outer_target),
+        fragile: candidate.fragile || outer_fragile,
+    }
+}
+
+fn attach_outer_within_json(mut inner: Value, outer: &Value) -> Value {
+    if let Some(obj) = inner.as_object_mut() {
+        if let Some(existing) = obj.remove("within") {
+            obj.insert(
+                "within".to_string(),
+                attach_outer_within_json(existing, outer),
+            );
+        } else {
+            obj.insert("within".to_string(), outer.clone());
+        }
+    }
+    inner
+}
+
+fn attach_outer_within_target(mut inner: ElementTarget, outer: &ElementTarget) -> ElementTarget {
+    match inner.within {
+        Some(existing) => {
+            inner.within = Some(Box::new(attach_outer_within_target(*existing, outer)));
+        }
+        None => {
+            inner.within = Some(Box::new(outer.clone()));
+        }
+    }
+    inner
 }
 
 fn query_ax_info(
@@ -272,7 +483,7 @@ fn query_ax_info(
     object_id: &str,
     deadline: Deadline,
     dialog: &mut DialogContext,
-) -> Result<(String, String), StepError> {
+) -> Result<(Option<i64>, String, String), StepError> {
     let scope = session.scope();
     let described = {
         let connection = session.connection_mut()?;
@@ -290,7 +501,7 @@ fn query_ax_info(
         .pointer("/node/backendNodeId")
         .and_then(Value::as_i64)
     else {
-        return Ok((String::new(), String::new()));
+        return Ok((None, String::new(), String::new()));
     };
 
     let ax_reply = {
@@ -305,7 +516,7 @@ fn query_ax_info(
         )
     };
     let Ok(reply) = ax_reply else {
-        return Ok((String::new(), String::new()));
+        return Ok((Some(backend_id), String::new(), String::new()));
     };
 
     let nodes = reply
@@ -331,11 +542,11 @@ fn query_ax_info(
                 .unwrap_or_default()
                 .trim()
                 .to_string();
-            return Ok((role, name));
+            return Ok((Some(backend_id), role, name));
         }
     }
 
-    Ok((String::new(), String::new()))
+    Ok((Some(backend_id), String::new(), String::new()))
 }
 
 fn build_candidates(info: &NodeDomInfo, ax_role: &str, ax_name: &str) -> Vec<Candidate> {
@@ -416,6 +627,26 @@ fn build_candidates(info: &NodeDomInfo, ax_role: &str, ax_name: &str) -> Vec<Can
         );
     }
 
+    // Tier 5b: semantic frame attributes (`name`, `title`, `aria-label`, or unique `iframe`/`frame`)
+    if matches!(info.tag.as_str(), "iframe" | "frame") {
+        for (attr, val) in [
+            ("name", &info.name_attr),
+            ("title", &info.title_attr),
+            ("aria-label", &info.aria_label),
+        ] {
+            if !val.is_empty() {
+                let css = format!("{}[{}={}]", info.tag, attr, css_attr_value(val));
+                push_candidate(
+                    &mut out,
+                    json!({ "css": css }),
+                    Locator::Css(css),
+                    None,
+                    false,
+                );
+            }
+        }
+    }
+
     // Tier 6: css scoped inside a stable-identified ancestor using `within`
     for anc in &info.ancestors {
         let Some((anc_json, anc_target)) = stable_ancestor_locator(anc) else {
@@ -437,6 +668,18 @@ fn build_candidates(info: &NodeDomInfo, ax_role: &str, ax_name: &str) -> Vec<Can
                 fragile: false,
             });
         }
+    }
+
+    // Unique bare `iframe`/`frame` tag when no attribute or ancestor narrowed it
+    if matches!(info.tag.as_str(), "iframe" | "frame") {
+        let css = info.tag.clone();
+        push_candidate(
+            &mut out,
+            json!({ "css": css }),
+            Locator::Css(css),
+            None,
+            false,
+        );
     }
 
     // Tier 7: structural CSS path fallback (marked fragile)
@@ -559,7 +802,14 @@ fn is_semantic_role(role: &str) -> bool {
     !role.is_empty()
         && !matches!(
             role,
-            "generic" | "none" | "RootWebArea" | "StaticText" | "InlineTextBox" | "LineBreak"
+            "generic"
+                | "none"
+                | "RootWebArea"
+                | "StaticText"
+                | "InlineTextBox"
+                | "LineBreak"
+                | "Iframe"
+                | "IframePresentational"
         )
 }
 
@@ -679,5 +929,49 @@ mod tests {
         let mut items = vec!["col-2", "action-btn", "step-1", "primary"];
         sort_digits_last(&mut items, |s| s);
         assert_eq!(items, vec!["action-btn", "primary", "col-2", "step-1"]);
+    }
+
+    #[test]
+    fn attach_outer_within_nests_inner_and_frame_containers_in_order() {
+        let inner = json!({
+            "css": "button.pay",
+            "within": { "css": "#card" }
+        });
+        let frame = json!({ "css": "#payment-frame" });
+        let wrapped = attach_outer_within_json(inner, &frame);
+        assert_eq!(
+            wrapped,
+            json!({
+                "css": "button.pay",
+                "within": {
+                    "css": "#card",
+                    "within": { "css": "#payment-frame" }
+                }
+            })
+        );
+
+        let inner_target = ElementTarget {
+            locator: Locator::Css("button.pay".to_string()),
+            within: Some(Box::new(ElementTarget {
+                locator: Locator::Css("#card".to_string()),
+                within: None,
+                nth: None,
+            })),
+            nth: None,
+        };
+        let frame_target = ElementTarget {
+            locator: Locator::Css("#payment-frame".to_string()),
+            within: None,
+            nth: None,
+        };
+        let wrapped_target = attach_outer_within_target(inner_target, &frame_target);
+        assert_eq!(
+            wrapped_target
+                .within
+                .as_ref()
+                .and_then(|c| c.within.as_ref())
+                .map(|f| &f.locator),
+            Some(&Locator::Css("#payment-frame".to_string()))
+        );
     }
 }

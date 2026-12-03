@@ -1992,7 +1992,7 @@ fn stop_refuses_incomplete_and_inconsistent_launched_handles_before_connecting()
 }
 
 #[test]
-fn session_steps_and_export_preserve_within_iframe_while_snapshot_stays_main_frame() {
+fn session_steps_and_export_preserve_within_iframe_and_expand_same_origin_snapshot() {
     let Some(_guard) = chrome_guard() else {
         return;
     };
@@ -2044,11 +2044,11 @@ fn session_steps_and_export_preserve_within_iframe_while_snapshot_stays_main_fra
     let tree = open_json["snapshot"]["tree"].as_array().unwrap();
     assert!(
         find_ref_by_role_and_name(tree, "Iframe", "Embedded Form").is_some(),
-        "main-document snapshot should include the Iframe node: {tree:?}"
+        "snapshot should include the Iframe node: {tree:?}"
     );
     assert!(
-        find_ref_by_role_and_name(tree, "button", "Inner Save").is_none(),
-        "main-document snapshot should not descend into iframe document: {tree:?}"
+        find_ref_by_role_and_name(tree, "button", "Inner Save").is_some(),
+        "snapshot should expand accessible same-origin iframe child nodes: {tree:?}"
     );
 
     let click_step = json!({
@@ -4855,4 +4855,312 @@ fn session_preview_frames_and_pause_resume_lifecycle() {
 
     stop_http.store(true, Ordering::Relaxed);
     let _ = http_thread.join();
+}
+
+#[test]
+fn session_snapshot_expands_same_origin_iframes_and_exports_nested_within_replay() {
+    let Some(_guard) = chrome_guard() else {
+        return;
+    };
+    let dir = TempDir::new("browser-session-iframe-snapshot");
+
+    let inner_html = r#"<!doctype html><html><body>
+      <button id="inner-ok" onclick="document.getElementById('inner-msg').textContent = 'INNER_DONE'">Inner OK</button>
+      <p id="inner-msg">wait</p>
+    </body></html>"#;
+
+    let pay_html = r#"<!doctype html><html><body>
+      <label for="tier">Tier</label>
+      <select id="tier">
+        <option value="free">Free</option>
+        <option value="pro">Pro</option>
+      </select>
+      <button id="confirm-btn" onclick="document.getElementById('pay-msg').textContent = 'PAID:' + document.getElementById('tier').value">Confirm Payment</button>
+      <p id="pay-msg">ready</p>
+      <iframe id="inner-frame" title="Inner Frame" src="/inner-frame" style="width:240px;height:100px;border:1px solid #999;"></iframe>
+    </body></html>"#;
+
+    let alt_html = r#"<!doctype html><html><body><p>Replaced Frame</p></body></html>"#;
+
+    let main_html = r#"<!doctype html><html><head><title>Iframe Host</title></head><body>
+      <h1>Checkout</h1>
+      <button id="swap-frame" onclick="document.getElementById('pay-frame').src = '/alt-frame'">Swap Frame</button>
+      <iframe id="pay-frame" title="Payment Frame" src="/pay-frame" style="width:360px;height:260px;border:1px solid #333;"></iframe>
+      <iframe id="opaque-frame" sandbox="" srcdoc="<button>Opaque Secret</button>" style="width:180px;height:60px;"></iframe>
+    </body></html>"#;
+
+    let server = PageServer::start(BTreeMap::from([
+        ("/".to_string(), main_html.to_string()),
+        ("/pay-frame".to_string(), pay_html.to_string()),
+        ("/inner-frame".to_string(), inner_html.to_string()),
+        ("/alt-frame".to_string(), alt_html.to_string()),
+    ]));
+
+    let start = run_da_in(dir.path(), &["session", "start"]);
+    assert_eq!(start.status.code(), Some(0), "{start:?}");
+    let id = json_stdout(&start)["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let open = run_da_in(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &id,
+            "browser.open",
+            "--arg",
+            &format!("url={}", server.url("/")),
+        ],
+    );
+    assert_eq!(open.status.code(), Some(0), "{open:?}");
+    let open_json = json_stdout(&open);
+    let tree = open_json["snapshot"]["tree"]
+        .as_array()
+        .expect("snapshot tree array");
+
+    // Sandboxed opaque iframe must NOT be expanded into snapshot.
+    assert!(
+        find_ref_by_role_and_name(tree, "button", "Opaque Secret").is_none(),
+        "opaque sandboxed iframe must not be expanded: {open_json}"
+    );
+
+    let tier_ref = find_ref_by_role_and_name(tree, "combobox", "Tier")
+        .unwrap_or_else(|| panic!("expected iframe <select> ref in snapshot: {open_json}"));
+    let confirm_ref = find_ref_by_role_and_name(tree, "button", "Confirm Payment")
+        .unwrap_or_else(|| panic!("expected iframe button ref in snapshot: {open_json}"));
+    let inner_ref = find_ref_by_role_and_name(tree, "button", "Inner OK")
+        .unwrap_or_else(|| panic!("expected nested iframe button ref in snapshot: {open_json}"));
+
+    // 1. Select option inside same-origin iframe using snapshot ref.
+    let sel = run_da_in(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &id,
+            "browser.select",
+            "--arg",
+            &format!("ref={tier_ref}"),
+            "--arg",
+            "value=pro",
+        ],
+    );
+    assert_eq!(sel.status.code(), Some(0), "{sel:?}");
+    let sel_json = json_stdout(&sel);
+    assert_eq!(sel_json["step"]["result"]["value"], json!("pro"));
+
+    // 2. Click button inside same-origin iframe using fresh snapshot ref.
+    let tree2 = sel_json["snapshot"]["tree"].as_array().unwrap();
+    let confirm_ref2 = find_ref_by_role_and_name(tree2, "button", "Confirm Payment").unwrap();
+    let click1 = run_da_in(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &id,
+            "browser.click",
+            "--arg",
+            &format!("ref={confirm_ref2}"),
+        ],
+    );
+    assert_eq!(click1.status.code(), Some(0), "{click1:?}");
+    let click1_json = json_stdout(&click1);
+
+    // 3. Click button inside nested same-origin iframe (2 levels deep) using fresh snapshot ref.
+    let tree3 = click1_json["snapshot"]["tree"].as_array().unwrap();
+    let inner_ref3 = find_ref_by_role_and_name(tree3, "button", "Inner OK").unwrap();
+    let click2 = run_da_in(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &id,
+            "browser.click",
+            "--arg",
+            &format!("ref={inner_ref3}"),
+        ],
+    );
+    assert_eq!(click2.status.code(), Some(0), "{click2:?}");
+
+    // Verify exported YAML compiles iframe refs to nested `within:` locators with 0 refs/at.
+    let exported_path = dir.path().join("iframe-replay.yaml");
+    let exp = run_da_in(
+        dir.path(),
+        &[
+            "session",
+            "export",
+            &id,
+            "-o",
+            exported_path.to_str().unwrap(),
+            "--name",
+            "Iframe replay",
+        ],
+    );
+    assert_eq!(exp.status.code(), Some(0), "{exp:?}");
+    let yaml = fs::read_to_string(&exported_path).expect("exported YAML");
+    assert!(
+        !yaml.contains("ref:"),
+        "exported YAML must contain no refs:\n{yaml}"
+    );
+    assert!(
+        !yaml.contains("\nat:"),
+        "exported YAML must contain no coordinate fallbacks:\n{yaml}"
+    );
+    assert!(
+        yaml.contains("within:") && yaml.contains("#pay-frame") && yaml.contains("#inner-frame"),
+        "exported YAML must compile iframe refs to nested within locators:\n{yaml}"
+    );
+    assert!(
+        yaml.contains("browser.select:"),
+        "exported YAML must contain browser.select:\n{yaml}"
+    );
+
+    // Verify stale iframe ref fails immediately after iframe navigates to another document.
+    let swap = run_da_in(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &id,
+            "browser.click",
+            "--arg",
+            "css=#swap-frame",
+        ],
+    );
+    assert_eq!(swap.status.code(), Some(0), "{swap:?}");
+    let wait_swapped = run_da_in(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &id,
+            "--step",
+            r##"{"browser.wait":{"text":"Replaced Frame","within":{"css":"#pay-frame"}}}"##,
+        ],
+    );
+    assert_eq!(wait_swapped.status.code(), Some(0), "{wait_swapped:?}");
+    // Old `inner_ref` from earlier snapshot is no longer valid (stale or replaced).
+    let stale_click = run_da_in(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &id,
+            "browser.click",
+            "--arg",
+            &format!("ref={inner_ref}"),
+        ],
+    );
+    assert_ne!(
+        stale_click.status.code(),
+        Some(0),
+        "stale iframe ref must fail after iframe navigation"
+    );
+    let _ = confirm_ref;
+
+    let stop = run_da_in(dir.path(), &["session", "stop", &id]);
+    assert_eq!(stop.status.code(), Some(0), "{stop:?}");
+
+    // Lint and replay exported YAML deterministically (0 tokens, no session).
+    let lint = run_da_in(dir.path(), &["lint", exported_path.to_str().unwrap()]);
+    assert_eq!(
+        lint.status.code(),
+        Some(0),
+        "exported iframe YAML must pass lint: stdout={}\nstderr={}",
+        String::from_utf8_lossy(&lint.stdout),
+        String::from_utf8_lossy(&lint.stderr)
+    );
+    let replay = run_da_in(
+        dir.path(),
+        &["run", exported_path.to_str().unwrap(), "--no-bundle"],
+    );
+    assert_eq!(
+        replay.status.code(),
+        Some(0),
+        "exported iframe YAML must replay cleanly: stdout={}\nstderr={}",
+        String::from_utf8_lossy(&replay.stdout),
+        String::from_utf8_lossy(&replay.stderr)
+    );
+}
+
+#[test]
+fn session_persists_browser_mock_and_emulation_across_detached_steps() {
+    let Some(_guard) = chrome_guard() else {
+        return;
+    };
+    let dir = TempDir::new("browser-session-mock-emulation");
+
+    let page_html = r#"<!doctype html><html><head><title>Session Mock</title></head><body>
+      <p id="env"></p>
+      <button id="go" onclick="fetch('/api/ping').then(r => r.text()).then(t => { document.getElementById('res').textContent = t; })">Go</button>
+      <p id="res">idle</p>
+      <script>
+        document.getElementById('env').textContent = navigator.userAgent + '|' + Intl.DateTimeFormat().resolvedOptions().timeZone;
+      </script>
+    </body></html>"#;
+
+    let server = PageServer::start(BTreeMap::from([
+        ("/".to_string(), page_html.to_string()),
+        ("/api/ping".to_string(), "real-ping".to_string()),
+    ]));
+
+    let start = run_da_in(dir.path(), &["session", "start"]);
+    assert_eq!(start.status.code(), Some(0), "{start:?}");
+    let id = json_stdout(&start)["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let open = run_da_stdin(
+        dir.path(),
+        &["session", "step", &id, "-f", "-"],
+        &format!(
+            "browser.open:\n  url: \"{}\"\n  user_agent: \"SessionBot/1\"\n  timezone: \"UTC\"\n",
+            server.url("/")
+        ),
+    );
+    assert_eq!(open.status.code(), Some(0), "{open:?}");
+
+    let mock_add = run_da_stdin(
+        dir.path(),
+        &["session", "step", &id, "-f", "-"],
+        "browser.mock:\n  url_pattern: \"*/api/ping\"\n  body: \"mocked-across-detach\"\n",
+    );
+    assert_eq!(mock_add.status.code(), Some(0), "{mock_add:?}");
+
+    // Separate CLI process reattaches, clicks button, and receives mocked body!
+    let click = run_da_in(
+        dir.path(),
+        &["session", "step", &id, "browser.click", "--arg", "css=#go"],
+    );
+    assert_eq!(click.status.code(), Some(0), "{click:?}");
+
+    let wait_mock = run_da_in(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &id,
+            "browser.wait",
+            "--arg",
+            "text=mocked-across-detach",
+        ],
+    );
+    assert_eq!(wait_mock.status.code(), Some(0), "{wait_mock:?}");
+
+    // Confirm emulation persisted on initial page.
+    let read_env = run_da_in(
+        dir.path(),
+        &["session", "step", &id, "browser.read", "--arg", "css=#env"],
+    );
+    assert_eq!(read_env.status.code(), Some(0), "{read_env:?}");
+    assert_eq!(
+        json_stdout(&read_env)["step"]["result"]["text"],
+        json!("SessionBot/1|UTC")
+    );
+
+    let stop = run_da_in(dir.path(), &["session", "stop", &id]);
+    assert_eq!(stop.status.code(), Some(0), "{stop:?}");
 }

@@ -11600,3 +11600,574 @@ fn walk_files(root: &Path) -> Vec<PathBuf> {
     }
     out
 }
+
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !is_png(bytes) || bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Some((width, height))
+}
+
+#[test]
+fn browser_select_right_double_click_and_key_chords_work_end_to_end() {
+    let server = TestServer::start();
+    let Some(_guard) = chrome_test(&server) else {
+        return;
+    };
+    let dir = TempDir::new("browser-wave1-native-controls");
+
+    let html = r#"<!doctype html><html><head><title>Controls</title></head><body>
+      <label for="plan">Plan</label>
+      <select id="plan" data-testid="plan">
+        <option value="starter">Starter</option>
+        <option value="pro">Pro Plan</option>
+        <option value="enterprise">Enterprise Tier</option>
+        <option value="legacy" disabled>Legacy</option>
+      </select>
+      <button id="dbl">Double Target</button>
+      <div id="ctx" style="width:120px;height:40px;background:#eee;">Context Zone</div>
+      <input id="shortcut-input" value="keep" />
+      <p id="status">init</p>
+      <script>
+        var log = [];
+        var update = function () { document.getElementById('status').textContent = log.join('|'); };
+        var sel = document.getElementById('plan');
+        sel.addEventListener('input', function () { log.push('input:' + sel.value); update(); });
+        sel.addEventListener('change', function () { log.push('change:' + sel.value); update(); });
+        document.getElementById('dbl').addEventListener('dblclick', function () { log.push('dbl'); update(); });
+        document.getElementById('ctx').addEventListener('contextmenu', function (e) { e.preventDefault(); log.push('ctx:' + e.button); update(); });
+        window.addEventListener('keydown', function (e) {
+          if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === 's') { e.preventDefault(); log.push('ctrl-s'); update(); }
+          if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'z') { e.preventDefault(); log.push('ctrl-shift-z'); update(); }
+          if (e.altKey && e.key === 'Enter') { e.preventDefault(); log.push('alt-enter'); update(); }
+        });
+      </script>
+    </body></html>"#;
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+        html.len()
+    );
+    let (origin, stop) = spawn_mini_http(vec![("/controls".to_string(), resp)]);
+
+    let ok_case = dir.write(
+        "controls.yaml",
+        &format!(
+            r##"name: Native select, right/double click, and key chords
+steps:
+  - browser.open:
+      url: "{origin}/controls"
+  - browser.select:
+      testid: plan
+      value: enterprise
+    expect:
+      - path: $.value
+        equals: enterprise
+      - path: $.label
+        equals: Enterprise Tier
+      - path: $.index
+        equals: 2
+  - browser.select:
+      role: combobox
+      name: Plan
+      label: Pro Plan
+    expect:
+      - path: $.value
+        equals: pro
+      - path: $.index
+        equals: 1
+  - browser.select:
+      css: "#plan"
+      index: 0
+    expect:
+      - path: $.value
+        equals: starter
+      - path: $.label
+        equals: Starter
+  - browser.click:
+      css: "#dbl"
+      count: 2
+  - browser.click:
+      css: "#ctx"
+      button: right
+  - browser.click:
+      css: "#shortcut-input"
+  - browser.press:
+      key: Control+s
+  - browser.press:
+      key: Ctrl+Shift+Z
+  - browser.press:
+      key: Alt+Enter
+  - browser.read:
+      css: "#status"
+    expect:
+      - path: $.text
+        equals: "input:enterprise|change:enterprise|input:pro|change:pro|input:starter|change:starter|dbl|ctx:2|ctrl-s|ctrl-shift-z|alt-enter"
+  - browser.read:
+      css: "#shortcut-input"
+      attribute: value
+    expect:
+      - path: $.value
+        equals: keep
+"##
+        ),
+    );
+    let out = run_da_in(
+        dir.path(),
+        &["--output", "json", "run", path_str(&ok_case), "--no-bundle"],
+    );
+    assert_eq!(
+        exit_code(&out),
+        Some(0),
+        "controls case must pass: stdout={}\nstderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+
+    // Failure paths in a single Chrome session via optional steps (plus one non-optional exit-1 check).
+    let bad_case = dir.write(
+        "select-failures.yaml",
+        &format!(
+            r##"name: browser.select failure paths
+steps:
+  - browser.open:
+      url: "{origin}/controls"
+  - browser.select:
+      css: "#dbl"
+      value: starter
+    optional: true
+  - browser.select:
+      css: "#plan"
+      value: nonexistent
+    optional: true
+  - browser.select:
+      css: "#plan"
+      value: legacy
+    optional: true
+  - browser.select:
+      css: "#plan"
+      index: 99
+"##
+        ),
+    );
+    let bad_out = run_da_in(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "run",
+            path_str(&bad_case),
+            "--no-bundle",
+        ],
+    );
+    assert_eq!(
+        exit_code(&bad_out),
+        Some(1),
+        "select-failures must fail with exit 1: {}",
+        stdout(&bad_out)
+    );
+    let parsed = json_stdout(&bad_out);
+    let steps = parsed["cases"][0]["steps"]
+        .as_array()
+        .expect("steps array in JSON report");
+    for (idx, expected_substr) in [
+        (1, "not `<select>`"),
+        (2, "no `<option>` matched"),
+        (3, "disabled"),
+        (4, "out of range"),
+    ] {
+        let msg = steps[idx]["error"]["message"]
+            .as_str()
+            .unwrap_or_else(|| panic!("step {idx} must record error message: {}", steps[idx]));
+        assert!(
+            msg.contains(expected_substr),
+            "step {idx}: expected `{expected_substr}` in `{msg}`"
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+}
+
+#[test]
+fn browser_screenshot_full_page_captures_beyond_viewport_and_cleans_masks() {
+    let server = TestServer::start();
+    let Some(_guard) = chrome_test(&server) else {
+        return;
+    };
+    let dir = TempDir::new("browser-wave1-full-page");
+
+    let html = r#"<!doctype html><html><head><title>Tall</title><style>body{margin:0;height:2200px;background:#fff;}</style></head><body>
+      <input id="top-secret" value="TOP_SECRET" style="position:absolute;top:20px;left:20px;width:200px;height:30px;background:#ff0;color:#f00;" />
+      <input id="bottom-secret" value="BOTTOM_SECRET" style="position:absolute;top:1850px;left:20px;width:200px;height:30px;background:#ff0;color:#f00;" />
+      <p id="masks">0</p>
+      <button id="check" onclick="document.getElementById('masks').textContent = String(document.querySelectorAll('[data-da-screenshot-mask]').length)">Check</button>
+    </body></html>"#;
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+        html.len()
+    );
+    let (origin, stop) = spawn_mini_http(vec![("/tall".to_string(), resp)]);
+
+    let case = dir.write(
+        "tall.yaml",
+        &format!(
+            r##"name: Full page vs viewport screenshot
+steps:
+  - browser.open:
+      url: "{origin}/tall"
+      width: 640
+      height: 400
+  - browser.scroll:
+      delta_y: 300
+  - browser.screenshot:
+      path: viewport.png
+  - browser.screenshot:
+      path: full.png
+      full_page: true
+  - browser.click:
+      css: "#check"
+  - browser.read:
+      css: "#masks"
+    expect:
+      - path: $.text
+        equals: "0"
+"##
+        ),
+    );
+    let out = run_da_in(
+        dir.path(),
+        &["--output", "json", "run", path_str(&case), "--no-bundle"],
+    );
+    assert_eq!(
+        exit_code(&out),
+        Some(0),
+        "full_page case must pass: stdout={}\nstderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+
+    let view_png = fs::read(dir.path().join("viewport.png")).expect("viewport.png written");
+    let full_png = fs::read(dir.path().join("full.png")).expect("full.png written");
+    let (vw, vh) = png_dimensions(&view_png).expect("valid viewport PNG");
+    let (fw, fh) = png_dimensions(&full_png).expect("valid full_page PNG");
+    assert!(
+        vh > 0 && vh <= 400,
+        "viewport screenshot height must stay within window height, got {vw}x{vh}"
+    );
+    assert!(
+        fh >= 2000 && fh > vh * 4,
+        "full_page screenshot height must capture full scrollable page, got {fw}x{fh} vs viewport {vw}x{vh}"
+    );
+    assert!(
+        fw > 0 && fw <= 640 && fw.abs_diff(vw) <= 32,
+        "full_page width ({fw}) must be consistent with viewport width ({vw})"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+}
+
+#[test]
+fn browser_mock_fulfills_aborts_respects_method_times_clear_and_redacts_headers() {
+    let server = TestServer::start();
+    let Some(_guard) = chrome_test(&server) else {
+        return;
+    };
+    let dir = TempDir::new("browser-wave1-mock");
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = std::sync::Arc::clone(&stop);
+    let listener = support::bind_browser_safe_listener();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let origin = format!("http://127.0.0.1:{port}");
+
+    let page_html = r#"<!doctype html><html><head><title>Mock</title></head><body>
+      <button id="get-orders" onclick="fetch('/api/orders').then(async r => { document.getElementById('out').textContent = r.status + ':' + (r.headers.get('x-mock') || 'none') + ':' + (await r.text()); }).catch(e => { document.getElementById('out').textContent = 'ERR:' + e.message; })">Get Orders</button>
+      <button id="post-orders" onclick="fetch('/api/orders', { method: 'POST' }).then(async r => { document.getElementById('out').textContent = r.status + ':' + (await r.text()); })">Post Orders</button>
+      <button id="get-down" onclick="fetch('/api/down').then(async r => { document.getElementById('out').textContent = 'OK:' + r.status; }).catch(() => { document.getElementById('out').textContent = 'ABORTED'; })">Get Down</button>
+      <button id="get-count" onclick="fetch('/api/count').then(async r => { document.getElementById('out').textContent = await r.text(); })">Get Count</button>
+      <p id="out">idle</p>
+    </body></html>"#;
+
+    let srv_handle = thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+                    let (ctype, body) = match (method, path) {
+                        (_, "/page") => ("text/html; charset=utf-8", page_html.to_string()),
+                        ("POST", "/api/orders") => {
+                            ("application/json", r#"{"source":"real-post"}"#.to_string())
+                        }
+                        (_, "/api/orders") => {
+                            ("application/json", r#"{"source":"real-get"}"#.to_string())
+                        }
+                        (_, "/api/count") => {
+                            ("application/json", r#"{"source":"real-count"}"#.to_string())
+                        }
+                        _ => ("text/plain", "ok".to_string()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let case = dir.write(
+        "mock.yaml",
+        &format!(
+            r##"name: Declarative CDP Fetch mock
+steps:
+  - browser.open:
+      url: "{origin}/page"
+  - browser.mock:
+      url_pattern: "*/api/orders"
+      method: GET
+      status: 201
+      headers:
+        x-mock: "hit"
+        Authorization: "${{env:DA_TEST_MOCK_SECRET}}"
+      json:
+        source: mocked
+        total: 42
+      delay_ms: 15
+    expect:
+      - path: $.active_rules
+        equals: 1
+  - browser.mock:
+      url_pattern: "*/api/down"
+      abort: ConnectionRefused
+  - browser.mock:
+      url_pattern: "*/api/count"
+      body: "once-mock"
+      times: 1
+  - browser.click:
+      css: "#get-orders"
+  - browser.wait:
+      text: '201:hit:{{"source":"mocked","total":42}}'
+  - browser.click:
+      css: "#post-orders"
+  - browser.wait:
+      text: '200:{{"source":"real-post"}}'
+  - browser.click:
+      css: "#get-down"
+  - browser.wait:
+      text: ABORTED
+  - browser.click:
+      css: "#get-count"
+  - browser.wait:
+      text: once-mock
+  - browser.click:
+      css: "#get-count"
+  - browser.wait:
+      text: '{{"source":"real-count"}}'
+  - browser.mock:
+      clear: true
+    expect:
+      - path: $.active_rules
+        equals: 0
+  - browser.click:
+      css: "#get-orders"
+  - browser.wait:
+      text: '200:none:{{"source":"real-get"}}'
+"##
+        ),
+    );
+    let out = run_da_with_env(
+        dir.path(),
+        &["--output", "json", "run", path_str(&case), "--no-bundle"],
+        &[("DA_TEST_MOCK_SECRET", "super-secret-mock-token".to_string())],
+    );
+    assert_eq!(
+        exit_code(&out),
+        Some(0),
+        "browser.mock case must pass: stdout={}\nstderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let raw_out = stdout(&out);
+    assert!(
+        !raw_out.contains("super-secret-mock-token"),
+        "secret header value must be redacted from JSON output: {raw_out}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
+}
+
+#[test]
+fn browser_open_emulation_applies_ua_dpr_locale_timezone_geolocation_and_permissions() {
+    let server = TestServer::start();
+    let Some(_guard) = chrome_test(&server) else {
+        return;
+    };
+    let dir = TempDir::new("browser-wave1-emulation");
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = std::sync::Arc::clone(&stop);
+    let listener = support::bind_browser_safe_listener();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let origin = format!("http://127.0.0.1:{port}");
+
+    let srv_handle = thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut ua = String::new();
+                    let mut accept_lang = String::new();
+                    for line in req.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("user-agent") {
+                                ua = v.trim().to_string();
+                            } else if k.eq_ignore_ascii_case("accept-language") {
+                                accept_lang = v.trim().to_string();
+                            }
+                        }
+                    }
+                    let html = format!(
+                        r#"<!doctype html><html><head><title>Emu</title></head><body>
+                          <p id="srv-ua">{ua}</p>
+                          <p id="srv-lang">{accept_lang}</p>
+                          <p id="js-info"></p>
+                          <p id="geo">pending</p>
+                          <script>
+                            document.getElementById('js-info').textContent =
+                              navigator.userAgent + '|' + window.devicePixelRatio + '|' + navigator.language + '|' + Intl.DateTimeFormat().resolvedOptions().timeZone;
+                            navigator.geolocation.getCurrentPosition(
+                              function (pos) {{
+                                document.getElementById('geo').textContent =
+                                  pos.coords.latitude.toFixed(2) + ',' + pos.coords.longitude.toFixed(2);
+                              }},
+                              function (err) {{
+                                document.getElementById('geo').textContent = 'ERR:' + err.code;
+                              }}
+                            );
+                          </script>
+                        </body></html>"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                        html.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let case = dir.write(
+        "emulation.yaml",
+        &format!(
+            r##"name: Emulate mobile UA, DPR, locale, timezone, and geolocation
+steps:
+  - browser.open:
+      url: "{origin}/emu"
+      width: 390
+      height: 844
+      user_agent: "DaWave1Bot/2.0"
+      device_scale_factor: 2
+      mobile: true
+      locale: "ja-JP"
+      timezone: "Asia/Tokyo"
+      geolocation:
+        latitude: 35.68
+        longitude: 139.65
+        accuracy: 25
+      permissions:
+        - geolocation
+  - browser.read:
+      css: "#srv-ua"
+    expect:
+      - path: $.text
+        equals: "DaWave1Bot/2.0"
+  - browser.read:
+      css: "#srv-lang"
+    expect:
+      - path: $.text
+        contains: "ja-JP"
+  - browser.read:
+      css: "#js-info"
+    expect:
+      - path: $.text
+        equals: "DaWave1Bot/2.0|2|ja-JP|Asia/Tokyo"
+  - browser.wait:
+      text: "35.68,139.65"
+"##
+        ),
+    );
+    let out = run_da_in(
+        dir.path(),
+        &["--output", "json", "run", path_str(&case), "--no-bundle"],
+    );
+    assert_eq!(
+        exit_code(&out),
+        Some(0),
+        "emulation case must pass: stdout={}\nstderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+
+    // Changing emulation on a second browser.open in the same case fails cleanly.
+    let mismatch_case = dir.write(
+        "emulation-change.yaml",
+        &format!(
+            r##"name: Reject changed emulation mid-case
+steps:
+  - browser.open:
+      url: "{origin}/emu"
+      timezone: "UTC"
+  - browser.open:
+      url: "{origin}/emu"
+      timezone: "Asia/Tokyo"
+"##
+        ),
+    );
+    let mismatch_out = run_da_in(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "run",
+            path_str(&mismatch_case),
+            "--no-bundle",
+        ],
+    );
+    assert_eq!(exit_code(&mismatch_out), Some(1));
+    assert!(
+        case_error(&json_stdout(&mismatch_out)).contains("timezone"),
+        "{}",
+        stdout(&mismatch_out)
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
+}

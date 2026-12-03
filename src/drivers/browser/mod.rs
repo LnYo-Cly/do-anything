@@ -27,6 +27,7 @@
 pub(crate) mod cdp;
 mod connect;
 mod launch;
+mod mock;
 mod network;
 mod snapshot;
 mod synthesis;
@@ -59,7 +60,7 @@ use crate::core::session::{Evidence, MaskedViewportCapture, Session, Sessions, S
 pub const SESSION_KIND: &str = "browser";
 
 /// Step names, in the order they are registered.
-pub const STEP_NAMES: [&str; 16] = [
+pub const STEP_NAMES: [&str; 18] = [
     "browser.open",
     "browser.click",
     "browser.type",
@@ -76,6 +77,8 @@ pub const STEP_NAMES: [&str; 16] = [
     "browser.drag",
     "browser.set_clipboard",
     "browser.read_clipboard",
+    "browser.select",
+    "browser.mock",
 ];
 
 const DEFAULT_TIMEOUT_MS: u64 = 5_000;
@@ -119,6 +122,8 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
         drag_step()?,
         set_clipboard_step()?,
         read_clipboard_step()?,
+        select_step()?,
+        mock_step()?,
     ] {
         registry.register(definition)?;
     }
@@ -130,6 +135,7 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
     })?;
     registry.register_session_validator("browser.click", validate_click_session)?;
     registry.register_session_validator("browser.type", validate_type_session)?;
+    registry.register_session_validator("browser.select", validate_select_session)?;
     registry.register_session_validator("browser.upload", validate_upload_session)?;
     registry.register_session_validator("browser.wait", validate_wait_session)?;
     registry.register_session_validator("browser.read", validate_read_session)?;
@@ -137,18 +143,42 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
     registry.register_session_validator("browser.hover", validate_hover_session)?;
     registry.register_session_validator("browser.drag", validate_drag_session)?;
     registry.register_arg_redactor("browser.set_cookies", redact_set_cookies_args)?;
+    registry.register_arg_redactor("browser.mock", mock::redact_mock_args)?;
     Ok(())
 }
 
 /// Default HTML attribute matched by `testid` locators.
 const DEFAULT_TESTID_ATTRIBUTE: &str = "data-testid";
 
-/// Builds `browser.open`, whose `connect`, `profile` and `storage_state` are
-/// plain strings in the schema.
+/// CDP `Browser.PermissionType` values accepted by `browser.open.permissions`.
+const EMULATION_PERMISSIONS: [&str; 19] = [
+    "geolocation",
+    "notifications",
+    "clipboardReadWrite",
+    "clipboardSanitizedWrite",
+    "midi",
+    "midiSysex",
+    "audioCapture",
+    "videoCapture",
+    "backgroundSync",
+    "sensors",
+    "accessibilityEvents",
+    "paymentHandler",
+    "idleDetection",
+    "periodicBackgroundSync",
+    "wakeLockScreen",
+    "wakeLockSystem",
+    "nfc",
+    "storageAccess",
+    "topLevelStorageAccess",
+];
+
+/// Builds `browser.open`, whose `connect`, `profile`, `storage_state`, and
+/// emulation options have self-contained JSON schemas without `$defs`.
 fn open_step() -> Result<StepDefinition, String> {
     let mut definition = step::<OpenArgs>(
         STEP_NAMES[0],
-        "Opens `url` in the case's browser, in a named persistent profile when `profile` is given, or in a browser the user already runs when `connect` is given, and returns the page's `url` and `title`. A `storage_state` file supplies cookies and `localStorage` from an earlier `browser.save_state` before the navigation.",
+        "Opens `url` in the case's browser, in a named persistent profile when `profile` is given, or in a browser the user already runs when `connect` is given, and returns the page's `url` and `title`. Supports optional `storage_state` and device/UA/locale/timezone/geolocation/permissions emulation for `da`-launched browsers.",
         validate_open,
         run_open,
     )?;
@@ -156,7 +186,13 @@ fn open_step() -> Result<StepDefinition, String> {
     string_property(&mut definition.args_schema, "profile");
     string_property(&mut definition.args_schema, "storage_state");
     string_property(&mut definition.args_schema, "testid_attribute");
+    string_property(&mut definition.args_schema, "user_agent");
+    number_property(&mut definition.args_schema, "device_scale_factor");
+    boolean_property(&mut definition.args_schema, "mobile");
+    string_property(&mut definition.args_schema, "locale");
+    string_property(&mut definition.args_schema, "timezone");
     apply_allowed_origins_schema(&mut definition.args_schema);
+    apply_emulation_schema(&mut definition.args_schema);
     apply_dialog_schema(&mut definition.args_schema);
     if let Value::Object(entries) = &mut definition.args_schema {
         entries.insert(
@@ -164,6 +200,13 @@ fn open_step() -> Result<StepDefinition, String> {
             json!([
                 { "not": { "required": ["connect", "profile"] } },
                 { "not": { "required": ["connect", "storage_state"] } },
+                { "not": { "required": ["connect", "user_agent"] } },
+                { "not": { "required": ["connect", "device_scale_factor"] } },
+                { "not": { "required": ["connect", "mobile"] } },
+                { "not": { "required": ["connect", "locale"] } },
+                { "not": { "required": ["connect", "timezone"] } },
+                { "not": { "required": ["connect", "geolocation"] } },
+                { "not": { "required": ["connect", "permissions"] } },
             ]),
         );
     }
@@ -436,14 +479,29 @@ fn set_cookies_step() -> Result<StepDefinition, String> {
     })
 }
 
-/// Builds `browser.click`, with optional `dialog` handling.
+/// Builds `browser.click`, with optional `button`, `count`, `at`, and `dialog` handling.
 fn click_step() -> Result<StepDefinition, String> {
     let mut definition = locator_step::<ClickArgs>(
         STEP_NAMES[1],
-        "Clicks the element the locator names, or explicit `at` coordinates for content that has no element to name, and returns the element's `text` when it has one or the clicked `x`, `y` and `viewport` for coordinates.",
+        "Clicks the element the locator names, or explicit `at` coordinates for content that has no element to name (optionally with `button: left|right|middle` and `count: 1|2`), and returns the element's `text` when it has one or the clicked `x`, `y` and `viewport` for coordinates.",
         validate_click,
         run_click,
     )?;
+    if let Some(properties) = definition
+        .args_schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    {
+        properties.insert(
+            "button".to_string(),
+            json!({
+                "description": "Mouse button to click (`left`, `right`, or `middle`). Defaults to `left`.",
+                "type": "string",
+                "enum": ["left", "right", "middle"],
+                "default": "left",
+            }),
+        );
+    }
     apply_at_schema(
         &mut definition.args_schema,
         at_branch(&[json!({ "required": ["text"] })]),
@@ -451,6 +509,59 @@ fn click_step() -> Result<StepDefinition, String> {
     apply_dialog_schema(&mut definition.args_schema);
     definition.lint_warnings = coordinate_lint_warnings;
     Ok(definition)
+}
+
+/// Builds `browser.select`, which selects one `<option>` on a `<select>` element by
+/// `value`, `label`, or 0-based `index`.
+fn select_step() -> Result<StepDefinition, String> {
+    let mut definition = step::<SelectArgs>(
+        STEP_NAMES[16],
+        "Selects one `<option>` on the `<select>` element the locator names by `value`, visible `label`, or 0-based `index`, fires `input` and `change` events, and returns the selected `{ \"value\", \"label\", \"index\" }`.",
+        validate_select,
+        run_select,
+    )?;
+    apply_locator_schema(&mut definition.args_schema, STEP_NAMES[16]);
+    string_property(&mut definition.args_schema, "value");
+    string_property(&mut definition.args_schema, "label");
+    integer_property(&mut definition.args_schema, "index");
+    apply_dialog_schema(&mut definition.args_schema);
+    if let Value::Object(entries) = &mut definition.args_schema {
+        entries.insert(
+            "allOf".to_string(),
+            json!([
+                {
+                    "oneOf": [
+                        { "required": ["css"] },
+                        { "required": ["xpath"] },
+                        { "required": ["text"] },
+                        { "required": ["role"] },
+                        { "required": ["testid"] }
+                    ]
+                },
+                {
+                    "oneOf": [
+                        { "required": ["value"] },
+                        { "required": ["label"] },
+                        { "required": ["index"] }
+                    ]
+                }
+            ]),
+        );
+    }
+    Ok(definition)
+}
+
+/// Builds `browser.mock`, which registers or clears declarative CDP `Fetch` mock rules.
+fn mock_step() -> Result<StepDefinition, String> {
+    Ok(StepDefinition {
+        name: STEP_NAMES[17],
+        description: "Registers a declarative CDP `Fetch` network mock rule (`url_pattern` with optional `method`, `status`, `headers`, `body`/`json`, `abort`, `delay_ms`, `times`) or clears all active rules (`clear: true`).",
+        args_schema: mock::mock_args_schema(),
+        validate: validate_mock,
+        check_retry: disallow_retry,
+        lint_warnings: crate::core::registry::no_lint_warnings,
+        run: run_mock,
+    })
 }
 
 /// Builds `browser.type`, whose `value` is a plain string in the schema.
@@ -496,11 +607,11 @@ fn upload_step() -> Result<StepDefinition, String> {
     )
 }
 
-/// Builds `browser.press`, with optional `dialog` handling.
+/// Builds `browser.press`, with optional `dialog` handling and modifier key chords.
 fn press_step() -> Result<StepDefinition, String> {
     let mut definition = step::<PressArgs>(
         STEP_NAMES[4],
-        "Presses `key`, such as `Enter` or `Tab`, on the focused element.",
+        "Presses `key`, such as `Enter`, `Tab`, or a modifier chord like `Control+s`, `Ctrl+Shift+Z`, `Alt+Enter`, or `Meta+a`, on the focused element.",
         validate_press,
         run_press,
     )?;
@@ -520,11 +631,11 @@ fn read_step() -> Result<StepDefinition, String> {
     Ok(definition)
 }
 
-/// Builds `browser.screenshot`, which takes only the output path.
+/// Builds `browser.screenshot`, with optional `full_page` capture.
 fn screenshot_step() -> Result<StepDefinition, String> {
     step::<ScreenshotArgs>(
         STEP_NAMES[7],
-        "Writes a PNG of the page to `path` after covering every visible editable field, and returns the `path` and the number of `bytes` written.",
+        "Writes a PNG of the viewport (or the full scrollable page when `full_page: true`) to `path` after covering every visible editable field, and returns the `path` and the number of `bytes` written.",
         validate_screenshot,
         run_screenshot,
     )
@@ -674,6 +785,44 @@ fn apply_allowed_origins_schema(schema: &mut Value) {
                 "pattern": "^https?://[^/?#@\\s]+/?$",
             },
             "description": description,
+        }),
+    );
+}
+
+/// Replaces `geolocation` and `permissions` with self-contained schemas that reject `null`.
+fn apply_emulation_schema(schema: &mut Value) {
+    let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let perm_enum: Vec<Value> = EMULATION_PERMISSIONS
+        .iter()
+        .map(|s| Value::String((*s).to_string()))
+        .collect();
+    properties.insert(
+        "geolocation".to_string(),
+        json!({
+            "description": "Emulated geographic coordinates (`latitude`, `longitude`, optional `accuracy` in meters). Only supported for `da`-launched browsers; cannot be combined with `connect`.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["latitude", "longitude"],
+            "properties": {
+                "latitude": { "type": "number", "minimum": -90, "maximum": 90 },
+                "longitude": { "type": "number", "minimum": -180, "maximum": 180 },
+                "accuracy": { "type": "number", "minimum": 0 }
+            }
+        }),
+    );
+    properties.insert(
+        "permissions".to_string(),
+        json!({
+            "description": "Browser permissions granted to the target URL origin before navigation (for example `geolocation`, `notifications`). Only supported for `da`-launched browsers; cannot be combined with `connect`.",
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+                "type": "string",
+                "enum": perm_enum
+            }
         }),
     );
 }
@@ -874,6 +1023,19 @@ fn number_property(schema: &mut Value, field: &str) {
     property.insert("type".to_string(), json!("number"));
 }
 
+/// Makes one optional property a boolean in the emitted schema.
+fn boolean_property(schema: &mut Value, field: &str) {
+    let Some(property) = schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .and_then(|properties| properties.get_mut(field))
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    property.insert("type".to_string(), json!("boolean"));
+}
+
 /// Requires exactly one of `fields` to be present.
 ///
 /// `oneOf` is the JSON Schema form of "exactly one": a value with two of the
@@ -954,6 +1116,74 @@ fn at_schema_value() -> Value {
     })
 }
 
+/// Emulated geographic coordinates for `browser.open.geolocation`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct GeolocationArg {
+    /// Latitude in degrees (-90 to 90).
+    #[schemars(extend("minimum" = -90, "maximum" = 90))]
+    latitude: f64,
+    /// Longitude in degrees (-180 to 180).
+    #[schemars(extend("minimum" = -180, "maximum" = 180))]
+    longitude: f64,
+    /// Optional accuracy in meters (>= 0). Defaults to 1.
+    #[schemars(extend("minimum" = 0))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accuracy: Option<f64>,
+}
+
+/// Persisted session-level emulation settings applied to `da`-launched browsers.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+struct EmulationConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_scale_factor: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mobile: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    geolocation: Option<GeolocationArg>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    permissions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    permissions_origin: Option<String>,
+}
+
+impl EmulationConfig {
+    fn from_open_args(args: &OpenArgs) -> Self {
+        let permissions = args.permissions.clone().unwrap_or_default();
+        let permissions_origin = if permissions.is_empty() {
+            None
+        } else {
+            url_origin(&args.url)
+        };
+        Self {
+            user_agent: args.user_agent.clone(),
+            device_scale_factor: args.device_scale_factor,
+            mobile: args.mobile,
+            locale: args.locale.clone(),
+            timezone: args.timezone.clone(),
+            geolocation: args.geolocation.clone(),
+            permissions,
+            permissions_origin,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.user_agent.is_none()
+            && self.device_scale_factor.is_none()
+            && self.mobile.is_none()
+            && self.locale.is_none()
+            && self.timezone.is_none()
+            && self.geolocation.is_none()
+            && self.permissions.is_empty()
+    }
+}
+
 /// Arguments of `browser.open`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -966,7 +1196,7 @@ struct OpenArgs {
     /// Chrome/Edge debug port (`DA_BROWSER_CONNECT`, `DevToolsActivePort`, or
     /// loopback ports 9222/9229). The case opens a new tab there and closes
     /// only that tab. Cannot be combined with `headless`, `width`, `height`,
-    /// `profile`, or `storage_state`.
+    /// `profile`, `storage_state`, or emulation options.
     #[serde(default)]
     connect: Option<String>,
     /// Optional allowlist of origins (`http://<host>[:<port>]` or
@@ -1006,6 +1236,31 @@ struct OpenArgs {
     #[schemars(extend("minLength" = 1, "pattern" = "^\\S+$"))]
     #[serde(default)]
     testid_attribute: Option<String>,
+    /// Custom HTTP `User-Agent` header and `navigator.userAgent`. Cannot be combined with `connect`.
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    user_agent: Option<String>,
+    /// Emulated device pixel ratio (`> 0`). Cannot be combined with `connect`.
+    #[schemars(extend("exclusiveMinimum" = 0))]
+    #[serde(default)]
+    device_scale_factor: Option<f64>,
+    /// Emulate a mobile viewport (`Emulation.setDeviceMetricsOverride`). Cannot be combined with `connect`.
+    #[serde(default)]
+    mobile: Option<bool>,
+    /// Emulated BCP-47 locale (for example `en-US`, `zh-CN`). Cannot be combined with `connect`.
+    #[schemars(extend("minLength" = 1, "pattern" = "^\\S+$"))]
+    #[serde(default)]
+    locale: Option<String>,
+    /// Emulated IANA timezone identifier (for example `Asia/Shanghai`, `UTC`). Cannot be combined with `connect`.
+    #[schemars(extend("minLength" = 1, "pattern" = "^\\S+$"))]
+    #[serde(default)]
+    timezone: Option<String>,
+    /// Emulated geographic coordinates (`latitude`, `longitude`, optional `accuracy`). Cannot be combined with `connect`.
+    #[serde(default)]
+    geolocation: Option<GeolocationArg>,
+    /// Permissions granted to the opened origin before navigation. Cannot be combined with `connect`.
+    #[serde(default)]
+    permissions: Option<Vec<String>>,
     /// How to respond if navigating opens a JavaScript dialog.
     #[serde(default)]
     dialog: Option<DialogArg>,
@@ -1169,6 +1424,38 @@ struct AtArgs {
     viewport: Option<ViewportSize>,
 }
 
+/// Mouse button for `browser.click`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum MouseButton {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
+impl MouseButton {
+    fn as_cdp(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Middle => "middle",
+        }
+    }
+
+    fn buttons_mask(self) -> u32 {
+        match self {
+            Self::Left => 1,
+            Self::Right => 2,
+            Self::Middle => 4,
+        }
+    }
+}
+
+fn default_click_count() -> u32 {
+    1
+}
+
 /// Arguments of `browser.click`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1202,11 +1489,66 @@ struct ClickArgs {
     /// for example a `<canvas>`. Cannot be combined with a locator.
     #[serde(default)]
     at: Option<AtArgs>,
+    /// Mouse button to click (`left`, `right`, or `middle`). Defaults to `left`.
+    #[serde(default)]
+    button: MouseButton,
+    /// Number of clicks to perform (`1` for single-click, `2` for double-click). Defaults to `1`.
+    #[schemars(extend("minimum" = 1, "maximum" = 2))]
+    #[serde(default = "default_click_count")]
+    count: u32,
     /// How long to wait for the element, in milliseconds. Defaults to 5000.
     #[schemars(extend("minimum" = 1))]
     #[serde(default = "default_timeout_ms")]
     timeout_ms: u64,
     /// How to respond if clicking opens a JavaScript dialog.
+    #[serde(default)]
+    dialog: Option<DialogArg>,
+}
+
+/// Arguments of `browser.select`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SelectArgs {
+    /// CSS selector of the `<select>` element.
+    #[serde(default)]
+    css: Option<String>,
+    /// XPath expression of the `<select>` element.
+    #[serde(default)]
+    xpath: Option<String>,
+    /// Visible text of the `<select>` element, with whitespace normalized.
+    #[serde(default)]
+    text: Option<String>,
+    /// Accessibility role of the `<select>` element, for example `combobox`.
+    #[serde(default)]
+    role: Option<String>,
+    /// Accessibility name of the `<select>` element; only meaningful with `role`.
+    #[serde(default)]
+    name: Option<String>,
+    /// Test id attribute value of the `<select>` element.
+    #[serde(default)]
+    testid: Option<String>,
+    /// Container locator to narrow the search to a uniquely matched `<select>` element.
+    #[serde(default)]
+    within: Option<Box<WithinArgs>>,
+    /// Zero-based index when the locator matches more than one element.
+    #[schemars(extend("minimum" = 0))]
+    #[serde(default)]
+    nth: Option<u64>,
+    /// Select the `<option>` whose `value` attribute matches this string.
+    #[serde(default)]
+    value: Option<String>,
+    /// Select the `<option>` whose normalized visible label matches this string.
+    #[serde(default)]
+    label: Option<String>,
+    /// Select the `<option>` at this 0-based index.
+    #[schemars(extend("minimum" = 0))]
+    #[serde(default)]
+    index: Option<u64>,
+    /// How long to wait for the `<select>` element, in milliseconds. Defaults to 5000.
+    #[schemars(extend("minimum" = 1))]
+    #[serde(default = "default_timeout_ms")]
+    timeout_ms: u64,
+    /// How to respond if changing the selection opens a JavaScript dialog.
     #[serde(default)]
     dialog: Option<DialogArg>,
 }
@@ -1303,7 +1645,8 @@ struct UploadArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PressArgs {
-    /// Key name, for example `Enter` or `Tab`.
+    /// Key name or modifier chord, for example `Enter`, `Tab`, `Control+s`,
+    /// `Ctrl+Shift+Z`, `Alt+Enter`, or `Meta+a`.
     #[schemars(extend("minLength" = 1))]
     key: String,
     /// How to respond if pressing the key opens a JavaScript dialog.
@@ -1360,6 +1703,10 @@ struct ScreenshotArgs {
     /// holds the case file.
     #[schemars(extend("minLength" = 1))]
     path: String,
+    /// Capture the full scrollable page instead of only the current viewport.
+    /// Defaults to `false`.
+    #[serde(default)]
+    full_page: bool,
 }
 
 /// Arguments of `browser.read`.
@@ -1959,17 +2306,20 @@ static FRAME_HELPERS_JS: LazyLock<String> =
 /// fullscreen elements cannot paint over `#000` masks, while normal-flow masks
 /// stay behind open top-layer dialogs. Fails clearly instead of leaving uncovered
 /// pixels if a frame, root element, or top-layer host cannot be mapped accurately.
-fn build_mask_inputs_script(mask_cross_origin_frames: bool) -> String {
+fn build_mask_inputs_script(mask_cross_origin_frames: bool, full_page: bool) -> String {
     let helpers = FRAME_HELPERS_JS.as_str();
     let mask_xorigin = if mask_cross_origin_frames {
         "true"
     } else {
         "false"
     };
+    let full_page_js = if full_page { "true" } else { "false" };
     format!(
         r#"(function () {{
 {helpers}
   var maskCrossOriginFrames = {mask_xorigin};
+  var fullPage = {full_page_js};
+  var normalPosition = fullPage ? 'absolute' : 'fixed';
   var skipped = ['button', 'submit', 'reset', 'checkbox', 'radio', 'image', 'hidden', 'range', 'color'];
   var masks = [];
   var cleanupNodes = [];
@@ -1986,9 +2336,9 @@ fn build_mask_inputs_script(mask_cross_origin_frames: bool) -> String {
       ? hostDoc.createElementNS('http://www.w3.org/1999/xhtml', tag)
       : hostDoc.createElement(tag);
   }};
-  var measureProbeMap = function (hostDoc, parent, collapsedReason) {{
+  var measureProbeMap = function (hostDoc, parent, positionMode, collapsedReason) {{
     var probe = createHtmlEl(hostDoc, 'div');
-    probe.style.cssText = 'position:fixed!important;inset:auto!important;right:auto!important;bottom:auto!important;box-sizing:border-box!important;left:0px!important;top:0px!important;width:100px!important;height:100px!important;border:0!important;padding:0!important;margin:0!important;visibility:hidden!important;pointer-events:none!important;';
+    probe.style.cssText = 'position:' + positionMode + '!important;inset:auto!important;right:auto!important;bottom:auto!important;box-sizing:border-box!important;left:0px!important;top:0px!important;width:100px!important;height:100px!important;border:0!important;padding:0!important;margin:0!important;visibility:hidden!important;pointer-events:none!important;';
     parent.appendChild(probe);
     var pr = probe.getBoundingClientRect();
     probe.remove();
@@ -2004,7 +2354,8 @@ fn build_mask_inputs_script(mask_cross_origin_frames: bool) -> String {
     var chain = checkTransformChain(root, hostDoc);
     if (!chain.ok) return chain;
     var rcs = win.getComputedStyle(root);
-    var rootMoved = (rcs.transform && rcs.transform !== 'none') ||
+    var rootMoved = fullPage ||
+      (rcs.transform && rcs.transform !== 'none') ||
       (rcs.scale && rcs.scale !== 'none') ||
       (rcs.translate && rcs.translate !== 'none') ||
       Math.abs(chain.sx - 1) > 1e-6 ||
@@ -2012,7 +2363,7 @@ fn build_mask_inputs_script(mask_cross_origin_frames: bool) -> String {
     if (!rootMoved) {{
       return {{ ok: true, ox: 0, oy: 0, sx: 1, sy: 1 }};
     }}
-    return measureProbeMap(hostDoc, root, 'document root has collapsed transform geometry');
+    return measureProbeMap(hostDoc, root, normalPosition, 'document root has collapsed transform geometry');
   }};
   var ensureTopLayer = function (hostDoc) {{
     for (var i = 0; i < topLayers.length; i++) {{
@@ -2052,7 +2403,7 @@ fn build_mask_inputs_script(mask_cross_origin_frames: bool) -> String {
       topLayers.push({{ doc: hostDoc, entry: failed }});
       return failed;
     }}
-    var map = measureProbeMap(hostDoc, layer, 'top-layer mask container has collapsed geometry');
+    var map = measureProbeMap(hostDoc, layer, 'fixed', 'top-layer mask container has collapsed geometry');
     var entry = map.ok ? {{ ok: true, layer: layer, map: map }} : map;
     topLayers.push({{ doc: hostDoc, entry: entry }});
     return entry;
@@ -2066,7 +2417,7 @@ fn build_mask_inputs_script(mask_cross_origin_frames: bool) -> String {
     return false;
   }};
   var topHost = isFrameset ? {{ ok: true, ox: 0, oy: 0, sx: 1, sy: 1 }} : measureHostMap(document);
-  var appendMask = function (hostDoc, parent, hostMap, left, top, width, height) {{
+  var appendMask = function (hostDoc, parent, hostMap, positionMode, left, top, width, height) {{
     if (!hostDoc || !parent || width <= 0 || height <= 0) return true;
     var cssLeft = (left - hostMap.ox) / hostMap.sx;
     var cssTop = (top - hostMap.oy) / hostMap.sy;
@@ -2074,7 +2425,7 @@ fn build_mask_inputs_script(mask_cross_origin_frames: bool) -> String {
     var cssH = height / hostMap.sy;
     var mask = createHtmlEl(hostDoc, 'div');
     mask.setAttribute('data-da-screenshot-mask', '');
-    mask.style.cssText = 'position:fixed!important;inset:auto!important;right:auto!important;bottom:auto!important;box-sizing:border-box!important;display:block!important;visibility:visible!important;left:' + cssLeft + 'px!important;top:' + cssTop + 'px!important;width:' + cssW + 'px!important;height:' + cssH + 'px!important;min-width:0!important;min-height:0!important;max-width:none!important;max-height:none!important;background:#000!important;opacity:1!important;border:0!important;padding:0!important;margin:0!important;transform:none!important;clip-path:none!important;filter:none!important;contain:none!important;z-index:2147483647!important;pointer-events:none!important;';
+    mask.style.cssText = 'position:' + positionMode + '!important;inset:auto!important;right:auto!important;bottom:auto!important;box-sizing:border-box!important;display:block!important;visibility:visible!important;left:' + cssLeft + 'px!important;top:' + cssTop + 'px!important;width:' + cssW + 'px!important;height:' + cssH + 'px!important;min-width:0!important;min-height:0!important;max-width:none!important;max-height:none!important;background:#000!important;opacity:1!important;border:0!important;padding:0!important;margin:0!important;transform:none!important;clip-path:none!important;filter:none!important;contain:none!important;z-index:2147483647!important;pointer-events:none!important;';
     parent.appendChild(mask);
     masks.push(mask);
     cleanupNodes.push(mask);
@@ -2108,17 +2459,20 @@ fn build_mask_inputs_script(mask_cross_origin_frames: bool) -> String {
     bottom = Math.ceil(bottom);
     var parent;
     var hostMap;
+    var positionMode;
     if (useTopLayer) {{
       var layerEntry = ensureTopLayer(hostDoc);
       if (!layerEntry.ok) return fail(layerEntry.reason);
       parent = layerEntry.layer;
       hostMap = layerEntry.map;
+      positionMode = 'fixed';
     }} else {{
       hostMap = hostDoc === document ? topHost : measureHostMap(hostDoc);
       if (!hostMap.ok) return fail(hostMap.reason);
       parent = hostDoc.documentElement;
+      positionMode = normalPosition;
     }}
-    if (!appendMask(hostDoc, parent, hostMap, left, top, right - left, bottom - top)) {{
+    if (!appendMask(hostDoc, parent, hostMap, positionMode, left, top, right - left, bottom - top)) {{
       return fail(coverErrMsg);
     }}
     return null;
@@ -2196,10 +2550,14 @@ fn build_mask_inputs_script(mask_cross_origin_frames: bool) -> String {
     )
 }
 
-static MASK_INPUTS_SCRIPT: LazyLock<String> = LazyLock::new(|| build_mask_inputs_script(false));
+static MASK_INPUTS_SCRIPT: LazyLock<String> =
+    LazyLock::new(|| build_mask_inputs_script(false, false));
+
+static MASK_INPUTS_FULL_PAGE_SCRIPT: LazyLock<String> =
+    LazyLock::new(|| build_mask_inputs_script(false, true));
 
 static MASK_INPUTS_AND_CROSS_ORIGIN_FRAMES_SCRIPT: LazyLock<String> =
-    LazyLock::new(|| build_mask_inputs_script(true));
+    LazyLock::new(|| build_mask_inputs_script(true, false));
 
 /// JavaScript that removes every mask, top-layer mask host, and helper style
 /// this module added across the top document and any accessible same-origin
@@ -3117,14 +3475,22 @@ impl Key {
         self.event_params("keyUp", false)
     }
 
-    /// One `Input.dispatchKeyEvent` parameter object.
-    fn event_params(&self, event_type: &str, with_text: bool) -> Value {
+    /// One `Input.dispatchKeyEvent` parameter object, optionally with CDP `modifiers`.
+    fn event_params_with_modifiers(
+        &self,
+        event_type: &str,
+        with_text: bool,
+        modifiers: i64,
+    ) -> Value {
         let mut params = json!({
             "type": event_type,
             "key": self.key,
             "windowsVirtualKeyCode": self.virtual_key_code,
             "nativeVirtualKeyCode": self.virtual_key_code,
         });
+        if modifiers != 0 {
+            params["modifiers"] = json!(modifiers);
+        }
         if !self.code.is_empty() {
             params["code"] = json!(self.code);
         }
@@ -3133,6 +3499,162 @@ impl Key {
             params["unmodifiedText"] = json!(text);
         }
         params
+    }
+
+    /// One `Input.dispatchKeyEvent` parameter object.
+    fn event_params(&self, event_type: &str, with_text: bool) -> Value {
+        self.event_params_with_modifiers(event_type, with_text, 0)
+    }
+}
+
+/// One modifier key held during a `browser.press` key chord.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Modifier {
+    Alt,
+    Control,
+    Meta,
+    Shift,
+}
+
+impl Modifier {
+    fn parse(token: &str) -> Option<Self> {
+        match token.to_ascii_lowercase().as_str() {
+            "alt" | "option" => Some(Self::Alt),
+            "control" | "ctrl" => Some(Self::Control),
+            "meta" | "command" | "cmd" => Some(Self::Meta),
+            "shift" => Some(Self::Shift),
+            _ => None,
+        }
+    }
+
+    /// CDP `Input.dispatchKeyEvent.modifiers` bitmask bit.
+    fn bit(self) -> i64 {
+        match self {
+            Self::Alt => 1,
+            Self::Control => 2,
+            Self::Meta => 4,
+            Self::Shift => 8,
+        }
+    }
+
+    fn key_info(self) -> (&'static str, &'static str, i64) {
+        match self {
+            Self::Alt => ("Alt", "AltLeft", 18),
+            Self::Control => ("Control", "ControlLeft", 17),
+            Self::Meta => ("Meta", "MetaLeft", 91),
+            Self::Shift => ("Shift", "ShiftLeft", 16),
+        }
+    }
+
+    fn event_params(self, event_type: &str, modifiers: i64) -> Value {
+        let (key, code, vk) = self.key_info();
+        let mut params = json!({
+            "type": event_type,
+            "key": key,
+            "code": code,
+            "windowsVirtualKeyCode": vk,
+            "nativeVirtualKeyCode": vk,
+        });
+        if modifiers != 0 {
+            params["modifiers"] = json!(modifiers);
+        }
+        params
+    }
+}
+
+/// A parsed key or modifier chord (`Control+s`, `Ctrl+Shift+Z`, `Enter`, etc.).
+struct KeyChord {
+    modifiers: Vec<Modifier>,
+    key: Key,
+}
+
+impl KeyChord {
+    fn parse(value: &str) -> Result<Self, String> {
+        if value == "+" || !value.contains('+') {
+            return Ok(Self {
+                modifiers: Vec::new(),
+                key: Key::parse(value)?,
+            });
+        }
+        let (raw_mods, raw_key): (Vec<&str>, &str) = if let Some(prefix) = value.strip_suffix("++")
+        {
+            if prefix.is_empty() {
+                return Err(format!(
+                    "invalid arguments: `{value}` is not a valid key chord; use a modifier like `Control++` or single key `+`"
+                ));
+            }
+            (prefix.split('+').collect(), "+")
+        } else {
+            let mut parts: Vec<&str> = value.split('+').collect();
+            let last = parts.pop().unwrap_or_default();
+            (parts, last)
+        };
+        if raw_key.is_empty() {
+            return Err(format!(
+                "invalid arguments: `{value}` is missing the main key after `+`"
+            ));
+        }
+        let mut modifiers = Vec::with_capacity(raw_mods.len());
+        for token in raw_mods {
+            if token.is_empty() {
+                return Err(format!(
+                    "invalid arguments: `{value}` contains an empty modifier segment"
+                ));
+            }
+            let Some(modifier) = Modifier::parse(token) else {
+                return Err(format!(
+                    "invalid arguments: `{token}` in `{value}` is not a supported modifier; use `Control`/`Ctrl`, `Alt`/`Option`, `Meta`/`Cmd`/`Command`, or `Shift`"
+                ));
+            };
+            if modifiers.contains(&modifier) {
+                return Err(format!(
+                    "invalid arguments: `{value}` repeats modifier `{token}`"
+                ));
+            }
+            modifiers.push(modifier);
+        }
+        let mut key = Key::parse(raw_key)?;
+        // Shift + single ASCII letter yields uppercase DOM `key` and `text` when no command modifier is held.
+        let has_shift = modifiers.contains(&Modifier::Shift);
+        let has_command_mod = modifiers
+            .iter()
+            .any(|m| matches!(m, Modifier::Control | Modifier::Alt | Modifier::Meta));
+        if has_shift && !has_command_mod && key.key.len() == 1 {
+            let ch = key.key.chars().next().unwrap_or_default();
+            if ch.is_ascii_lowercase() {
+                let upper = ch.to_ascii_uppercase().to_string();
+                key.key = upper.clone();
+                key.text = Some(upper);
+            }
+        }
+        Ok(Self { modifiers, key })
+    }
+
+    /// Builds the ordered `Input.dispatchKeyEvent` payloads for this key or chord.
+    fn events(&self) -> Vec<Value> {
+        if self.modifiers.is_empty() {
+            return vec![self.key.down_params(), self.key.up_params()];
+        }
+        let mut events = Vec::with_capacity(self.modifiers.len() * 2 + 2);
+        let mut held = 0_i64;
+        for modifier in &self.modifiers {
+            held |= modifier.bit();
+            events.push(modifier.event_params("rawKeyDown", held));
+        }
+        let suppress_text =
+            (held & (Modifier::Alt.bit() | Modifier::Control.bit() | Modifier::Meta.bit())) != 0;
+        let with_text = !suppress_text && self.key.text.is_some();
+        let down_type = if with_text { "keyDown" } else { "rawKeyDown" };
+        events.push(
+            self.key
+                .event_params_with_modifiers(down_type, with_text, held),
+        );
+        events.push(self.key.event_params_with_modifiers("keyUp", false, held));
+        for modifier in self.modifiers.iter().rev() {
+            held &= !modifier.bit();
+            events.push(modifier.event_params("keyUp", held));
+        }
+        events
     }
 }
 
@@ -3145,6 +3667,7 @@ fn named_key(name: &str) -> Option<(&'static str, &'static str, i64, Option<&'st
         "Escape" => ("Escape", "Escape", 27, None),
         "Backspace" => ("Backspace", "Backspace", 8, None),
         "Delete" => ("Delete", "Delete", 46, None),
+        "Insert" => ("Insert", "Insert", 45, None),
         "ArrowUp" => ("ArrowUp", "ArrowUp", 38, None),
         "ArrowDown" => ("ArrowDown", "ArrowDown", 40, None),
         "ArrowLeft" => ("ArrowLeft", "ArrowLeft", 37, None),
@@ -3154,6 +3677,18 @@ fn named_key(name: &str) -> Option<(&'static str, &'static str, i64, Option<&'st
         "PageUp" => ("PageUp", "PageUp", 33, None),
         "PageDown" => ("PageDown", "PageDown", 34, None),
         "Space" => (" ", "Space", 32, Some(" ")),
+        "F1" => ("F1", "F1", 112, None),
+        "F2" => ("F2", "F2", 113, None),
+        "F3" => ("F3", "F3", 114, None),
+        "F4" => ("F4", "F4", 115, None),
+        "F5" => ("F5", "F5", 116, None),
+        "F6" => ("F6", "F6", 117, None),
+        "F7" => ("F7", "F7", 118, None),
+        "F8" => ("F8", "F8", 119, None),
+        "F9" => ("F9", "F9", 120, None),
+        "F10" => ("F10", "F10", 121, None),
+        "F11" => ("F11", "F11", 122, None),
+        "F12" => ("F12", "F12", 123, None),
         _ => return None,
     })
 }
@@ -3224,6 +3759,10 @@ struct BrowserSession {
     /// Canonical origin allowlist (`http://host[:port]` / `https://host[:port]`)
     /// enforced on navigation, redirects, and tab switches when non-empty.
     allowed_origins: Vec<String>,
+    /// Emulation settings applied to `da`-launched browsers (re-applied on `da session` reattach).
+    emulation: EmulationConfig,
+    /// Active declarative CDP `Fetch` mock rules (synced to `Connection` and persisted on detach).
+    mock_rules: Vec<mock::FetchMockRule>,
 }
 
 /// One element resolved from a target, held as a CDP DOM `objectId`.
@@ -3259,6 +3798,13 @@ impl BrowserSession {
             height: default_height(),
             timeout_ms: default_navigation_timeout_ms(),
             testid_attribute: None,
+            user_agent: None,
+            device_scale_factor: None,
+            mobile: None,
+            locale: None,
+            timezone: None,
+            geolocation: None,
+            permissions: None,
             dialog: None,
         };
         Self::launch(&defaults, Vec::new(), detached)
@@ -3302,8 +3848,9 @@ impl BrowserSession {
         let port = browser.port();
         let websocket_url = browser.websocket_url().to_string();
         let network = network::NetworkState::new(&page);
+        let emulation = EmulationConfig::from_open_args(args);
 
-        Ok(Self {
+        let mut session = Self {
             connection: Some(connection),
             origin: Some(Origin::Launched(Box::new(browser))),
             tabs,
@@ -3328,7 +3875,18 @@ impl BrowserSession {
             clipboard_focus_page: None,
             clipboard_origins: Vec::new(),
             allowed_origins,
-        })
+            emulation,
+            mock_rules: Vec::new(),
+        };
+        if !session.emulation.is_empty() {
+            let emu_deadline = Deadline::after(Duration::from_millis(args.timeout_ms));
+            let mut dialog = DialogContext::fail_fast();
+            if let Err(err) = session.apply_emulation(emu_deadline, &mut dialog) {
+                let _ = session.close();
+                return Err(step_error_text(err));
+            }
+        }
+        Ok(session)
     }
 
     /// Attaches a page in a browser the user already runs.
@@ -3375,6 +3933,8 @@ impl BrowserSession {
             clipboard_focus_page: None,
             clipboard_origins: Vec::new(),
             allowed_origins,
+            emulation: EmulationConfig::default(),
+            mock_rules: Vec::new(),
         })
     }
 
@@ -3450,7 +4010,7 @@ impl BrowserSession {
             clipboard_focus_page = Some(page.clone());
         }
         let network = network::NetworkState::new(&page);
-        Ok(Self {
+        let mut session = Self {
             connection: Some(connection),
             origin: Some(origin),
             tabs,
@@ -3472,7 +4032,21 @@ impl BrowserSession {
             clipboard_focus_page,
             clipboard_origins: parsed.clipboard_origins,
             allowed_origins: parsed.allowed_origins,
-        })
+            emulation: parsed.emulation,
+            mock_rules: parsed.mock_rules,
+        };
+        let mut dialog = DialogContext::fail_fast();
+        if session.connect.is_none() && !session.emulation.is_empty() {
+            session
+                .apply_emulation(deadline, &mut dialog)
+                .map_err(step_error_text)?;
+        }
+        if !session.mock_rules.is_empty() {
+            session
+                .sync_fetch_mocks(deadline, &mut dialog)
+                .map_err(step_error_text)?;
+        }
+        Ok(session)
     }
 
     fn dispose_handle(handle: &Value) -> Result<(), String> {
@@ -3538,13 +4112,255 @@ impl BrowserSession {
         if args.height != self.height {
             changes.push(format!("`height` from {} to {}", self.height, args.height));
         }
+        if let Some(ua) = &args.user_agent
+            && self.emulation.user_agent.as_deref() != Some(ua.as_str())
+        {
+            changes.push("`user_agent`".to_string());
+        }
+        if let Some(dsf) = args.device_scale_factor
+            && self.emulation.device_scale_factor != Some(dsf)
+        {
+            changes.push("`device_scale_factor`".to_string());
+        }
+        if let Some(mobile) = args.mobile
+            && self.emulation.mobile != Some(mobile)
+        {
+            changes.push("`mobile`".to_string());
+        }
+        if let Some(locale) = &args.locale
+            && self.emulation.locale.as_deref() != Some(locale.as_str())
+        {
+            changes.push("`locale`".to_string());
+        }
+        if let Some(tz) = &args.timezone
+            && self.emulation.timezone.as_deref() != Some(tz.as_str())
+        {
+            changes.push("`timezone`".to_string());
+        }
+        if let Some(geo) = &args.geolocation
+            && self.emulation.geolocation.as_ref() != Some(geo)
+        {
+            changes.push("`geolocation`".to_string());
+        }
+        if let Some(perms) = &args.permissions
+            && perms.as_slice() != self.emulation.permissions.as_slice()
+        {
+            changes.push("`permissions`".to_string());
+        }
         if changes.is_empty() {
             return Ok(());
         }
         Err(StepError::Execution(format!(
-            "`browser.open` changed {} after the browser session was created; the initial browser step sets `connect`, `profile`, `headless`, `width` and `height`, so call `browser.open` first with those options or open the page in a new case",
+            "`browser.open` changed {} after the browser session was created; the initial browser step sets `connect`, `profile`, `headless`, `width`, `height` and emulation options, so call `browser.open` first with those options or open the page in a new case",
             changes.join(", ")
         )))
+    }
+
+    /// Applies session-level device, UA, locale, timezone, geolocation, and permission emulation via CDP.
+    fn apply_emulation(
+        &mut self,
+        deadline: Deadline,
+        dialog: &mut DialogContext,
+    ) -> Result<(), StepError> {
+        let scope = self.scope();
+        let emu = self.emulation.clone();
+        let width = self.width;
+        let height = self.height;
+
+        if emu.device_scale_factor.is_some() || emu.mobile.is_some() {
+            let connection = self.connection_mut()?;
+            page_call(
+                connection,
+                &scope,
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": width,
+                    "height": height,
+                    "deviceScaleFactor": emu.device_scale_factor.unwrap_or(1.0),
+                    "mobile": emu.mobile.unwrap_or(false),
+                }),
+                deadline,
+                dialog,
+            )
+            .map_err(|failure| {
+                failure.step(
+                    "could not apply device metrics emulation",
+                    timeout_or_execution,
+                )
+            })?;
+        }
+
+        if let Some(locale) = &emu.locale {
+            let connection = self.connection_mut()?;
+            page_call(
+                connection,
+                &scope,
+                "Emulation.setLocaleOverride",
+                json!({ "locale": locale }),
+                deadline,
+                dialog,
+            )
+            .map_err(|failure| {
+                failure.step(
+                    &format!("could not apply locale emulation `{locale}`"),
+                    timeout_or_execution,
+                )
+            })?;
+        }
+
+        if emu.user_agent.is_some() || emu.locale.is_some() {
+            let effective_ua = match &emu.user_agent {
+                Some(ua) => ua.clone(),
+                None => {
+                    let connection = self.connection_mut()?;
+                    page_evaluate(connection, &scope, "navigator.userAgent", deadline, dialog)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .unwrap_or_else(|| "Mozilla/5.0".to_string())
+                }
+            };
+            let mut ua_params = json!({ "userAgent": effective_ua });
+            if let Some(locale) = &emu.locale {
+                ua_params["acceptLanguage"] = json!(locale);
+            }
+            let connection = self.connection_mut()?;
+            page_call(
+                connection,
+                &scope,
+                "Emulation.setUserAgentOverride",
+                ua_params,
+                deadline,
+                dialog,
+            )
+            .map_err(|failure| {
+                failure.step("could not apply user-agent emulation", timeout_or_execution)
+            })?;
+        }
+
+        if let Some(timezone) = &emu.timezone {
+            let connection = self.connection_mut()?;
+            page_call(
+                connection,
+                &scope,
+                "Emulation.setTimezoneOverride",
+                json!({ "timezoneId": timezone }),
+                deadline,
+                dialog,
+            )
+            .map_err(|failure| {
+                failure.step(
+                    &format!("could not apply timezone emulation `{timezone}`"),
+                    timeout_or_execution,
+                )
+            })?;
+        }
+
+        if let Some(geo) = &emu.geolocation {
+            let connection = self.connection_mut()?;
+            page_call(
+                connection,
+                &scope,
+                "Emulation.setGeolocationOverride",
+                json!({
+                    "latitude": geo.latitude,
+                    "longitude": geo.longitude,
+                    "accuracy": geo.accuracy.unwrap_or(1.0),
+                }),
+                deadline,
+                dialog,
+            )
+            .map_err(|failure| {
+                failure.step(
+                    "could not apply geolocation emulation",
+                    timeout_or_execution,
+                )
+            })?;
+        }
+
+        if !emu.permissions.is_empty() {
+            let mut perm_params = json!({ "permissions": emu.permissions });
+            if let Some(origin) = &emu.permissions_origin {
+                perm_params["origin"] = json!(origin);
+            }
+            let connection = self.connection_mut()?;
+            browser_call(
+                connection,
+                &scope,
+                "Browser.grantPermissions",
+                perm_params,
+                deadline,
+                dialog,
+            )
+            .map_err(|failure| {
+                failure.step("could not grant browser permissions", timeout_or_execution)
+            })?;
+        }
+
+        Ok(())
+    }
+
+    /// Synchronizes `self.mock_rules` with the active page session's CDP `Fetch` domain.
+    fn sync_fetch_mocks(
+        &mut self,
+        deadline: Deadline,
+        dialog: &mut DialogContext,
+    ) -> Result<(), StepError> {
+        let scope = self.scope();
+        let rules = self.mock_rules.clone();
+        if rules.is_empty() {
+            return self.disable_fetch_mocks(deadline, dialog);
+        }
+        let patterns: Vec<Value> = rules
+            .iter()
+            .map(|rule| {
+                json!({
+                    "urlPattern": rule.url_pattern,
+                    "requestStage": "Request",
+                })
+            })
+            .collect();
+        let connection = self.connection_mut()?;
+        connection.set_fetch_mocks(scope.session_id.clone(), rules);
+        page_call(
+            connection,
+            &scope,
+            "Fetch.enable",
+            json!({ "patterns": patterns }),
+            deadline,
+            dialog,
+        )
+        .map(|_| ())
+        .map_err(|failure| {
+            failure.step(
+                "could not enable CDP Fetch interception for `browser.mock`",
+                timeout_or_execution,
+            )
+        })
+    }
+
+    /// Clears active CDP `Fetch` interception rules on the active page session.
+    fn disable_fetch_mocks(
+        &mut self,
+        deadline: Deadline,
+        dialog: &mut DialogContext,
+    ) -> Result<(), StepError> {
+        let scope = self.scope();
+        let connection = self.connection_mut()?;
+        let res = page_call(
+            connection,
+            &scope,
+            "Fetch.disable",
+            json!({}),
+            deadline,
+            dialog,
+        );
+        connection.set_fetch_mocks(scope.session_id.clone(), Vec::new());
+        res.map(|_| ()).map_err(|failure| {
+            failure.step(
+                "could not disable CDP Fetch interception for `browser.mock`",
+                timeout_or_execution,
+            )
+        })
     }
 
     /// Merges the network events already received into the request table.
@@ -3878,6 +4694,10 @@ impl BrowserSession {
         self.pending_local_storage_scripts.clear();
         self.step_metadata = None;
         if let Some(connection) = self.connection.as_mut() {
+            // Snapshot any remaining mock rules before detaching the old tab's CDP session.
+            if !self.mock_rules.is_empty() {
+                self.mock_rules = connection.fetch_mock_rules().to_vec();
+            }
             // The previous session would otherwise keep reporting network and
             // page events of a tab no step looks at, filling the message queue.
             let _ = connection.call(
@@ -3890,6 +4710,13 @@ impl BrowserSession {
             // news; reading it now keeps it from aborting a later attach.
             let _ = connection.poll_messages();
             self.tabs.absorb(connection);
+        }
+        let mut dialog = DialogContext::fail_fast();
+        if self.connect.is_none() && !self.emulation.is_empty() {
+            self.apply_emulation(deadline, &mut dialog)?;
+        }
+        if !self.mock_rules.is_empty() {
+            self.sync_fetch_mocks(deadline, &mut dialog)?;
         }
         Ok((url, title))
     }
@@ -5163,7 +5990,55 @@ impl BrowserSession {
     /// Cleanup runs after a failed capture as well; a browser that has already
     /// gone cannot be cleaned, and then the capture error is the one reported.
     fn capture_masked_png(&mut self, deadline: Deadline) -> Result<Vec<u8>, StepError> {
-        self.capture_masked_png_with_options(deadline, false, None)
+        self.capture_masked_png_with_options(deadline, false, None, false)
+    }
+
+    fn capture_masked_png_full_page(&mut self, deadline: Deadline) -> Result<Vec<u8>, StepError> {
+        let scope = self.scope();
+        let mut dialog = DialogContext::fail_fast();
+        let metrics = page_call(
+            self.connection_mut()?,
+            &scope,
+            "Page.getLayoutMetrics",
+            json!({}),
+            deadline,
+            &mut dialog,
+        )
+        .map_err(|failure| {
+            failure.step(
+                "could not read full-page layout metrics for the screenshot",
+                timeout_or_environment,
+            )
+        })?;
+        let content = metrics
+            .get("cssContentSize")
+            .or_else(|| metrics.get("contentSize"))
+            .ok_or_else(|| {
+                StepError::Environment(
+                    "the browser did not return layout metrics for full-page screenshot"
+                        .to_string(),
+                )
+            })?;
+        let width = content
+            .get("width")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 1.0)
+            .map(|v| v.ceil() as u32)
+            .unwrap_or(self.width.max(1));
+        let height = content
+            .get("height")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 1.0)
+            .map(|v| v.ceil() as u32)
+            .unwrap_or(self.height.max(1));
+        let clip = ViewportClip {
+            x: 0.0,
+            y: 0.0,
+            width,
+            height,
+            scale: 1.0,
+        };
+        self.capture_masked_png_with_options(deadline, false, Some(clip), true)
     }
 
     fn capture_masked_png_with_options(
@@ -5171,11 +6046,14 @@ impl BrowserSession {
         deadline: Deadline,
         mask_cross_origin_frames: bool,
         clip: Option<ViewportClip>,
+        full_page: bool,
     ) -> Result<Vec<u8>, StepError> {
         let scope = self.scope();
         let mut dialog = DialogContext::fail_fast();
         let mask_script = if mask_cross_origin_frames {
             MASK_INPUTS_AND_CROSS_ORIGIN_FRAMES_SCRIPT.as_str()
+        } else if full_page {
+            MASK_INPUTS_FULL_PAGE_SCRIPT.as_str()
         } else {
             MASK_INPUTS_SCRIPT.as_str()
         };
@@ -5209,7 +6087,7 @@ impl BrowserSession {
                     "height": f64::from(clip.height),
                     "scale": clip.scale,
                 },
-                "captureBeyondViewport": false,
+                "captureBeyondViewport": full_page,
             }),
             None => json!({ "format": "png" }),
         };
@@ -6507,6 +7385,12 @@ struct DetachedBrowserHandle {
     /// Canonical origin allowlist persisted across detached `da session` commands.
     #[serde(default)]
     allowed_origins: Vec<String>,
+    /// Emulation settings persisted across detached `da session` commands.
+    #[serde(default)]
+    emulation: EmulationConfig,
+    /// Declarative CDP `Fetch` mock rules persisted across detached `da session` commands.
+    #[serde(default)]
+    mock_rules: Vec<mock::FetchMockRule>,
 }
 
 /// The tabs a handle lists, as one entry per owned target.
@@ -6787,6 +7671,9 @@ impl Session for BrowserSession {
         if let Some(connection) = self.connection.as_mut() {
             let _ = connection.poll_messages();
             self.tabs.absorb(connection);
+            if !self.mock_rules.is_empty() {
+                self.mock_rules = connection.fetch_mock_rules().to_vec();
+            }
         }
         let _ = self.connection.take();
         let (mode, pid, profile, profile_name, port, websocket_url) = match self.origin.take() {
@@ -6842,6 +7729,8 @@ impl Session for BrowserSession {
             tabs: self.tabs.ids(),
             clipboard_origins: self.clipboard_origins.clone(),
             allowed_origins: self.allowed_origins.clone(),
+            emulation: self.emulation.clone(),
+            mock_rules: self.mock_rules.clone(),
         };
         serde_json::to_value(handle)
             .map(Some)
@@ -6918,7 +7807,7 @@ impl Session for BrowserSession {
         let width = clip.width;
         let height = clip.height;
         let png = self
-            .capture_masked_png_with_options(deadline, true, Some(clip))
+            .capture_masked_png_with_options(deadline, true, Some(clip), false)
             .map_err(step_error_text)?;
         Ok(Some(MaskedViewportCapture { png, width, height }))
     }
@@ -7047,6 +7936,16 @@ impl Session for BrowserSession {
         let Some(mut connection) = self.connection.take() else {
             return Ok(());
         };
+        if !self.mock_rules.is_empty() || !connection.fetch_mock_rules().is_empty() {
+            let _ = connection.call(
+                "Fetch.disable",
+                json!({}),
+                Some(&self.page),
+                Deadline::after(Duration::from_secs(1)),
+            );
+            connection.set_fetch_mocks(self.page.clone(), Vec::new());
+            self.mock_rules.clear();
+        }
         record_close(self.port);
         let mut errors = Vec::new();
         match self.origin.take() {
@@ -7339,14 +8238,103 @@ fn check_open(raw: &Value, args: &OpenArgs) -> Result<(), String> {
                     .to_string(),
             );
         }
-        for field in ["headless", "width", "height"] {
+        for field in [
+            "headless",
+            "width",
+            "height",
+            "user_agent",
+            "device_scale_factor",
+            "mobile",
+            "locale",
+            "timezone",
+            "geolocation",
+            "permissions",
+        ] {
             if raw.get(field).is_some() {
                 return Err(format!(
-                    "invalid arguments: `connect` cannot be combined with `{field}`; the connected browser keeps its own window"
+                    "invalid arguments: `connect` cannot be combined with `{field}`; emulation and window options only apply to browsers started by `da`"
                 ));
             }
         }
         ConnectTarget::parse(connect)?;
+    }
+    if let Some(ua) = &args.user_agent
+        && (ua.trim().is_empty() || ua.chars().any(char::is_control))
+    {
+        return Err(
+            "invalid arguments: `user_agent` must be a non-empty string without control characters"
+                .to_string(),
+        );
+    }
+    if let Some(dsf) = args.device_scale_factor
+        && (!dsf.is_finite() || dsf <= 0.0)
+    {
+        return Err(
+            "invalid arguments: `device_scale_factor` must be a finite number greater than 0"
+                .to_string(),
+        );
+    }
+    if let Some(locale) = &args.locale
+        && (locale.trim().is_empty()
+            || locale
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control()))
+    {
+        return Err(
+            "invalid arguments: `locale` must be a non-empty locale tag without whitespace (for example `en-US`)"
+                .to_string(),
+        );
+    }
+    if let Some(tz) = &args.timezone
+        && (tz.trim().is_empty() || tz.chars().any(|ch| ch.is_whitespace() || ch.is_control()))
+    {
+        return Err(
+            "invalid arguments: `timezone` must be a non-empty IANA timezone identifier without whitespace (for example `Asia/Shanghai` or `UTC`)"
+                .to_string(),
+        );
+    }
+    if let Some(geo) = &args.geolocation {
+        if !geo.latitude.is_finite() || !(-90.0..=90.0).contains(&geo.latitude) {
+            return Err(
+                "invalid arguments: `geolocation.latitude` must be between -90 and 90".to_string(),
+            );
+        }
+        if !geo.longitude.is_finite() || !(-180.0..=180.0).contains(&geo.longitude) {
+            return Err(
+                "invalid arguments: `geolocation.longitude` must be between -180 and 180"
+                    .to_string(),
+            );
+        }
+        if let Some(accuracy) = geo.accuracy
+            && (!accuracy.is_finite() || accuracy < 0.0)
+        {
+            return Err(
+                "invalid arguments: `geolocation.accuracy` must be a finite number >= 0"
+                    .to_string(),
+            );
+        }
+    }
+    if let Some(permissions) = &args.permissions {
+        if permissions.is_empty() {
+            return Err(
+                "invalid arguments: `permissions` must contain at least one permission".to_string(),
+            );
+        }
+        let mut seen = Vec::with_capacity(permissions.len());
+        for perm in permissions {
+            if !EMULATION_PERMISSIONS.contains(&perm.as_str()) {
+                return Err(format!(
+                    "invalid arguments: unknown permission `{perm}`; supported permissions are {}",
+                    EMULATION_PERMISSIONS.join(", ")
+                ));
+            }
+            if seen.contains(&perm.as_str()) {
+                return Err(format!(
+                    "invalid arguments: duplicate permission `{perm}` in `permissions`"
+                ));
+            }
+            seen.push(perm.as_str());
+        }
     }
     if let Some(origins) = &args.allowed_origins {
         normalize_allowed_origins(origins)?;
@@ -7493,9 +8481,17 @@ fn validate_open(raw: &Value) -> Result<(), String> {
     check_open(raw, &args)
 }
 
+fn check_click_count(count: u32) -> Result<(), String> {
+    if !(1..=2).contains(&count) {
+        return Err("invalid arguments: `count` must be `1` or `2`".to_string());
+    }
+    Ok(())
+}
+
 fn validate_click(args: &Value) -> Result<(), String> {
     let args: ClickArgs = parse_for_validate(args)?;
     check_timeout(args.timeout_ms)?;
+    check_click_count(args.count)?;
     if args.at.is_some() {
         return check_click_at(&args);
     }
@@ -7508,6 +8504,55 @@ fn validate_click(args: &Value) -> Result<(), String> {
         &args.testid,
     )?;
     ElementTarget::from_parts(locator, args.within.as_deref(), args.nth).map(|_| ())
+}
+
+#[derive(Debug, Clone)]
+enum SelectOption {
+    Value(String),
+    Label(String),
+    Index(usize),
+}
+
+fn parse_select_option(
+    value: &Option<String>,
+    label: &Option<String>,
+    index: Option<u64>,
+) -> Result<SelectOption, String> {
+    match (value, label, index) {
+        (Some(v), None, None) => Ok(SelectOption::Value(v.clone())),
+        (None, Some(l), None) => Ok(SelectOption::Label(l.clone())),
+        (None, None, Some(i)) => usize::try_from(i)
+            .map(SelectOption::Index)
+            .map_err(|_| "invalid arguments: `index` is too large for this platform".to_string()),
+        (None, None, None) => Err(
+            "invalid arguments: `browser.select` requires exactly one of `value`, `label`, or `index`"
+                .to_string(),
+        ),
+        _ => Err(
+            "invalid arguments: give only one of `value`, `label`, or `index` in `browser.select`"
+                .to_string(),
+        ),
+    }
+}
+
+fn validate_select(args: &Value) -> Result<(), String> {
+    let args: SelectArgs = parse_for_validate(args)?;
+    check_timeout(args.timeout_ms)?;
+    parse_select_option(&args.value, &args.label, args.index)?;
+    let locator = Locator::from_args(
+        &args.css,
+        &args.xpath,
+        &args.text,
+        &args.role,
+        &args.name,
+        &args.testid,
+    )?;
+    ElementTarget::from_parts(locator, args.within.as_deref(), args.nth).map(|_| ())
+}
+
+fn validate_mock(args: &Value) -> Result<(), String> {
+    let parsed: mock::MockArgs = parse_for_validate(args)?;
+    mock::compile_mock_args(&parsed).map(|_| ())
 }
 
 /// The `at` checks of `browser.click`, shared by `da lint` and execution.
@@ -7689,7 +8734,7 @@ fn check_type_at(args: &TypeArgs) -> Result<(), String> {
 
 fn validate_press(args: &Value) -> Result<(), String> {
     let args: PressArgs = parse_for_validate(args)?;
-    Key::parse(&args.key).map(|_| ())
+    KeyChord::parse(&args.key).map(|_| ())
 }
 
 fn validate_wait(args: &Value) -> Result<(), String> {
@@ -8156,6 +9201,34 @@ struct RefScrollArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RefClickArgs {
+    #[serde(rename = "ref")]
+    ref_id: String,
+    #[serde(default)]
+    button: MouseButton,
+    #[serde(default = "default_click_count")]
+    count: u32,
+    #[serde(default = "default_timeout_ms")]
+    timeout_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefSelectArgs {
+    #[serde(rename = "ref")]
+    ref_id: String,
+    #[serde(default)]
+    value: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    index: Option<u64>,
+    #[serde(default = "default_timeout_ms")]
+    timeout_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RefClickWaitArgs {
     #[serde(rename = "ref")]
     ref_id: String,
@@ -8210,11 +9283,23 @@ fn check_ref_id(ref_id: &str) -> Result<(), String> {
 
 fn validate_click_session(args: &Value) -> Result<(), String> {
     if has_ref_field(args) {
-        let parsed: RefClickWaitArgs = parse_for_validate(args)?;
+        let parsed: RefClickArgs = parse_for_validate(args)?;
         check_ref_id(&parsed.ref_id)?;
+        check_click_count(parsed.count)?;
         return check_timeout(parsed.timeout_ms);
     }
     validate_click(args)
+}
+
+fn validate_select_session(args: &Value) -> Result<(), String> {
+    if has_ref_field(args) {
+        let parsed: RefSelectArgs = parse_for_validate(args)?;
+        check_ref_id(&parsed.ref_id)?;
+        check_timeout(parsed.timeout_ms)?;
+        parse_select_option(&parsed.value, &parsed.label, parsed.index)?;
+        return Ok(());
+    }
+    validate_select(args)
 }
 
 fn validate_type_session(args: &Value) -> Result<(), String> {
@@ -8424,25 +9509,43 @@ fn run_click(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> 
                 "invalid arguments: `ref` is only available inside `da session`".to_string(),
             ));
         }
-        let parsed: RefClickWaitArgs = parse(args)?;
+        let parsed: RefClickArgs = parse(args)?;
         check_ref_id(&parsed.ref_id).map_err(StepError::InvalidArguments)?;
+        check_click_count(parsed.count).map_err(StepError::InvalidArguments)?;
         check_timeout(parsed.timeout_ms).map_err(StepError::InvalidArguments)?;
         let deadline = Deadline::after(Duration::from_millis(parsed.timeout_ms));
         let mut dialog = DialogContext::fail_fast();
         let session = session(sessions)?;
         let target_desc = format!("ref `{}`", parsed.ref_id);
         let actionable = session.locate_ref_actionable(&parsed.ref_id, deadline, &mut dialog)?;
-        return click_actionable(session, &target_desc, actionable, deadline, &mut dialog);
+        return click_actionable(
+            session,
+            &target_desc,
+            actionable,
+            parsed.button,
+            parsed.count,
+            deadline,
+            &mut dialog,
+        );
     }
     let args: ClickArgs = parse(args)?;
     check_timeout(args.timeout_ms).map_err(StepError::InvalidArguments)?;
+    check_click_count(args.count).map_err(StepError::InvalidArguments)?;
     if let Some(at) = &args.at {
         check_click_at(&args).map_err(StepError::InvalidArguments)?;
         let interactive = sessions.is_interactive();
         let deadline = Deadline::after(Duration::from_millis(args.timeout_ms));
         let mut dialog = DialogContext::from_arg(args.dialog.as_ref());
         let session = session(sessions)?;
-        return click_at(session, at, interactive, deadline, &mut dialog);
+        return click_at(
+            session,
+            at,
+            args.button,
+            args.count,
+            interactive,
+            deadline,
+            &mut dialog,
+        );
     }
     let locator = Locator::from_args(
         &args.css,
@@ -8460,35 +9563,49 @@ fn run_click(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> 
     let session = session(sessions)?;
     let target_desc = target.describe_with(&session.testid_attribute);
     let actionable = session.locate_actionable_target(&target, deadline, &mut dialog)?;
-    click_actionable(session, &target_desc, actionable, deadline, &mut dialog)
+    click_actionable(
+        session,
+        &target_desc,
+        actionable,
+        args.button,
+        args.count,
+        deadline,
+        &mut dialog,
+    )
 }
 
 fn click_actionable(
     session: &mut BrowserSession,
     target_desc: &str,
     actionable: ActionableTarget,
+    button: MouseButton,
+    count: u32,
     deadline: Deadline,
     dialog: &mut DialogContext,
 ) -> Result<Value, StepError> {
     let bounds = bounds_from_actionable(&actionable, (session.width, session.height));
     let located = actionable.located;
     let (x, y) = (actionable.x, actionable.y);
-    for (event_type, buttons) in [("mousePressed", 1), ("mouseReleased", 0)] {
-        session.dispatch(
-            target_desc,
-            "Input.dispatchMouseEvent",
-            json!({
-                "type": event_type,
-                "x": x,
-                "y": y,
-                "button": "left",
-                "buttons": buttons,
-                "clickCount": 1,
-            }),
-            "click",
-            deadline,
-            dialog,
-        )?;
+    let cdp_button = button.as_cdp();
+    let mask = button.buttons_mask();
+    for click_index in 1..=count {
+        for (event_type, buttons) in [("mousePressed", mask), ("mouseReleased", 0)] {
+            session.dispatch(
+                target_desc,
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": event_type,
+                    "x": x,
+                    "y": y,
+                    "button": cdp_button,
+                    "buttons": buttons,
+                    "clickCount": click_index,
+                }),
+                "click",
+                deadline,
+                dialog,
+            )?;
+        }
     }
     session.last_target_bounds = Some(bounds);
     // A click may navigate, which detaches the element. The click itself
@@ -8512,6 +9629,241 @@ fn click_actionable(
     };
     session.ensure_current_page_origin_allowed_with_dialog(dialog)?;
     Ok(attach_dialog(result, dialog))
+}
+
+fn run_select(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    if has_ref_field(args) {
+        if !sessions.is_interactive() {
+            return Err(StepError::InvalidArguments(
+                "invalid arguments: `ref` is only available inside `da session`".to_string(),
+            ));
+        }
+        let parsed: RefSelectArgs = parse(args)?;
+        check_ref_id(&parsed.ref_id).map_err(StepError::InvalidArguments)?;
+        check_timeout(parsed.timeout_ms).map_err(StepError::InvalidArguments)?;
+        let option = parse_select_option(&parsed.value, &parsed.label, parsed.index)
+            .map_err(StepError::InvalidArguments)?;
+        let deadline = Deadline::after(Duration::from_millis(parsed.timeout_ms));
+        let mut dialog = DialogContext::fail_fast();
+        let session = session(sessions)?;
+        let target_desc = format!("ref `{}`", parsed.ref_id);
+        let actionable = session.locate_ref_actionable(&parsed.ref_id, deadline, &mut dialog)?;
+        return select_actionable(
+            session,
+            &target_desc,
+            actionable,
+            &option,
+            deadline,
+            &mut dialog,
+        );
+    }
+    let args: SelectArgs = parse(args)?;
+    check_timeout(args.timeout_ms).map_err(StepError::InvalidArguments)?;
+    let option = parse_select_option(&args.value, &args.label, args.index)
+        .map_err(StepError::InvalidArguments)?;
+    let locator = Locator::from_args(
+        &args.css,
+        &args.xpath,
+        &args.text,
+        &args.role,
+        &args.name,
+        &args.testid,
+    )
+    .map_err(StepError::InvalidArguments)?;
+    let target = ElementTarget::from_parts(locator, args.within.as_deref(), args.nth)
+        .map_err(StepError::InvalidArguments)?;
+    let deadline = Deadline::after(Duration::from_millis(args.timeout_ms));
+    let mut dialog = DialogContext::from_arg(args.dialog.as_ref());
+    let session = session(sessions)?;
+    let target_desc = target.describe_with(&session.testid_attribute);
+    let actionable = session.locate_actionable_target(&target, deadline, &mut dialog)?;
+    select_actionable(
+        session,
+        &target_desc,
+        actionable,
+        &option,
+        deadline,
+        &mut dialog,
+    )
+}
+
+fn select_actionable(
+    session: &mut BrowserSession,
+    target_desc: &str,
+    actionable: ActionableTarget,
+    option: &SelectOption,
+    deadline: Deadline,
+    dialog: &mut DialogContext,
+) -> Result<Value, StepError> {
+    let bounds = bounds_from_actionable(&actionable, (session.width, session.height));
+    let (mode_js, target_js) = match option {
+        SelectOption::Value(v) => ("\"value\"", json_string(v)),
+        SelectOption::Label(l) => ("\"label\"", json_string(l)),
+        SelectOption::Index(i) => ("\"index\"", i.to_string()),
+    };
+    let body = format!(
+        r#"if (!el || !el.tagName || el.tagName.toLowerCase() !== 'select') {{
+  return {{ ok: false, error: 'not_select', tag: el && el.tagName ? el.tagName.toLowerCase() : 'none' }};
+}}
+if (el.disabled) {{
+  return {{ ok: false, error: 'disabled' }};
+}}
+var norm = function (s) {{
+  return String(s === null || s === undefined ? '' : s).replace(/\s+/g, ' ').trim();
+}};
+var mode = {mode_js};
+var wanted = {target_js};
+var opts = el.options;
+var matchedIndex = -1;
+if (mode === 'index') {{
+  if (wanted < 0 || wanted >= opts.length) {{
+    return {{ ok: false, error: 'index_out_of_range', count: opts.length }};
+  }}
+  matchedIndex = wanted;
+}} else if (mode === 'value') {{
+  for (var i = 0; i < opts.length; i++) {{
+    if (opts[i].value === wanted) {{ matchedIndex = i; break; }}
+  }}
+}} else if (mode === 'label') {{
+  var wantedNorm = norm(wanted);
+  for (var j = 0; j < opts.length; j++) {{
+    var lbl = norm(opts[j].label || opts[j].textContent);
+    if (lbl === wantedNorm) {{ matchedIndex = j; break; }}
+  }}
+}}
+if (matchedIndex < 0) {{
+  var available = [];
+  for (var k = 0; k < Math.min(opts.length, 10); k++) {{
+    available.push(opts[k].value + ' (' + norm(opts[k].label || opts[k].textContent) + ')');
+  }}
+  return {{ ok: false, error: 'option_not_found', count: opts.length, available: available }};
+}}
+var opt = opts[matchedIndex];
+if (opt.disabled || (opt.parentElement && opt.parentElement.tagName === 'OPTGROUP' && opt.parentElement.disabled)) {{
+  return {{ ok: false, error: 'option_disabled', value: opt.value, label: norm(opt.label || opt.textContent), index: matchedIndex }};
+}}
+if (typeof el.focus === 'function') el.focus();
+el.selectedIndex = matchedIndex;
+opt.selected = true;
+el.dispatchEvent(new Event('input', {{ bubbles: true, composed: true }}));
+el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+return {{
+  ok: true,
+  value: opt.value,
+  label: norm(opt.label || opt.textContent),
+  index: matchedIndex
+}};"#
+    );
+    let raw = session.run_on(
+        target_desc,
+        &actionable.located,
+        &body,
+        "select an option on",
+        deadline,
+        dialog,
+    )?;
+    if raw.get("ok").and_then(Value::as_bool) != Some(true) {
+        let code = raw
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let reason = match code {
+            "not_select" => {
+                let tag = raw.get("tag").and_then(Value::as_str).unwrap_or("unknown");
+                format!("the matched element is `<{tag}>`, not `<select>`")
+            }
+            "disabled" => "the `<select>` element is disabled".to_string(),
+            "index_out_of_range" => {
+                let count = raw.get("count").and_then(Value::as_u64).unwrap_or(0);
+                format!("option index is out of range for `<select>` with {count} option(s)")
+            }
+            "option_disabled" => {
+                let lbl = raw.get("label").and_then(Value::as_str).unwrap_or_default();
+                format!("the matched option `{lbl}` is disabled")
+            }
+            "option_not_found" => {
+                let avail: Vec<&str> = raw
+                    .get("available")
+                    .and_then(Value::as_array)
+                    .map(|items| items.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                if avail.is_empty() {
+                    "no `<option>` matched (the `<select>` has no options)".to_string()
+                } else {
+                    format!(
+                        "no `<option>` matched; available options: {}",
+                        avail.join(", ")
+                    )
+                }
+            }
+            other => format!("unexpected select failure `{other}`"),
+        };
+        return Err(action_error(target_desc, "select an option on", &reason));
+    }
+    session.last_target_bounds = Some(bounds);
+    session.ensure_current_page_origin_allowed_with_dialog(dialog)?;
+    let value = raw
+        .get("value")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let label = raw
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let index = raw.get("index").and_then(Value::as_u64).unwrap_or(0);
+    Ok(attach_dialog(
+        json!({
+            "value": value,
+            "label": label,
+            "index": index,
+        }),
+        dialog,
+    ))
+}
+
+fn run_mock(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    let parsed: mock::MockArgs = parse(args)?;
+    let command = mock::compile_mock_args(&parsed).map_err(StepError::InvalidArguments)?;
+    let interactive = sessions.is_interactive();
+    let session = sessions
+        .get_or_create(SESSION_KIND, || BrowserSession::open_default(interactive))
+        .map_err(StepError::Environment)?;
+    session.ensure_target_ready()?;
+    let deadline = Deadline::after(Duration::from_millis(DEFAULT_TIMEOUT_MS));
+    let mut dialog = DialogContext::fail_fast();
+    if let Some(connection) = session.connection.as_mut()
+        && !session.mock_rules.is_empty()
+    {
+        session.mock_rules = connection.fetch_mock_rules().to_vec();
+    }
+    match command {
+        mock::MockCommand::Clear => {
+            let cleared = session.mock_rules.len();
+            session.mock_rules.clear();
+            session.disable_fetch_mocks(deadline, &mut dialog)?;
+            Ok(json!({
+                "active_rules": 0,
+                "cleared": cleared,
+            }))
+        }
+        mock::MockCommand::Add(rule) => {
+            if session.mock_rules.len() >= mock::MAX_ACTIVE_RULES {
+                return Err(StepError::Execution(format!(
+                    "`browser.mock` already has {} active rules; clear existing rules with `clear: true` before adding more",
+                    mock::MAX_ACTIVE_RULES
+                )));
+            }
+            session.mock_rules.push(rule);
+            let rule_index = session.mock_rules.len() - 1;
+            session.sync_fetch_mocks(deadline, &mut dialog)?;
+            Ok(json!({
+                "active_rules": session.mock_rules.len(),
+                "rule_index": rule_index,
+            }))
+        }
+    }
 }
 
 fn run_type(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
@@ -8833,8 +10185,35 @@ fn follow_label(
 }
 
 const REVERSE_HIT_TEST_TEMPLATE: &str = r#"(function (x, y, testidAttr) {
-  if (!document || typeof document.elementFromPoint !== 'function') return null;
-  var hit = document.elementFromPoint(x, y);
+  var hitAt = function (doc, cx, cy, depth) {
+    if (!doc || depth > 12 || typeof doc.elementFromPoint !== 'function') return null;
+    var el = doc.elementFromPoint(cx, cy);
+    var guard = 0;
+    while (el && el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function' && guard < 12) {
+      var inner = el.shadowRoot.elementFromPoint(cx, cy);
+      if (!inner || inner === el) break;
+      el = inner;
+      guard++;
+    }
+    if (el && el.nodeType === 1 && el.tagName && (el.tagName === 'IFRAME' || el.tagName === 'FRAME')) {
+      try {
+        var childDoc = el.contentDocument;
+        if (childDoc && typeof childDoc.elementFromPoint === 'function') {
+          var fr = el.getBoundingClientRect();
+          var fv = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+          var fs = fv.getComputedStyle(el);
+          var bl = el.clientLeft || parseFloat(fs.borderLeftWidth) || 0;
+          var bt = el.clientTop || parseFloat(fs.borderTopWidth) || 0;
+          var pl = parseFloat(fs.paddingLeft) || 0;
+          var pt = parseFloat(fs.paddingTop) || 0;
+          var childHit = hitAt(childDoc, cx - fr.left - bl - pl, cy - fr.top - bt - pt, depth + 1);
+          if (childHit) return childHit;
+        }
+      } catch (e) {}
+    }
+    return el;
+  };
+  var hit = hitAt(document, x, y, 0);
   if (!hit || hit.nodeType !== 1) return null;
   var roles = {
     button: 1, link: 1, textbox: 1, searchbox: 1, checkbox: 1, radio: 1,
@@ -8913,6 +10292,8 @@ fn synthesize_for_point(
 fn click_at(
     session: &mut BrowserSession,
     at: &AtArgs,
+    button: MouseButton,
+    count: u32,
     interactive: bool,
     deadline: Deadline,
     dialog: &mut DialogContext,
@@ -8926,7 +10307,7 @@ fn click_at(
             "fragile": synth.fragile,
         }));
     }
-    dispatch_pointer_click(session, at, deadline, dialog)?;
+    dispatch_pointer_click(session, at, button, count, deadline, dialog)?;
     session.ensure_current_page_origin_allowed_with_dialog(dialog)?;
     session.last_target_bounds = Some(bounds_from_point(at.x, at.y, width, height));
     Ok(attach_dialog(coordinate_result(at, width, height), dialog))
@@ -8950,7 +10331,7 @@ fn type_at(
             "fragile": synth.fragile,
         }));
     }
-    dispatch_pointer_click(session, at, deadline, dialog)?;
+    dispatch_pointer_click(session, at, MouseButton::Left, 1, deadline, dialog)?;
     let target = coordinate_target(at);
     session.dispatch(
         &target,
@@ -9034,43 +10415,52 @@ fn resolve_coordinates(
 fn dispatch_pointer_click(
     session: &mut BrowserSession,
     at: &AtArgs,
+    button: MouseButton,
+    count: u32,
     deadline: Deadline,
     dialog: &mut DialogContext,
 ) -> Result<(), StepError> {
     let target = coordinate_target(at);
-    for (event_type, buttons) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)] {
-        let params = if event_type == "mouseMoved" {
-            json!({ "type": event_type, "x": at.x, "y": at.y })
-        } else {
-            json!({
-                "type": event_type,
-                "x": at.x,
-                "y": at.y,
-                "button": "left",
-                "buttons": buttons,
-                "clickCount": 1,
-            })
-        };
-        session.dispatch(
-            &target,
-            "Input.dispatchMouseEvent",
-            params,
-            "click",
-            deadline,
-            dialog,
-        )?;
+    session.dispatch(
+        &target,
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mouseMoved", "x": at.x, "y": at.y }),
+        "click",
+        deadline,
+        dialog,
+    )?;
+    let cdp_button = button.as_cdp();
+    let mask = button.buttons_mask();
+    for click_index in 1..=count {
+        for (event_type, buttons) in [("mousePressed", mask), ("mouseReleased", 0)] {
+            session.dispatch(
+                &target,
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": event_type,
+                    "x": at.x,
+                    "y": at.y,
+                    "button": cdp_button,
+                    "buttons": buttons,
+                    "clickCount": click_index,
+                }),
+                "click",
+                deadline,
+                dialog,
+            )?;
+        }
     }
     Ok(())
 }
 
 fn run_press(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
     let args: PressArgs = parse(args)?;
-    let key = Key::parse(&args.key).map_err(StepError::InvalidArguments)?;
+    let chord = KeyChord::parse(&args.key).map_err(StepError::InvalidArguments)?;
     let deadline = Deadline::after(Duration::from_secs(5));
     let mut dialog = DialogContext::from_arg(args.dialog.as_ref());
     let session = session(sessions)?;
     let scope = session.scope();
-    for params in [key.down_params(), key.up_params()] {
+    for params in chord.events() {
         session.ensure_current_page_origin_allowed_with_dialog(&mut dialog)?;
         let connection = session.connection_mut()?;
         page_call(
@@ -9209,7 +10599,12 @@ fn run_screenshot(args: &Value, sessions: &mut Sessions) -> Result<Value, StepEr
     }
     let path = resolve_path(&args.path, sessions);
     let session = session(sessions)?;
-    let png = session.capture_masked_png(Deadline::after(SCREENSHOT_TIMEOUT))?;
+    let deadline = Deadline::after(SCREENSHOT_TIMEOUT);
+    let png = if args.full_page {
+        session.capture_masked_png_full_page(deadline)?
+    } else {
+        session.capture_masked_png(deadline)?
+    };
     session.ensure_current_page_origin_allowed()?;
     write_png(&path, &png)?;
     Ok(json!({
@@ -11275,6 +12670,8 @@ mod tests {
             "browser.hover",
             "browser.drag",
             "browser.set_clipboard",
+            "browser.select",
+            "browser.mock",
         ] {
             let def = definition(name);
             for args in [json!({}), within_args.clone()] {
@@ -13455,6 +14852,8 @@ mod tests {
             clipboard_focus_page: None,
             clipboard_origins: Vec::new(),
             allowed_origins: Vec::new(),
+            emulation: EmulationConfig::default(),
+            mock_rules: Vec::new(),
         }
     }
 
@@ -14846,6 +16245,8 @@ mod tests {
             tabs: Vec::new(),
             clipboard_origins: Vec::new(),
             allowed_origins: Vec::new(),
+            emulation: EmulationConfig::default(),
+            mock_rules: Vec::new(),
         };
 
         assert!(matches!(
@@ -14919,6 +16320,8 @@ mod tests {
             tabs: Vec::new(),
             clipboard_origins: Vec::new(),
             allowed_origins: Vec::new(),
+            emulation: EmulationConfig::default(),
+            mock_rules: Vec::new(),
         };
 
         assert!(matches!(
@@ -16082,14 +17485,19 @@ mod navigation_timeout_tests {
 
     #[test]
     fn mask_inputs_script_toggles_cross_origin_frame_masking() {
-        let standard = super::build_mask_inputs_script(false);
+        let standard = super::build_mask_inputs_script(false, false);
         assert!(standard.contains("var maskCrossOriginFrames = false;"));
+        assert!(standard.contains("var fullPage = false;"));
         assert!(standard.contains("if (!maskCrossOriginFrames) continue;"));
         assert!(standard.contains(":modal, :popover-open, :fullscreen"));
         assert!(standard.contains("data-da-screenshot-mask-layer"));
         assert!(standard.contains("showPopover"));
 
-        let locate = super::build_mask_inputs_script(true);
+        let full_page = super::build_mask_inputs_script(false, true);
+        assert!(full_page.contains("var maskCrossOriginFrames = false;"));
+        assert!(full_page.contains("var fullPage = true;"));
+
+        let locate = super::build_mask_inputs_script(true, false);
         assert!(locate.contains("var maskCrossOriginFrames = true;"));
         assert!(locate.contains("screenshot mask could not cover cross-origin frame"));
         assert!(locate.contains("ensureTopLayer"));
@@ -16097,5 +17505,133 @@ mod navigation_timeout_tests {
         let cleanup = super::REMOVE_MASKS_SCRIPT.as_str();
         assert!(cleanup.contains("data-da-screenshot-mask-layer"));
         assert!(cleanup.contains("data-da-screenshot-mask-style"));
+    }
+
+    #[test]
+    fn key_chords_parse_modifiers_and_suppress_text_for_command_shortcuts() {
+        use super::KeyChord;
+
+        let ctrl_s = KeyChord::parse("Control+s").expect("Control+s must parse");
+        let events = ctrl_s.events();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0]["type"], "rawKeyDown");
+        assert_eq!(events[0]["key"], "Control");
+        assert_eq!(events[0]["modifiers"], 2);
+        assert_eq!(events[1]["type"], "rawKeyDown");
+        assert_eq!(events[1]["key"], "s");
+        assert_eq!(events[1]["code"], "KeyS");
+        assert_eq!(events[1]["modifiers"], 2);
+        assert!(
+            events[1].get("text").is_none(),
+            "Ctrl+s must not inject text"
+        );
+        assert_eq!(events[2]["type"], "keyUp");
+        assert_eq!(events[2]["key"], "s");
+        assert_eq!(events[3]["type"], "keyUp");
+        assert_eq!(events[3]["key"], "Control");
+
+        let ctrl_shift_z = KeyChord::parse("Ctrl+Shift+Z").expect("Ctrl+Shift+Z must parse");
+        let events = ctrl_shift_z.events();
+        assert_eq!(events.len(), 6);
+        assert_eq!(events[2]["key"], "Z");
+        assert_eq!(events[2]["modifiers"], 10);
+        assert!(events[2].get("text").is_none());
+
+        let shift_a = KeyChord::parse("Shift+a").expect("Shift+a must parse");
+        let events = shift_a.events();
+        assert_eq!(events[1]["type"], "keyDown");
+        assert_eq!(events[1]["key"], "A");
+        assert_eq!(events[1]["text"], "A");
+        assert_eq!(events[1]["modifiers"], 8);
+
+        let plus = KeyChord::parse("+").expect("literal + must parse");
+        assert_eq!(plus.events().len(), 2);
+        assert_eq!(plus.events()[0]["key"], "+");
+
+        let ctrl_plus = KeyChord::parse("Control++").expect("Control++ must parse");
+        assert_eq!(ctrl_plus.events().len(), 4);
+        assert_eq!(ctrl_plus.events()[1]["key"], "+");
+        assert_eq!(ctrl_plus.events()[1]["modifiers"], 2);
+
+        let alt_enter = KeyChord::parse("Alt+Enter").expect("Alt+Enter must parse");
+        assert_eq!(alt_enter.events()[1]["key"], "Enter");
+        assert_eq!(alt_enter.events()[1]["modifiers"], 1);
+        assert!(alt_enter.events()[1].get("text").is_none());
+
+        let meta_a = KeyChord::parse("Cmd+a").expect("Cmd+a must parse");
+        assert_eq!(meta_a.events()[1]["modifiers"], 4);
+
+        for bad in [
+            "Control+",
+            "+s",
+            "Ctrl+Control+s",
+            "Unknown+a",
+            "++",
+            "Ctrl++a",
+        ] {
+            assert!(KeyChord::parse(bad).is_err(), "`{bad}` must be rejected");
+        }
+    }
+
+    #[test]
+    fn wave1_validators_enforce_select_click_and_emulation_contracts() {
+        use serde_json::json;
+
+        assert!(super::validate_select(&json!({ "css": "#plan", "value": "pro" })).is_ok());
+        assert!(super::validate_select(&json!({ "css": "#plan", "label": "Pro" })).is_ok());
+        assert!(super::validate_select(&json!({ "css": "#plan", "index": 0 })).is_ok());
+        assert!(super::validate_select(&json!({ "css": "#plan" })).is_err());
+        assert!(
+            super::validate_select(&json!({ "css": "#plan", "value": "a", "index": 0 })).is_err()
+        );
+        assert!(
+            super::validate_select_session(&json!({ "ref": "e3", "value": "enterprise" })).is_ok()
+        );
+        assert!(super::validate_select_session(&json!({ "ref": "e3" })).is_err());
+
+        assert!(super::validate_click(&json!({ "css": "#btn", "button": "right" })).is_ok());
+        assert!(super::validate_click(&json!({ "css": "#btn", "count": 2 })).is_ok());
+        assert!(super::validate_click(&json!({ "css": "#btn", "count": 0 })).is_err());
+        assert!(super::validate_click(&json!({ "css": "#btn", "count": 3 })).is_err());
+        assert!(
+            super::validate_click_session(&json!({ "ref": "e1", "button": "right", "count": 2 }))
+                .is_ok()
+        );
+        assert!(super::validate_click_session(&json!({ "ref": "e1", "count": 3 })).is_err());
+
+        assert!(
+            super::validate_open(&json!({
+                "url": "http://127.0.0.1:8080/",
+                "user_agent": "TestAgent/1.0",
+                "device_scale_factor": 2.0,
+                "mobile": true,
+                "locale": "zh-CN",
+                "timezone": "Asia/Shanghai",
+                "geolocation": { "latitude": 31.23, "longitude": 121.47, "accuracy": 10 },
+                "permissions": ["geolocation", "notifications"]
+            }))
+            .is_ok()
+        );
+
+        for bad_open in [
+            json!({ "url": "http://127.0.0.1/", "connect": "auto", "user_agent": "Bot" }),
+            json!({ "url": "http://127.0.0.1/", "connect": "auto", "device_scale_factor": 2.0 }),
+            json!({ "url": "http://127.0.0.1/", "connect": "auto", "mobile": true }),
+            json!({ "url": "http://127.0.0.1/", "connect": "auto", "locale": "en-US" }),
+            json!({ "url": "http://127.0.0.1/", "connect": "auto", "timezone": "UTC" }),
+            json!({ "url": "http://127.0.0.1/", "connect": "auto", "geolocation": { "latitude": 0, "longitude": 0 } }),
+            json!({ "url": "http://127.0.0.1/", "connect": "auto", "permissions": ["geolocation"] }),
+            json!({ "url": "http://127.0.0.1/", "device_scale_factor": 0.0 }),
+            json!({ "url": "http://127.0.0.1/", "geolocation": { "latitude": 95.0, "longitude": 0.0 } }),
+            json!({ "url": "http://127.0.0.1/", "geolocation": { "latitude": 0.0, "longitude": 181.0 } }),
+            json!({ "url": "http://127.0.0.1/", "permissions": [] }),
+            json!({ "url": "http://127.0.0.1/", "permissions": ["geolocation", "geolocation"] }),
+            json!({ "url": "http://127.0.0.1/", "permissions": ["bogusPerm"] }),
+        ] {
+            assert!(
+                super::validate_open(&bad_open).is_err(),
+                "expected validate_open to reject {bad_open}"
+            );
+        }
     }
 }

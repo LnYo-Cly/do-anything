@@ -1065,6 +1065,7 @@ fn preview_driver_kind(action: &str) -> Option<&'static str> {
         "browser.open"
         | "browser.click"
         | "browser.type"
+        | "browser.select"
         | "browser.upload"
         | "browser.press"
         | "browser.wait"

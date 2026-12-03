@@ -2305,11 +2305,12 @@ running and the user's other tabs are untouched.
 
 | Step | Arguments | Result |
 | --- | --- | --- |
-| `browser.open` | `url` required; optional `connect`, `profile`, `storage_state`, `testid_attribute` (defaults to `data-testid`), `dialog`; `headless` defaults to `true`; `width` and `height` default to 1280×800; `timeout_ms` defaults to 30000 | `url`, `title`; `dialog` when one opened |
-| `browser.click` | locator, or explicit `at` coordinates; optional `dialog` | `{}`, or the clicked element's `text` when it has one; with `at`, the clicked `x`, `y` and `viewport`; `dialog` when one opened |
+| `browser.open` | `url` required; optional `connect`, `allowed_origins`, `profile`, `storage_state`, `testid_attribute` (defaults to `data-testid`), `user_agent`, `device_scale_factor`, `mobile`, `locale`, `timezone`, `geolocation`, `permissions`, `dialog`; `headless` defaults to `true`; `width` and `height` default to 1280×800; `timeout_ms` defaults to 30000 | `url`, `title`; `dialog` when one opened |
+| `browser.click` | locator, or explicit `at` coordinates; optional `button` (`left` \| `right` \| `middle`, default `left`), `count` (`1` \| `2`, default `1`), `dialog` | `{}`, or the clicked element's `text` when it has one; with `at`, the clicked `x`, `y` and `viewport`; `dialog` when one opened |
 | `browser.type` | locator, or explicit `at` coordinates; `text` required unless `value` is given; optional `dialog` | `{}`; with `at`, the clicked `x`, `y` and `viewport`; `dialog` when one opened |
+| `browser.select` | locator to a `<select>` element; exactly one of `value`, `label`, or 0-based `index`; optional `timeout_ms`, `dialog` | `value`, `label`, `index`; `dialog` when one opened |
 | `browser.upload` | locator; `files` required (a list of local paths; `[]` clears the selection); `timeout_ms` defaults to 5000 | `files`, `names` |
-| `browser.press` | `key` required, for example `Enter` or `Tab`; optional `dialog` | `{}`; `dialog` when one opened |
+| `browser.press` | `key` required, such as `Enter`, `Tab`, `F1`–`F12`, or modifier chords like `Control+s`, `Ctrl+Shift+Z`, `Alt+Enter`, `Meta+a`; optional `dialog` | `{}`; `dialog` when one opened |
 | `browser.wait` | locator, or `url_contains`; `timeout_ms` defaults to 5000; optional `dialog` | `url`; `dialog` when one opened |
 | `browser.read` | locator; optional `attribute` | `text`; with `attribute`, also `value` (`null` when the attribute is absent) |
 | `browser.scroll` | viewport `delta_x`/`delta_y`, `at` coordinates + `delta_x`/`delta_y`, locator + `delta_x`/`delta_y`, or locator (with optional `into_view: true`); optional `timeout_ms`, `dialog` | `scrolled` (`true`), `scroll_x`, `scroll_y`; `into_view`, `scroll_left`/`scroll_top`, or `x`/`y`/`viewport` when applicable; `dialog` when one opened |
@@ -2317,7 +2318,8 @@ running and the user's other tabs are untouched.
 | `browser.drag` | `from` and `to` (each a locator, or explicit `at` coordinates); optional `timeout_ms`, `dialog` | `dragged` (`true`), `from: { x, y }`, `to: { x, y }`; `viewport` when an endpoint uses `at`; `dialog` when one opened |
 | `browser.set_clipboard` | `text` required (supports `${env:NAME}` secrets); optional `timeout_ms`; requires isolated `da`-launched `headless: true` browser | `characters` (character count only; never echoes `text`) |
 | `browser.read_clipboard` | optional `timeout_ms`; safe with `retry`; requires isolated `da`-launched `headless: true` browser | `text` (redacted with `***` when matching `${env:NAME}`) |
-| `browser.screenshot` | `path` required | `path`, `bytes` |
+| `browser.screenshot` | `path` required; optional `full_page` (defaults to `false`) | `path`, `bytes` |
+| `browser.mock` | `url_pattern` (`*`/`?` wildcards) with optional `method`, `status` (`100..=599`, default `200`), `headers`, `body` or `json`, `abort`, `delay_ms`, `times`; OR `clear: true` | `active_rules`, `rule_index` (or `active_rules: 0`, `cleared` on `clear: true`) |
 | `browser.set_cookies` | `cookies` (non-empty array of `{ name, value, url \| domain, path?, http_only?, secure?, same_site? }`) and/or `local_storage` (non-empty `<origin> \| current` → `{ key: value }` map); at least one of the two | `cookies_set`, `local_storage_set` |
 | `browser.save_state` | `path` required | `path`, `cookies`, `local_storage` (counts only) |
 | `browser.switch_tab` | `url_contains`, `title_contains` or `index` (optional; defaults to the tab a page action opened most recently); `timeout_ms` defaults to 5000 | `url`, `title` |
@@ -2564,9 +2566,12 @@ Cross-origin frames (including `<iframe sandbox>` without `allow-same-origin`)
 fail immediately as an execution error (exit 1) without waiting out
 `timeout_ms`, because the browser blocks access to their `contentDocument`.
 
-Inside [`da session`](#interactive-sessions-da-session), `snapshot` and `ref`
-targets stay scoped to the main document (showing frames as `Iframe` nodes),
-while explicit `within` locators work in `da session step` and export verbatim.
+Inside [`da session`](#interactive-sessions-da-session), `snapshot` automatically
+expands accessible same-origin `<iframe>` and `<frame>` child documents under
+each `Iframe` node (respecting `max_depth` and `max_nodes`, and skipping
+cross-origin or opaque-sandbox frames). Interactive steps accept `ref` targets
+inside same-origin iframes directly, verify frame `loaderId` staleness, and
+compile them into nested `within:` locators on `da session export`.
 
 #### Tabs opened by a page action
 
@@ -3417,6 +3422,71 @@ socket read times out; whatever a collection did not read stays on the socket
 and is read by the next one, so a busy page delays an observation rather than
 stalling the step that collects it. Only the page this case attached to is
 observed; another tab of the same browser contributes nothing.
+
+#### Native controls, key chords, full-page screenshots, network mocking, and emulation
+
+- **`browser.select`**: selects an `<option>` on a `<select>` element by exact
+  `value`, normalized visible `label`, or 0-based `index`, fires `input` and
+  `change` events, and returns `{ "value", "label", "index" }`. Accepts `ref`
+  in `da session`.
+- **Right-click and double-click (`browser.click`)**: pass `button: left | right | middle`
+  (default `left`) and/or `count: 1 | 2` (default `1`) on locator, `at`, or
+  `da session` `ref` clicks.
+- **Modifier key chords (`browser.press`)**: combine `Control`/`Ctrl`,
+  `Alt`/`Option`, `Meta`/`Cmd`/`Command`, and `Shift` with `+` (for example
+  `Control+s`, `Ctrl+Shift+Z`, `Alt+Enter`, `Meta+a`, `Shift+Tab`, `Control++`).
+  Command shortcuts (`Control`/`Alt`/`Meta`) suppress printable text injection so
+  shortcuts trigger listeners without typing into focused inputs.
+- **Full-page screenshots (`browser.screenshot`)**: pass `full_page: true` to
+  capture the full scrollable document (`Page.getLayoutMetrics` +
+  `captureBeyondViewport: true`) while masking visible editable fields across
+  the entire page.
+- **Declarative network mocking (`browser.mock`)**: intercepts matching requests
+  via CDP `Fetch` (evaluated last-registered first) using static rules — either
+  fulfill (`status`, `headers`, `body` or `json`, optional `delay_ms` and
+  `times`) or abort (`abort: Failed | Aborted | TimedOut | ConnectionRefused | ...`).
+  Clear all active rules with `browser.mock: { clear: true }`; rules are also
+  cleared automatically when the session closes. Sensitive headers
+  (`Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `X-Auth-Token`) are
+  redacted in reports and session logs while preserving `${env:NAME}` placeholders.
+- **Device and locale emulation (`browser.open`)**: for `da`-launched browsers
+  (refused when `connect` is set), `browser.open` accepts `user_agent`,
+  `device_scale_factor`, `mobile`, `locale`, `timezone`, `geolocation`
+  (`{ latitude, longitude, accuracy? }`), and `permissions` (granted to the
+  target URL origin before navigation).
+
+```yaml
+name: Mock an API and test native controls under mobile emulation
+steps:
+  - browser.open:
+      url: http://127.0.0.1:8080/settings
+      width: 390
+      height: 844
+      device_scale_factor: 2
+      mobile: true
+      locale: en-US
+      timezone: UTC
+      user_agent: "MobilePreview/1.0"
+  - browser.mock:
+      url_pattern: "*/api/plan*"
+      method: POST
+      status: 200
+      json: { saved: true }
+      times: 1
+  - browser.select:
+      css: "#plan"
+      value: enterprise
+  - browser.click:
+      css: "#item-row"
+      button: right
+  - browser.press:
+      key: Control+s
+  - browser.screenshot:
+      path: settings-full.png
+      full_page: true
+  - browser.mock:
+      clear: true
+```
 
 ### Android steps
 

@@ -22,6 +22,8 @@ use tungstenite::Error as WebSocketError;
 use tungstenite::Message;
 use tungstenite::protocol::WebSocket;
 
+use super::mock::{FetchMockAction, FetchMockRule};
+
 /// How long one socket read waits before the deadline is checked again.
 const READ_POLL: Duration = Duration::from_millis(100);
 
@@ -255,14 +257,22 @@ impl MessageQueue {
     }
 }
 
+/// Active CDP `Fetch` interception rules scoped to one attached page session.
+struct FetchMockState {
+    session_id: String,
+    rules: Vec<FetchMockRule>,
+}
+
 /// One connection to a browser's DevTools WebSocket.
 pub struct Connection {
     socket: WebSocket<TcpStream>,
     next_id: u64,
     /// Messages received while waiting for a reply, in arrival order.
     queued: MessageQueue,
-    /// Command IDs abandoned after fail-fast dialog dismissal whose late replies are dropped.
+    /// Command IDs abandoned after fail-fast dialog dismissal or fire-and-forget Fetch responses.
     ignored_reply_ids: Vec<u64>,
+    /// Optional declarative `Fetch` mock rules handled synchronously on incoming events.
+    fetch_mock: Option<FetchMockState>,
 }
 
 /// Result of evaluating a script that returns either a DOM node handle or a JSON value.
@@ -311,7 +321,24 @@ impl Connection {
             next_id: 1,
             queued: MessageQueue::new(),
             ignored_reply_ids: Vec::new(),
+            fetch_mock: None,
         })
+    }
+
+    /// Replaces the active CDP `Fetch` mock rules handled synchronously for `session_id`.
+    pub fn set_fetch_mocks(&mut self, session_id: String, rules: Vec<FetchMockRule>) {
+        if rules.is_empty() {
+            self.fetch_mock = None;
+        } else {
+            self.fetch_mock = Some(FetchMockState { session_id, rules });
+        }
+    }
+
+    /// Returns the currently remaining `Fetch` mock rules (accounting for exhausted `times` limits).
+    pub fn fetch_mock_rules(&self) -> &[FetchMockRule] {
+        self.fetch_mock
+            .as_ref()
+            .map_or(&[], |state| state.rules.as_slice())
     }
 
     /// Sends one command and returns its `result`.
@@ -781,7 +808,9 @@ impl Connection {
             match self.socket.read() {
                 Ok(Message::Text(text)) => {
                     let value = parse_message(text.as_str())?;
-                    if !self.take_ignored_reply(&value) {
+                    if !self.take_ignored_reply(&value)
+                        && !self.maybe_handle_fetch_paused(&value)?
+                    {
                         self.queued.push(value);
                     }
                 }
@@ -842,7 +871,7 @@ impl Connection {
             match self.socket.read() {
                 Ok(Message::Text(text)) => {
                     let value = parse_message(text.as_str())?;
-                    if self.take_ignored_reply(&value) {
+                    if self.take_ignored_reply(&value) || self.maybe_handle_fetch_paused(&value)? {
                         continue;
                     }
                     return Ok(value);
@@ -888,7 +917,100 @@ impl Connection {
         }
     }
 
-    /// Processes already-queued abort or dialog-opening events before continuing a wait.
+    /// Handles a `Fetch.requestPaused` event matching the active mock table and
+    /// returns `Ok(true)` if the event was consumed.
+    fn maybe_handle_fetch_paused(&mut self, message: &Value) -> Result<bool, CdpError> {
+        if message.get("method").and_then(Value::as_str) != Some("Fetch.requestPaused") {
+            return Ok(false);
+        }
+        let Some(state) = self.fetch_mock.as_mut() else {
+            return Ok(false);
+        };
+        if message.get("sessionId").and_then(Value::as_str) != Some(state.session_id.as_str()) {
+            return Ok(false);
+        }
+        let Some(params) = message.get("params") else {
+            return Ok(false);
+        };
+        let Some(request_id) = params.get("requestId").and_then(Value::as_str) else {
+            return Ok(false);
+        };
+        let url = params
+            .pointer("/request/url")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let method = params
+            .pointer("/request/method")
+            .and_then(Value::as_str)
+            .unwrap_or("GET");
+
+        let matched = state
+            .rules
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, rule)| rule.matches(url, method))
+            .map(|(idx, _)| idx);
+
+        let session_id = state.session_id.clone();
+        let (cdp_method, cdp_params, delay_ms) = if let Some(idx) = matched {
+            let action = state.rules[idx].action.clone();
+            let delay = state.rules[idx].delay_ms;
+            if let Some(remaining) = state.rules[idx].remaining_times.as_mut() {
+                if *remaining <= 1 {
+                    state.rules.remove(idx);
+                } else {
+                    *remaining -= 1;
+                }
+            }
+            match action {
+                FetchMockAction::Fulfill {
+                    status,
+                    headers,
+                    body_base64,
+                } => {
+                    let response_headers: Vec<Value> = headers
+                        .into_iter()
+                        .map(|(name, value)| json!({ "name": name, "value": value }))
+                        .collect();
+                    let mut fulfill = json!({
+                        "requestId": request_id,
+                        "responseCode": status,
+                        "responseHeaders": response_headers,
+                    });
+                    if !body_base64.is_empty() {
+                        fulfill["body"] = Value::String(body_base64);
+                    }
+                    ("Fetch.fulfillRequest", fulfill, delay)
+                }
+                FetchMockAction::Abort { reason } => (
+                    "Fetch.failRequest",
+                    json!({
+                        "requestId": request_id,
+                        "errorReason": reason,
+                    }),
+                    delay,
+                ),
+            }
+        } else {
+            (
+                "Fetch.continueRequest",
+                json!({ "requestId": request_id }),
+                0,
+            )
+        };
+
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        let reply_id = self.next_id;
+        self.next_id += 1;
+        self.ignored_reply_ids.push(reply_id);
+        self.write(cdp_method, reply_id, cdp_params, Some(&session_id))?;
+        Ok(true)
+    }
+
+    /// Processes already-queued abort, fetch-paused, or dialog-opening events before continuing a wait.
     fn drain_queued_control<F>(
         &mut self,
         should_abort: &mut F,
@@ -901,6 +1023,19 @@ impl Connection {
         F: FnMut(&Value) -> bool,
     {
         loop {
+            if let Some(fetch_session_id) = self
+                .fetch_mock
+                .as_ref()
+                .map(|state| state.session_id.clone())
+                && let Some(paused) = self.queued.take_where(|message| {
+                    message.get("method").and_then(Value::as_str) == Some("Fetch.requestPaused")
+                        && message.get("sessionId").and_then(Value::as_str)
+                            == Some(fetch_session_id.as_str())
+                })
+            {
+                let _ = self.maybe_handle_fetch_paused(&paused)?;
+                continue;
+            }
             if self.queued.any(&mut *should_abort) {
                 if let Some(id) = outer_id {
                     self.ignored_reply_ids.push(id);
