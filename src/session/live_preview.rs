@@ -1,7 +1,8 @@
-//! Opt-in loopback-only (`127.0.0.1`) CDP Screencast & human takeover bridge.
+//! Loopback-only (`127.0.0.1`) CDP Screencast & human takeover bridge.
 //!
-//! Compiled only when the default-off Cargo feature `live-preview` is enabled,
-//! so the default `da` binary surface and size stay unchanged.
+//! Enabled by default via `live-preview = ["browser"]` with zero extra crates.
+//! Also provides shared loopback HTTP/WebSocket authentication and CDP
+//! screencast/input relay primitives for `da playground` and `da browser-bridge`.
 //!
 //! Security boundaries:
 //! - Hardcoded to `127.0.0.1` (remote IDE setups must tunnel over SSH/TLS).
@@ -29,8 +30,8 @@ use crate::session::{self, store};
 
 /// Maximum HTTP request header size accepted on the loopback bridge.
 const MAX_HEADER_BYTES: usize = 16 * 1024;
-/// Maximum HTTP JSON request body size accepted on `/pause`.
-const MAX_BODY_BYTES: usize = 8 * 1024;
+/// Maximum HTTP JSON request body size accepted on loopback JSON endpoints.
+const MAX_BODY_BYTES: usize = 256 * 1024;
 /// Socket read/poll slice for responsive shutdown and bidirectional CDP relay.
 const POLL_SLICE: Duration = Duration::from_millis(25);
 /// Timeout for initial CDP connection / attach / screencast control calls.
@@ -79,9 +80,9 @@ impl BridgeConfig {
 
 /// Owned CDP endpoint extracted from a session's persisted `handles.browser`.
 #[derive(Debug, Clone)]
-struct OwnedBrowserTarget {
-    websocket_url: String,
-    target_id: String,
+pub(crate) struct OwnedBrowserTarget {
+    pub(crate) websocket_url: String,
+    pub(crate) target_id: String,
 }
 
 /// Shared runtime metrics and control state for one running bridge instance.
@@ -206,7 +207,7 @@ impl Drop for LivePreviewBridge {
 }
 
 /// Generates a 256-bit URL-safe random bearer token using `tungstenite`'s CSPRNG key generator.
-fn generate_bearer_token() -> String {
+pub(crate) fn generate_bearer_token() -> String {
     let part1 = tungstenite::handshake::client::generate_key();
     let part2 = tungstenite::handshake::client::generate_key();
     let combined = format!("{part1}{part2}");
@@ -222,7 +223,7 @@ fn generate_bearer_token() -> String {
 }
 
 /// Constant-time byte slice equality for bearer token verification.
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
@@ -233,7 +234,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
-fn load_owned_browser_target(
+pub(crate) fn load_owned_browser_target(
     session_dir: &Path,
     session_id: &str,
 ) -> Result<OwnedBrowserTarget, String> {
@@ -273,7 +274,7 @@ fn load_owned_browser_target(
     })
 }
 
-fn is_loopback_ws_url(url: &str) -> bool {
+pub(crate) fn is_loopback_ws_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("ws://") else {
         return false;
     };
@@ -281,7 +282,7 @@ fn is_loopback_ws_url(url: &str) -> bool {
     is_loopback_authority(authority)
 }
 
-fn is_loopback_origin(origin: &str) -> bool {
+pub(crate) fn is_loopback_origin(origin: &str) -> bool {
     let trimmed = origin.trim();
     let rest = trimmed
         .strip_prefix("http://")
@@ -295,21 +296,34 @@ fn is_loopback_origin(origin: &str) -> bool {
     is_loopback_authority(rest)
 }
 
-fn is_loopback_authority(authority: &str) -> bool {
-    if authority.contains('@') {
+pub(crate) fn is_loopback_authority(authority: &str) -> bool {
+    let authority = authority.trim();
+    if authority.is_empty() || authority.contains('@') {
         return false;
     }
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
         let Some((ipv6, tail)) = bracketed.split_once(']') else {
             return false;
         };
-        if !tail.is_empty() && !tail.starts_with(':') {
+        if tail.is_empty() {
+            (ipv6, None)
+        } else if let Some(port_str) = tail.strip_prefix(':') {
+            (ipv6, Some(port_str))
+        } else {
             return false;
         }
-        ipv6
+    } else if let Some((h, port_str)) = authority.split_once(':') {
+        (h, Some(port_str))
     } else {
-        authority.split(':').next().unwrap_or("")
+        (authority, None)
     };
+    if let Some(port_str) = port
+        && (port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+            || port_str.parse::<u16>().is_err())
+    {
+        return false;
+    }
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
 }
 
@@ -338,16 +352,16 @@ fn accept_loop(listener: TcpListener, shared: Arc<BridgeShared>) {
     }
 }
 
-struct HttpHead {
-    method: String,
-    target: String,
-    headers: Vec<(String, String)>,
-    raw_head: Vec<u8>,
-    extra_bytes: Vec<u8>,
+pub(crate) struct HttpHead {
+    pub(crate) method: String,
+    pub(crate) target: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) raw_head: Vec<u8>,
+    pub(crate) extra_bytes: Vec<u8>,
 }
 
 impl HttpHead {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
@@ -355,7 +369,7 @@ impl HttpHead {
     }
 }
 
-fn read_http_head(stream: &mut TcpStream) -> Result<HttpHead, &'static str> {
+pub(crate) fn read_http_head(stream: &mut TcpStream) -> Result<HttpHead, &'static str> {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -409,7 +423,7 @@ fn find_header_end(bytes: &[u8]) -> Option<usize> {
         .map(|pos| pos + 4)
 }
 
-fn write_http_json(stream: &mut TcpStream, status: &str, body: &Value) {
+pub(crate) fn write_http_json(stream: &mut TcpStream, status: &str, body: &Value) {
     let payload = body.to_string();
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{payload}",
@@ -421,9 +435,9 @@ fn write_http_json(stream: &mut TcpStream, status: &str, body: &Value) {
 
 /// Replays already-read HTTP head bytes before delegating to the underlying `TcpStream`,
 /// allowing `tungstenite::accept` to complete the WebSocket handshake cleanly after auth.
-struct PrefixedStream {
-    prefix: Cursor<Vec<u8>>,
-    stream: TcpStream,
+pub(crate) struct PrefixedStream {
+    pub(crate) prefix: Cursor<Vec<u8>>,
+    pub(crate) stream: TcpStream,
 }
 
 impl Read for PrefixedStream {
@@ -455,6 +469,16 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<BridgeShared>) {
         );
         return;
     };
+
+    // Defense-in-depth against DNS rebinding: require a loopback Host header.
+    if !head.header("host").is_some_and(is_loopback_authority) {
+        write_http_json(
+            &mut stream,
+            "403 Forbidden",
+            &json!({ "ok": false, "error": "non-loopback Host refused" }),
+        );
+        return;
+    }
 
     // Defense-in-depth against Cross-Site WebSocket Hijacking (CSWSH): reject
     // any browser request originating from a non-loopback Origin.
@@ -539,7 +563,7 @@ fn handle_http_status(stream: &mut TcpStream, shared: &BridgeShared) {
     write_http_json(stream, "200 OK", &body);
 }
 
-fn read_optional_json_body(
+pub(crate) fn read_optional_json_body(
     stream: &mut TcpStream,
     head: &HttpHead,
 ) -> Result<Option<Value>, String> {
@@ -618,7 +642,41 @@ fn handle_http_resume(stream: &mut TcpStream, shared: &BridgeShared) {
     }
 }
 
-fn handle_ws_client(mut ws: tungstenite::WebSocket<PrefixedStream>, shared: Arc<BridgeShared>) {
+/// Runtime parameters shared by [`LivePreviewBridge`] and `da playground` for one
+/// authenticated WebSocket CDP screencast and human-takeover relay.
+pub(crate) struct ScreencastRelayParams<'a> {
+    pub(crate) session_dir: &'a Path,
+    pub(crate) session_id: &'a str,
+    pub(crate) format: &'a str,
+    pub(crate) quality: u8,
+    pub(crate) max_width: Option<u32>,
+    pub(crate) max_height: Option<u32>,
+    pub(crate) shutdown: &'a AtomicBool,
+    pub(crate) active_clients: &'a AtomicUsize,
+    pub(crate) frames_sent: &'a AtomicU64,
+}
+
+fn handle_ws_client(ws: tungstenite::WebSocket<PrefixedStream>, shared: Arc<BridgeShared>) {
+    relay_screencast_ws(
+        ws,
+        &ScreencastRelayParams {
+            session_dir: &shared.session_dir,
+            session_id: &shared.session_id,
+            format: &shared.format,
+            quality: shared.quality,
+            max_width: shared.max_width,
+            max_height: shared.max_height,
+            shutdown: &shared.shutdown,
+            active_clients: &shared.active_clients,
+            frames_sent: &shared.frames_sent,
+        },
+    );
+}
+
+pub(crate) fn relay_screencast_ws(
+    mut ws: tungstenite::WebSocket<PrefixedStream>,
+    params: &ScreencastRelayParams<'_>,
+) {
     let _ = ws.get_ref().stream.set_read_timeout(Some(POLL_SLICE));
     let _ = ws
         .get_ref()
@@ -627,7 +685,7 @@ fn handle_ws_client(mut ws: tungstenite::WebSocket<PrefixedStream>, shared: Arc<
 
     // Refresh owned browser target from state.json in case tabs changed, still
     // strictly owned by this session.
-    let target = match load_owned_browser_target(&shared.session_dir, &shared.session_id) {
+    let target = match load_owned_browser_target(params.session_dir, params.session_id) {
         Ok(target) => target,
         Err(msg) => {
             let _ = ws.send(Message::Text(
@@ -693,14 +751,17 @@ fn handle_ws_client(mut ws: tungstenite::WebSocket<PrefixedStream>, shared: Arc<
     );
 
     let mut screencast_params = Map::new();
-    screencast_params.insert("format".to_string(), Value::String(shared.format.clone()));
-    if shared.format == "jpeg" {
-        screencast_params.insert("quality".to_string(), json!(shared.quality));
+    screencast_params.insert(
+        "format".to_string(),
+        Value::String(params.format.to_string()),
+    );
+    if params.format == "jpeg" {
+        screencast_params.insert("quality".to_string(), json!(params.quality));
     }
-    if let Some(max_w) = shared.max_width {
+    if let Some(max_w) = params.max_width {
         screencast_params.insert("maxWidth".to_string(), json!(max_w));
     }
-    if let Some(max_h) = shared.max_height {
+    if let Some(max_h) = params.max_height {
         screencast_params.insert("maxHeight".to_string(), json!(max_h));
     }
     if let Err(err) = cdp.call(
@@ -719,26 +780,26 @@ fn handle_ws_client(mut ws: tungstenite::WebSocket<PrefixedStream>, shared: Arc<
         return;
     }
 
-    shared.active_clients.fetch_add(1, Ordering::Relaxed);
+    params.active_clients.fetch_add(1, Ordering::Relaxed);
     struct ActiveClientGuard<'a>(&'a AtomicUsize);
     impl Drop for ActiveClientGuard<'_> {
         fn drop(&mut self) {
             self.0.fetch_sub(1, Ordering::Relaxed);
         }
     }
-    let _active_guard = ActiveClientGuard(&shared.active_clients);
+    let _active_guard = ActiveClientGuard(params.active_clients);
     let _ = ws.send(Message::Text(
         json!({
             "type": "ready",
-            "session_id": shared.session_id,
+            "session_id": params.session_id,
             "target_id": target.target_id,
-            "format": shared.format,
+            "format": params.format,
         })
         .to_string()
         .into(),
     ));
 
-    while !shared.shutdown.load(Ordering::Relaxed) {
+    while !params.shutdown.load(Ordering::Relaxed) {
         // 1. Drain CDP events and forward `Page.screencastFrame` to the host.
         if cdp.poll_messages().is_err() {
             let _ = ws.send(Message::Text(
@@ -757,8 +818,8 @@ fn handle_ws_client(mut ws: tungstenite::WebSocket<PrefixedStream>, shared: Arc<
                     .get("sessionId")
                     .and_then(Value::as_str)
                     .is_none_or(|sid| sid == page_session_id);
-                if matches_session && let Some(params) = msg.get("params") {
-                    if let Some(frame_sid) = params.get("sessionId").and_then(Value::as_i64) {
+                if matches_session && let Some(frame_params) = msg.get("params") {
+                    if let Some(frame_sid) = frame_params.get("sessionId").and_then(Value::as_i64) {
                         let _ = cdp.call(
                             "Page.screencastFrameAck",
                             json!({ "sessionId": frame_sid }),
@@ -766,13 +827,13 @@ fn handle_ws_client(mut ws: tungstenite::WebSocket<PrefixedStream>, shared: Arc<
                             Deadline::after(CDP_INPUT_TIMEOUT),
                         );
                     }
-                    shared.frames_sent.fetch_add(1, Ordering::Relaxed);
+                    params.frames_sent.fetch_add(1, Ordering::Relaxed);
                     let outbound = json!({
                         "type": "frame",
-                        "format": shared.format,
-                        "data": params.get("data").cloned().unwrap_or(Value::Null),
-                        "metadata": params.get("metadata").cloned().unwrap_or(Value::Null),
-                        "frame_session_id": params.get("sessionId").cloned().unwrap_or(Value::Null),
+                        "format": params.format,
+                        "data": frame_params.get("data").cloned().unwrap_or(Value::Null),
+                        "metadata": frame_params.get("metadata").cloned().unwrap_or(Value::Null),
+                        "frame_session_id": frame_params.get("sessionId").cloned().unwrap_or(Value::Null),
                     });
                     if ws.send(Message::Text(outbound.to_string().into())).is_err() {
                         client_closed = true;
@@ -794,9 +855,13 @@ fn handle_ws_client(mut ws: tungstenite::WebSocket<PrefixedStream>, shared: Arc<
         // 2. Read one host control or human-input message if available.
         match ws.read() {
             Ok(Message::Text(text)) => {
-                if let Some(reply) =
-                    handle_ws_input_message(&text, &mut cdp, &page_session_id, &shared)
-                    && ws.send(Message::Text(reply.to_string().into())).is_err()
+                if let Some(reply) = handle_ws_input_message(
+                    &text,
+                    &mut cdp,
+                    &page_session_id,
+                    params.session_dir,
+                    params.session_id,
+                ) && ws.send(Message::Text(reply.to_string().into())).is_err()
                 {
                     break;
                 }
@@ -842,7 +907,8 @@ fn handle_ws_input_message(
     raw: &str,
     cdp: &mut Connection,
     page_session_id: &str,
-    shared: &BridgeShared,
+    session_dir: &Path,
+    session_id: &str,
 ) -> Option<Value> {
     let msg: Value = match serde_json::from_str(raw) {
         Ok(val) => val,
@@ -975,7 +1041,7 @@ fn handle_ws_input_message(
         }
         "pause" => {
             let reason = msg.get("reason").and_then(Value::as_str);
-            match session::pause_session_dir(&shared.session_dir, &shared.session_id, reason) {
+            match session::pause_session_dir(session_dir, session_id, reason) {
                 Ok(mut payload) => {
                     payload["type"] = json!("state");
                     Some(payload)
@@ -983,7 +1049,7 @@ fn handle_ws_input_message(
                 Err((_code, _kind, err)) => Some(json!({ "type": "error", "message": err })),
             }
         }
-        "resume" => match session::resume_session_dir(&shared.session_dir, &shared.session_id) {
+        "resume" => match session::resume_session_dir(session_dir, session_id) {
             Ok(mut payload) => {
                 payload["type"] = json!("state");
                 Some(payload)
@@ -1027,6 +1093,12 @@ mod tests {
         assert!(!is_loopback_origin("https://evil.example"));
         assert!(!is_loopback_origin("http://127.0.0.1.evil.example"));
         assert!(!is_loopback_origin("http://127.0.0.1@evil.example"));
+        assert!(!is_loopback_authority("127.0.0.1:notaport"));
+        assert!(!is_loopback_authority("127.0.0.1:9224:extra"));
+        assert!(!is_loopback_authority("rebind.evil.example:9224"));
+        assert!(is_loopback_authority("127.0.0.1:9224"));
+        assert!(is_loopback_authority("[::1]:9224"));
+        assert!(is_loopback_authority("localhost"));
 
         assert!(is_loopback_ws_url("ws://127.0.0.1:9222/devtools/browser/1"));
         assert!(is_loopback_ws_url("ws://localhost:9222/devtools/browser/1"));

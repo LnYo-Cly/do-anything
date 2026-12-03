@@ -1,0 +1,644 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>do-anything (da) Playground</title>
+  <style>
+    :root {
+      --bg: #0b1120; --panel: #111827; --card: #1f2937; --border: #334155;
+      --text: #e2e8f0; --muted: #94a3b8; --accent: #3b82f6; --accent-hover: #2563eb;
+      --ok: #22c55e; --warn: #f59e0b; --err: #ef4444;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 13px; }
+    body { display: grid; grid-template-rows: 48px 1fr; overflow: hidden; }
+    header {
+      display: flex; align-items: center; gap: 10px; padding: 0 14px;
+      background: var(--panel); border-bottom: 1px solid var(--border);
+    }
+    .brand { font-weight: 700; letter-spacing: 0.2px; white-space: nowrap; }
+    .brand span { color: var(--accent); }
+    .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--card); border: 1px solid var(--border); color: var(--muted); white-space: nowrap; }
+    .pill.ok { color: #86efac; border-color: #166534; background: #052e16; }
+    .pill.warn { color: #fde68a; border-color: #92400e; background: #451a03; }
+    .url-bar { flex: 1; display: flex; gap: 6px; min-width: 180px; }
+    input, textarea, select {
+      background: #0f172a; color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 6px 9px; font-family: inherit; font-size: 12px;
+    }
+    input:focus, textarea:focus, select:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
+    button {
+      background: var(--card); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 6px 11px; font-size: 12px; font-weight: 600;
+      cursor: pointer; white-space: nowrap;
+    }
+    button:hover { border-color: #64748b; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.primary:hover { background: var(--accent-hover); }
+    button.warn { background: #92400e; border-color: #b45309; color: #fef3c7; }
+    button.ok { background: #166534; border-color: #15803d; color: #dcfce7; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    main { display: grid; grid-template-columns: minmax(420px, 1.35fr) minmax(360px, 1fr); overflow: hidden; }
+    .left { display: grid; grid-template-rows: 1fr 190px; border-right: 1px solid var(--border); overflow: hidden; }
+    .stage-wrap {
+      position: relative; background: #020617; display: flex; align-items: center;
+      justify-content: center; overflow: auto; padding: 12px;
+    }
+    #stage {
+      max-width: 100%; max-height: 100%; border: 1px solid var(--border);
+      border-radius: 6px; background: #0f172a; cursor: crosshair; outline: none;
+    }
+    .stage-placeholder {
+      position: absolute; text-align: center; color: var(--muted); max-width: 360px;
+      pointer-events: none; line-height: 1.5;
+    }
+    .stage-hud {
+      position: absolute; top: 10px; left: 12px; display: flex; gap: 6px; pointer-events: none;
+    }
+    .timeline {
+      background: var(--panel); border-top: 1px solid var(--border);
+      display: flex; flex-direction: column; overflow: hidden;
+    }
+    .section-head {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 6px 12px; border-bottom: 1px solid var(--border); font-weight: 600; font-size: 12px;
+      color: var(--muted);
+    }
+    .timeline-list { flex: 1; overflow: auto; padding: 6px 10px; font-family: var(--mono); font-size: 11px; }
+    .step-row { display: flex; gap: 8px; padding: 3px 4px; border-bottom: 1px solid #1e293b; align-items: baseline; }
+    .step-ok { color: var(--ok); }
+    .step-fail { color: var(--err); }
+    .step-meta { color: var(--muted); margin-left: auto; }
+    .right { display: flex; flex-direction: column; background: var(--panel); overflow: hidden; }
+    .tabs { display: flex; border-bottom: 1px solid var(--border); background: #0f172a; }
+    .tab {
+      flex: 1; border: 0; border-bottom: 2px solid transparent; border-radius: 0;
+      background: transparent; color: var(--muted); padding: 9px 6px;
+    }
+    .tab.active { color: var(--text); border-bottom-color: var(--accent); background: var(--panel); }
+    .pane { display: none; flex: 1; overflow: auto; padding: 12px; flex-direction: column; gap: 10px; }
+    .pane.active { display: flex; }
+    .group { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+    .group h3 { margin: 0; font-size: 12px; color: #cbd5e1; display: flex; justify-content: space-between; align-items: center; }
+    .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    .row input, .row select { flex: 1; min-width: 90px; }
+    label.chk { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); cursor: pointer; }
+    pre.out {
+      margin: 0; padding: 10px; background: #020617; border: 1px solid var(--border);
+      border-radius: 6px; font-family: var(--mono); font-size: 11px; overflow: auto;
+      white-space: pre-wrap; word-break: break-word; max-height: 260px; color: #cbd5e1;
+    }
+    .ref-item {
+      display: flex; align-items: center; gap: 6px; padding: 5px 6px;
+      border-bottom: 1px solid #1e293b; font-size: 11px;
+    }
+    .ref-code { font-family: var(--mono); color: #93c5fd; font-weight: 700; min-width: 34px; }
+    .ref-role { color: #a78bfa; font-family: var(--mono); }
+    .ref-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .auth-overlay {
+      position: fixed; inset: 0; background: rgba(2, 6, 23, 0.92); display: none;
+      align-items: center; justify-content: center; z-index: 20;
+    }
+    .auth-box {
+      width: 380px; background: var(--panel); border: 1px solid var(--border);
+      border-radius: 10px; padding: 18px; display: flex; flex-direction: column; gap: 10px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">do-anything <span>playground</span></div>
+    <span id="sessionPill" class="pill">session: —</span>
+    <span id="wsPill" class="pill">stream: idle</span>
+    <div class="url-bar">
+      <input id="urlInput" type="text" placeholder="https://example.com or http://127.0.0.1:8080" style="flex:1" />
+      <button id="openBtn" class="primary" type="button">Open</button>
+    </div>
+    <button id="pauseBtn" class="warn" type="button">Pause / Takeover</button>
+    <button id="resumeBtn" class="ok" type="button" style="display:none">Resume Agent</button>
+  </header>
+
+  <main>
+    <section class="left">
+      <div class="stage-wrap">
+        <div class="stage-hud">
+          <span id="takeoverHint" class="pill">Click canvas to interact (Pause for human takeover)</span>
+          <span id="framesPill" class="pill">frames: 0</span>
+        </div>
+        <canvas id="stage" width="1280" height="800" tabindex="0"></canvas>
+        <div id="placeholder" class="stage-placeholder">
+          Enter a URL above and click <strong>Open</strong> to launch a browser tab and start the live CDP screencast.<br />
+          Click directly on the canvas to forward mouse &amp; keyboard events.
+        </div>
+      </div>
+      <div class="timeline">
+        <div class="section-head">
+          <span>Step Timeline &amp; Telemetry</span>
+          <button id="refreshStatusBtn" type="button" style="padding:2px 8px">Refresh</button>
+        </div>
+        <div id="timelineList" class="timeline-list"></div>
+      </div>
+    </section>
+
+    <aside class="right">
+      <div class="tabs">
+        <button class="tab active" data-tab="ai" type="button">AI Explore</button>
+        <button class="tab" data-tab="step" type="button">Step</button>
+        <button class="tab" data-tab="snapshot" type="button">Snapshot</button>
+        <button class="tab" data-tab="export" type="button">YAML Export</button>
+      </div>
+
+      <div id="pane-ai" class="pane active">
+        <div class="group">
+          <h3>Autonomous Act (<code>da session act</code>)</h3>
+          <textarea id="actGoal" rows="2" placeholder="Describe a goal, e.g. Fill email and submit checkout"></textarea>
+          <div class="row">
+            <label class="chk"><input id="actSom" type="checkbox" /> SoM badges</label>
+            <label class="chk"><input id="actShot" type="checkbox" /> Screenshot</label>
+            <input id="actMaxSteps" type="number" value="6" min="1" max="50" style="max-width:74px" title="Max steps" />
+            <button id="actBtn" class="primary" type="button">Run Act</button>
+          </div>
+        </div>
+
+        <div class="group">
+          <h3>Visual Locate (<code>da session locate</code>)</h3>
+          <input id="locateQuery" type="text" placeholder="Describe target element, e.g. the blue Retry icon" />
+          <div class="row">
+            <label class="chk"><input id="locateClick" type="checkbox" checked /> Click</label>
+            <label class="chk"><input id="locateSom" type="checkbox" /> SoM</label>
+            <label class="chk"><input id="locateDeep" type="checkbox" /> Deep-think</label>
+            <button id="locateBtn" class="primary" type="button">Locate</button>
+          </div>
+        </div>
+
+        <div class="group">
+          <h3>Extract &amp; Wait-For</h3>
+          <div class="row">
+            <input id="extractQuery" type="text" placeholder="Extract JSON data, e.g. Q4 revenue number" />
+            <button id="extractBtn" type="button">Extract</button>
+          </div>
+          <div class="row">
+            <input id="waitAssertion" type="text" placeholder="Wait until assertion holds, e.g. Build READY" />
+            <button id="waitBtn" type="button">Wait-For</button>
+          </div>
+        </div>
+
+        <pre id="aiOutput" class="out">Ready.</pre>
+      </div>
+
+      <div id="pane-step" class="pane">
+        <div class="group">
+          <h3>Run Deterministic Step (<code>da session step</code>)</h3>
+          <div class="row">
+            <select id="stepAction">
+              <option value="browser.click">browser.click</option>
+              <option value="browser.type">browser.type</option>
+              <option value="browser.select">browser.select</option>
+              <option value="browser.press">browser.press</option>
+              <option value="browser.read">browser.read</option>
+              <option value="browser.wait">browser.wait</option>
+              <option value="browser.hover">browser.hover</option>
+              <option value="browser.scroll">browser.scroll</option>
+            </select>
+            <button id="runStepBtn" class="primary" type="button">Run Step</button>
+          </div>
+          <textarea id="stepArgs" rows="5" style="font-family:var(--mono)">{"role":"button","name":"Submit"}</textarea>
+        </div>
+        <pre id="stepOutput" class="out">Ready.</pre>
+      </div>
+
+      <div id="pane-snapshot" class="pane">
+        <div class="row">
+          <input id="refFilter" type="text" placeholder="Filter refs by role or name..." />
+          <button id="snapBtn" class="primary" type="button">Take Snapshot</button>
+        </div>
+        <div class="row">
+          <input id="quickTypeText" type="text" placeholder="Text to type when clicking Type on a ref" />
+        </div>
+        <div id="refList" style="flex:1;overflow:auto;border:1px solid var(--border);border-radius:6px;background:#020617"></div>
+      </div>
+
+      <div id="pane-export" class="pane">
+        <div class="row">
+          <input id="caseNameInput" type="text" placeholder="Case name (optional)" />
+          <button id="exportBtn" class="primary" type="button">Export YAML</button>
+          <button id="copyYamlBtn" type="button">Copy</button>
+          <button id="dlYamlBtn" type="button">Download</button>
+        </div>
+        <pre id="yamlOutput" class="out" style="max-height:none;flex:1"># Click "Export YAML" to compile recorded steps into a zero-token da run case.</pre>
+      </div>
+    </aside>
+  </main>
+
+  <div id="authOverlay" class="auth-overlay">
+    <div class="auth-box">
+      <h3 style="margin:0">Enter Playground Bearer Token</h3>
+      <p style="margin:0;color:var(--muted);font-size:12px">Paste the token printed by <code>da playground</code> (kept in page memory only).</p>
+      <input id="manualToken" type="password" placeholder="Bearer token" />
+      <button id="authSubmitBtn" class="primary" type="button">Unlock</button>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      let token = "";
+      if (window.location.hash && window.location.hash.includes("token=")) {
+        const params = new URLSearchParams(window.location.hash.slice(1));
+        token = params.get("token") || "";
+        try { window.history.replaceState(null, "", "/"); } catch {}
+      }
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d");
+      const placeholder = document.getElementById("placeholder");
+      const wsPill = document.getElementById("wsPill");
+      const sessionPill = document.getElementById("sessionPill");
+      const framesPill = document.getElementById("framesPill");
+      const pauseBtn = document.getElementById("pauseBtn");
+      const resumeBtn = document.getElementById("resumeBtn");
+      const timelineList = document.getElementById("timelineList");
+      const aiOutput = document.getElementById("aiOutput");
+      const stepOutput = document.getElementById("stepOutput");
+      const yamlOutput = document.getElementById("yamlOutput");
+      const refList = document.getElementById("refList");
+
+      let ws = null;
+      let frameCount = 0;
+      let lastMeta = { deviceWidth: 1280, deviceHeight: 800 };
+      let lastSnapshotElements = [];
+      let lastYaml = "";
+
+      function showAuthPrompt() {
+        document.getElementById("authOverlay").style.display = "flex";
+      }
+
+      async function api(method, path, body) {
+        const opts = {
+          method,
+          headers: { Authorization: "Bearer " + token },
+        };
+        if (body !== undefined) {
+          opts.headers["Content-Type"] = "application/json";
+          opts.body = JSON.stringify(body);
+        }
+        const res = await fetch(path, opts);
+        if (res.status === 401) {
+          showAuthPrompt();
+          throw new Error("Unauthorized: invalid or missing bearer token");
+        }
+        const data = await res.json();
+        return data;
+      }
+
+      function renderTimeline(steps) {
+        timelineList.innerHTML = "";
+        (steps || []).forEach((s) => {
+          const div = document.createElement("div");
+          div.className = "step-row";
+          const ok = s.status === "passed";
+          const stSpan = document.createElement("span");
+          stSpan.className = ok ? "step-ok" : "step-fail";
+          stSpan.textContent = "#" + s.index + " " + s.status;
+          const actSpan = document.createElement("span");
+          actSpan.textContent = s.action + (s.used_ref ? " [" + s.used_ref + "]" : "");
+          const metaSpan = document.createElement("span");
+          metaSpan.className = "step-meta";
+          const tok = s.usage && s.usage.total_tokens ? " · " + s.usage.total_tokens + " tok" : "";
+          metaSpan.textContent = (s.duration_ms || 0) + "ms" + tok;
+          div.append(stSpan, actSpan, metaSpan);
+          timelineList.appendChild(div);
+        });
+        timelineList.scrollTop = timelineList.scrollHeight;
+      }
+
+      function applyPauseUi(paused) {
+        pauseBtn.style.display = paused ? "none" : "inline-block";
+        resumeBtn.style.display = paused ? "inline-block" : "none";
+        document.getElementById("takeoverHint").className = paused ? "pill warn" : "pill";
+        document.getElementById("takeoverHint").textContent = paused
+          ? "HUMAN TAKEOVER ACTIVE (agent steps paused)"
+          : "Live preview active — click Pause for exclusive human takeover";
+      }
+
+      async function refreshStatus() {
+        try {
+          const st = await api("GET", "/api/status");
+          sessionPill.textContent = "session: " + (st.session_id || "—");
+          sessionPill.className = st.has_browser ? "pill ok" : "pill";
+          applyPauseUi(Boolean(st.paused_for_human));
+          renderTimeline(st.steps || []);
+        } catch (err) {
+          aiOutput.textContent = String(err);
+        }
+      }
+
+      function connectWs() {
+        if (!token) return;
+        if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        ws = new WebSocket(proto + "//" + window.location.host + "/ws");
+        wsPill.textContent = "stream: connecting";
+        ws.addEventListener("open", () => {
+          ws.send(JSON.stringify({ type: "auth", token }));
+        });
+        ws.addEventListener("message", (ev) => {
+          let msg;
+          try { msg = JSON.parse(ev.data); } catch { return; }
+          if (msg.type === "ready") {
+            wsPill.textContent = "stream: live";
+            wsPill.className = "pill ok";
+            placeholder.style.display = "none";
+          } else if (msg.type === "waiting_for_browser") {
+            wsPill.textContent = "stream: waiting";
+            wsPill.className = "pill";
+          } else if (msg.type === "frame" && msg.data) {
+            frameCount += 1;
+            framesPill.textContent = "frames: " + frameCount;
+            placeholder.style.display = "none";
+            if (msg.metadata && msg.metadata.deviceWidth) {
+              lastMeta = msg.metadata;
+            }
+            const img = new Image();
+            img.onload = () => {
+              if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
+                canvas.width = img.naturalWidth;
+                canvas.height = img.naturalHeight;
+              }
+              ctx.drawImage(img, 0, 0);
+            };
+            img.src = "data:image/" + (msg.format || "jpeg") + ";base64," + msg.data;
+          } else if (msg.type === "state" && typeof msg.paused_for_human === "boolean") {
+            applyPauseUi(msg.paused_for_human);
+          } else if (msg.type === "closed" || msg.type === "error") {
+            wsPill.textContent = "stream: " + (msg.reason || msg.message || "closed");
+            wsPill.className = "pill warn";
+          }
+        });
+        ws.addEventListener("close", () => {
+          wsPill.textContent = "stream: closed";
+          wsPill.className = "pill";
+          ws = null;
+          setTimeout(connectWs, 1500);
+        });
+      }
+
+      function canvasCoords(ev) {
+        const rect = canvas.getBoundingClientRect();
+        const scaleX = (lastMeta.deviceWidth || canvas.width || 1280) / Math.max(rect.width, 1);
+        const scaleY = (lastMeta.deviceHeight || canvas.height || 800) / Math.max(rect.height, 1);
+        return {
+          x: Math.round((ev.clientX - rect.left) * scaleX),
+          y: Math.round((ev.clientY - rect.top) * scaleY),
+        };
+      }
+
+      function sendWs(obj) {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(obj));
+        }
+      }
+
+      canvas.addEventListener("mousedown", (ev) => {
+        canvas.focus();
+        const { x, y } = canvasCoords(ev);
+        const button = ev.button === 2 ? "right" : ev.button === 1 ? "middle" : "left";
+        sendWs({ type: "mouse", event_type: "mousePressed", x, y, button, click_count: 1 });
+      });
+      canvas.addEventListener("mouseup", (ev) => {
+        const { x, y } = canvasCoords(ev);
+        const button = ev.button === 2 ? "right" : ev.button === 1 ? "middle" : "left";
+        sendWs({ type: "mouse", event_type: "mouseReleased", x, y, button, click_count: 1 });
+      });
+      canvas.addEventListener("wheel", (ev) => {
+        ev.preventDefault();
+        const { x, y } = canvasCoords(ev);
+        sendWs({ type: "mouse", event_type: "mouseWheel", x, y, delta_x: ev.deltaX, delta_y: ev.deltaY });
+      }, { passive: false });
+      canvas.addEventListener("keydown", (ev) => {
+        ev.preventDefault();
+        if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+          sendWs({ type: "insert_text", text: ev.key });
+        } else {
+          sendWs({ type: "key", event_type: "keyDown", key: ev.key, code: ev.code });
+          sendWs({ type: "key", event_type: "keyUp", key: ev.key, code: ev.code });
+        }
+      });
+
+      document.querySelectorAll(".tab").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+          document.querySelectorAll(".pane").forEach((p) => p.classList.remove("active"));
+          btn.classList.add("active");
+          document.getElementById("pane-" + btn.dataset.tab).classList.add("active");
+        });
+      });
+
+      document.getElementById("openBtn").addEventListener("click", async () => {
+        const url = document.getElementById("urlInput").value.trim();
+        if (!url) return;
+        aiOutput.textContent = "Opening " + url + "...";
+        try {
+          const res = await api("POST", "/api/open", { url });
+          aiOutput.textContent = JSON.stringify(res, null, 2);
+          await refreshStatus();
+          connectWs();
+        } catch (err) {
+          aiOutput.textContent = String(err);
+        }
+      });
+
+      pauseBtn.addEventListener("click", async () => {
+        const res = await api("POST", "/api/pause", { reason: "playground human takeover" });
+        applyPauseUi(Boolean(res.paused_for_human));
+      });
+      resumeBtn.addEventListener("click", async () => {
+        const res = await api("POST", "/api/resume", {});
+        applyPauseUi(Boolean(res.paused_for_human));
+      });
+      document.getElementById("refreshStatusBtn").addEventListener("click", refreshStatus);
+
+      document.getElementById("actBtn").addEventListener("click", async () => {
+        const goal = document.getElementById("actGoal").value.trim();
+        if (!goal) return;
+        aiOutput.textContent = "Running AI act...";
+        try {
+          const res = await api("POST", "/api/act", {
+            goal,
+            max_steps: Number(document.getElementById("actMaxSteps").value || 6),
+            som: document.getElementById("actSom").checked,
+            screenshot: document.getElementById("actShot").checked,
+          });
+          aiOutput.textContent = JSON.stringify(res, null, 2);
+          await refreshStatus();
+        } catch (err) { aiOutput.textContent = String(err); }
+      });
+
+      document.getElementById("locateBtn").addEventListener("click", async () => {
+        const query = document.getElementById("locateQuery").value.trim();
+        if (!query) return;
+        aiOutput.textContent = "Running visual locate...";
+        try {
+          const res = await api("POST", "/api/locate", {
+            query,
+            click: document.getElementById("locateClick").checked,
+            som: document.getElementById("locateSom").checked,
+            deep_think: document.getElementById("locateDeep").checked,
+          });
+          aiOutput.textContent = JSON.stringify(res, null, 2);
+          await refreshStatus();
+        } catch (err) { aiOutput.textContent = String(err); }
+      });
+
+      document.getElementById("extractBtn").addEventListener("click", async () => {
+        const query = document.getElementById("extractQuery").value.trim();
+        if (!query) return;
+        aiOutput.textContent = "Extracting...";
+        try {
+          const res = await api("POST", "/api/extract", { query, screenshot: true });
+          aiOutput.textContent = JSON.stringify(res, null, 2);
+          await refreshStatus();
+        } catch (err) { aiOutput.textContent = String(err); }
+      });
+
+      document.getElementById("waitBtn").addEventListener("click", async () => {
+        const assertion = document.getElementById("waitAssertion").value.trim();
+        if (!assertion) return;
+        aiOutput.textContent = "Waiting for assertion...";
+        try {
+          const res = await api("POST", "/api/wait-for", { assertion });
+          aiOutput.textContent = JSON.stringify(res, null, 2);
+          await refreshStatus();
+        } catch (err) { aiOutput.textContent = String(err); }
+      });
+
+      document.getElementById("runStepBtn").addEventListener("click", async () => {
+        const action = document.getElementById("stepAction").value;
+        const with_raw = document.getElementById("stepArgs").value.trim();
+        stepOutput.textContent = "Running " + action + "...";
+        try {
+          const res = await api("POST", "/api/step", { action, with_raw });
+          stepOutput.textContent = JSON.stringify(res, null, 2);
+          await refreshStatus();
+        } catch (err) { stepOutput.textContent = String(err); }
+      });
+
+      function renderRefs() {
+        const q = document.getElementById("refFilter").value.trim().toLowerCase();
+        refList.innerHTML = "";
+        lastSnapshotElements
+          .filter((el) => !q || String(el.role || "").toLowerCase().includes(q) || String(el.name || "").toLowerCase().includes(q) || String(el.ref || "").toLowerCase().includes(q))
+          .forEach((el) => {
+            const row = document.createElement("div");
+            row.className = "ref-item";
+            const code = document.createElement("span");
+            code.className = "ref-code";
+            code.textContent = el.ref || "";
+            const role = document.createElement("span");
+            role.className = "ref-role";
+            role.textContent = el.role || "";
+            const name = document.createElement("span");
+            name.className = "ref-name";
+            name.textContent = el.name || el.text || "";
+            const clickBtn = document.createElement("button");
+            clickBtn.textContent = "Click";
+            clickBtn.style.padding = "2px 6px";
+            clickBtn.addEventListener("click", async () => {
+              const res = await api("POST", "/api/step", { action: "browser.click", with_raw: JSON.stringify({ ref: el.ref }) });
+              stepOutput.textContent = JSON.stringify(res, null, 2);
+              await refreshStatus();
+            });
+            const typeBtn = document.createElement("button");
+            typeBtn.textContent = "Type";
+            typeBtn.style.padding = "2px 6px";
+            typeBtn.addEventListener("click", async () => {
+              const text = document.getElementById("quickTypeText").value;
+              const res = await api("POST", "/api/step", { action: "browser.type", with_raw: JSON.stringify({ ref: el.ref, text }) });
+              stepOutput.textContent = JSON.stringify(res, null, 2);
+              await refreshStatus();
+            });
+            row.append(code, role, name, clickBtn, typeBtn);
+            refList.appendChild(row);
+          });
+      }
+
+      function collectTreeRefs(node, out) {
+        if (!node) return;
+        if (Array.isArray(node)) {
+          for (const item of node) {
+            collectTreeRefs(item, out);
+          }
+          return;
+        }
+        if (typeof node !== "object") return;
+        if (typeof node.ref === "string" && node.ref) {
+          out.push(node);
+        }
+        if (Array.isArray(node.children)) {
+          for (const child of node.children) {
+            collectTreeRefs(child, out);
+          }
+        }
+      }
+
+      document.getElementById("refFilter").addEventListener("input", renderRefs);
+      document.getElementById("snapBtn").addEventListener("click", async () => {
+        const res = await api("POST", "/api/snapshot", {});
+        const snap = res.snapshot || {};
+        if (Array.isArray(snap.elements)) {
+          lastSnapshotElements = snap.elements;
+        } else {
+          const collected = [];
+          collectTreeRefs(snap.tree, collected);
+          lastSnapshotElements = collected;
+        }
+        renderRefs();
+      });
+
+      document.getElementById("exportBtn").addEventListener("click", async () => {
+        const case_name = document.getElementById("caseNameInput").value.trim() || undefined;
+        try {
+          const res = await api("POST", "/api/export", { case_name });
+          if (res.ok && res.yaml) {
+            lastYaml = res.yaml;
+            yamlOutput.textContent = res.yaml;
+          } else {
+            yamlOutput.textContent = JSON.stringify(res, null, 2);
+          }
+        } catch (err) { yamlOutput.textContent = String(err); }
+      });
+
+      document.getElementById("copyYamlBtn").addEventListener("click", () => {
+        if (lastYaml && navigator.clipboard) navigator.clipboard.writeText(lastYaml);
+      });
+
+      document.getElementById("dlYamlBtn").addEventListener("click", () => {
+        if (!lastYaml) return;
+        const blob = new Blob([lastYaml], { type: "text/yaml;charset=utf-8" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = "playground-case.yaml";
+        a.click();
+        URL.revokeObjectURL(a.href);
+      });
+
+      document.getElementById("authSubmitBtn").addEventListener("click", () => {
+        token = document.getElementById("manualToken").value.trim();
+        if (!token) return;
+        document.getElementById("authOverlay").style.display = "none";
+        refreshStatus();
+        connectWs();
+      });
+
+      if (!token) {
+        showAuthPrompt();
+      } else {
+        refreshStatus();
+        connectWs();
+      }
+    })();
+  </script>
+</body>
+</html>

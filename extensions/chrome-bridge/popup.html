@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>do-anything Bridge</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; width: 320px; margin: 0; padding: 14px; background: #0f172a; color: #e2e8f0; }
+    h1 { font-size: 14px; margin: 0 0 10px; display: flex; justify-content: space-between; align-items: center; }
+    .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #334155; color: #cbd5e1; }
+    .badge.on { background: #14532d; color: #86efac; }
+    label { display: block; font-size: 12px; color: #94a3b8; margin: 8px 0 4px; }
+    input[type="text"], input[type="password"] { width: 100%; box-sizing: border-box; padding: 7px 9px; border-radius: 6px; border: 1px solid #334155; background: #1e293b; color: #f8fafc; font-size: 12px; }
+    .row { display: flex; gap: 8px; margin-top: 10px; }
+    button { flex: 1; padding: 8px 10px; border: 0; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; }
+    .primary { background: #2563eb; color: #fff; }
+    .secondary { background: #334155; color: #e2e8f0; }
+    .danger { background: #991b1b; color: #fecaca; }
+    .check { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #cbd5e1; margin-top: 8px; }
+    #msg { margin-top: 10px; font-size: 11px; color: #93c5fd; min-height: 16px; word-break: break-word; }
+  </style>
+</head>
+<body>
+  <h1>do-anything Bridge <span id="status" class="badge">Disconnected</span></h1>
+  <label for="url">Bridge WebSocket URL (from <code>da browser-bridge</code>)</label>
+  <input id="url" type="text" placeholder="ws://127.0.0.1:9224/extension" />
+  <label for="token">Pairing Token</label>
+  <input id="token" type="password" placeholder="Paste token printed by da browser-bridge" />
+  <label class="check"><input id="autoAttach" type="checkbox" checked /> Attach active tab automatically</label>
+  <div class="row">
+    <button id="connectBtn" class="primary" type="button">Connect</button>
+    <button id="attachBtn" class="secondary" type="button">Attach Tab</button>
+  </div>
+  <div class="row">
+    <button id="disconnectBtn" class="danger" type="button">Disconnect &amp; Detach All</button>
+  </div>
+  <div id="msg"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

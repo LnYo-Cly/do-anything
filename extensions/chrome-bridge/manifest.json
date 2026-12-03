@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "do-anything (da) Local Chrome Bridge",
+  "version": "0.1.0",
+  "description": "Zero-build loopback Chrome DevTools bridge for do-anything (da) on default Chrome profiles without --remote-debugging-port.",
+  "permissions": [
+    "debugger",
+    "tabs",
+    "storage"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "do-anything Bridge",
+    "default_popup": "popup.html"
+  }
+}

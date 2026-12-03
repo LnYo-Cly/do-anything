@@ -49,11 +49,19 @@ between commands and prints JSON by default.
      MCP `pause_for_human` / `resume`); queued agent steps fail closed while
      paused. Every `da mcp` `tools/call` also emits standard `structuredContent`
      alongside `content` text.
-   - When built with default-off `--features live-preview`,
-     `da session preview-bridge <id>` starts a `127.0.0.1`-only bearer-protected
-     CDP Screencast + input-forwarding bridge scoped strictly to the session's
-     owned tab (human-typed credentials cannot be retroactively redacted by
-     `Secrets`).
+   - Enabled by default via `live-preview` (zero extra crates):
+     - `da session preview-bridge <id>` starts a `127.0.0.1`-only bearer-protected
+       CDP Screencast + input-forwarding bridge scoped strictly to the session's
+       owned tab.
+     - `da playground [--url <URL>] [--connect <ENDPOINT>] [--model ...]` opens
+       an offline single-file HTML Web Playground with live screencast + human
+       takeover, snapshot `ref` clicking, AI `act`/`locate`/`extract`/`wait-for`,
+       and one-click zero-token YAML export.
+     - `da browser-bridge [--port 9224]` pairs with the zero-build MV3 Chrome
+       extension in `extensions/chrome-bridge/` so `browser.open: { connect: ... }`
+       can drive tabs in default-profile Chrome without `--remote-debugging-port`
+       (note: human-typed credentials during takeover cannot be retroactively
+       redacted by `Secrets`).
 2. Drive the page with the accessibility snapshot returned after every browser
    step:
 

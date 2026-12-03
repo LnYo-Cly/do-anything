@@ -283,6 +283,54 @@ struct RepairArgs {
     model: ModelStartArgs,
 }
 
+#[cfg(feature = "live-preview")]
+#[derive(Debug, Args)]
+struct PlaygroundArgs {
+    /// Existing session identifier to attach to (creates a fresh managed session when omitted).
+    #[arg(long, value_name = "ID")]
+    session: Option<String>,
+    /// Optional URL to open immediately on startup.
+    #[arg(long, value_name = "URL")]
+    url: Option<String>,
+    /// Connect to an existing loopback DevTools endpoint or `da browser-bridge` (e.g. `http://127.0.0.1:9224` or `auto`).
+    #[arg(long, value_name = "ENDPOINT")]
+    connect: Option<String>,
+    /// Launch a visible browser window instead of headless mode when `da` starts its own browser.
+    #[arg(long)]
+    headed: bool,
+    /// Loopback TCP port on `127.0.0.1` (`0` selects an ephemeral port).
+    #[arg(long, default_value_t = 0)]
+    port: u16,
+    /// Screencast image format (`jpeg` or `png`).
+    #[arg(long, default_value = "jpeg")]
+    format: String,
+    /// JPEG compression quality (`1..=100`).
+    #[arg(long, default_value_t = 80)]
+    quality: u8,
+    /// Optional maximum screencast frame width in pixels.
+    #[arg(long)]
+    max_width: Option<u32>,
+    /// Optional maximum screencast frame height in pixels.
+    #[arg(long)]
+    max_height: Option<u32>,
+    /// Directory that stores session state. Defaults to `.da/sessions`.
+    #[arg(long, value_name = "DIR")]
+    sessions_dir: Option<PathBuf>,
+    #[command(flatten)]
+    model: ModelStartArgs,
+}
+
+#[cfg(feature = "live-preview")]
+#[derive(Debug, Args)]
+struct BrowserBridgeArgs {
+    /// Loopback TCP port on `127.0.0.1` (`0` selects an ephemeral port).
+    #[arg(long, default_value_t = 9224)]
+    port: u16,
+    /// Optional explicit pairing token (at least 16 URL-safe characters; auto-generated when omitted).
+    #[arg(long, value_name = "TOKEN")]
+    token: Option<String>,
+}
+
 #[cfg(feature = "mcp")]
 #[derive(Debug, Args)]
 struct McpArgs {
@@ -308,6 +356,12 @@ enum Command {
     Lint(Box<LintArgs>),
     /// Repair broken UI locators in a case file and verify with `da lint --against` and zero-token replay.
     Repair(Box<RepairArgs>),
+    /// Launch the local single-file Web Playground with live screencast, human takeover, AI exploration, and YAML export.
+    #[cfg(feature = "live-preview")]
+    Playground(Box<PlaygroundArgs>),
+    /// Run the loopback DevTools bridge for the zero-build MV3 Chrome extension (`extensions/chrome-bridge/`).
+    #[cfg(feature = "live-preview")]
+    BrowserBridge(Box<BrowserBridgeArgs>),
     /// Print the JSON Schema for the case file format.
     Schema,
     /// Serve the Model Context Protocol on standard input and output.
@@ -736,6 +790,12 @@ fn run_main() -> ExitCode {
         ),
         Command::Lint(args) => dispatch_lint(default_output, &registry, *args),
         Command::Repair(args) => dispatch_repair(default_output, &registry, *args),
+        #[cfg(feature = "live-preview")]
+        Command::Playground(args) => {
+            dispatch_playground(default_output, &registry, &activated_plugins, *args)
+        }
+        #[cfg(feature = "live-preview")]
+        Command::BrowserBridge(args) => dispatch_browser_bridge(default_output, *args),
         Command::Schema => print_schema(&registry, default_output),
         #[cfg(feature = "mcp")]
         Command::Mcp(args) => dispatch_mcp(&registry, &activated_plugins, *args),
@@ -891,6 +951,140 @@ fn dispatch_repair(
         }
     }
     outcome.exit_code.into()
+}
+
+#[cfg(feature = "live-preview")]
+fn dispatch_playground(
+    format: OutputFormat,
+    registry: &Registry,
+    activated_plugins: &[String],
+    args: PlaygroundArgs,
+) -> ExitCode {
+    use do_anything::playground::{PlaygroundConfig, PlaygroundServer};
+
+    let resolved_models = match args.model.resolve() {
+        Ok(models) => models,
+        Err(message) => return usage_error(&message),
+    };
+    if let Some(spec) = &resolved_models.model
+        && let Err(message) = session::validate_builtin_model(spec)
+    {
+        return usage_error(&message);
+    }
+    let base_directory = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let config = PlaygroundConfig {
+        sessions_dir: args
+            .sessions_dir
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_SESSIONS_DIR)),
+        session_id: args.session,
+        initial_url: args.url,
+        connect: args.connect,
+        headless: !args.headed,
+        port: args.port,
+        format: args.format,
+        quality: args.quality,
+        max_width: args.max_width,
+        max_height: args.max_height,
+        model_hook: resolved_models.hook,
+        model: resolved_models.model,
+        plugins: activated_plugins.to_vec(),
+        base_directory,
+    };
+    if let Err(message) = config.validate() {
+        return usage_error(&message);
+    }
+    let mut server = match PlaygroundServer::start(config, registry.clone()) {
+        Ok(server) => server,
+        Err(message) => {
+            if format == OutputFormat::Json {
+                let err = serde_json::json!({
+                    "ok": false,
+                    "error": { "kind": "environment", "message": message }
+                });
+                let _ = write_stdout(&format!("{err}\n"));
+            } else {
+                let _ = write_stderr(&format!("da playground: {message}\n"));
+            }
+            return DaExitCode::Environment.into();
+        }
+    };
+
+    let announcement = server.announcement_json();
+    if format == OutputFormat::Json {
+        let _ = write_stdout(&format!("{announcement}\n"));
+    } else {
+        let _ = write_stdout(&format!(
+            "da playground listening on {}\n  Open UI:    {}\n  Session ID: {}\n  WebSocket:  {}\nPress Ctrl+C or close stdin to stop.\n",
+            server.addr(),
+            server.ui_url(),
+            server.session_id(),
+            server.ws_url(),
+        ));
+    }
+
+    let mut stdin = io::stdin().lock();
+    let mut buf = [0u8; 64];
+    loop {
+        match stdin.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    server.shutdown();
+    DaExitCode::Success.into()
+}
+
+#[cfg(feature = "live-preview")]
+fn dispatch_browser_bridge(format: OutputFormat, args: BrowserBridgeArgs) -> ExitCode {
+    use do_anything::browser_bridge::{BridgeServerConfig, BrowserBridgeServer};
+
+    let config = BridgeServerConfig {
+        port: args.port,
+        token: args.token,
+    };
+    if let Err(message) = config.validate() {
+        return usage_error(&message);
+    }
+    let mut bridge = match BrowserBridgeServer::start(config) {
+        Ok(bridge) => bridge,
+        Err(message) => {
+            if format == OutputFormat::Json {
+                let err = serde_json::json!({
+                    "ok": false,
+                    "error": { "kind": "environment", "message": message }
+                });
+                let _ = write_stdout(&format!("{err}\n"));
+            } else {
+                let _ = write_stderr(&format!("da browser-bridge: {message}\n"));
+            }
+            return DaExitCode::Environment.into();
+        }
+    };
+
+    let announcement = bridge.announcement_json();
+    if format == OutputFormat::Json {
+        let _ = write_stdout(&format!("{announcement}\n"));
+    } else {
+        let _ = write_stdout(&format!(
+            "da browser-bridge listening on {}\n  Extension WS: {}\n  Pairing Token: {}\n  Connect URL:  {}\n  Env hint:     DA_BROWSER_CONNECT={}\nLoad `extensions/chrome-bridge/` in chrome://extensions, connect, then run `da`.\nPress Ctrl+C or close stdin to stop.\n",
+            bridge.addr(),
+            bridge.extension_ws_url(),
+            bridge.token(),
+            bridge.http_url(),
+            bridge.http_url(),
+        ));
+    }
+
+    let mut stdin = io::stdin().lock();
+    let mut buf = [0u8; 64];
+    loop {
+        match stdin.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    bridge.shutdown();
+    DaExitCode::Success.into()
 }
 
 #[cfg(feature = "mcp")]
