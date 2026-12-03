@@ -356,7 +356,7 @@ pub(crate) fn call_act_step(
          - OR visual pixel grounding (strictly 0 <= x < viewport.width, 0 <= y < viewport.height when `viewport` is present):\n\
            {\"status\":\"continue\",\"summary\":\"<short note>\",\"action\":{\"kind\":\"locate_click\",\"x\":<number>,\"y\":<number>},\"confidence\":<0..1 or null>}\n\
            OR {\"status\":\"continue\",\"summary\":\"<short note>\",\"action\":{\"kind\":\"locate_type\",\"x\":<number>,\"y\":<number>,\"text\":\"<text>\"},\"confidence\":<0..1 or null>}\n\
-         Action conventions for `step`: pass top-level `ref` from `snapshot` when available (e.g. `browser.click` with `{\"ref\":\"e1\"}`, `browser.type` with `{\"ref\":\"e2\",\"text\":\"...\"}`, `browser.select` with `{\"ref\":\"e3\",\"value\":\"...\"}`, `browser.press` with `{\"key\":\"Enter\"}`); never nest arguments under a `target` field.\n\
+         Action conventions for `step`: pass top-level `ref` from `snapshot` when available (e.g. `browser.click` with `{\"ref\":\"e1\"}` plus optional `\"button\":\"left\"|\"right\"|\"middle\"` and `\"count\":1|2`, `browser.type` with `{\"ref\":\"e2\",\"text\":\"...\"}`, `browser.select` with `{\"ref\":\"e3\",\"value\":\"...\"}` or `\"label\"`/`\"index\"`, `browser.press` with `{\"key\":\"Enter\"}` or chords like `\"Control+s\"`/`\"Ctrl+Shift+Z\"`); never nest arguments under a `target` field.\n\
          When `goal` is complete and verified, return {\"status\":\"done\",\"summary\":\"<what succeeded>\",\"reason\":\"<evidence>\",\"action\":null,\"confidence\":<0..1 or null>}.\n\
          If `goal` cannot succeed, return {\"status\":\"failed\",\"summary\":\"<what blocked progress>\",\"reason\":\"<details>\",\"action\":null,\"confidence\":<0..1 or null>}."
     } else {

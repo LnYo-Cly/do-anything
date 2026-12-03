@@ -67,12 +67,22 @@ between commands and prints JSON by default.
      ref from an older snapshot is refused. When a snapshot says
      `truncated: true`, expand a subtree with `da session snapshot <id> --ref e7`.
    - Use the structured browser Computer Use primitives directly with `ref`s or
-     locators: `browser.click`, `browser.type`, `browser.scroll` (`delta_x`/`delta_y`
-     on viewport or container `ref`, or `into_view: true`), `browser.hover`,
-     `browser.drag` (`from` and `to` `ref`s or locators), `browser.set_clipboard`,
+     locators: `browser.click` (including `button: left|right|middle` and
+     `count: 1|2`), `browser.type`, `browser.select` (`value`, `label`, or
+     `index`), `browser.press` (single keys and modifier chords like
+     `Control+s`, `Ctrl+Shift+Z`, `Alt+Enter`, `Meta+a`), `browser.scroll`
+     (`delta_x`/`delta_y` on viewport or container `ref`, or `into_view: true`),
+     `browser.hover`, `browser.drag` (`from` and `to` `ref`s or locators),
+     `browser.mock` (declarative CDP `Fetch` request mocking and `clear: true`),
+     `browser.screenshot` (including `full_page: true`), `browser.set_clipboard`,
      and `browser.read_clipboard` (clipboard steps require an isolated
-     `da`-launched `headless: true` browser). All interactions stay strictly scoped
-     to the owned CDP tab — never move the host OS cursor or touch unrelated windows.
+     `da`-launched `headless: true` browser). `da session snapshot` also expands
+     accessible same-origin `<iframe>` child documents into `ref`s that export
+     to nested `within:` locators, and `browser.open` supports `user_agent`,
+     `device_scale_factor`, `mobile`, `locale`, `timezone`, `geolocation`, and
+     `permissions` on `da`-launched browsers. All interactions stay strictly
+     scoped to the owned CDP tab — never move the host OS cursor or touch
+     unrelated windows.
    - `browser.read` returns an element's text. After an action that starts a
      request, `browser.wait` for a locator or for `url_contains`: reading does
      not wait for text to change.

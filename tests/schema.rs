@@ -364,6 +364,8 @@ fn valid_arguments(step: &str) -> Value {
         "browser.drag" => json!({"from": {"css": "#source"}, "to": {"css": "#target"}}),
         "browser.set_clipboard" => json!({"text": "hello"}),
         "browser.read_clipboard" => json!({}),
+        "browser.select" => json!({"css": "#plan", "index": 0}),
+        "browser.mock" => json!({"url_pattern": "*/api/ping", "json": {"ok": true}}),
         "cli.run" => json!({"command": "da"}),
         "http.request" => json!({"url": "http://127.0.0.1:1/health"}),
         "db.query" => json!({"url": "sqlite:app.db", "sql": "SELECT 1"}),
@@ -1757,6 +1759,105 @@ fn browser_open_allowed_origins_and_connect_auto_match_schema_and_validate() {
         assert!(
             !validator.is_valid(&bad),
             "schema must reject invalid allowed_origins: {bad}"
+        );
+    }
+}
+
+#[cfg(feature = "browser")]
+#[test]
+fn browser_wave1_steps_and_options_match_schema() {
+    let validator = validator(schema());
+
+    for valid in [
+        json!({
+            "name": "browser.select by value, label, and index",
+            "steps": [
+                {"browser.select": {"css": "#plan", "value": "enterprise"}},
+                {"browser.select": {"role": "combobox", "name": "Plan", "label": "Enterprise"}},
+                {"browser.select": {"testid": "plan-select", "index": 2, "dialog": "accept"}}
+            ]
+        }),
+        json!({
+            "name": "browser.click right and double click",
+            "steps": [
+                {"browser.click": {"css": "#ctx", "button": "right"}},
+                {"browser.click": {"css": "#item", "button": "left", "count": 2}},
+                {"browser.click": {"at": {"x": 10, "y": 20}, "button": "middle", "count": 2}}
+            ]
+        }),
+        json!({
+            "name": "browser.press key chords",
+            "steps": [
+                {"browser.press": {"key": "Control+s"}},
+                {"browser.press": {"key": "Ctrl+Shift+Z"}}
+            ]
+        }),
+        json!({
+            "name": "browser.screenshot full_page",
+            "steps": [
+                {"browser.screenshot": {"path": "full.png", "full_page": true}},
+                {"browser.screenshot": {"path": "view.png", "full_page": false}}
+            ]
+        }),
+        json!({
+            "name": "browser.mock rules and clear",
+            "steps": [
+                {"browser.mock": {"url_pattern": "*/api/orders*", "method": "GET", "status": 200, "headers": {"x-mock": "1"}, "json": {"items": []}, "delay_ms": 20, "times": 2}},
+                {"browser.mock": {"url_pattern": "*/api/raw", "body": "ok"}},
+                {"browser.mock": {"url_pattern": "*/api/down", "abort": "ConnectionRefused"}},
+                {"browser.mock": {"clear": true}}
+            ]
+        }),
+        json!({
+            "name": "browser.open emulation",
+            "steps": [{
+                "browser.open": {
+                    "url": "http://127.0.0.1:8080/",
+                    "width": 390,
+                    "height": 844,
+                    "user_agent": "CustomBot/1.0",
+                    "device_scale_factor": 2,
+                    "mobile": true,
+                    "locale": "zh-CN",
+                    "timezone": "Asia/Shanghai",
+                    "geolocation": {"latitude": 31.2304, "longitude": 121.4737, "accuracy": 15},
+                    "permissions": ["geolocation", "notifications"]
+                }
+            }]
+        }),
+    ] {
+        assert!(
+            validator.is_valid(&valid),
+            "schema must accept valid Wave 1 case: {valid}"
+        );
+    }
+
+    for bad in [
+        json!({"name": "select missing option", "steps": [{"browser.select": {"css": "#plan"}}]}),
+        json!({"name": "select two options", "steps": [{"browser.select": {"css": "#plan", "value": "a", "label": "A"}}]}),
+        json!({"name": "select negative index", "steps": [{"browser.select": {"css": "#plan", "index": -1}}]}),
+        json!({"name": "click bad button", "steps": [{"browser.click": {"css": "#a", "button": "back"}}]}),
+        json!({"name": "click count 0", "steps": [{"browser.click": {"css": "#a", "count": 0}}]}),
+        json!({"name": "click count 3", "steps": [{"browser.click": {"css": "#a", "count": 3}}]}),
+        json!({"name": "mock empty", "steps": [{"browser.mock": {}}]}),
+        json!({"name": "mock clear false", "steps": [{"browser.mock": {"clear": false}}]}),
+        json!({"name": "mock clear + rule", "steps": [{"browser.mock": {"clear": true, "url_pattern": "*"}}]}),
+        json!({"name": "mock body + json", "steps": [{"browser.mock": {"url_pattern": "*", "body": "a", "json": {}}}]}),
+        json!({"name": "mock abort + status", "steps": [{"browser.mock": {"url_pattern": "*", "abort": "Failed", "status": 500}}]}),
+        json!({"name": "mock unknown abort", "steps": [{"browser.mock": {"url_pattern": "*", "abort": "Bogus"}}]}),
+        json!({"name": "open connect + user_agent", "steps": [{"browser.open": {"url": "http://127.0.0.1/", "connect": "auto", "user_agent": "Bot/1"}}]}),
+        json!({"name": "open connect + device_scale_factor", "steps": [{"browser.open": {"url": "http://127.0.0.1/", "connect": "auto", "device_scale_factor": 2}}]}),
+        json!({"name": "open connect + mobile", "steps": [{"browser.open": {"url": "http://127.0.0.1/", "connect": "auto", "mobile": true}}]}),
+        json!({"name": "open connect + locale", "steps": [{"browser.open": {"url": "http://127.0.0.1/", "connect": "auto", "locale": "en-US"}}]}),
+        json!({"name": "open connect + timezone", "steps": [{"browser.open": {"url": "http://127.0.0.1/", "connect": "auto", "timezone": "UTC"}}]}),
+        json!({"name": "open connect + geolocation", "steps": [{"browser.open": {"url": "http://127.0.0.1/", "connect": "auto", "geolocation": {"latitude": 0, "longitude": 0}}}]}),
+        json!({"name": "open connect + permissions", "steps": [{"browser.open": {"url": "http://127.0.0.1/", "connect": "auto", "permissions": ["geolocation"]}}]}),
+        json!({"name": "open bad latitude", "steps": [{"browser.open": {"url": "http://127.0.0.1/", "geolocation": {"latitude": 91, "longitude": 0}}}]}),
+        json!({"name": "open bad permission", "steps": [{"browser.open": {"url": "http://127.0.0.1/", "permissions": ["notAPermission"]}}]}),
+    ] {
+        assert!(
+            !validator.is_valid(&bad),
+            "schema must reject invalid Wave 1 case: {bad}"
         );
     }
 }
