@@ -20,6 +20,7 @@ use do_anything::core::secrets::Secrets;
 use do_anything::core::strength::{self, StrengthCheck};
 use do_anything::drivers;
 use do_anything::exit::ExitCode as DaExitCode;
+use do_anything::repair::{self, DEFAULT_MAX_REPAIRS, RepairRequest};
 use do_anything::report as html_report;
 use do_anything::session::export::ExportOptions;
 use do_anything::session::model_hook::{
@@ -247,6 +248,41 @@ struct LintArgs {
     filters: CaseFilterArgs,
 }
 
+#[derive(Debug, Args)]
+struct RepairArgs {
+    /// Case YAML file whose broken UI locators should be repaired.
+    #[arg(value_name = "CASE")]
+    case: PathBuf,
+    #[command(flatten)]
+    vars: CaseVarArgs,
+    /// Write the verified repaired YAML to `FILE`.
+    #[arg(short = 'o', long = "out", value_name = "FILE")]
+    out: Option<PathBuf>,
+    /// Overwrite `CASE` in place after `da lint --against` and zero-token verification pass.
+    #[arg(short = 'i', long = "in-place")]
+    in_place: bool,
+    /// Preview the verified repair without writing any file (default when neither `--out` nor `--in-place` is passed).
+    #[arg(long)]
+    dry_run: bool,
+    /// Maximum number of locator repairs allowed in one run. Defaults to 5.
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_REPAIRS)]
+    max_repairs: usize,
+    /// Maximum model/hook runtime per call in milliseconds. Defaults to 30000.
+    #[arg(long, value_name = "MS", default_value_t = DEFAULT_HOOK_TIMEOUT_MS)]
+    timeout_ms: u64,
+    /// Skip the fresh zero-token `da run` verification pass (`da lint --against` is always enforced).
+    #[arg(long)]
+    no_verify: bool,
+    /// Enable Set-of-Mark (SoM) overlays on visual fallback locating.
+    #[arg(long)]
+    som: bool,
+    /// Enable two-stage zoomed crop refinement on visual fallback locating.
+    #[arg(long)]
+    deep_think: bool,
+    #[command(flatten)]
+    model: ModelStartArgs,
+}
+
 #[cfg(feature = "mcp")]
 #[derive(Debug, Args)]
 struct McpArgs {
@@ -270,6 +306,8 @@ enum Command {
     Report(Box<ReportArgs>),
     /// Validate case files without running them.
     Lint(Box<LintArgs>),
+    /// Repair broken UI locators in a case file and verify with `da lint --against` and zero-token replay.
+    Repair(Box<RepairArgs>),
     /// Print the JSON Schema for the case file format.
     Schema,
     /// Serve the Model Context Protocol on standard input and output.
@@ -697,6 +735,7 @@ fn run_main() -> ExitCode {
             args.shareable,
         ),
         Command::Lint(args) => dispatch_lint(default_output, &registry, *args),
+        Command::Repair(args) => dispatch_repair(default_output, &registry, *args),
         Command::Schema => print_schema(&registry, default_output),
         #[cfg(feature = "mcp")]
         Command::Mcp(args) => dispatch_mcp(&registry, &activated_plugins, *args),
@@ -775,6 +814,83 @@ fn dispatch_lint(default_output: OutputFormat, registry: &Registry, args: LintAr
             filters: args.filters.into(),
         },
     )
+}
+
+fn dispatch_repair(
+    default_output: OutputFormat,
+    registry: &Registry,
+    args: RepairArgs,
+) -> ExitCode {
+    let resolved_models = match args.model.resolve() {
+        Ok(models) => models,
+        Err(message) => return usage_error(&message),
+    };
+    let sources = match VarSources::load(&args.vars.vars_files, &args.vars.vars) {
+        Ok(sources) => sources,
+        Err(message) => return usage_error(&message),
+    };
+    let mut secrets = Secrets::new();
+    let mut var_overrides = Vec::new();
+    let mut overridden_names = BTreeSet::new();
+    for (file, entries) in &sources.files {
+        for (name, value) in entries {
+            overridden_names.insert(name.clone());
+            match case::expand_env(value, &mut secrets) {
+                Ok(expanded) => var_overrides.push((name.clone(), expanded)),
+                Err(message) => {
+                    let msg = format!("{}: variable `{name}`: {message}", file.display());
+                    let _ = write_stderr(&format!("da repair: {}\n", secrets.redact(&msg)));
+                    return DaExitCode::InvalidCase.into();
+                }
+            }
+        }
+    }
+    for (name, _) in &sources.inline {
+        overridden_names.insert(name.clone());
+    }
+    var_overrides.extend(sources.inline);
+    let overridden_vars: Vec<String> = overridden_names.into_iter().collect();
+    let coord_mode = resolved_models
+        .model
+        .as_ref()
+        .and_then(|spec| spec.coord_mode);
+
+    let outcome = repair::run_repair(
+        RepairRequest {
+            case_path: args.case,
+            var_overrides,
+            overridden_vars,
+            out: args.out,
+            in_place: args.in_place,
+            dry_run: args.dry_run,
+            max_repairs: args.max_repairs,
+            timeout_ms: args.timeout_ms,
+            verify: !args.no_verify,
+            som: args.som,
+            deep_think: args.deep_think,
+            model_hook: resolved_models.hook,
+            model: resolved_models.model,
+            coord_mode,
+        },
+        registry,
+        &mut secrets,
+    );
+
+    match default_output {
+        OutputFormat::Json => {
+            let line =
+                serde_json::to_string_pretty(&outcome.payload).unwrap_or_else(|_| "{}".to_string());
+            let _ = write_stdout(&format!("{line}\n"));
+        }
+        OutputFormat::Text => {
+            if outcome.exit_code == DaExitCode::Success {
+                let _ = write_stdout(&outcome.text);
+            } else {
+                let _ = write_stderr(&outcome.text);
+            }
+        }
+    }
+    outcome.exit_code.into()
 }
 
 #[cfg(feature = "mcp")]

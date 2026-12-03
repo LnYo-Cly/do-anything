@@ -5605,3 +5605,335 @@ fn session_wave2_som_masks_secrets_deep_think_crops_wait_for_and_freeze_context(
     vlm_stop.store(true, Ordering::Relaxed);
     let _ = vlm_thread.join();
 }
+
+#[cfg(feature = "ai")]
+#[test]
+fn repair_repairs_drifted_browser_locators_preserves_env_secret_and_passes_lint_and_zero_token_run()
+{
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let Some(_guard) = chrome_guard() else {
+        return;
+    };
+
+    let v2_html = r#"<!doctype html><html><head><meta charset="utf-8"><title>Checkout v2</title></head><body>
+      <h1>Redesigned Checkout (v2)</h1>
+      <div style="margin-top:40px">
+        <label for="voucher-field">Voucher</label>
+        <input id="voucher-field" placeholder="Enter voucher" />
+        <button class="cta-v2-primary" type="button">Complete Purchase</button>
+        <div id="s7-msg"></div>
+      </div>
+      <script>
+        document.querySelector('.cta-v2-primary').addEventListener('click', () => {
+          const val = document.getElementById('voucher-field').value;
+          document.getElementById('s7-msg').textContent = 'Purchased (v2) with ' + val;
+        });
+      </script>
+    </body></html>"#;
+
+    let page_server = PageServer::start(BTreeMap::from([("/v2".to_string(), v2_html.to_string())]));
+    let dir = TempDir::new("browser-repair-e2e");
+
+    // Local OpenAI-compatible mock VLM server for `select_ref` calls.
+    let vlm_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock VLM");
+    let vlm_port = vlm_listener.local_addr().unwrap().port();
+    vlm_listener
+        .set_nonblocking(true)
+        .expect("set nonblocking VLM listener");
+    let vlm_stop = Arc::new(AtomicBool::new(false));
+    let vlm_stop_bg = Arc::clone(&vlm_stop);
+    let vlm_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let vlm_requests_bg = Arc::clone(&vlm_requests);
+
+    let vlm_thread = thread::spawn(move || {
+        while !vlm_stop_bg.load(Ordering::Relaxed) {
+            match vlm_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 8192];
+                    let mut expected_len: Option<usize> = None;
+                    let mut header_end: Option<usize> = None;
+                    loop {
+                        match stream.read(&mut tmp) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if header_end.is_none()
+                                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    header_end = Some(pos + 4);
+                                    let hdrs = String::from_utf8_lossy(&buf[..pos]);
+                                    for line in hdrs.lines() {
+                                        if let Some((k, v)) = line.split_once(':')
+                                            && k.trim().eq_ignore_ascii_case("content-length")
+                                        {
+                                            expected_len = v.trim().parse::<usize>().ok();
+                                        }
+                                    }
+                                }
+                                if let (Some(h), Some(cl)) = (header_end, expected_len)
+                                    && buf.len() >= h + cl
+                                {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let body_str = header_end
+                        .map(|h| String::from_utf8_lossy(&buf[h..]).to_string())
+                        .unwrap_or_default();
+                    vlm_requests_bg.lock().unwrap().push(body_str.clone());
+
+                    // Parse candidate refs from the prompt payload JSON embedded in messages.
+                    let chosen_ref = extract_candidate_ref_for_repair(&body_str);
+                    let content = json!({
+                        "ref": chosen_ref,
+                        "confidence": 0.98
+                    })
+                    .to_string();
+                    let resp_body = json!({
+                        "id": "chatcmpl-repair-e2e",
+                        "object": "chat.completion",
+                        "created": 1,
+                        "model": "mock-repair-vlm",
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": content },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {
+                            "prompt_tokens": 110,
+                            "completion_tokens": 14,
+                            "total_tokens": 124
+                        }
+                    })
+                    .to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(http.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let case_v1 = dir.path().join("s7-v1.yaml");
+    let case_v2 = dir.path().join("s7-v2.yaml");
+    fs::write(
+        &case_v1,
+        r##"name: Browser Repair Drift E2E
+tags:
+  - web
+vars:
+  url: http://127.0.0.1:1/placeholder
+steps:
+  - browser.open:
+      url: "${url}"
+  - browser.type:
+      role: textbox
+      name: Promo code
+      text: "${env:DA_E2E_REPAIR_SECRET}"
+      timeout_ms: 800
+  - browser.click:
+      role: button
+      name: Place Order
+      timeout_ms: 800
+  - browser.read:
+      css: "#s7-msg"
+    expect:
+      - path: $.text
+        contains: "Purchased (v2) with"
+    save:
+      status_msg: $.text
+"##,
+    )
+    .expect("write v1 case");
+
+    let secret_val = "MY_REAL_E2E_SECRET_77";
+    let v2_url = page_server.url("/v2");
+    let vlm_endpoint = format!("http://127.0.0.1:{vlm_port}/v1/");
+
+    let repair_out = Command::new(da())
+        .current_dir(dir.path())
+        .env("DA_E2E_REPAIR_SECRET", secret_val)
+        .env("DA_MOCK_API_KEY", "dummy-key")
+        .args([
+            "--output",
+            "json",
+            "repair",
+            case_v1.to_str().unwrap(),
+            "--var",
+            &format!("url={v2_url}"),
+            "--out",
+            case_v2.to_str().unwrap(),
+            "--model",
+            "openai::mock-repair-vlm",
+            "--model-endpoint",
+            &vlm_endpoint,
+            "--model-api-key-env",
+            "DA_MOCK_API_KEY",
+        ])
+        .output()
+        .expect("run da repair");
+
+    // Stop the mock VLM server BEFORE running zero-token replay to prove zero network/model use.
+    vlm_stop.store(true, Ordering::Relaxed);
+    let _ = vlm_thread.join();
+
+    assert_eq!(
+        repair_out.status.code(),
+        Some(0),
+        "da repair failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&repair_out.stdout),
+        String::from_utf8_lossy(&repair_out.stderr)
+    );
+    let repair_json: Value = serde_json::from_slice(&repair_out.stdout).expect("parse repair json");
+    assert_eq!(repair_json["ok"], json!(true), "{repair_json}");
+    assert_eq!(repair_json["status"], json!("repaired"), "{repair_json}");
+    assert_eq!(repair_json["total_repairs"], json!(2), "{repair_json}");
+    assert_eq!(repair_json["lint_against_passed"], json!(true));
+    assert_eq!(repair_json["verified_zero_token"], json!(true));
+    assert_eq!(repair_json["wrote"], json!(true));
+    assert!(
+        !repair_json.to_string().contains(secret_val),
+        "repair JSON output must redact secret"
+    );
+
+    // Repaired YAML preserves secret placeholder and un-baked vars, and updates only locators.
+    let repaired_yaml = fs::read_to_string(&case_v2).expect("read repaired YAML");
+    assert!(repaired_yaml.contains("Voucher"), "{repaired_yaml}");
+    assert!(
+        repaired_yaml.contains("Complete Purchase"),
+        "{repaired_yaml}"
+    );
+    assert!(
+        repaired_yaml.contains("\"${env:DA_E2E_REPAIR_SECRET}\""),
+        "secret env placeholder must stay unexpanded: {repaired_yaml}"
+    );
+    assert!(
+        !repaired_yaml.contains(secret_val),
+        "raw secret must never be written into repaired YAML: {repaired_yaml}"
+    );
+    assert!(
+        repaired_yaml.contains("http://127.0.0.1:1/placeholder"),
+        "CLI `--var url=...` must not overwrite `vars:` in repaired YAML: {repaired_yaml}"
+    );
+
+    // Confirm VLM never saw the secret value.
+    let recorded_reqs = vlm_requests.lock().unwrap().clone();
+    assert_eq!(
+        recorded_reqs.len(),
+        2,
+        "expected exactly 2 select_ref calls"
+    );
+    for (idx, body) in recorded_reqs.iter().enumerate() {
+        assert!(
+            !body.contains(secret_val),
+            "VLM request #{idx} must NEVER leak secret payload"
+        );
+    }
+
+    // Independent `da lint --against` passes with exit 0.
+    let lint_out = Command::new(da())
+        .current_dir(dir.path())
+        .env("DA_E2E_REPAIR_SECRET", secret_val)
+        .args([
+            "lint",
+            case_v2.to_str().unwrap(),
+            "--against",
+            case_v1.to_str().unwrap(),
+            "--var",
+            &format!("url={v2_url}"),
+        ])
+        .output()
+        .expect("run da lint --against");
+    assert_eq!(
+        lint_out.status.code(),
+        Some(0),
+        "da lint --against failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&lint_out.stdout),
+        String::from_utf8_lossy(&lint_out.stderr)
+    );
+
+    // Independent zero-token `da run` replay passes with VLM server completely stopped.
+    let run_out = Command::new(da())
+        .current_dir(dir.path())
+        .env("DA_E2E_REPAIR_SECRET", secret_val)
+        .env_remove("DA_MODEL")
+        .args([
+            "run",
+            case_v2.to_str().unwrap(),
+            "--var",
+            &format!("url={v2_url}"),
+            "--no-bundle",
+        ])
+        .output()
+        .expect("run da run zero-token replay");
+    assert_eq!(
+        run_out.status.code(),
+        Some(0),
+        "zero-token da run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+}
+
+#[cfg(feature = "ai")]
+fn extract_candidate_ref_for_repair(request_body: &str) -> String {
+    let (want_role, want_name) =
+        if request_body.contains("browser.type") || request_body.contains("Promo code") {
+            ("textbox", "Voucher")
+        } else {
+            ("button", "Complete Purchase")
+        };
+    let find_in_json = |text: &str| -> Option<String> {
+        let inner = serde_json::from_str::<Value>(text).ok()?;
+        let candidates = inner.get("candidates")?.as_array()?;
+        for cand in candidates {
+            let role_ok = cand.get("role").and_then(Value::as_str) == Some(want_role);
+            let matches_name = cand.get("name").and_then(Value::as_str) == Some(want_name)
+                || cand.get("text").and_then(Value::as_str) == Some(want_name)
+                || cand.get("label").and_then(Value::as_str) == Some(want_name);
+            if role_ok
+                && matches_name
+                && let Some(ref_id) = cand.get("ref").and_then(Value::as_str)
+            {
+                return Some(ref_id.to_string());
+            }
+        }
+        None
+    };
+    if let Ok(outer) = serde_json::from_str::<Value>(request_body)
+        && let Some(messages) = outer.get("messages").and_then(Value::as_array)
+    {
+        for msg in messages {
+            if let Some(text) = msg.get("content").and_then(Value::as_str)
+                && let Some(found) = find_in_json(text)
+            {
+                return found;
+            }
+            if let Some(parts) = msg.get("content").and_then(Value::as_array) {
+                for part in parts {
+                    if let Some(text) = part.get("text").and_then(Value::as_str)
+                        && let Some(found) = find_in_json(text)
+                    {
+                        return found;
+                    }
+                }
+            }
+        }
+    }
+    "e1".to_string()
+}

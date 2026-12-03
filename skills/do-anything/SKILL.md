@@ -239,7 +239,16 @@ da run cases/ --record candidate-evidence/
 
 # 3. Regression diff over the records; case positions may shift freely.
 da compare baseline-evidence/ candidate-evidence/
+
+# Optional: repair drifted UI locators without weakening assertions (`da run` stays 0-model).
+da repair cases/checkout.yaml --in-place --model openai::gpt-4o-mini
 ```
+
+`da repair` patches **only** broken UI locators (refusing assertion failures,
+fragile `at:` downgrades, and secret leaks) and gates every output file through
+`da lint --against` plus a fresh zero-token `da run` replay (`--dry-run` is the
+default unless `--in-place` or `--out <FILE>` is passed; `--max-repairs`
+defaults to `5`; `--som` and `--deep-think` enable visual fallback upgrades).
 
 `da lint --against` exits 3 for a deleted case, step or assertion; a weakened
 matcher (`equals` to `contains`/`exists`, `contains` to `exists`); an added

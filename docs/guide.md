@@ -4347,6 +4347,48 @@ directories never overwrite each other and the record directory must still be
 empty or absent. `da report attempt-2/` renders one attempt, and
 `da compare attempt-1/ attempt-2/` shows which cases changed between attempts.
 
+### Standalone locator repair (`da repair`)
+
+`da run` never calls a model and fails fast when a UI locator drifts. When a
+case breaks solely because a label, accessible name, test ID, CSS class, or
+layout moved, run the standalone `da repair` command instead of weakening
+assertions or maintaining an opaque runtime cache:
+
+```sh
+# Preview verified locator patches without modifying the file (default dry-run)
+da repair cases/checkout.yaml --var url=http://127.0.0.1:8080/v2 --model openai::gpt-4o-mini
+
+# Write a verified repaired copy or update the case in place
+da repair cases/checkout.yaml --out cases/checkout-v2.yaml --model openai::gpt-4o-mini
+da repair cases/checkout.yaml --in-place --model-hook ./my-hook
+```
+
+`da repair` runs the case step-by-step in an isolated session and enforces four
+strict boundaries:
+
+- **Locator-only patching**: Only broken locator fields on locator-bearing UI
+  steps (`browser.click`, `browser.type`, `browser.select`, `browser.upload`,
+  `browser.read`, `browser.hover`, `browser.drag`, locator `browser.wait`,
+  locator `browser.scroll`, and `desktop.*` locator steps) are eligible. Failed
+  assertions (`expect` / `retry.until`) and non-locator steps are refused
+  immediately so product regressions are never masked.
+- **Snapshot-first, visual fallback**: Broken locators first try text-only
+  redacted accessibility `select_ref` -> `synthesize_ref`, falling back to
+  visual `locate` (with optional `--som` / `--deep-think` and
+  `--model-coord-mode`) -> `synthesize_at_point`. Downgrading a deterministic
+  locator to fragile `at:` coordinates is refused unless the baseline step
+  already used `at:`.
+- **Secret and variable hygiene**: `${env:NAME}` placeholders in `vars:` and
+  step arguments stay unexpanded in the written YAML, CLI `--var` overrides are
+  never baked into `vars:`, secret values are redacted before reaching any model
+  backend, and any synthesized locator reflecting a registered secret is
+  refused.
+- **Mandatory verification gates**: Before writing any output file, the
+  candidate YAML must pass `runner::preflight`, `da lint --against` with zero
+  strength findings, and (unless `--no-verify` is passed) a fresh zero-token
+  `da run` replay. Passing cases return `status: "unchanged"` with zero model
+  calls. Use `--max-repairs <N>` (default `5`) to bound patches per run.
+
 ### Routing a repair by exit code
 
 | Exit | Meaning in the loop | Next action |

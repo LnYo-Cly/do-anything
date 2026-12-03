@@ -1265,6 +1265,83 @@ pub fn run_single_step_with_observations(
     report
 }
 
+/// Stateful per-case step executor preserving `vars`, `observe`, `retry`,
+/// `expect`, `save`, `optional`, and session resources across calls.
+///
+/// Shares the exact step semantics of `da run` while letting a caller inspect
+/// each step outcome before advancing to the next step.
+pub struct CaseStepRunner<'a> {
+    registry: &'a Registry,
+    bus: EventBus,
+    vars: BTreeMap<String, String>,
+    observations: Vec<ObservationSlot>,
+    sessions: Sessions,
+}
+
+impl<'a> CaseStepRunner<'a> {
+    /// Initializes variables, base directory, and declared observations for one case.
+    pub fn start(
+        loaded: &LoadedCase,
+        registry: &'a Registry,
+        secrets: &mut Secrets,
+    ) -> Result<Self, Problem> {
+        let vars = loaded.case.vars.clone();
+        let mut sessions = Sessions::new();
+        if let Some(directory) = loaded.path.parent() {
+            sessions.set_base_directory(directory);
+        }
+        let secrets_mutex = Mutex::new(secrets);
+        let observations =
+            create_observations(&loaded.case.observe, registry, &vars, &secrets_mutex)?;
+        Ok(Self {
+            registry,
+            bus: EventBus::new(),
+            vars,
+            observations,
+            sessions,
+        })
+    }
+
+    /// Runs one step against the live case state with full `retry`/`observe`/`expect`/`save` semantics.
+    pub fn run_step(
+        &mut self,
+        step_index: usize,
+        step: &Step,
+        secrets: &mut Secrets,
+    ) -> (StepReport, Option<Problem>) {
+        let secrets_mutex = Mutex::new(secrets);
+        let ctx = StepContext {
+            case_index: 0,
+            registry: self.registry,
+            bus: &self.bus,
+            secrets: &secrets_mutex,
+        };
+        run_one_step(
+            &ctx,
+            step_index,
+            step,
+            &mut self.vars,
+            &mut self.observations,
+            &mut self.sessions,
+        )
+    }
+
+    /// Mutable access to the case's live sessions.
+    pub fn sessions_mut(&mut self) -> &mut Sessions {
+        &mut self.sessions
+    }
+
+    /// Current live case variables (including values saved by earlier steps).
+    pub fn vars(&self) -> &BTreeMap<String, String> {
+        &self.vars
+    }
+
+    /// Closes all open sessions owned by this case, returning any close errors.
+    pub fn close(mut self) -> Vec<String> {
+        self.sessions.close_all()
+    }
+}
+
 fn apply_optional_skip(report: &mut StepReport, optional: bool) -> bool {
     let skipped = optional
         && report.error.as_ref().is_some_and(|problem| {

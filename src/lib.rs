@@ -11,6 +11,7 @@ pub mod exit;
 pub mod mcp;
 #[cfg(feature = "plugin")]
 pub mod plugin;
+pub mod repair;
 pub mod report;
 pub mod session;
 
