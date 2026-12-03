@@ -11725,56 +11725,64 @@ steps:
         stderr(&out)
     );
 
-    // Failure paths: non-select target, missing option, disabled option, out-of-range index.
-    for (name, step_yaml, expected_substr) in [
-        (
-            "not-select",
-            "css: \"#dbl\"\n      value: starter",
-            "not `<select>`",
+    // Failure paths in a single Chrome session via optional steps (plus one non-optional exit-1 check).
+    let bad_case = dir.write(
+        "select-failures.yaml",
+        &format!(
+            r##"name: browser.select failure paths
+steps:
+  - browser.open:
+      url: "{origin}/controls"
+  - browser.select:
+      css: "#dbl"
+      value: starter
+    optional: true
+  - browser.select:
+      css: "#plan"
+      value: nonexistent
+    optional: true
+  - browser.select:
+      css: "#plan"
+      value: legacy
+    optional: true
+  - browser.select:
+      css: "#plan"
+      index: 99
+"##
         ),
-        (
-            "missing-opt",
-            "css: \"#plan\"\n      value: nonexistent",
-            "no `<option>` matched",
-        ),
-        (
-            "disabled-opt",
-            "css: \"#plan\"\n      value: legacy",
-            "disabled",
-        ),
-        (
-            "oob-index",
-            "css: \"#plan\"\n      index: 99",
-            "out of range",
-        ),
+    );
+    let bad_out = run_da_in(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "run",
+            path_str(&bad_case),
+            "--no-bundle",
+        ],
+    );
+    assert_eq!(
+        exit_code(&bad_out),
+        Some(1),
+        "select-failures must fail with exit 1: {}",
+        stdout(&bad_out)
+    );
+    let parsed = json_stdout(&bad_out);
+    let steps = parsed["cases"][0]["steps"]
+        .as_array()
+        .expect("steps array in JSON report");
+    for (idx, expected_substr) in [
+        (1, "not `<select>`"),
+        (2, "no `<option>` matched"),
+        (3, "disabled"),
+        (4, "out of range"),
     ] {
-        let bad_case = dir.write(
-            &format!("{name}.yaml"),
-            &format!(
-                "name: {name}\nsteps:\n  - browser.open:\n      url: \"{origin}/controls\"\n  - browser.select:\n      {step_yaml}\n"
-            ),
-        );
-        let bad_out = run_da_in(
-            dir.path(),
-            &[
-                "--output",
-                "json",
-                "run",
-                path_str(&bad_case),
-                "--no-bundle",
-            ],
-        );
-        assert_eq!(
-            exit_code(&bad_out),
-            Some(1),
-            "{name} must fail with exit 1: {}",
-            stdout(&bad_out)
-        );
-        let parsed = json_stdout(&bad_out);
-        let err = case_error(&parsed);
+        let msg = steps[idx]["error"]["message"]
+            .as_str()
+            .unwrap_or_else(|| panic!("step {idx} must record error message: {}", steps[idx]));
         assert!(
-            err.contains(expected_substr),
-            "{name}: expected `{expected_substr}` in `{err}`"
+            msg.contains(expected_substr),
+            "step {idx}: expected `{expected_substr}` in `{msg}`"
         );
     }
 
