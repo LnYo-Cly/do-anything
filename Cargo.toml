@@ -135,4 +135,4 @@ print_stdout = "deny"
 print_stderr = "deny"
 
 [dev-dependencies]
-jsonschema = { version = "0.61", default-features = false }
+jsonschema = { version = "0.63", default-features = false }
