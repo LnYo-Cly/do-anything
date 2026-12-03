@@ -2637,8 +2637,35 @@ static SOM_ANNOTATE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
   var isEditable = function (el, tag) {{
     if (tag === 'input' || tag === 'textarea' || tag === 'select') return true;
     if (el.isContentEditable) return true;
+    var ce = el.getAttribute && el.getAttribute('contenteditable');
+    if (ce !== null && ce !== undefined && norm(ce).toLowerCase() !== 'false') return true;
     var r = norm(el.getAttribute && el.getAttribute('role')).toLowerCase();
     return Boolean(r && editableRoles[r]);
+  }};
+  var safeStaticText = function (root) {{
+    if (!root) return '';
+    var out = [];
+    var walk = function (node) {{
+      if (!node) return;
+      if (node.nodeType === 3) {{
+        var txt = norm(node.nodeValue);
+        if (txt) out.push(txt);
+        return;
+      }}
+      if (node.nodeType !== 1) return;
+      var cTag = node.tagName ? node.tagName.toLowerCase() : '';
+      if (cTag === 'script' || cTag === 'style' || cTag === 'noscript' || cTag === 'option' || cTag === 'optgroup') return;
+      if (node.hasAttribute && (node.hasAttribute('data-da-screenshot-mask') || node.hasAttribute('data-da-som-badge') || node.hasAttribute('data-da-screenshot-mask-layer'))) return;
+      if (isEditable(node, cTag)) return;
+      if (node.shadowRoot) {{
+        var sKids = node.shadowRoot.childNodes;
+        for (var s = 0; s < sKids.length; s++) walk(sKids[s]);
+      }}
+      var kids = node.childNodes;
+      for (var k = 0; k < kids.length; k++) walk(kids[k]);
+    }};
+    walk(root);
+    return norm(out.join(' '));
   }};
   var inferredRole = function (el, tag) {{
     var explicit = norm(el.getAttribute && el.getAttribute('role')).toLowerCase();
@@ -2684,11 +2711,8 @@ static SOM_ANNOTATE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
       for (var i = 0; i < ids.length; i++) {{
         var refEl = el.ownerDocument.getElementById(ids[i]);
         if (refEl) {{
-          var refTag = refEl.tagName ? refEl.tagName.toLowerCase() : '';
-          if (!isEditable(refEl, refTag)) {{
-            var lt = norm(refEl.innerText || refEl.textContent);
-            if (lt) parts.push(lt);
-          }}
+          var lt = safeStaticText(refEl);
+          if (lt) parts.push(lt);
         }}
       }}
       if (parts.length > 0) return parts.join(' ').slice(0, 64);
@@ -2696,7 +2720,7 @@ static SOM_ANNOTATE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
     if (el.labels && el.labels.length > 0) {{
       var lparts = [];
       for (var j = 0; j < el.labels.length; j++) {{
-        var ltxt = norm(el.labels[j].innerText || el.labels[j].textContent);
+        var ltxt = safeStaticText(el.labels[j]);
         if (ltxt) lparts.push(ltxt);
       }}
       if (lparts.length > 0) return lparts.join(' ').slice(0, 64);
@@ -2708,8 +2732,7 @@ static SOM_ANNOTATE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
     if (editable) {{
       return norm(el.getAttribute('name')).slice(0, 64);
     }}
-    var text = norm(el.innerText || el.textContent);
-    return text.slice(0, 64);
+    return safeStaticText(el).slice(0, 64);
   }};
 
   var marks = [];
@@ -8189,10 +8212,16 @@ impl Session for BrowserSession {
         let png = self
             .capture_masked_png_with_options(deadline, true, Some(clip), false)
             .map_err(step_error_text)?;
+        let (png_w, png_h) = png_ihdr_dimensions(&png).unwrap_or_else(|| {
+            (
+                (f64::from(region_w) * scale).round().max(1.0) as u32,
+                (f64::from(region_h) * scale).round().max(1.0) as u32,
+            )
+        });
         Ok(Some(MaskedViewportCapture {
             png,
-            width: region_w,
-            height: region_h,
+            width: png_w,
+            height: png_h,
         }))
     }
 
@@ -8482,6 +8511,20 @@ fn step_error_text(error: StepError) -> String {
         | StepError::Timeout(message)
         | StepError::Execution(message) => message,
     }
+}
+
+/// Reads the exact raster `(width, height)` pixels from a PNG's IHDR chunk.
+fn png_ihdr_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || &bytes[..8] != PNG_SIG || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
 }
 
 /// Decodes the base64 body Chrome returns for a screenshot.
@@ -17912,10 +17955,20 @@ mod navigation_timeout_tests {
 
         let som = super::SOM_ANNOTATE_SCRIPT.as_str();
         assert!(som.contains("data-da-som-badge"));
+        assert!(som.contains("safeStaticText"));
         assert!(som.contains("if (editable)"));
         assert!(
             !som.contains("el.value"),
             "SoM script must never read editable `.value`"
+        );
+        let safe_label_block = som
+            .split("var safeLabel")
+            .nth(1)
+            .and_then(|rest| rest.split("var marks = []").next())
+            .expect("safeLabel block");
+        assert!(
+            !safe_label_block.contains(".innerText") && !safe_label_block.contains(".textContent"),
+            "safeLabel must use safeStaticText instead of raw innerText/textContent"
         );
     }
 

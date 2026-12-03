@@ -2966,13 +2966,13 @@ mod ai_tests {
                 _y: f64,
                 width: u32,
                 height: u32,
-                _scale: f64,
+                scale: f64,
             ) -> Result<Option<MaskedViewportCapture>, String> {
                 REGION_CALLS.fetch_add(1, Ordering::SeqCst);
                 Ok(Some(MaskedViewportCapture {
                     png: large_masked_png(),
-                    width: width.max(1),
-                    height: height.max(1),
+                    width: (f64::from(width.max(1)) * scale).round().max(1.0) as u32,
+                    height: (f64::from(height.max(1)) * scale).round().max(1.0) as u32,
                 }))
             }
 
@@ -3150,6 +3150,166 @@ mod ai_tests {
         );
         assert_eq!(dt_loc.payload["usage"]["prompt_tokens"], 34);
         let _ = server.take_requests();
+
+        // 1b. Two-stage `deep_think` locate under `CoordMode::Pixels` and `CoordMode::BboxPixels`:
+        // Stage 2 receives 2x raster dimensions (`900x480` for `450x240` logical crop), accepts
+        // bottom-right 2x pixels (`> 1x` logical bounds), and divides back to logical viewport space.
+        server.push_reply(MockReply::chat_json(
+            "openai::gpt-4o",
+            json!({ "x": 500, "y": 400, "confidence": 0.8 }),
+        ));
+        server.push_reply(MockReply::chat_json(
+            "openai::gpt-4o",
+            json!({ "x": 675, "y": 360, "confidence": 0.95 }),
+        ));
+        let dt_px = session::handle(
+            SessionRequest::Locate(LocateRequest {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                query: "Tiny icon in pixel mode".to_string(),
+                hook_override: None,
+                model_override: Some(BuiltinModelSpec {
+                    model: "openai::gpt-4o".to_string(),
+                    adapter: Some("omlx".to_string()),
+                    endpoint: Some(server.endpoint("/v1")),
+                    api_key_env: None,
+                    reasoning_effort: None,
+                    coord_mode: Some(CoordMode::Auto),
+                }),
+                reasoning_effort_override: None,
+                coord_mode: None,
+                deep_think: true,
+                som: false,
+                timeout_ms: 5_000,
+                click: false,
+            }),
+            &registry,
+        );
+        assert_eq!(dt_px.exit_code, ExitCode::Success, "{}", dt_px.payload);
+        assert_eq!(dt_px.payload["coord_mode"], "pixels");
+        let crop_x = dt_px.payload["deep_think"]["crop"]["x"].as_f64().unwrap();
+        let crop_y = dt_px.payload["deep_think"]["crop"]["y"].as_f64().unwrap();
+        let crop_w = dt_px.payload["deep_think"]["crop"]["width"]
+            .as_u64()
+            .unwrap();
+        let crop_h = dt_px.payload["deep_think"]["crop"]["height"]
+            .as_u64()
+            .unwrap();
+        let img_w = dt_px.payload["deep_think"]["crop"]["image_width"]
+            .as_u64()
+            .unwrap();
+        let img_h = dt_px.payload["deep_think"]["crop"]["image_height"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(img_w, crop_w * 2);
+        assert_eq!(img_h, crop_h * 2);
+        assert!(
+            (dt_px.payload["x"].as_f64().unwrap() - (crop_x + 337.5)).abs() < 1e-6,
+            "{}",
+            dt_px.payload
+        );
+        assert!(
+            (dt_px.payload["y"].as_f64().unwrap() - (crop_y + 180.0)).abs() < 1e-6,
+            "{}",
+            dt_px.payload
+        );
+        let px_reqs = server.take_requests();
+        assert_eq!(px_reqs.len(), 2);
+        assert!(
+            px_reqs[1].body.contains(&format!("{img_w}x{img_h}")),
+            "Stage-2 pixel prompt must match 2x raster dimensions {img_w}x{img_h}: {}",
+            px_reqs[1].body
+        );
+
+        server.push_reply(MockReply::chat_json(
+            "auto/deepseek-v4.1-flash",
+            json!({ "bbox": [480, 380, 520, 420], "confidence": 0.8 }),
+        ));
+        server.push_reply(MockReply::chat_json(
+            "auto/deepseek-v4.1-flash",
+            json!({ "bbox": [665, 350, 685, 370], "confidence": 0.95 }),
+        ));
+        let dt_bpx = session::handle(
+            SessionRequest::Locate(LocateRequest {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                query: "Tiny icon in bbox-pixels mode".to_string(),
+                hook_override: None,
+                model_override: None,
+                reasoning_effort_override: None,
+                coord_mode: Some(CoordMode::BboxPixels),
+                deep_think: true,
+                som: false,
+                timeout_ms: 5_000,
+                click: false,
+            }),
+            &registry,
+        );
+        assert_eq!(dt_bpx.exit_code, ExitCode::Success, "{}", dt_bpx.payload);
+        assert_eq!(dt_bpx.payload["coord_mode"], "bbox-pixels");
+        let bpx_crop_x = dt_bpx.payload["deep_think"]["crop"]["x"].as_f64().unwrap();
+        let bpx_crop_y = dt_bpx.payload["deep_think"]["crop"]["y"].as_f64().unwrap();
+        assert!(
+            (dt_bpx.payload["x"].as_f64().unwrap() - (bpx_crop_x + 337.5)).abs() < 1e-6,
+            "{}",
+            dt_bpx.payload
+        );
+        assert!(
+            (dt_bpx.payload["y"].as_f64().unwrap() - (bpx_crop_y + 180.0)).abs() < 1e-6,
+            "{}",
+            dt_bpx.payload
+        );
+        let _ = server.take_requests();
+
+        // 1c. `act` without `--screenshot` on a `bbox-1000`-auto model must NOT prompt `0..1000` or `bbox`.
+        server.push_reply(MockReply::chat_json(
+            "auto/deepseek-v4.1-flash",
+            json!({
+                "status": "done",
+                "summary": "Verified snapshot without screenshot",
+                "reason": "Retry button visible",
+                "action": null,
+                "confidence": 0.99
+            }),
+        ));
+        let act_no_shot = session::handle(
+            SessionRequest::Act(ActRequest {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                goal: "Check Retry button".to_string(),
+                max_steps: 2,
+                evidence: None,
+                screenshot: false,
+                som: false,
+                coord_mode: Some(CoordMode::Bbox1000),
+                hook_override: None,
+                model_override: None,
+                reasoning_effort_override: None,
+                timeout_ms: 5_000,
+            }),
+            &registry,
+        );
+        assert_eq!(
+            act_no_shot.exit_code,
+            ExitCode::Success,
+            "{}",
+            act_no_shot.payload
+        );
+        let act_no_shot_reqs = server.take_requests();
+        assert_eq!(act_no_shot_reqs.len(), 1);
+        assert!(
+            !act_no_shot_reqs[0].body.contains("0..1000"),
+            "act without screenshot must not prompt 0..1000 grid: {}",
+            act_no_shot_reqs[0].body
+        );
+        assert!(
+            !act_no_shot_reqs[0].body.contains("\\\"bbox\\\":"),
+            "act without screenshot must not prompt bbox coordinates: {}",
+            act_no_shot_reqs[0].body
+        );
 
         // 2. `--som` locate resolves `som_id: 1` to exact mark center (126, 206) and synthesizes locator.
         server.push_reply(MockReply::chat_json(

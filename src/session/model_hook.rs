@@ -712,7 +712,11 @@ pub fn call_act_step(
     params: ActStepParams<'_>,
     secrets: &Secrets,
 ) -> Result<ActStepOutcome, HookError> {
-    let effective_mode = params.coord_mode.resolve_for_hook();
+    let effective_mode = if params.masked_capture.is_some() {
+        params.coord_mode.resolve_for_hook()
+    } else {
+        CoordMode::Pixels
+    };
     let mut redacted_params = build_act_step_payload(&params, secrets);
     attach_masked_capture(&mut redacted_params, params.masked_capture, METHOD_ACT_STEP)?;
     if let Some(marks) = params.som_marks
@@ -720,7 +724,8 @@ pub fn call_act_step(
     {
         map.insert("som_marks".to_string(), som_legend_json(marks, secrets));
     }
-    if effective_mode != CoordMode::Pixels
+    if params.masked_capture.is_some()
+        && effective_mode != CoordMode::Pixels
         && let Some(map) = redacted_params.as_object_mut()
     {
         map.insert("coord_mode".to_string(), json!(effective_mode.as_str()));
@@ -1083,6 +1088,22 @@ fn parse_act_step_action(
                 )?;
                 (decoded.x, decoded.y)
             } else {
+                if action_obj.get("som_id").is_some_and(|v| !v.is_null())
+                    || action_obj.get("bbox").is_some_and(|v| !v.is_null())
+                {
+                    return Err(HookError::Environment(format!(
+                        "model `{METHOD_ACT_STEP}` returned `bbox` or `som_id` without an active screenshot viewport; re-run with `--screenshot` or `--som`"
+                    )));
+                }
+                if matches!(
+                    coord_mode,
+                    CoordMode::Bbox1000 | CoordMode::Norm1000 | CoordMode::Norm1
+                ) {
+                    return Err(HookError::Environment(format!(
+                        "model `{METHOD_ACT_STEP}` coordinate mode `{}` requires an active screenshot viewport; re-run with `--screenshot`",
+                        coord_mode.as_str()
+                    )));
+                }
                 let x = required_finite_f64(action_obj, "x", METHOD_ACT_STEP)?;
                 let y = required_finite_f64(action_obj, "y", METHOD_ACT_STEP)?;
                 if x < 0.0 || y < 0.0 {
@@ -1860,6 +1881,65 @@ mod tests {
         assert_eq!(
             merged,
             Some(json!({ "prompt_tokens": 250, "completion_tokens": 50, "total_tokens": 300 }))
+        );
+
+        // Without an active screenshot viewport, `act_step` must reject `bbox`, `som_id`, and
+        // normalized coordinate modes rather than treating them as raw CSS pixels.
+        let secrets = Secrets::new();
+        for (bad_act, mode) in [
+            (
+                json!({
+                    "status": "continue",
+                    "summary": "click via bbox without screenshot",
+                    "action": { "kind": "locate_click", "bbox": [100, 100, 200, 200] }
+                }),
+                CoordMode::Pixels,
+            ),
+            (
+                json!({
+                    "status": "continue",
+                    "summary": "click via som_id without screenshot",
+                    "action": { "kind": "locate_click", "som_id": 1 }
+                }),
+                CoordMode::Pixels,
+            ),
+            (
+                json!({
+                    "status": "continue",
+                    "summary": "click via norm1000 without screenshot",
+                    "action": { "kind": "locate_click", "x": 500, "y": 500 }
+                }),
+                CoordMode::Bbox1000,
+            ),
+        ] {
+            assert!(
+                validate_act_step_fields_with_mode(
+                    bad_act.as_object().expect("obj"),
+                    None,
+                    mode,
+                    None,
+                    &secrets,
+                )
+                .is_err(),
+                "must reject {bad_act} without viewport under {mode:?}"
+            );
+        }
+        let ok_raw = json!({
+            "status": "continue",
+            "summary": "click raw pixels without screenshot",
+            "action": { "kind": "locate_click", "x": 120, "y": 45 }
+        });
+        let (_, _, _, action) = validate_act_step_fields_with_mode(
+            ok_raw.as_object().expect("obj"),
+            None,
+            CoordMode::Pixels,
+            None,
+            &secrets,
+        )
+        .expect("raw pixels without viewport");
+        assert_eq!(
+            action,
+            Some(ActStepAction::LocateClick { x: 120.0, y: 45.0 })
         );
     }
 }

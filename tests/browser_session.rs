@@ -5180,6 +5180,12 @@ fn session_wave2_som_masks_secrets_deep_think_crops_wait_for_and_freeze_context(
       .icon-btn { width: 12px; height: 12px; padding: 0; border: 1px solid #333; background: #eee; cursor: pointer; display: inline-block; }
     </style></head><body>
       <input id="secret-token" type="password" placeholder="API Token" />
+      <label style="display:block;margin-top:8px;">Notes <textarea id="notes-ta">UNREG_SECRET_TA</textarea></label>
+      <label style="display:block;margin-top:8px;">Card <select id="card-sel"><option selected>UNREG_SECRET_OPT1</option><option>UNREG_SECRET_OPT2</option></select></label>
+      <label style="display:block;margin-top:8px;">Bio <span contenteditable="true">UNREG_SECRET_LABEL_CE</span><input id="bio-in" type="text" value="UNREG_SECRET_INPUT" /></label>
+      <div id="hdr-ce" style="margin-top:8px;">Edit <span contenteditable="true">UNREG_SECRET_LBLBY_CE</span></div>
+      <input id="lblby-in" aria-labelledby="hdr-ce" />
+      <button id="wrap-btn" type="button" style="display:block;margin-top:8px;">Wrap <span contenteditable="true">UNREG_SECRET_BTN_CE</span></button>
       <div style="margin-top: 24px;">
         <button id="retry-icon" class="icon-btn" aria-label="Retry" onclick="document.getElementById('out').textContent = 'RETRY_CLICKED'"></button>
         <button id="upvote-icon" class="icon-btn" aria-label="Upvote" style="margin-left: 48px;" onclick="document.getElementById('out').textContent = 'UPVOTE_CLICKED'"></button>
@@ -5438,6 +5444,18 @@ fn session_wave2_som_masks_secrets_deep_think_crops_wait_for_and_freeze_context(
     let dt_json = json_stdout(&dt_loc);
     assert_eq!(dt_json["deep_think"]["stages"], json!(2), "{dt_json}");
     assert_eq!(dt_json["deep_think"]["scale"], json!(2.0), "{dt_json}");
+    let dt_crop_w = dt_json["deep_think"]["crop"]["width"].as_u64().unwrap();
+    let dt_crop_h = dt_json["deep_think"]["crop"]["height"].as_u64().unwrap();
+    assert_eq!(
+        dt_json["deep_think"]["crop"]["image_width"].as_u64(),
+        Some(dt_crop_w * 2),
+        "Stage-2 raster width must match 2x CDP capture: {dt_json}"
+    );
+    assert_eq!(
+        dt_json["deep_think"]["crop"]["image_height"].as_u64(),
+        Some(dt_crop_h * 2),
+        "Stage-2 raster height must match 2x CDP capture: {dt_json}"
+    );
     assert_eq!(dt_json["usage"]["total_tokens"], json!(280), "{dt_json}");
 
     // Verify 0 leftover SoM badges or input masks remain in the live DOM.
@@ -5540,18 +5558,42 @@ fn session_wave2_som_masks_secrets_deep_think_crops_wait_for_and_freeze_context(
     assert!(!yaml.contains("model.locate"), "{yaml}");
     assert!(!yaml.contains(secret), "secret must never appear in export");
 
-    // Inspect recorded VLM requests: secret never leaked, API Token placeholder preserved, deep-think stage 2 cropped!
+    // Inspect recorded VLM requests: registered and unregistered editable secrets must never leak
+    // into `som_marks`, safe static labels must be preserved, and deep-think stage 2 must crop!
     let reqs = vlm_requests.lock().unwrap().clone();
     for (idx, body) in reqs.iter().enumerate() {
         assert!(
             !body.contains(secret),
-            "VLM request #{idx} must NEVER leak editable input secret"
+            "VLM request #{idx} must NEVER leak registered editable input secret"
         );
     }
-    assert!(
-        reqs.iter().any(|b| b.contains("API Token")),
-        "SoM legend must include safe static placeholder label"
-    );
+    let som_reqs: Vec<&String> = reqs
+        .iter()
+        .filter(|b| b.contains("\\\"som_marks\\\":"))
+        .collect();
+    assert_eq!(som_reqs.len(), 1, "expected exactly one SoM locate request");
+    for (idx, body) in som_reqs.iter().enumerate() {
+        for forbidden in [
+            "UNREG_SECRET_TA",
+            "UNREG_SECRET_OPT1",
+            "UNREG_SECRET_OPT2",
+            "UNREG_SECRET_LABEL_CE",
+            "UNREG_SECRET_INPUT",
+            "UNREG_SECRET_LBLBY_CE",
+            "UNREG_SECRET_BTN_CE",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "SoM request #{idx} must NEVER leak unregistered editable content `{forbidden}`: {body}"
+            );
+        }
+        for safe in ["API Token", "Notes", "Card", "Bio", "Edit", "Wrap"] {
+            assert!(
+                body.contains(safe),
+                "SoM legend #{idx} must preserve safe static label `{safe}`"
+            );
+        }
+    }
     assert!(
         reqs.iter().any(|b| b.contains("zoomed_region")),
         "deep-think must invoke stage 2 with zoomed_region crop_hint"

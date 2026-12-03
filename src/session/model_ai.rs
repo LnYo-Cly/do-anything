@@ -513,7 +513,12 @@ pub(crate) fn call_act_step(
     } else {
         spec.coord_mode.unwrap_or_default()
     };
-    let effective_mode = requested_mode.resolve_for_model(&spec.model);
+    let has_capture = params.masked_capture.is_some();
+    let effective_mode = if has_capture {
+        requested_mode.resolve_for_model(&spec.model)
+    } else {
+        CoordMode::Pixels
+    };
     let mut payload = build_act_step_payload(&params, secrets);
     prepare_viewport_payload(&mut payload, params.masked_capture, METHOD_ACT_STEP)?;
     if let Some(marks) = params.som_marks
@@ -522,27 +527,28 @@ pub(crate) fn call_act_step(
     {
         map.insert("som_marks".to_string(), som_legend_json(marks, secrets));
     }
-    if params.masked_capture.is_some()
-        && let Some(map) = payload.as_object_mut()
-    {
+    if has_capture && let Some(map) = payload.as_object_mut() {
         map.insert("coord_mode".to_string(), json!(effective_mode.as_str()));
     }
 
-    let has_visual =
-        params.masked_capture.is_some() || matches!(params.session_kind, "browser" | "desktop");
-    let has_som = params.som_marks.is_some_and(|m| !m.is_empty());
-    let visual_coord_hint = match effective_mode {
-        CoordMode::Bbox1000 | CoordMode::Norm1000 => {
-            "OR visual grounding on a 0..1000 normalized grid (0=left/top, 1000=right/bottom; pass `\"bbox\":[x1,y1,x2,y2]` or `\"x\"`/`\"y\"`)"
-        }
-        CoordMode::Norm1 => {
-            "OR visual grounding on a 0.0..1.0 normalized grid (pass `\"bbox\":[x1,y1,x2,y2]` or `\"x\"`/`\"y\"`)"
-        }
-        CoordMode::BboxPixels => {
-            "OR visual pixel grounding (pass `\"bbox\":[x1,y1,x2,y2]` or `\"x\"`/`\"y\"` within viewport bounds)"
-        }
-        CoordMode::Auto | CoordMode::Pixels => {
-            "OR visual pixel grounding (strictly 0 <= x < viewport.width, 0 <= y < viewport.height when `viewport` is present)"
+    let has_visual = has_capture || matches!(params.session_kind, "browser" | "desktop");
+    let has_som = has_capture && params.som_marks.is_some_and(|m| !m.is_empty());
+    let visual_coord_hint = if !has_capture {
+        "OR visual pixel grounding (non-negative viewport pixel `x`, `y`; pass `--screenshot` to use normalized or `bbox` coordinates)"
+    } else {
+        match effective_mode {
+            CoordMode::Bbox1000 | CoordMode::Norm1000 => {
+                "OR visual grounding on a 0..1000 normalized grid (0=left/top, 1000=right/bottom; pass `\"bbox\":[x1,y1,x2,y2]` or `\"x\"`/`\"y\"`)"
+            }
+            CoordMode::Norm1 => {
+                "OR visual grounding on a 0.0..1.0 normalized grid (pass `\"bbox\":[x1,y1,x2,y2]` or `\"x\"`/`\"y\"`)"
+            }
+            CoordMode::BboxPixels => {
+                "OR visual pixel grounding (pass `\"bbox\":[x1,y1,x2,y2]` or `\"x\"`/`\"y\"` within viewport bounds)"
+            }
+            CoordMode::Auto | CoordMode::Pixels => {
+                "OR visual pixel grounding (strictly 0 <= x < viewport.width, 0 <= y < viewport.height when `viewport` is present)"
+            }
         }
     };
     let som_hint = if has_som {

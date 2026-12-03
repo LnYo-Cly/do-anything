@@ -1017,6 +1017,7 @@ pub fn resume_session_dir(
     state.paused_reason = None;
     state.paused_at_ms = None;
     state.last_active_ms = now;
+    invalidate_frozen_context(session_dir, &mut state);
     store::save_state(session_dir, &state, &secrets)
         .map_err(|msg| (ExitCode::Environment, "environment", secrets.redact(&msg)))?;
     let _ = store::update_preview_paused(session_dir, false, None, now, &secrets);
@@ -2144,6 +2145,35 @@ fn compute_deep_think_crop(
     }
 }
 
+/// Maps Stage-2 coordinates decoded in `region`'s raster pixel space (`region_w x region_h`)
+/// back into logical viewport coordinates inside `[0, vp_w] x [0, vp_h]`.
+fn map_deep_think_stage2(
+    viewport: (u32, u32),
+    crop: DeepThinkCrop,
+    region_size: (u32, u32),
+    stage2_point: (f64, f64),
+    stage2_bbox: Option<[f64; 4]>,
+) -> (f64, f64, Option<[f64; 4]>) {
+    let (vp_w, vp_h) = viewport;
+    let (region_w, region_h) = region_size;
+    let (stage2_x, stage2_y) = stage2_point;
+    let inv_x = f64::from(crop.width) / f64::from(region_w.max(1));
+    let inv_y = f64::from(crop.height) / f64::from(region_h.max(1));
+    let max_x = (f64::from(vp_w) - 0.001).max(0.0);
+    let max_y = (f64::from(vp_h) - 0.001).max(0.0);
+    let final_x = (crop.x + stage2_x * inv_x).clamp(0.0, max_x);
+    let final_y = (crop.y + stage2_y * inv_y).clamp(0.0, max_y);
+    let final_bbox = stage2_bbox.map(|[bx1, by1, bx2, by2]| {
+        [
+            (crop.x + bx1 * inv_x).clamp(0.0, f64::from(vp_w)),
+            (crop.y + by1 * inv_y).clamp(0.0, f64::from(vp_h)),
+            (crop.x + bx2 * inv_x).clamp(0.0, f64::from(vp_w)),
+            (crop.y + by2 * inv_y).clamp(0.0, f64::from(vp_h)),
+        ]
+    });
+    (final_x, final_y, final_bbox)
+}
+
 #[allow(clippy::too_many_lines)]
 fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
     if req.query.trim().is_empty() {
@@ -2455,18 +2485,13 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
                         return error_response(code, kind, secrets.redact(&msg));
                     }
                 };
-                let max_x = (f64::from(capture.width) - 0.001).max(0.0);
-                let max_y = (f64::from(capture.height) - 0.001).max(0.0);
-                let final_x = (crop.x + stage2.x).clamp(0.0, max_x);
-                let final_y = (crop.y + stage2.y).clamp(0.0, max_y);
-                let final_bbox = stage2.bbox.map(|[bx1, by1, bx2, by2]| {
-                    [
-                        (crop.x + bx1).clamp(0.0, f64::from(capture.width)),
-                        (crop.y + by1).clamp(0.0, f64::from(capture.height)),
-                        (crop.x + bx2).clamp(0.0, f64::from(capture.width)),
-                        (crop.y + by2).clamp(0.0, f64::from(capture.height)),
-                    ]
-                });
+                let (final_x, final_y, final_bbox) = map_deep_think_stage2(
+                    (capture.width, capture.height),
+                    crop,
+                    (region.width, region.height),
+                    (stage2.x, stage2.y),
+                    stage2.bbox,
+                );
                 let merged_audit = ModelAudit {
                     model: stage2.audit.model,
                     confidence: stage2.audit.confidence.or(stage1.audit.confidence),
@@ -2484,8 +2509,10 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
                     "crop": {
                         "x": crop.x,
                         "y": crop.y,
-                        "width": region.width,
-                        "height": region.height,
+                        "width": crop.width,
+                        "height": crop.height,
+                        "image_width": region.width,
+                        "image_height": region.height,
                     },
                 }));
                 LocateOutcome {
@@ -4495,6 +4522,9 @@ fn handle_wait_for(req: WaitForRequest, registry: &Registry) -> SessionResponse 
         if state_changed {
             last_fingerprint = Some(fp);
             checks += 1;
+            if checks > 1 {
+                invalidate_frozen_context(&session_dir, &mut state);
+            }
             let remaining_ms = deadline
                 .saturating_duration_since(std::time::Instant::now())
                 .as_millis() as u64;
@@ -5762,6 +5792,29 @@ mod tests {
         let edge = compute_deep_think_crop(1280, 800, 1275.0, 795.0, None);
         assert!(edge.x + f64::from(edge.width) <= 1280.0);
         assert!(edge.y + f64::from(edge.height) <= 800.0);
+
+        // Stage-2 2x raster back-mapping (`Pixels`, `BboxPixels`, `Bbox1000`) maps identically into logical viewport space.
+        let stage_crop = DeepThinkCrop {
+            x: 200.0,
+            y: 100.0,
+            width: 500,
+            height: 240,
+            scale: 2.0,
+        };
+        let raster_w = 1000_u32;
+        let raster_h = 480_u32;
+        // 2x PNG pixel (750, 360) is 75% across the 1000x480 raster (> 1x logical crop 500x240)
+        // and must back-map to logical (200 + 375, 100 + 180) = (575, 280).
+        let (px_x, px_y, px_bbox) = map_deep_think_stage2(
+            (1280, 800),
+            stage_crop,
+            (raster_w, raster_h),
+            (750.0, 360.0),
+            Some([740.0, 350.0, 760.0, 370.0]),
+        );
+        assert!((px_x - 575.0).abs() < 1e-6, "px_x={px_x}");
+        assert!((px_y - 280.0).abs() < 1e-6, "px_y={px_y}");
+        assert_eq!(px_bbox, Some([570.0, 275.0, 580.0, 285.0]));
 
         let s1 = json!({ "tree": [{ "role": "button", "name": "Loading" }] });
         let s2 = json!({ "tree": [{ "role": "button", "name": "Ready" }] });

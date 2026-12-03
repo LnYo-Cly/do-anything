@@ -200,9 +200,12 @@ pub trait Session: Send + AsAny {
     /// Captures an input-masked PNG frame cropped to the logical sub-rectangle
     /// `(x, y, width, height)` at rasterization scale `scale` (for example `2.0`).
     ///
-    /// The returned [`MaskedViewportCapture`] carries the cropped PNG and the
-    /// logical `(width, height)` dimensions of the region. Sessions without
-    /// region-crop support return `Ok(None)`.
+    /// The returned [`MaskedViewportCapture`] carries the cropped PNG and its
+    /// actual raster pixel `(width, height)` (typically
+    /// `round(width * scale) x round(height * scale)`), so pixel-space grounding
+    /// models and external hooks operate 1:1 on the PNG grid while the caller
+    /// scales coordinates back into the logical `(width, height)` region.
+    /// Sessions without region-crop support return `Ok(None)`.
     fn masked_region_capture(
         &mut self,
         x: f64,
