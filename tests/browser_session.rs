@@ -5030,6 +5030,17 @@ fn session_snapshot_expands_same_origin_iframes_and_exports_nested_within_replay
         ],
     );
     assert_eq!(swap.status.code(), Some(0), "{swap:?}");
+    let wait_swapped = run_da_in(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &id,
+            "--step",
+            r##"{"browser.wait":{"text":"Replaced Frame","within":{"css":"#pay-frame"}}}"##,
+        ],
+    );
+    assert_eq!(wait_swapped.status.code(), Some(0), "{wait_swapped:?}");
     // Old `inner_ref` from earlier snapshot is no longer valid (stale or replaced).
     let stale_click = run_da_in(
         dir.path(),

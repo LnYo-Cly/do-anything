@@ -630,13 +630,25 @@ impl<'a> TreeBuilder<'a> {
         let matching_child_frame = backend_id
             .and_then(|id| self.child_frames.get(&id))
             .filter(|frame| !visited_frames.iter().any(|seen| seen == frame.frame_id));
-        let inlined_web_area = child_ids.iter().any(|cid| {
-            by_id
-                .get(cid)
-                .and_then(|child| child.pointer("/role/value"))
-                .and_then(Value::as_str)
-                == Some("RootWebArea")
-        });
+        // Always route frame expansion through `expand_child_frame` so same-origin
+        // child frames record `FrameRef` in `frame_chain` and inaccessible frames
+        // never leak an inlined `RootWebArea` from the parent AX tree.
+        let is_frame_owner =
+            matching_child_frame.is_some() || matches!(role, "Iframe" | "IframePresentational");
+        let child_ids: Vec<&str> = if is_frame_owner {
+            child_ids
+                .into_iter()
+                .filter(|cid| {
+                    by_id
+                        .get(cid)
+                        .and_then(|child| child.pointer("/role/value"))
+                        .and_then(Value::as_str)
+                        != Some("RootWebArea")
+                })
+                .collect()
+        } else {
+            child_ids
+        };
 
         let value_prop = node.pointer("/value/value").cloned();
         let states = extract_states(node);
@@ -655,7 +667,7 @@ impl<'a> TreeBuilder<'a> {
                 frame_chain,
                 visited_frames,
             );
-            if !inlined_web_area && let Some(child_frame) = matching_child_frame {
+            if let Some(child_frame) = matching_child_frame {
                 out.extend(self.expand_child_frame(
                     child_frame,
                     depth,
@@ -710,7 +722,7 @@ impl<'a> TreeBuilder<'a> {
             frame_chain,
             visited_frames,
         );
-        if !inlined_web_area && let Some(child_frame) = matching_child_frame {
+        if let Some(child_frame) = matching_child_frame {
             children.extend(self.expand_child_frame(
                 child_frame,
                 depth + 1,
@@ -864,5 +876,122 @@ mod tests {
         assert_eq!(find_frame_loader_id(&root, "child-1"), Some("L1"));
         assert_eq!(find_frame_loader_id(&root, "grandchild"), Some("L2"));
         assert_eq!(find_frame_loader_id(&root, "missing"), None);
+    }
+
+    #[test]
+    fn tree_builder_tracks_frame_chain_and_blocks_inlined_inaccessible_iframe_web_area() {
+        let main_nodes = vec![
+            json!({
+                "nodeId": "main-root",
+                "role": { "value": "RootWebArea" },
+                "childIds": ["same-iframe", "opaque-iframe"]
+            }),
+            json!({
+                "nodeId": "same-iframe",
+                "backendDOMNodeId": 100,
+                "role": { "value": "Iframe" },
+                "name": { "value": "Payment" },
+                "childIds": ["inlined-same-doc"]
+            }),
+            json!({
+                "nodeId": "inlined-same-doc",
+                "role": { "value": "RootWebArea" },
+                "childIds": ["inlined-dup-btn"]
+            }),
+            json!({
+                "nodeId": "inlined-dup-btn",
+                "backendDOMNodeId": 200,
+                "role": { "value": "button" },
+                "name": { "value": "Pay" }
+            }),
+            json!({
+                "nodeId": "opaque-iframe",
+                "backendDOMNodeId": 300,
+                "role": { "value": "Iframe" },
+                "name": { "value": "Sandboxed" },
+                "childIds": ["inlined-opaque-doc"]
+            }),
+            json!({
+                "nodeId": "inlined-opaque-doc",
+                "role": { "value": "RootWebArea" },
+                "childIds": ["opaque-secret-btn"]
+            }),
+            json!({
+                "nodeId": "opaque-secret-btn",
+                "backendDOMNodeId": 301,
+                "role": { "value": "button" },
+                "name": { "value": "Secret" }
+            }),
+        ];
+        let child_nodes = vec![
+            json!({
+                "nodeId": "child-root",
+                "role": { "value": "RootWebArea" },
+                "childIds": ["child-pay-btn"]
+            }),
+            json!({
+                "nodeId": "child-pay-btn",
+                "backendDOMNodeId": 200,
+                "role": { "value": "button" },
+                "name": { "value": "Pay" }
+            }),
+        ];
+
+        let main_by_id = build_ax_index(&main_nodes);
+        let child_by_id = build_ax_index(&child_nodes);
+        let mut child_frames = HashMap::new();
+        child_frames.insert(
+            100,
+            ChildFrameIndex {
+                frame_id: "frame-pay",
+                loader_id: "loader-pay",
+                owner_backend_node_id: 100,
+                root_node_id: "child-root",
+                by_id: child_by_id,
+            },
+        );
+
+        let mut builder = TreeBuilder {
+            loader_id: "loader-main",
+            child_frames: &child_frames,
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_nodes: DEFAULT_MAX_NODES,
+            emitted: 0,
+            next_ref: 1,
+            truncated: false,
+            refs: RefStore::default(),
+        };
+        let mut visited = Vec::new();
+        let tree =
+            builder.collect_node(&main_by_id, "main-root", 0, "", "", &[], true, &mut visited);
+
+        let rendered = serde_json::to_string(&tree).expect("serialize tree");
+        assert!(
+            rendered.contains("\"Pay\""),
+            "expected child frame button: {rendered}"
+        );
+        assert!(
+            !rendered.contains("\"Secret\""),
+            "inaccessible iframe must not leak inlined RootWebArea: {rendered}"
+        );
+        let pay_entries: Vec<&RefEntry> = builder
+            .refs
+            .refs
+            .values()
+            .filter(|entry| entry.backend_node_id == 200)
+            .collect();
+        assert_eq!(
+            pay_entries.len(),
+            1,
+            "Pay button must be emitted exactly once"
+        );
+        assert_eq!(
+            pay_entries[0].frame_chain,
+            vec![FrameRef {
+                frame_id: "frame-pay".to_string(),
+                loader_id: "loader-pay".to_string(),
+                owner_backend_node_id: 100,
+            }]
+        );
     }
 }
