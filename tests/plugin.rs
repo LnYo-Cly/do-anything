@@ -2337,6 +2337,8 @@ fn mcp_composes_plugin_and_model_hook_flags() {
             "session_start",
             "step",
             "snapshot",
+            "freeze_context",
+            "unfreeze_context",
             "pause_for_human",
             "resume",
             "select_ref",
@@ -2344,6 +2346,7 @@ fn mcp_composes_plugin_and_model_hook_flags() {
             "judge",
             "extract",
             "act",
+            "wait_for",
             "export",
             "run",
             "session_stop"
