@@ -1258,9 +1258,92 @@ fn maybe_write_preview_frame(
     }
 }
 
-enum ModelBackend {
+#[derive(Debug, Clone)]
+pub(crate) enum ModelBackend {
     Builtin(BuiltinModelSpec),
     Hook(ModelHookSpec),
+}
+
+/// Resolves a standalone model backend (used by `da repair`) without a persisted
+/// `SessionState`, applying CLI overrides and `DA_MODEL*` environment fallbacks
+/// while registering referenced env secrets for redaction.
+pub(crate) fn resolve_standalone_model_backend(
+    hook_override: Option<&ModelHookSpec>,
+    model_override: Option<&BuiltinModelSpec>,
+    secrets: &mut Secrets,
+) -> Result<ModelBackend, (ExitCode, &'static str, String)> {
+    if hook_override.is_some() && model_override.is_some() {
+        return Err((
+            ExitCode::Usage,
+            "usage",
+            "pass either `--model-hook` or `--model`, not both".to_string(),
+        ));
+    }
+
+    if let Some(hook) = hook_override {
+        if hook.command.trim().is_empty() {
+            return Err((
+                ExitCode::Usage,
+                "usage",
+                "model hook executable path must not be empty".to_string(),
+            ));
+        }
+        let command = case::expand_env(&hook.command, secrets).map_err(|msg| {
+            (
+                ExitCode::InvalidCase,
+                "invalid_input",
+                secrets.redact(&format!("model hook command: {msg}")),
+            )
+        })?;
+        let mut args = Vec::with_capacity(hook.args.len());
+        for arg in &hook.args {
+            let expanded = case::expand_env(arg, secrets).map_err(|msg| {
+                (
+                    ExitCode::InvalidCase,
+                    "invalid_input",
+                    secrets.redact(&format!("model hook argument: {msg}")),
+                )
+            })?;
+            args.push(expanded);
+        }
+        return Ok(ModelBackend::Hook(ModelHookSpec { command, args }));
+    }
+
+    let spec = if let Some(model) = model_override {
+        let mut merged = model.clone();
+        if let Some(raw_effort) = &merged.reasoning_effort {
+            merged.reasoning_effort = Some(
+                validate_reasoning_effort(raw_effort)
+                    .map_err(|msg| (ExitCode::Usage, "usage", msg))?,
+            );
+        }
+        merged
+    } else if let Some(mut env_model) = builtin_model_from_env() {
+        if let Some(raw_effort) = &env_model.reasoning_effort {
+            env_model.reasoning_effort = Some(
+                validate_reasoning_effort(raw_effort)
+                    .map_err(|msg| (ExitCode::Usage, "usage", msg))?,
+            );
+        }
+        env_model
+    } else {
+        return Err((
+            ExitCode::Usage,
+            "usage",
+            "no model configured for `da repair`; pass `--model <MODEL>` or `--model-hook <EXECUTABLE>`, or set `DA_MODEL`"
+                .to_string(),
+        ));
+    };
+
+    validate_builtin_model(&spec).map_err(|msg| (ExitCode::Usage, "usage", msg))?;
+    let mut env_names = BTreeSet::new();
+    collect_builtin_model_env_names(&spec, &mut env_names);
+    for name in &env_names {
+        if let Ok(value) = std::env::var(name) {
+            secrets.record(&value);
+        }
+    }
+    Ok(ModelBackend::Builtin(spec))
 }
 
 /// Validates a built-in `genai` model specification without making network requests.
@@ -1463,7 +1546,7 @@ fn ai_feature_disabled_error(spec: &BuiltinModelSpec) -> HookError {
     ))
 }
 
-fn invoke_select_ref(
+pub(crate) fn invoke_select_ref(
     backend: &ModelBackend,
     timeout_ms: u64,
     params: SelectRefParams<'_>,
@@ -1478,7 +1561,7 @@ fn invoke_select_ref(
     }
 }
 
-fn invoke_locate(
+pub(crate) fn invoke_locate(
     backend: &ModelBackend,
     timeout_ms: u64,
     params: LocateParams<'_>,
@@ -1538,7 +1621,7 @@ fn invoke_act_step(
     }
 }
 
-fn build_at_value(
+pub(crate) fn build_at_value(
     session_kind: &str,
     x: f64,
     y: f64,
@@ -2092,18 +2175,18 @@ fn handle_select_ref(req: SelectRefRequest, registry: &Registry) -> SessionRespo
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct DeepThinkCrop {
-    x: f64,
-    y: f64,
-    width: u32,
-    height: u32,
-    scale: f64,
+pub(crate) struct DeepThinkCrop {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) scale: f64,
 }
 
 /// Computes the Stage-2 zoomed CDP crop rectangle centered on Stage-1 `(cx, cy)`
 /// (expanded from Stage-1 `bbox` when available) and clamped strictly inside
 /// the logical viewport `[0, vp_w] x [0, vp_h]`.
-fn compute_deep_think_crop(
+pub(crate) fn compute_deep_think_crop(
     vp_w: u32,
     vp_h: u32,
     cx: f64,
@@ -2147,7 +2230,7 @@ fn compute_deep_think_crop(
 
 /// Maps Stage-2 coordinates decoded in `region`'s raster pixel space (`region_w x region_h`)
 /// back into logical viewport coordinates inside `[0, vp_w] x [0, vp_h]`.
-fn map_deep_think_stage2(
+pub(crate) fn map_deep_think_stage2(
     viewport: (u32, u32),
     crop: DeepThinkCrop,
     region_size: (u32, u32),

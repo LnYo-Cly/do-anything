@@ -431,7 +431,7 @@ fn synthesized_locator_args(record: &StepRecord) -> Result<Value, String> {
     Ok(Value::Object(merge_locator_fields(loc_map, base)))
 }
 
-fn format_inline_or_block(value: &Value, indent: usize) -> String {
+pub(crate) fn format_inline_or_block(value: &Value, indent: usize) -> String {
     match value {
         Value::Null => "null".to_string(),
         Value::Bool(flag) => flag.to_string(),
@@ -445,7 +445,7 @@ fn format_inline_or_block(value: &Value, indent: usize) -> String {
     }
 }
 
-fn write_yaml_value(out: &mut String, value: &Value, indent: usize) {
+pub(crate) fn write_yaml_value(out: &mut String, value: &Value, indent: usize) {
     let pad = " ".repeat(indent);
     match value {
         Value::Object(map) => {
@@ -547,7 +547,7 @@ fn write_yaml_value(out: &mut String, value: &Value, indent: usize) {
     }
 }
 
-fn format_key(key: &str) -> String {
+pub(crate) fn format_key(key: &str) -> String {
     if !key.is_empty()
         && key
             .chars()
@@ -560,7 +560,7 @@ fn format_key(key: &str) -> String {
     }
 }
 
-fn format_scalar_string(text: &str) -> String {
+pub(crate) fn format_scalar_string(text: &str) -> String {
     if text.is_empty() {
         return "\"\"".to_string();
     }
