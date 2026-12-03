@@ -10,18 +10,22 @@ let bridgeUrl = "";
 let bridgeToken = "";
 let heartbeatTimer = null;
 let autoAttachActive = true;
+let nextSessionSeq = 1;
 
-// tabId -> { targetId, sessionId, ownedByBridge, attached }
+// tabId -> { targetId, sessions: Set<string>, ownedByBridge, attached }
 const tabStates = new Map();
 const targetToTab = new Map();
 const sessionToTab = new Map();
+// Deduplicate concurrent chrome.debugger.attach calls for the same tab.
+const pendingAttaches = new Map();
 
 function targetIdFor(tabId) {
   return `tab-${tabId}`;
 }
 
-function sessionIdFor(tabId) {
-  return `ext-sess-${tabId}`;
+function allocateSessionId(tabId) {
+  const seq = nextSessionSeq++;
+  return `ext-sess-${tabId}-${seq}`;
 }
 
 function sendJson(obj) {
@@ -30,47 +34,83 @@ function sendJson(obj) {
   }
 }
 
+function removeTabRecord(tabId) {
+  const st = tabStates.get(tabId);
+  if (!st) return null;
+  tabStates.delete(tabId);
+  targetToTab.delete(st.targetId);
+  for (const sid of st.sessions) {
+    sessionToTab.delete(sid);
+  }
+  st.sessions.clear();
+  return st;
+}
+
+function countAttachedTabs() {
+  let count = 0;
+  for (const st of tabStates.values()) {
+    if (st.attached) count += 1;
+  }
+  return count;
+}
+
 async function publishTabSummary() {
   const tabs = [];
-  for (const [tabId, st] of tabStates.entries()) {
+  for (const [tabId, st] of Array.from(tabStates.entries())) {
     try {
       const info = await chrome.tabs.get(tabId);
       tabs.push({
         tabId,
         targetId: st.targetId,
-        sessionId: st.sessionId,
+        sessions: Array.from(st.sessions),
+        sessionCount: st.sessions.size,
         url: info.url || "",
         title: info.title || "",
         attached: st.attached,
       });
     } catch {
-      tabStates.delete(tabId);
-      targetToTab.delete(st.targetId);
-      sessionToTab.delete(st.sessionId);
+      removeTabRecord(tabId);
     }
   }
   sendJson({ type: "tabs", tabs });
 }
 
 async function ensureAttached(tabId, ownedByBridge = false) {
-  let st = tabStates.get(tabId);
-  if (!st) {
-    st = {
-      targetId: targetIdFor(tabId),
-      sessionId: sessionIdFor(tabId),
-      ownedByBridge,
-      attached: false,
-    };
-    tabStates.set(tabId, st);
-    targetToTab.set(st.targetId, tabId);
-    sessionToTab.set(st.sessionId, tabId);
+  const existing = tabStates.get(tabId);
+  if (existing && existing.attached) {
+    return existing;
   }
-  if (!st.attached) {
-    await chrome.debugger.attach({ tabId }, PROTOCOL_VERSION);
-    st.attached = true;
+
+  let inflight = pendingAttaches.get(tabId);
+  if (!inflight) {
+    inflight = (async () => {
+      // Attach via chrome.debugger BEFORE committing any new tabStates entry so
+      // restricted tabs (e.g. chrome://extensions) never leave stale records behind.
+      await chrome.debugger.attach({ tabId }, PROTOCOL_VERSION);
+      let st = tabStates.get(tabId);
+      if (!st) {
+        st = {
+          targetId: targetIdFor(tabId),
+          sessions: new Set(),
+          ownedByBridge,
+          attached: true,
+        };
+        tabStates.set(tabId, st);
+        targetToTab.set(st.targetId, tabId);
+      } else {
+        st.attached = true;
+      }
+      await publishTabSummary();
+      return st;
+    })();
+    pendingAttaches.set(tabId, inflight);
+    try {
+      return await inflight;
+    } finally {
+      pendingAttaches.delete(tabId);
+    }
   }
-  await publishTabSummary();
-  return st;
+  return await inflight;
 }
 
 async function detachTab(tabId) {
@@ -113,11 +153,15 @@ async function handleCdpCall(msg) {
         if (tabStates.size === 0 && autoAttachActive) {
           const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
           if (active.length > 0 && active[0].id !== undefined) {
-            await ensureAttached(active[0].id, false);
+            try {
+              await ensureAttached(active[0].id, false);
+            } catch {
+              // Restricted chrome:// or internal tab cannot be debugged; return targetInfos cleanly.
+            }
           }
         }
         const targetInfos = [];
-        for (const [tabId, st] of tabStates.entries()) {
+        for (const [tabId, st] of Array.from(tabStates.entries())) {
           try {
             const tab = await chrome.tabs.get(tabId);
             targetInfos.push({
@@ -128,27 +172,27 @@ async function handleCdpCall(msg) {
               attached: st.attached,
             });
           } catch {
-            // Skip closed tab.
+            removeTabRecord(tabId);
           }
         }
         sendJson({ type: "reply", id, result: { targetInfos } });
         return;
       }
       case "Target.createTarget": {
-        const url = typeof params.url === "string" && params.url.length > 0 ? params.url : "about:blank";
+        const url =
+          typeof params.url === "string" && params.url.length > 0 ? params.url : "about:blank";
         const created = await chrome.tabs.create({ url, active: true });
         if (created.id === undefined) {
           throw new Error("chrome.tabs.create returned no tab id");
         }
         const st = {
           targetId: targetIdFor(created.id),
-          sessionId: sessionIdFor(created.id),
+          sessions: new Set(),
           ownedByBridge: true,
           attached: false,
         };
         tabStates.set(created.id, st);
         targetToTab.set(st.targetId, created.id);
-        sessionToTab.set(st.sessionId, created.id);
         await publishTabSummary();
         sendJson({ type: "reply", id, result: { targetId: st.targetId } });
         return;
@@ -159,13 +203,33 @@ async function handleCdpCall(msg) {
           throw new Error(`unknown or unauthorized targetId: ${params.targetId}`);
         }
         const st = await ensureAttached(tabId);
-        sendJson({ type: "reply", id, result: { sessionId: st.sessionId } });
+        const sid = allocateSessionId(tabId);
+        st.sessions.add(sid);
+        sessionToTab.set(sid, tabId);
+        await publishTabSummary();
+        sendJson({ type: "reply", id, result: { sessionId: sid } });
         return;
       }
       case "Target.detachFromTarget": {
-        const tabId = sessionToTab.get(params.sessionId);
+        const sid = params.sessionId;
+        const tabId = sid ? sessionToTab.get(sid) : undefined;
         if (tabId !== undefined) {
-          await detachTab(tabId);
+          sessionToTab.delete(sid);
+          const st = tabStates.get(tabId);
+          if (st) {
+            st.sessions.delete(sid);
+            sendJson({
+              type: "target_event",
+              method: "Target.detachedFromTarget",
+              params: { sessionId: sid, targetId: st.targetId },
+            });
+            // Only detach chrome.debugger when the last attached CDP session releases this tab.
+            if (st.sessions.size === 0) {
+              await detachTab(tabId);
+            } else {
+              await publishTabSummary();
+            }
+          }
         }
         sendJson({ type: "reply", id, result: {} });
         return;
@@ -183,6 +247,7 @@ async function handleCdpCall(msg) {
         const tabId = targetToTab.get(params.targetId);
         if (tabId !== undefined) {
           const st = tabStates.get(tabId);
+          const detachedSessions = st ? Array.from(st.sessions) : [];
           await detachTab(tabId);
           if (st && st.ownedByBridge) {
             try {
@@ -191,9 +256,14 @@ async function handleCdpCall(msg) {
               // Tab may already be closed.
             }
           }
-          tabStates.delete(tabId);
-          targetToTab.delete(params.targetId);
-          if (st) sessionToTab.delete(st.sessionId);
+          removeTabRecord(tabId);
+          for (const sid of detachedSessions) {
+            sendJson({
+              type: "target_event",
+              method: "Target.detachedFromTarget",
+              params: { sessionId: sid, targetId: params.targetId },
+            });
+          }
           await publishTabSummary();
         }
         sendJson({ type: "reply", id, result: { success: true } });
@@ -218,13 +288,15 @@ async function handleCdpCall(msg) {
 chrome.debugger.onEvent.addListener((source, method, params) => {
   if (!connected || source.tabId === undefined) return;
   const st = tabStates.get(source.tabId);
-  if (!st) return;
-  sendJson({
-    type: "cdp_event",
-    sessionId: st.sessionId,
-    method,
-    params: params || {},
-  });
+  if (!st || st.sessions.size === 0) return;
+  for (const sid of st.sessions) {
+    sendJson({
+      type: "cdp_event",
+      sessionId: sid,
+      method,
+      params: params || {},
+    });
+  }
 });
 
 chrome.debugger.onDetach.addListener((source, reason) => {
@@ -232,24 +304,38 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   const st = tabStates.get(source.tabId);
   if (!st) return;
   st.attached = false;
-  sendJson({
-    type: "target_event",
-    method: "Target.detachedFromTarget",
-    params: { sessionId: st.sessionId, targetId: st.targetId, reason },
-  });
+  const detachedSessions = Array.from(st.sessions);
+  for (const sid of detachedSessions) {
+    sessionToTab.delete(sid);
+  }
+  st.sessions.clear();
+  for (const sid of detachedSessions) {
+    sendJson({
+      type: "target_event",
+      method: "Target.detachedFromTarget",
+      params: { sessionId: sid, targetId: st.targetId, reason },
+    });
+  }
   publishTabSummary();
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   const st = tabStates.get(tabId);
   if (!st) return;
-  tabStates.delete(tabId);
-  targetToTab.delete(st.targetId);
-  sessionToTab.delete(st.sessionId);
+  const targetId = st.targetId;
+  const detachedSessions = Array.from(st.sessions);
+  removeTabRecord(tabId);
+  for (const sid of detachedSessions) {
+    sendJson({
+      type: "target_event",
+      method: "Target.detachedFromTarget",
+      params: { sessionId: sid, targetId, reason: "target_closed" },
+    });
+  }
   sendJson({
     type: "target_event",
     method: "Target.targetDestroyed",
-    params: { targetId: st.targetId },
+    params: { targetId },
   });
   publishTabSummary();
 });
@@ -287,6 +373,7 @@ function disconnectBridge() {
 async function detachAllTabs() {
   for (const tabId of Array.from(tabStates.keys())) {
     await detachTab(tabId);
+    removeTabRecord(tabId);
   }
   tabStates.clear();
   targetToTab.clear();
@@ -332,7 +419,8 @@ function connectBridge(url, token, attachActive) {
       }
       await publishTabSummary();
     } else if (msg.type === "cdp_call") {
-      await handleCdpCall(msg);
+      // Do not serialize across messages; nested/pipelined CDP calls execute concurrently.
+      void handleCdpCall(msg);
     } else if (msg.type === "error") {
       connected = false;
     }
@@ -355,7 +443,7 @@ chrome.runtime.onMessage.addListener((req, _sender, sendResponse) => {
         connected,
         bridgeUrl,
         autoAttachActive,
-        attachedCount: tabStates.size,
+        attachedCount: countAttachedTabs(),
       });
     } else if (req.cmd === "connect") {
       connectBridge(req.url, req.token, req.autoAttachActive);

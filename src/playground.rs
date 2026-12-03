@@ -121,16 +121,31 @@ impl PlaygroundServer {
     pub fn start(config: PlaygroundConfig, registry: Registry) -> Result<Self, String> {
         config.validate()?;
 
-        let (session_id, owns_session) = match config.session_id {
-            Some(id) => {
-                let dir = config.sessions_dir.join(&id);
-                if !dir.join(store::STATE_FILE).is_file() {
-                    return Err(format!(
-                        "session `{id}` does not exist; start one with `da session start` or omit `--session`"
-                    ));
-                }
-                (id, false)
+        // Validate an explicit `--session` and bind/configure the loopback socket BEFORE
+        // creating any new session or spawning Chrome, so bind errors leave zero leaked state.
+        if let Some(id) = &config.session_id {
+            let dir = config.sessions_dir.join(id);
+            if !dir.join(store::STATE_FILE).is_file() {
+                return Err(format!(
+                    "session `{id}` does not exist; start one with `da session start` or omit `--session`"
+                ));
             }
+        }
+
+        let token = generate_bearer_token();
+        let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, config.port));
+        let listener = TcpListener::bind(bind_addr).map_err(|error| {
+            format!("could not bind playground server on `{bind_addr}`: {error}")
+        })?;
+        let addr = listener
+            .local_addr()
+            .map_err(|error| format!("could not read playground local address: {error}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| format!("could not configure playground listener: {error}"))?;
+
+        let (session_id, owns_session) = match config.session_id {
+            Some(id) => (id, false),
             None => {
                 let start_resp = session::handle(
                     SessionRequest::Start {
@@ -162,16 +177,15 @@ impl PlaygroundServer {
             }
         };
 
+        let session_dir = config.sessions_dir.join(&session_id);
         if let Some(url) = &config.initial_url {
-            let mut open_args = serde_json::Map::new();
-            open_args.insert("url".to_string(), Value::String(url.clone()));
-            if let Some(connect) = &config.connect {
-                open_args.insert("connect".to_string(), Value::String(connect.clone()));
-            } else {
-                open_args.insert("headless".to_string(), Value::Bool(config.headless));
-                open_args.insert("width".to_string(), json!(1280));
-                open_args.insert("height".to_string(), json!(800));
-            }
+            let open_args = build_open_args(
+                url,
+                None,
+                &session_dir,
+                config.connect.as_deref(),
+                config.headless,
+            );
             let open_resp = session::handle(
                 SessionRequest::Step {
                     sessions_dir: config.sessions_dir.clone(),
@@ -179,7 +193,7 @@ impl PlaygroundServer {
                     base_directory: config.base_directory.clone(),
                     step: StepInput::Flags {
                         action: "browser.open".to_string(),
-                        with_raw: Some(Value::Object(open_args).to_string()),
+                        with_raw: Some(open_args.to_string()),
                         args: Vec::new(),
                         save: Vec::new(),
                     },
@@ -206,19 +220,6 @@ impl PlaygroundServer {
             }
         }
 
-        let token = generate_bearer_token();
-        let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, config.port));
-        let listener = TcpListener::bind(bind_addr).map_err(|error| {
-            format!("could not bind playground server on `{bind_addr}`: {error}")
-        })?;
-        let addr = listener
-            .local_addr()
-            .map_err(|error| format!("could not read playground local address: {error}"))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|error| format!("could not configure playground listener: {error}"))?;
-
-        let session_dir = config.sessions_dir.join(&session_id);
         let shared = Arc::new(PlaygroundShared {
             sessions_dir: config.sessions_dir,
             session_dir,
@@ -240,10 +241,24 @@ impl PlaygroundServer {
         });
 
         let loop_shared = Arc::clone(&shared);
-        let thread = thread::Builder::new()
+        let thread = match thread::Builder::new()
             .name("da-playground".to_string())
             .spawn(move || accept_loop(listener, loop_shared))
-            .map_err(|error| format!("could not spawn playground thread: {error}"))?;
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                if shared.owns_session {
+                    let _ = session::handle(
+                        SessionRequest::Stop {
+                            sessions_dir: shared.sessions_dir.clone(),
+                            id: shared.session_id.clone(),
+                        },
+                        &shared.registry,
+                    );
+                }
+                return Err(format!("could not spawn playground thread: {error}"));
+            }
+        };
 
         Ok(Self {
             addr,
@@ -643,6 +658,84 @@ fn handle_api_status(stream: &mut TcpStream, shared: &PlaygroundShared) {
     write_http_json(stream, "200 OK", &redacted);
 }
 
+fn build_open_args(
+    url: &str,
+    body: Option<&Value>,
+    session_dir: &Path,
+    default_connect: Option<&str>,
+    default_headless: bool,
+) -> Value {
+    let existing = store::load_state(session_dir)
+        .ok()
+        .and_then(|state| state.handles.get("browser").cloned());
+    let existing_connect = existing
+        .as_ref()
+        .and_then(|h| h.get("connect"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let existing_profile = existing
+        .as_ref()
+        .and_then(|h| h.get("profile_name"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let existing_headless = existing
+        .as_ref()
+        .and_then(|h| h.get("headless"))
+        .and_then(Value::as_bool);
+    let existing_width = existing
+        .as_ref()
+        .and_then(|h| h.get("width"))
+        .and_then(Value::as_u64);
+    let existing_height = existing
+        .as_ref()
+        .and_then(|h| h.get("height"))
+        .and_then(Value::as_u64);
+
+    let mut open_args = serde_json::Map::new();
+    open_args.insert("url".to_string(), Value::String(url.to_string()));
+    let connect = body
+        .and_then(|b| b.get("connect"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(existing_connect)
+        .or_else(|| default_connect.map(str::to_string));
+    if let Some(conn) = connect {
+        open_args.insert("connect".to_string(), Value::String(conn));
+    } else {
+        let profile = body
+            .and_then(|b| b.get("profile"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(existing_profile);
+        if let Some(prof) = profile {
+            open_args.insert("profile".to_string(), Value::String(prof));
+        }
+        let headless = body
+            .and_then(|b| b.get("headless"))
+            .and_then(Value::as_bool)
+            .or(existing_headless)
+            .unwrap_or(default_headless);
+        open_args.insert("headless".to_string(), Value::Bool(headless));
+        let width = body
+            .and_then(|b| b.get("width"))
+            .and_then(Value::as_u64)
+            .or(existing_width)
+            .unwrap_or(1280);
+        let height = body
+            .and_then(|b| b.get("height"))
+            .and_then(Value::as_u64)
+            .or(existing_height)
+            .unwrap_or(800);
+        open_args.insert("width".to_string(), json!(width));
+        open_args.insert("height".to_string(), json!(height));
+    }
+    Value::Object(open_args)
+}
+
 fn handle_api_open(stream: &mut TcpStream, shared: &PlaygroundShared, body: &Value) {
     let Some(url) = body
         .get("url")
@@ -657,32 +750,15 @@ fn handle_api_open(stream: &mut TcpStream, shared: &PlaygroundShared, body: &Val
         );
         return;
     };
-    let mut open_args = serde_json::Map::new();
-    open_args.insert("url".to_string(), Value::String(url.to_string()));
-    let connect = body
-        .get("connect")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| shared.connect.clone());
-    if let Some(conn) = connect {
-        open_args.insert("connect".to_string(), Value::String(conn));
-    } else {
-        let headless = body
-            .get("headless")
-            .and_then(Value::as_bool)
-            .unwrap_or(shared.headless);
-        open_args.insert("headless".to_string(), Value::Bool(headless));
-        open_args.insert(
-            "width".to_string(),
-            json!(body.get("width").and_then(Value::as_u64).unwrap_or(1280)),
-        );
-        open_args.insert(
-            "height".to_string(),
-            json!(body.get("height").and_then(Value::as_u64).unwrap_or(800)),
-        );
-    }
     let resp = {
         let _guard = lock_gate(&shared.session_gate);
+        let open_args = build_open_args(
+            url,
+            Some(body),
+            &shared.session_dir,
+            shared.connect.as_deref(),
+            shared.headless,
+        );
         session::handle(
             SessionRequest::Step {
                 sessions_dir: shared.sessions_dir.clone(),
@@ -690,7 +766,7 @@ fn handle_api_open(stream: &mut TcpStream, shared: &PlaygroundShared, body: &Val
                 base_directory: shared.base_directory.clone(),
                 step: StepInput::Flags {
                     action: "browser.open".to_string(),
-                    with_raw: Some(Value::Object(open_args).to_string()),
+                    with_raw: Some(open_args.to_string()),
                     args: Vec::new(),
                     save: Vec::new(),
                 },
@@ -1052,5 +1128,83 @@ mod tests {
         assert!(!PLAYGROUND_HTML.contains("https://fonts.googleapis.com"));
         assert!(PLAYGROUND_HTML.contains("Authorization"));
         assert!(PLAYGROUND_HTML.contains("history.replaceState"));
+    }
+
+    #[test]
+    fn build_open_args_inherits_existing_browser_handle_options() {
+        let base = std::env::temp_dir().join(format!(
+            "da-playground-open-args-{}",
+            generate_bearer_token()
+        ));
+        let _ = std::fs::create_dir_all(&base);
+
+        // 1. Existing session opened with `connect` inherits `connect` and omits launch-only fields.
+        let connected_state = json!({
+            "schema_version": 1,
+            "id": "s-conn",
+            "created_at_ms": 1,
+            "last_active_ms": 1,
+            "idle_timeout_ms": 60_000,
+            "handles": {
+                "browser": {
+                    "mode": "connected",
+                    "connect": "http://127.0.0.1:9224",
+                    "headless": true,
+                    "width": 1280,
+                    "height": 800
+                }
+            }
+        });
+        std::fs::write(base.join(store::STATE_FILE), connected_state.to_string())
+            .expect("write connected state");
+
+        let args = build_open_args(
+            "https://example.test/next",
+            Some(&json!({})),
+            &base,
+            None,
+            true,
+        );
+        assert_eq!(args["url"], "https://example.test/next");
+        assert_eq!(args["connect"], "http://127.0.0.1:9224");
+        assert!(args.get("headless").is_none());
+        assert!(args.get("width").is_none());
+        assert!(args.get("height").is_none());
+
+        // 2. Existing session opened with custom headed viewport + profile inherits all of them.
+        let custom_state = json!({
+            "schema_version": 1,
+            "id": "s-custom",
+            "created_at_ms": 1,
+            "last_active_ms": 1,
+            "idle_timeout_ms": 60_000,
+            "handles": {
+                "browser": {
+                    "mode": "launched",
+                    "profile_name": "work",
+                    "headless": false,
+                    "width": 960,
+                    "height": 640
+                }
+            }
+        });
+        std::fs::write(base.join(store::STATE_FILE), custom_state.to_string())
+            .expect("write custom state");
+
+        let args = build_open_args(
+            "https://example.test/page2",
+            Some(&json!({})),
+            &base,
+            None,
+            true,
+        );
+        assert_eq!(args["url"], "https://example.test/page2");
+        assert!(args.get("connect").is_none());
+        assert_eq!(args["profile"], "work");
+        assert_eq!(args["headless"], false);
+        assert_eq!(args["width"], 960);
+        assert_eq!(args["height"], 640);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

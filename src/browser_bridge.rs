@@ -27,7 +27,7 @@ use crate::session::live_preview::{
 };
 
 /// Socket poll slice for responsive shutdown and bidirectional relay.
-const POLL_SLICE: Duration = Duration::from_millis(15);
+const POLL_SLICE: Duration = Duration::from_millis(10);
 /// Maximum time allowed for an extension client to send its initial `auth` frame.
 const WS_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum time a CDP client waits for one extension-forwarded CDP command reply.
@@ -68,11 +68,23 @@ impl BridgeServerConfig {
     }
 }
 
+enum ClientInbound {
+    Event(String),
+    Reply(u64, Value),
+}
+
+struct PendingReply {
+    client_id: u64,
+    is_attach: bool,
+    detach_session_id: Option<String>,
+}
+
 struct HubState {
     extension_gen: u64,
     extension_tx: Option<mpsc::Sender<String>>,
-    pending_replies: BTreeMap<u64, mpsc::Sender<Value>>,
-    event_subscribers: BTreeMap<u64, mpsc::Sender<String>>,
+    pending_replies: BTreeMap<u64, PendingReply>,
+    clients: BTreeMap<u64, mpsc::Sender<ClientInbound>>,
+    session_owners: BTreeMap<String, u64>,
     next_bridge_id: u64,
     next_client_id: u64,
     attached_tabs: Vec<Value>,
@@ -84,7 +96,8 @@ impl HubState {
             extension_gen: 0,
             extension_tx: None,
             pending_replies: BTreeMap::new(),
-            event_subscribers: BTreeMap::new(),
+            clients: BTreeMap::new(),
+            session_owners: BTreeMap::new(),
             next_bridge_id: 1,
             next_client_id: 1,
             attached_tabs: Vec::new(),
@@ -194,7 +207,8 @@ impl BrowserBridgeServer {
             let mut hub = lock_hub(&self.shared.hub);
             hub.extension_tx = None;
             hub.pending_replies.clear();
-            hub.event_subscribers.clear();
+            hub.clients.clear();
+            hub.session_owners.clear();
         }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -524,6 +538,7 @@ fn handle_extension_ws(
             hub.extension_tx = None;
             hub.attached_tabs.clear();
             hub.pending_replies.clear();
+            hub.session_owners.clear();
         }
     }
     let _ = ws.close(None);
@@ -537,9 +552,38 @@ fn process_extension_message(
     match msg.get("type").and_then(Value::as_str).unwrap_or("") {
         "reply" => {
             if let Some(id) = msg.get("id").and_then(Value::as_u64) {
-                let waiter = lock_hub(&shared.hub).pending_replies.remove(&id);
-                if let Some(tx) = waiter {
-                    let _ = tx.send(msg.clone());
+                let mut hub = lock_hub(&shared.hub);
+                let Some(pending) = hub.pending_replies.remove(&id) else {
+                    return;
+                };
+                let client_alive = hub.clients.contains_key(&pending.client_id);
+                if pending.is_attach
+                    && msg.get("error").is_none()
+                    && let Some(sid) = msg.pointer("/result/sessionId").and_then(Value::as_str)
+                {
+                    if client_alive {
+                        hub.session_owners
+                            .insert(sid.to_string(), pending.client_id);
+                    } else if let Some(ext_tx) = hub.extension_tx.clone() {
+                        // Client disconnected while Target.attachToTarget was in flight:
+                        // immediately release the newly created session so refcounts never leak.
+                        let detach_id = hub.next_bridge_id;
+                        hub.next_bridge_id += 1;
+                        let detach_call = json!({
+                            "type": "cdp_call",
+                            "id": detach_id,
+                            "method": "Target.detachFromTarget",
+                            "params": { "sessionId": sid },
+                        });
+                        let _ = ext_tx.send(detach_call.to_string());
+                        return;
+                    }
+                }
+                if let Some(dsid) = pending.detach_session_id {
+                    hub.session_owners.remove(&dsid);
+                }
+                if let Some(tx) = hub.clients.get(&pending.client_id) {
+                    let _ = tx.send(ClientInbound::Reply(id, msg.clone()));
                 }
             }
         }
@@ -551,22 +595,57 @@ fn process_extension_message(
                 "method": method,
                 "params": msg.get("params").cloned().unwrap_or_else(|| json!({})),
             });
-            if let Some(sid) = msg.get("sessionId").and_then(Value::as_str) {
-                outbound["sessionId"] = Value::String(sid.to_string());
+            let sid = msg
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if let Some(ref sid_str) = sid {
+                outbound["sessionId"] = Value::String(sid_str.clone());
             }
             shared.events_forwarded.fetch_add(1, Ordering::Relaxed);
-            broadcast_cdp_event(&shared.hub, &outbound.to_string());
+            let text = outbound.to_string();
+            let mut hub = lock_hub(&shared.hub);
+            if let Some(ref sid_str) = sid {
+                if let Some(&owner) = hub.session_owners.get(sid_str)
+                    && let Some(tx) = hub.clients.get(&owner)
+                {
+                    let _ = tx.send(ClientInbound::Event(text));
+                }
+            } else {
+                hub.clients
+                    .retain(|_, tx| tx.send(ClientInbound::Event(text.clone())).is_ok());
+            }
         }
         "target_event" => {
             let Some(method) = msg.get("method").and_then(Value::as_str) else {
                 return;
             };
+            let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+            let detached_sid = if method == "Target.detachedFromTarget" {
+                params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            } else {
+                None
+            };
             let outbound = json!({
                 "method": method,
-                "params": msg.get("params").cloned().unwrap_or_else(|| json!({})),
+                "params": params,
             });
             shared.events_forwarded.fetch_add(1, Ordering::Relaxed);
-            broadcast_cdp_event(&shared.hub, &outbound.to_string());
+            let text = outbound.to_string();
+            let mut hub = lock_hub(&shared.hub);
+            if let Some(ref sid_str) = detached_sid {
+                if let Some(owner) = hub.session_owners.remove(sid_str)
+                    && let Some(tx) = hub.clients.get(&owner)
+                {
+                    let _ = tx.send(ClientInbound::Event(text));
+                }
+            } else {
+                hub.clients
+                    .retain(|_, tx| tx.send(ClientInbound::Event(text.clone())).is_ok());
+            }
         }
         "tabs" | "hello" => {
             if let Some(tabs) = msg.get("tabs").and_then(Value::as_array) {
@@ -580,10 +659,11 @@ fn process_extension_message(
     }
 }
 
-fn broadcast_cdp_event(hub_mutex: &Mutex<HubState>, text: &str) {
-    let mut hub = lock_hub(hub_mutex);
-    hub.event_subscribers
-        .retain(|_, tx| tx.send(text.to_string()).is_ok());
+struct InFlightCall {
+    client_cmd_id: Value,
+    method: String,
+    deadline: Instant,
+    ext_gen: u64,
 }
 
 fn handle_cdp_client_ws(
@@ -596,36 +676,100 @@ fn handle_cdp_client_ws(
         .stream
         .set_write_timeout(Some(Duration::from_secs(5)));
 
-    let (ev_tx, ev_rx) = mpsc::channel::<String>();
+    let (inbound_tx, inbound_rx) = mpsc::channel::<ClientInbound>();
     let client_id = {
         let mut hub = lock_hub(&shared.hub);
         let id = hub.next_client_id;
         hub.next_client_id += 1;
-        hub.event_subscribers.insert(id, ev_tx);
+        hub.clients.insert(id, inbound_tx);
         id
     };
 
-    struct SubGuard<'a> {
-        hub: &'a Mutex<HubState>,
-        client_id: u64,
-    }
-    impl Drop for SubGuard<'_> {
-        fn drop(&mut self) {
-            lock_hub(self.hub).event_subscribers.remove(&self.client_id);
-        }
-    }
-    let _guard = SubGuard {
-        hub: &shared.hub,
-        client_id,
-    };
+    let mut in_flight: BTreeMap<u64, InFlightCall> = BTreeMap::new();
 
-    while !shared.shutdown.load(Ordering::Relaxed) {
-        // 1. Flush any queued CDP events to this client.
-        if !flush_events_to_cdp_client(&mut ws, &ev_rx) {
-            break;
+    'client: while !shared.shutdown.load(Ordering::Relaxed) {
+        // 1. Drain inbound CDP events and command replies in strict wire FIFO order.
+        loop {
+            match inbound_rx.try_recv() {
+                Ok(ClientInbound::Event(event_text)) => {
+                    if ws.send(Message::Text(event_text.into())).is_err() {
+                        break 'client;
+                    }
+                }
+                Ok(ClientInbound::Reply(bridge_id, ext_msg)) => {
+                    let Some(call) = in_flight.remove(&bridge_id) else {
+                        continue;
+                    };
+                    let outbound = if let Some(err) = ext_msg.get("error") {
+                        json!({
+                            "id": call.client_cmd_id,
+                            "error": err,
+                        })
+                    } else {
+                        json!({
+                            "id": call.client_cmd_id,
+                            "result": ext_msg.get("result").cloned().unwrap_or_else(|| json!({})),
+                        })
+                    };
+                    if ws.send(Message::Text(outbound.to_string().into())).is_err() {
+                        break 'client;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => break 'client,
+            }
         }
 
-        // 2. Read next CDP JSON-RPC command from this client.
+        // 2. Fail in-flight commands if the extension disconnected or timed out.
+        if !in_flight.is_empty() {
+            let now = Instant::now();
+            let (ext_connected, current_gen) = {
+                let hub = lock_hub(&shared.hub);
+                (hub.extension_tx.is_some(), hub.extension_gen)
+            };
+            let expired: Vec<(u64, String)> = in_flight
+                .iter()
+                .filter_map(|(&bid, call)| {
+                    if !ext_connected || current_gen != call.ext_gen {
+                        Some((
+                            bid,
+                            "Chrome MV3 bridge extension disconnected before replying".to_string(),
+                        ))
+                    } else if now >= call.deadline {
+                        Some((
+                            bid,
+                            format!(
+                                "timed out waiting for Chrome MV3 bridge extension reply to `{}`",
+                                call.method
+                            ),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !expired.is_empty() {
+                let mut hub = lock_hub(&shared.hub);
+                for (bid, _) in &expired {
+                    hub.pending_replies.remove(bid);
+                }
+                drop(hub);
+                for (bid, message) in expired {
+                    if let Some(call) = in_flight.remove(&bid) {
+                        let outbound = json!({
+                            "id": call.client_cmd_id,
+                            "error": { "code": -32000, "message": message },
+                        });
+                        if ws.send(Message::Text(outbound.to_string().into())).is_err() {
+                            break 'client;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Read next CDP command without blocking in-flight replies (supports nested/pipelined
+        //    commands such as `Page.handleJavaScriptDialog` and `Fetch.fulfillRequest`).
         match ws.read() {
             Ok(Message::Text(text)) => {
                 let Ok(cmd) = serde_json::from_str::<Value>(&text) else {
@@ -637,130 +781,140 @@ fn handle_cdp_client_ws(
                 };
                 let params = cmd.get("params").cloned().unwrap_or_else(|| json!({}));
                 let session_id = cmd.get("sessionId").and_then(Value::as_str);
+                let detach_session_id = if method == "Target.detachFromTarget" {
+                    params
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .or(session_id)
+                        .map(str::to_string)
+                } else {
+                    None
+                };
 
-                let reply = forward_cdp_command_to_extension(
-                    &shared, method, &params, session_id, &mut ws, &ev_rx,
-                );
-                let outbound = match reply {
-                    Ok(ext_msg) => {
-                        if let Some(err) = ext_msg.get("error") {
-                            json!({
-                                "id": client_cmd_id,
-                                "error": err,
-                            })
-                        } else {
-                            json!({
-                                "id": client_cmd_id,
-                                "result": ext_msg.get("result").cloned().unwrap_or_else(|| json!({})),
-                            })
+                match enqueue_cdp_command_to_extension(
+                    &shared,
+                    client_id,
+                    method,
+                    &params,
+                    session_id,
+                    detach_session_id,
+                ) {
+                    Ok((bridge_id, ext_gen)) => {
+                        in_flight.insert(
+                            bridge_id,
+                            InFlightCall {
+                                client_cmd_id,
+                                method: method.to_string(),
+                                deadline: Instant::now() + CDP_CALL_TIMEOUT,
+                                ext_gen,
+                            },
+                        );
+                    }
+                    Err(message) => {
+                        let outbound = json!({
+                            "id": client_cmd_id,
+                            "error": { "code": -32000, "message": message },
+                        });
+                        if ws.send(Message::Text(outbound.to_string().into())).is_err() {
+                            break 'client;
                         }
                     }
-                    Err(message) => json!({
-                        "id": client_cmd_id,
-                        "error": { "code": -32000, "message": message },
-                    }),
-                };
-                if ws.send(Message::Text(outbound.to_string().into())).is_err() {
-                    break;
                 }
             }
             Ok(Message::Ping(payload)) => {
                 if ws.send(Message::Pong(payload)).is_err() {
-                    break;
+                    break 'client;
                 }
             }
-            Ok(Message::Close(_)) => break,
+            Ok(Message::Close(_)) => break 'client,
             Ok(_) => {}
             Err(tungstenite::Error::Io(err))
                 if matches!(
                     err.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) => {}
-            Err(_) => break,
+            Err(_) => break 'client,
+        }
+    }
+
+    // Release this client's registration and detach every session it still owns
+    // so disconnecting a CDP client (e.g. BrowserSession::detach) never leaks
+    // extension refcounts and never disturbs concurrent clients.
+    {
+        let mut hub = lock_hub(&shared.hub);
+        hub.clients.remove(&client_id);
+        // Retain only in-flight Target.attachToTarget waiters so their late reply
+        // triggers immediate detach; drop all other pending waiters for this client.
+        hub.pending_replies
+            .retain(|_, p| p.client_id != client_id || p.is_attach);
+        let owned_sessions: Vec<String> = hub
+            .session_owners
+            .iter()
+            .filter(|&(_, &owner)| owner == client_id)
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        for sid in &owned_sessions {
+            hub.session_owners.remove(sid);
+        }
+        if let Some(ext_tx) = hub.extension_tx.clone() {
+            for sid in owned_sessions {
+                let id = hub.next_bridge_id;
+                hub.next_bridge_id += 1;
+                let payload = json!({
+                    "type": "cdp_call",
+                    "id": id,
+                    "method": "Target.detachFromTarget",
+                    "params": { "sessionId": sid },
+                });
+                let _ = ext_tx.send(payload.to_string());
+            }
         }
     }
 
     let _ = ws.close(None);
 }
 
-fn flush_events_to_cdp_client(
-    ws: &mut tungstenite::WebSocket<PrefixedStream>,
-    ev_rx: &mpsc::Receiver<String>,
-) -> bool {
-    loop {
-        match ev_rx.try_recv() {
-            Ok(event_text) => {
-                if ws.send(Message::Text(event_text.into())).is_err() {
-                    return false;
-                }
-            }
-            Err(mpsc::TryRecvError::Empty) => return true,
-            Err(mpsc::TryRecvError::Disconnected) => return false,
-        }
-    }
-}
-
-fn forward_cdp_command_to_extension(
+fn enqueue_cdp_command_to_extension(
     shared: &BridgeServerShared,
+    client_id: u64,
     method: &str,
     params: &Value,
     session_id: Option<&str>,
-    ws: &mut tungstenite::WebSocket<PrefixedStream>,
-    ev_rx: &mpsc::Receiver<String>,
-) -> Result<Value, String> {
-    let (bridge_id, reply_rx) = {
-        let mut hub = lock_hub(&shared.hub);
-        let Some(ext_tx) = hub.extension_tx.clone() else {
-            return Err(format!(
-                "Chrome MV3 bridge extension is not connected; load `extensions/chrome-bridge` and connect to ws://{}/extension",
-                shared.addr
-            ));
-        };
-        let id = hub.next_bridge_id;
-        hub.next_bridge_id += 1;
-        let (rep_tx, rep_rx) = mpsc::channel::<Value>();
-        hub.pending_replies.insert(id, rep_tx);
-        let mut payload = json!({
-            "type": "cdp_call",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        if let Some(sid) = session_id {
-            payload["sessionId"] = Value::String(sid.to_string());
-        }
-        if ext_tx.send(payload.to_string()).is_err() {
-            hub.pending_replies.remove(&id);
-            return Err("Chrome MV3 bridge extension disconnected".to_string());
-        }
-        (id, rep_rx)
+    detach_session_id: Option<String>,
+) -> Result<(u64, u64), String> {
+    let mut hub = lock_hub(&shared.hub);
+    let Some(ext_tx) = hub.extension_tx.clone() else {
+        return Err(format!(
+            "Chrome MV3 bridge extension is not connected; load `extensions/chrome-bridge` and connect to ws://{}/extension",
+            shared.addr
+        ));
     };
-
-    shared.commands_forwarded.fetch_add(1, Ordering::Relaxed);
-    let deadline = Instant::now() + CDP_CALL_TIMEOUT;
-    while !shared.shutdown.load(Ordering::Relaxed) && Instant::now() < deadline {
-        if !flush_events_to_cdp_client(ws, ev_rx) {
-            lock_hub(&shared.hub).pending_replies.remove(&bridge_id);
-            return Err("CDP client closed".to_string());
-        }
-        match reply_rx.recv_timeout(POLL_SLICE) {
-            Ok(val) => {
-                // Flush any CDP events emitted before the extension's reply so
-                // ordering matches real Chrome's WebSocket stream.
-                let _ = flush_events_to_cdp_client(ws, ev_rx);
-                return Ok(val);
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("Chrome MV3 bridge extension disconnected before replying".to_string());
-            }
-        }
+    let id = hub.next_bridge_id;
+    hub.next_bridge_id += 1;
+    let ext_gen = hub.extension_gen;
+    hub.pending_replies.insert(
+        id,
+        PendingReply {
+            client_id,
+            is_attach: method == "Target.attachToTarget",
+            detach_session_id,
+        },
+    );
+    let mut payload = json!({
+        "type": "cdp_call",
+        "id": id,
+        "method": method,
+        "params": params,
+    });
+    if let Some(sid) = session_id {
+        payload["sessionId"] = Value::String(sid.to_string());
     }
-
-    lock_hub(&shared.hub).pending_replies.remove(&bridge_id);
-    Err(format!(
-        "timed out waiting for Chrome MV3 bridge extension reply to `{method}`"
-    ))
+    if ext_tx.send(payload.to_string()).is_err() {
+        hub.pending_replies.remove(&id);
+        return Err("Chrome MV3 bridge extension disconnected".to_string());
+    }
+    shared.commands_forwarded.fetch_add(1, Ordering::Relaxed);
+    Ok((id, ext_gen))
 }
 
 #[cfg(test)]

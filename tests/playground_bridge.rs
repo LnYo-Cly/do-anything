@@ -61,6 +61,14 @@ fn mv3_extension_manifest_and_assets_are_zero_build_and_self_contained() {
         bg.contains("chrome.debugger.sendCommand"),
         "background.js must forward CDP commands via chrome.debugger"
     );
+    assert!(
+        bg.contains("allocateSessionId") && bg.contains("st.sessions.size === 0"),
+        "background.js must track per-attach sessionIds and detach chrome.debugger only on the last session"
+    );
+    assert!(
+        bg.contains("countAttachedTabs"),
+        "background.js must report only actually attached tabs"
+    );
     let popup = fs::read_to_string(ext_dir.join("popup.js")).expect("read popup.js");
     assert!(
         !popup.contains("bridgeToken"),
@@ -581,5 +589,476 @@ mod live_preview_tests {
         assert!(String::from_utf8_lossy(&br_help.stdout).contains("--token"));
 
         server.shutdown();
+    }
+
+    #[test]
+    fn browser_bridge_supports_pipelined_nested_cdp_commands_without_deadlock() {
+        let mut bridge = BrowserBridgeServer::start(BridgeServerConfig {
+            port: 0,
+            token: None,
+        })
+        .expect("start browser bridge");
+        let addr = bridge.addr();
+        let token = bridge.token().to_string();
+
+        // Simulated MV3 extension that holds an outer CDP command (`Runtime.evaluate` /
+        // `Page.navigate`) until the client sends a nested/pipelined command on the SAME
+        // WebSocket (`Page.handleJavaScriptDialog` / `Fetch.fulfillRequest`).
+        let ext_url = bridge.extension_ws_url();
+        let ext_token = token.clone();
+        let ext_thread = thread::spawn(move || {
+            let mut req = ext_url.into_client_request().expect("ext req");
+            req.headers_mut().insert(
+                "Origin",
+                "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
+                    .parse()
+                    .unwrap(),
+            );
+            let (mut ext_ws, _) = tungstenite::connect(req).expect("connect ext ws");
+            ext_ws
+                .send(Message::Text(
+                    json!({ "type": "auth", "token": ext_token })
+                        .to_string()
+                        .into(),
+                ))
+                .expect("send auth");
+            let ready = ext_ws.read().expect("read ready");
+            assert!(ready.to_string().contains("ready"));
+
+            let mut held_eval_id: Option<u64> = None;
+            let mut held_nav_id: Option<u64> = None;
+            let mut completed_flows = 0usize;
+
+            while completed_flows < 2 {
+                let Ok(Message::Text(text)) = ext_ws.read() else {
+                    break;
+                };
+                let Ok(msg) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                if msg["type"] != "cdp_call" {
+                    continue;
+                }
+                let id = msg["id"].as_u64().expect("bridge id");
+                let method = msg["method"].as_str().unwrap_or("");
+                match method {
+                    "Target.attachToTarget" => {
+                        let _ = ext_ws.send(Message::Text(
+                            json!({
+                                "type": "reply",
+                                "id": id,
+                                "result": { "sessionId": "ext-sess-1-1" }
+                            })
+                            .to_string()
+                            .into(),
+                        ));
+                    }
+                    "Runtime.evaluate" => {
+                        // Hold reply until client responds to Page.javascriptDialogOpening!
+                        held_eval_id = Some(id);
+                        let _ = ext_ws.send(Message::Text(
+                            json!({
+                                "type": "cdp_event",
+                                "sessionId": "ext-sess-1-1",
+                                "method": "Page.javascriptDialogOpening",
+                                "params": { "message": "confirm?", "type": "confirm" }
+                            })
+                            .to_string()
+                            .into(),
+                        ));
+                    }
+                    "Page.handleJavaScriptDialog" => {
+                        let _ = ext_ws.send(Message::Text(
+                            json!({ "type": "reply", "id": id, "result": {} })
+                                .to_string()
+                                .into(),
+                        ));
+                        if let Some(outer_id) = held_eval_id.take() {
+                            let _ = ext_ws.send(Message::Text(
+                                json!({
+                                    "type": "reply",
+                                    "id": outer_id,
+                                    "result": { "result": { "value": "dialog-unblocked" } }
+                                })
+                                .to_string()
+                                .into(),
+                            ));
+                            completed_flows += 1;
+                        }
+                    }
+                    "Page.navigate" => {
+                        // Hold reply until client fulfills Fetch.requestPaused!
+                        held_nav_id = Some(id);
+                        let _ = ext_ws.send(Message::Text(
+                            json!({
+                                "type": "cdp_event",
+                                "sessionId": "ext-sess-1-1",
+                                "method": "Fetch.requestPaused",
+                                "params": { "requestId": "req-42" }
+                            })
+                            .to_string()
+                            .into(),
+                        ));
+                    }
+                    "Fetch.fulfillRequest" => {
+                        let _ = ext_ws.send(Message::Text(
+                            json!({ "type": "reply", "id": id, "result": {} })
+                                .to_string()
+                                .into(),
+                        ));
+                        if let Some(outer_id) = held_nav_id.take() {
+                            let _ = ext_ws.send(Message::Text(
+                                json!({
+                                    "type": "reply",
+                                    "id": outer_id,
+                                    "result": { "frameId": "mocked-frame" }
+                                })
+                                .to_string()
+                                .into(),
+                            ));
+                            completed_flows += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let _ = ext_ws.close(None);
+        });
+
+        let (st, _, ver_body) = http_request(addr, "GET", "/json/version", &[], None);
+        assert_eq!(st, 200);
+        let ws_url =
+            serde_json::from_str::<Value>(&ver_body).expect("version json")["webSocketDebuggerUrl"]
+                .as_str()
+                .expect("ws url")
+                .to_string();
+        let (mut cdp_ws, _) = tungstenite::connect(&ws_url).expect("connect cdp ws");
+
+        // Wait briefly for extension handshake, then attach.
+        thread::sleep(Duration::from_millis(60));
+        cdp_ws
+            .send(Message::Text(
+                json!({ "id": 1, "method": "Target.attachToTarget", "params": { "targetId": "tab-1" } })
+                    .to_string()
+                    .into(),
+            ))
+            .expect("send attach");
+        let attached: Value =
+            serde_json::from_str(&cdp_ws.read().expect("read attach").to_string()).unwrap();
+        let sid = attached["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Flow 1: outer Runtime.evaluate + nested Page.handleJavaScriptDialog before outer replies.
+        cdp_ws
+            .send(Message::Text(
+                json!({
+                    "id": 10,
+                    "sessionId": sid,
+                    "method": "Runtime.evaluate",
+                    "params": { "expression": "confirm('ok?')" }
+                })
+                .to_string()
+                .into(),
+            ))
+            .expect("send outer eval");
+        let ev1: Value =
+            serde_json::from_str(&cdp_ws.read().expect("read dialog event").to_string()).unwrap();
+        assert_eq!(ev1["method"], "Page.javascriptDialogOpening");
+        cdp_ws
+            .send(Message::Text(
+                json!({
+                    "id": 11,
+                    "sessionId": sid,
+                    "method": "Page.handleJavaScriptDialog",
+                    "params": { "accept": true }
+                })
+                .to_string()
+                .into(),
+            ))
+            .expect("send nested dialog handler");
+        let mut saw_inner = false;
+        let mut saw_outer = false;
+        while !saw_inner || !saw_outer {
+            let msg: Value =
+                serde_json::from_str(&cdp_ws.read().expect("read dialog replies").to_string())
+                    .unwrap();
+            if msg["id"] == 11 {
+                saw_inner = true;
+            } else if msg["id"] == 10 {
+                assert_eq!(msg["result"]["result"]["value"], "dialog-unblocked");
+                saw_outer = true;
+            }
+        }
+
+        // Flow 2: outer Page.navigate + nested Fetch.fulfillRequest before outer replies.
+        cdp_ws
+            .send(Message::Text(
+                json!({
+                    "id": 20,
+                    "sessionId": sid,
+                    "method": "Page.navigate",
+                    "params": { "url": "https://mocked.test/" }
+                })
+                .to_string()
+                .into(),
+            ))
+            .expect("send outer nav");
+        let ev2: Value =
+            serde_json::from_str(&cdp_ws.read().expect("read fetch event").to_string()).unwrap();
+        assert_eq!(ev2["method"], "Fetch.requestPaused");
+        cdp_ws
+            .send(Message::Text(
+                json!({
+                    "id": 21,
+                    "sessionId": sid,
+                    "method": "Fetch.fulfillRequest",
+                    "params": { "requestId": "req-42", "responseCode": 200 }
+                })
+                .to_string()
+                .into(),
+            ))
+            .expect("send nested fetch fulfill");
+        let mut saw_fetch = false;
+        let mut saw_nav = false;
+        while !saw_fetch || !saw_nav {
+            let msg: Value =
+                serde_json::from_str(&cdp_ws.read().expect("read fetch replies").to_string())
+                    .unwrap();
+            if msg["id"] == 21 {
+                saw_fetch = true;
+            } else if msg["id"] == 20 {
+                assert_eq!(msg["result"]["frameId"], "mocked-frame");
+                saw_nav = true;
+            }
+        }
+
+        let _ = cdp_ws.close(None);
+        let _ = ext_thread.join();
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn browser_bridge_isolates_concurrent_clients_and_detaches_owned_sessions_on_close() {
+        let mut bridge = BrowserBridgeServer::start(BridgeServerConfig {
+            port: 0,
+            token: None,
+        })
+        .expect("start browser bridge");
+        let addr = bridge.addr();
+        let token = bridge.token().to_string();
+
+        let ext_url = bridge.extension_ws_url();
+        let ext_token = token.clone();
+        let (detached_tx, detached_rx) = std::sync::mpsc::channel::<String>();
+        let ext_thread = thread::spawn(move || {
+            let mut req = ext_url.into_client_request().expect("ext req");
+            req.headers_mut().insert(
+                "Origin",
+                "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
+                    .parse()
+                    .unwrap(),
+            );
+            let (mut ext_ws, _) = tungstenite::connect(req).expect("connect ext ws");
+            ext_ws
+                .send(Message::Text(
+                    json!({ "type": "auth", "token": ext_token })
+                        .to_string()
+                        .into(),
+                ))
+                .expect("send auth");
+            let _ = ext_ws.read().expect("read ready");
+
+            let mut next_seq = 1u64;
+            let mut active = std::collections::BTreeSet::<String>::new();
+            let mut evals = 0usize;
+            while evals < 2 {
+                let Ok(Message::Text(text)) = ext_ws.read() else {
+                    break;
+                };
+                let Ok(msg) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                if msg["type"] != "cdp_call" {
+                    continue;
+                }
+                let id = msg["id"].as_u64().expect("bridge id");
+                match msg["method"].as_str().unwrap_or("") {
+                    "Target.attachToTarget" => {
+                        let sid = format!("ext-sess-1-{next_seq}");
+                        next_seq += 1;
+                        active.insert(sid.clone());
+                        let _ = ext_ws.send(Message::Text(
+                            json!({
+                                "type": "reply",
+                                "id": id,
+                                "result": { "sessionId": sid }
+                            })
+                            .to_string()
+                            .into(),
+                        ));
+                    }
+                    "Target.detachFromTarget" => {
+                        if let Some(sid) = msg.pointer("/params/sessionId").and_then(Value::as_str)
+                        {
+                            active.remove(sid);
+                            let _ = detached_tx.send(sid.to_string());
+                        }
+                        let _ = ext_ws.send(Message::Text(
+                            json!({ "type": "reply", "id": id, "result": {} })
+                                .to_string()
+                                .into(),
+                        ));
+                    }
+                    "Runtime.evaluate" => {
+                        let sid = msg["sessionId"].as_str().unwrap_or("").to_string();
+                        assert!(
+                            active.contains(&sid),
+                            "session `{sid}` should still be active (active: {active:?})"
+                        );
+                        // Emit one session-scoped event for each active session.
+                        for s in &active {
+                            let _ = ext_ws.send(Message::Text(
+                                json!({
+                                    "type": "cdp_event",
+                                    "sessionId": s,
+                                    "method": "Runtime.consoleAPICalled",
+                                    "params": { "for": s }
+                                })
+                                .to_string()
+                                .into(),
+                            ));
+                        }
+                        let _ = ext_ws.send(Message::Text(
+                            json!({
+                                "type": "reply",
+                                "id": id,
+                                "result": { "result": { "value": format!("ok:{sid}") } }
+                            })
+                            .to_string()
+                            .into(),
+                        ));
+                        evals += 1;
+                    }
+                    _ => {}
+                }
+            }
+            let _ = ext_ws.close(None);
+        });
+
+        let (st, _, ver_body) = http_request(addr, "GET", "/json/version", &[], None);
+        assert_eq!(st, 200);
+        let ws_url =
+            serde_json::from_str::<Value>(&ver_body).expect("version json")["webSocketDebuggerUrl"]
+                .as_str()
+                .expect("ws url")
+                .to_string();
+        thread::sleep(Duration::from_millis(60));
+
+        let (mut c1, _) = tungstenite::connect(&ws_url).expect("connect c1");
+        let (mut c2, _) = tungstenite::connect(&ws_url).expect("connect c2");
+
+        c1.send(Message::Text(
+            json!({ "id": 1, "method": "Target.attachToTarget", "params": { "targetId": "tab-1" } })
+                .to_string()
+                .into(),
+        ))
+        .unwrap();
+        let r1: Value = serde_json::from_str(&c1.read().unwrap().to_string()).unwrap();
+        let sid1 = r1["result"]["sessionId"].as_str().unwrap().to_string();
+
+        c2.send(Message::Text(
+            json!({ "id": 1, "method": "Target.attachToTarget", "params": { "targetId": "tab-1" } })
+                .to_string()
+                .into(),
+        ))
+        .unwrap();
+        let r2: Value = serde_json::from_str(&c2.read().unwrap().to_string()).unwrap();
+        let sid2 = r2["result"]["sessionId"].as_str().unwrap().to_string();
+        assert_ne!(sid1, sid2, "concurrent clients must get unique sessionIds");
+
+        // Trigger an eval from c1: c1 must receive ONLY sid1's event, never sid2's!
+        c1.send(Message::Text(
+            json!({ "id": 2, "sessionId": sid1, "method": "Runtime.evaluate", "params": {} })
+                .to_string()
+                .into(),
+        ))
+        .unwrap();
+        let ev_c1: Value = serde_json::from_str(&c1.read().unwrap().to_string()).unwrap();
+        assert_eq!(ev_c1["method"], "Runtime.consoleAPICalled");
+        assert_eq!(ev_c1["sessionId"], sid1);
+        let rep_c1: Value = serde_json::from_str(&c1.read().unwrap().to_string()).unwrap();
+        assert_eq!(rep_c1["result"]["result"]["value"], format!("ok:{sid1}"));
+
+        // Drain the sid2 event sent during that eval on c2 and verify it belongs to sid2 only.
+        let ev_c2: Value = serde_json::from_str(&c2.read().unwrap().to_string()).unwrap();
+        assert_eq!(ev_c2["sessionId"], sid2);
+
+        // Close c1 WITHOUT calling Target.detachFromTarget (like BrowserSession::detach).
+        // The bridge must automatically detach sid1 while keeping c2's sid2 alive.
+        let _ = c1.close(None);
+        drop(c1);
+        let auto_detached = detached_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("bridge must auto-detach sid1 on c1 close");
+        assert_eq!(auto_detached, sid1);
+
+        // Client c2 continues working uninterrupted on sid2.
+        c2.send(Message::Text(
+            json!({ "id": 2, "sessionId": sid2, "method": "Runtime.evaluate", "params": {} })
+                .to_string()
+                .into(),
+        ))
+        .unwrap();
+        let ev_c2_after: Value = serde_json::from_str(&c2.read().unwrap().to_string()).unwrap();
+        assert_eq!(ev_c2_after["sessionId"], sid2);
+        let rep_c2: Value = serde_json::from_str(&c2.read().unwrap().to_string()).unwrap();
+        assert_eq!(rep_c2["result"]["result"]["value"], format!("ok:{sid2}"));
+
+        let _ = c2.close(None);
+        let _ = ext_thread.join();
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn playground_start_does_not_leak_session_when_port_is_already_in_use() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("bind occupied port");
+        let busy_port = occupied.local_addr().expect("local addr").port();
+
+        let dir = TempDir::new("playground-bind-fail");
+        let sessions_dir = dir.path().join("sessions");
+        let mut registry = Registry::new();
+        drivers::register(&mut registry).expect("register drivers");
+        drivers::register_observers(&mut registry).expect("register observers");
+
+        let err = match PlaygroundServer::start(
+            PlaygroundConfig {
+                sessions_dir: sessions_dir.clone(),
+                session_id: None,
+                initial_url: Some("http://127.0.0.1:1/never-reached".to_string()),
+                connect: None,
+                headless: true,
+                port: busy_port,
+                format: "jpeg".to_string(),
+                quality: 80,
+                max_width: None,
+                max_height: None,
+                model_hook: None,
+                model: None,
+                plugins: Vec::new(),
+                base_directory: dir.path().to_path_buf(),
+            },
+            registry,
+        ) {
+            Ok(_) => panic!("starting playground on occupied port must fail"),
+            Err(err) => err,
+        };
+        assert!(err.contains("could not bind playground server"), "{err}");
+        assert!(
+            !sessions_dir.exists(),
+            "sessions_dir must not be created when bind fails"
+        );
+        drop(occupied);
     }
 }

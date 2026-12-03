@@ -6131,3 +6131,138 @@ fn playground_live_screencast_step_snapshot_takeover_and_export_e2e() {
     let _ = ws.close(None);
     pg.shutdown();
 }
+
+#[cfg(feature = "live-preview")]
+#[test]
+fn playground_attached_to_existing_session_inherits_browser_options_on_api_open() {
+    use do_anything::core::registry::Registry;
+    use do_anything::drivers;
+    use do_anything::playground::{PlaygroundConfig, PlaygroundServer};
+    use do_anything::session::{self, SessionRequest, StepInput};
+    use std::io::Read;
+    use std::net::TcpStream;
+
+    let Some(_guard) = chrome_guard() else {
+        return;
+    };
+
+    let page_server = PageServer::start(BTreeMap::from([
+        (
+            "/one".to_string(),
+            "<!doctype html><html><head><title>Page One</title></head><body><h1>One</h1></body></html>"
+                .to_string(),
+        ),
+        (
+            "/two".to_string(),
+            "<!doctype html><html><head><title>Page Two</title></head><body><h1>Two</h1></body></html>"
+                .to_string(),
+        ),
+    ]));
+    let dir = TempDir::new("browser-playground-attach-opts");
+    let sessions_dir = dir.path().join("sessions");
+
+    let mut registry = Registry::new();
+    drivers::register(&mut registry).expect("register drivers");
+    drivers::register_observers(&mut registry).expect("register observers");
+
+    // 1. Start an existing session and open `/one` with custom viewport dimensions (960x640).
+    let start_resp = session::handle(
+        SessionRequest::Start {
+            sessions_dir: sessions_dir.clone(),
+            idle_timeout_ms: 60_000,
+            observe: Vec::new(),
+            model_hook: None,
+            model: None,
+            plugins: Vec::new(),
+            preview_frames: false,
+        },
+        &registry,
+    );
+    let session_id = start_resp.payload["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_string();
+    let open1 = session::handle(
+        SessionRequest::Step {
+            sessions_dir: sessions_dir.clone(),
+            id: session_id.clone(),
+            base_directory: dir.path().to_path_buf(),
+            step: StepInput::Flags {
+                action: "browser.open".to_string(),
+                with_raw: Some(
+                    json!({
+                        "url": page_server.url("/one"),
+                        "headless": true,
+                        "width": 960,
+                        "height": 640
+                    })
+                    .to_string(),
+                ),
+                args: Vec::new(),
+                save: Vec::new(),
+            },
+        },
+        &registry,
+    );
+    assert_eq!(open1.payload["ok"], true, "{}", open1.payload);
+
+    // 2. Attach Playground to the existing session without repeating width/height.
+    let mut pg_registry = Registry::new();
+    drivers::register(&mut pg_registry).expect("register drivers");
+    drivers::register_observers(&mut pg_registry).expect("register observers");
+    let mut pg = PlaygroundServer::start(
+        PlaygroundConfig {
+            sessions_dir: sessions_dir.clone(),
+            session_id: Some(session_id.clone()),
+            initial_url: None,
+            connect: None,
+            headless: true,
+            port: 0,
+            format: "jpeg".to_string(),
+            quality: 75,
+            max_width: None,
+            max_height: None,
+            model_hook: None,
+            model: None,
+            plugins: Vec::new(),
+            base_directory: dir.path().to_path_buf(),
+        },
+        pg_registry,
+    )
+    .expect("attach playground to existing session");
+
+    // 3. Call `POST /api/open` with only `{"url": ...}`: must inherit 960x640 and succeed!
+    let addr = pg.addr();
+    let payload = json!({ "url": page_server.url("/two") }).to_string();
+    let mut stream = TcpStream::connect(addr).expect("connect playground");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .expect("timeout");
+    let req = format!(
+        "POST /api/open HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        pg.token(),
+        payload.len()
+    );
+    stream.write_all(req.as_bytes()).expect("write req");
+    stream.flush().expect("flush");
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw);
+    let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, "{}"));
+    assert!(
+        head.starts_with("HTTP/1.1 200 OK"),
+        "POST /api/open on attached custom-viewport session must succeed: {head}\n{resp_body}"
+    );
+    let resp_json: Value = serde_json::from_str(resp_body).expect("parse open response");
+    assert_eq!(resp_json["ok"], true, "{resp_json}");
+
+    pg.shutdown();
+    // Clean up externally owned session.
+    let _ = session::handle(
+        SessionRequest::Stop {
+            sessions_dir,
+            id: session_id,
+        },
+        &registry,
+    );
+}
