@@ -54,7 +54,10 @@ use crate::core::paths;
 use crate::core::registry::{
     Registry, SessionDefinition, StepDefinition, StepError, allow_retry, disallow_retry,
 };
-use crate::core::session::{Evidence, MaskedViewportCapture, Session, Sessions, SynthesizedTarget};
+use crate::core::session::{
+    Evidence, MaskedSomCapture, MaskedSomMark, MaskedViewportCapture, Session, Sessions,
+    SynthesizedTarget,
+};
 
 /// Session kind the browser steps share.
 pub const SESSION_KIND: &str = "browser";
@@ -2559,9 +2562,9 @@ static MASK_INPUTS_FULL_PAGE_SCRIPT: LazyLock<String> =
 static MASK_INPUTS_AND_CROSS_ORIGIN_FRAMES_SCRIPT: LazyLock<String> =
     LazyLock::new(|| build_mask_inputs_script(true, false));
 
-/// JavaScript that removes every mask, top-layer mask host, and helper style
-/// this module added across the top document and any accessible same-origin
-/// frames, including elements inside open shadow roots.
+/// JavaScript that removes every mask, top-layer mask host, helper style, and
+/// Set-of-Mark badge overlay this module added across the top document and any
+/// accessible same-origin frames, including elements inside open shadow roots.
 static REMOVE_MASKS_SCRIPT: LazyLock<String> = LazyLock::new(|| {
     format!(
         r#"(function () {{
@@ -2571,7 +2574,8 @@ static REMOVE_MASKS_SCRIPT: LazyLock<String> = LazyLock::new(|| {
     var all = collectDeepElements(doc);
     for (var i = 0; i < all.length; i++) {{
       var node = all[i];
-      if (node.hasAttribute('data-da-screenshot-mask')) {{
+      if (node.hasAttribute('data-da-screenshot-mask') ||
+          node.hasAttribute('data-da-som-badge')) {{
         node.remove();
         removed++;
       }} else if (node.hasAttribute('data-da-screenshot-mask-layer') ||
@@ -2593,6 +2597,221 @@ static REMOVE_MASKS_SCRIPT: LazyLock<String> = LazyLock::new(|| {
   }};
   cleanDoc(document);
   return removed;
+}})()"#
+    )
+});
+
+/// Maximum number of Set-of-Mark badges drawn on a single viewport capture.
+const MAX_SOM_MARKS: usize = 80;
+
+/// JavaScript that draws non-occluding Set-of-Mark (SoM) outlines and compact
+/// numeric pills over visible interactive elements after `#000000` input masks
+/// are already installed.
+///
+/// Security invariant: for any editable element (`input`, `textarea`, `select`,
+/// `[contenteditable]`, or editable ARIA roles), labels read ONLY static
+/// non-value metadata (`aria-label`, non-editable `aria-labelledby`, `<label>`,
+/// `placeholder`, `title`, `name`) and NEVER read `.value`, `.innerText`, or
+/// `.textContent`.
+static SOM_ANNOTATE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
+    let helpers = FRAME_HELPERS_JS.as_str();
+    format!(
+        r#"(function () {{
+{helpers}
+  var maxMarks = {MAX_SOM_MARKS};
+  var vpW = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 0;
+  var vpH = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0;
+  if (vpW <= 0 || vpH <= 0 || !document.documentElement) return {{ ok: true, marks: [] }};
+
+  var norm = function (s) {{
+    return String(s === null || s === undefined ? '' : s).replace(/\s+/g, ' ').trim();
+  }};
+  var interactiveRoles = {{
+    button: 1, link: 1, textbox: 1, searchbox: 1, checkbox: 1, radio: 1,
+    switch: 1, combobox: 1, listbox: 1, option: 1, menuitem: 1,
+    menuitemcheckbox: 1, menuitemradio: 1, tab: 1, slider: 1, spinbutton: 1, treeitem: 1
+  }};
+  var editableRoles = {{
+    textbox: 1, searchbox: 1, combobox: 1, spinbutton: 1
+  }};
+  var isEditable = function (el, tag) {{
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return true;
+    if (el.isContentEditable) return true;
+    var r = norm(el.getAttribute && el.getAttribute('role')).toLowerCase();
+    return Boolean(r && editableRoles[r]);
+  }};
+  var inferredRole = function (el, tag) {{
+    var explicit = norm(el.getAttribute && el.getAttribute('role')).toLowerCase();
+    if (explicit) return explicit;
+    if (tag === 'button' || tag === 'summary') return 'button';
+    if (tag === 'a') return 'link';
+    if (tag === 'textarea') return 'textbox';
+    if (tag === 'select') return 'combobox';
+    if (tag === 'input') {{
+      var ty = norm(el.type || 'text').toLowerCase();
+      if (ty === 'checkbox') return 'checkbox';
+      if (ty === 'radio') return 'radio';
+      if (ty === 'search') return 'searchbox';
+      if (ty === 'number') return 'spinbutton';
+      if (ty === 'range') return 'slider';
+      if (ty === 'submit' || ty === 'button' || ty === 'reset') return 'button';
+      return 'textbox';
+    }}
+    if (el.isContentEditable) return 'textbox';
+    return 'button';
+  }};
+  var isInteractive = function (el, tag, win) {{
+    if (!el || el.nodeType !== 1) return false;
+    if (el.hasAttribute('data-da-screenshot-mask') || el.hasAttribute('data-da-som-badge') || el.hasAttribute('data-da-screenshot-mask-layer')) return false;
+    if (tag === 'button' || tag === 'select' || tag === 'textarea' || tag === 'summary') return true;
+    if (tag === 'a' && el.hasAttribute('href')) return true;
+    if (tag === 'input' && norm(el.type || 'text').toLowerCase() !== 'hidden') return true;
+    if (el.isContentEditable) return true;
+    var role = norm(el.getAttribute('role')).toLowerCase();
+    if (role && interactiveRoles[role]) return true;
+    if (el.hasAttribute('onclick')) return true;
+    var ti = el.getAttribute('tabindex');
+    if (ti !== null && ti !== '' && parseInt(ti, 10) >= 0) return true;
+    return false;
+  }};
+  var safeLabel = function (el, tag, editable) {{
+    var aria = norm(el.getAttribute('aria-label'));
+    if (aria) return aria.slice(0, 64);
+    var labelledBy = norm(el.getAttribute('aria-labelledby'));
+    if (labelledBy && el.ownerDocument) {{
+      var parts = [];
+      var ids = labelledBy.split(' ');
+      for (var i = 0; i < ids.length; i++) {{
+        var refEl = el.ownerDocument.getElementById(ids[i]);
+        if (refEl) {{
+          var refTag = refEl.tagName ? refEl.tagName.toLowerCase() : '';
+          if (!isEditable(refEl, refTag)) {{
+            var lt = norm(refEl.innerText || refEl.textContent);
+            if (lt) parts.push(lt);
+          }}
+        }}
+      }}
+      if (parts.length > 0) return parts.join(' ').slice(0, 64);
+    }}
+    if (el.labels && el.labels.length > 0) {{
+      var lparts = [];
+      for (var j = 0; j < el.labels.length; j++) {{
+        var ltxt = norm(el.labels[j].innerText || el.labels[j].textContent);
+        if (ltxt) lparts.push(ltxt);
+      }}
+      if (lparts.length > 0) return lparts.join(' ').slice(0, 64);
+    }}
+    var ph = norm(el.getAttribute('placeholder'));
+    if (ph) return ph.slice(0, 64);
+    var title = norm(el.getAttribute('title'));
+    if (title) return title.slice(0, 64);
+    if (editable) {{
+      return norm(el.getAttribute('name')).slice(0, 64);
+    }}
+    var text = norm(el.innerText || el.textContent);
+    return text.slice(0, 64);
+  }};
+
+  var marks = [];
+  var collectDoc = function (doc, ox, oy, sx, sy, clip) {{
+    if (marks.length >= maxMarks) return;
+    var win = doc.defaultView || window;
+    var all = collectDeepElements(doc);
+    for (var i = 0; i < all.length && marks.length < maxMarks; i++) {{
+      var el = all[i];
+      var tag = el.tagName ? el.tagName.toLowerCase() : '';
+      if (tag === 'iframe' || tag === 'frame') {{
+        var childDoc = null;
+        try {{
+          childDoc = el.contentDocument;
+          if (childDoc) void childDoc.URL;
+        }} catch (e) {{
+          childDoc = null;
+        }}
+        if (childDoc && childDoc.documentElement) {{
+          var fr = el.getBoundingClientRect();
+          if (fr.width > 0 && fr.height > 0) {{
+            var fcs = win.getComputedStyle(el);
+            var bl = el.clientLeft || parseFloat(fcs.borderLeftWidth) || 0;
+            var bt = el.clientTop || parseFloat(fcs.borderTopWidth) || 0;
+            var pl = parseFloat(fcs.paddingLeft) || 0;
+            var pt = parseFloat(fcs.paddingTop) || 0;
+            var childOx = ox + (fr.left + bl + pl) * sx;
+            var childOy = oy + (fr.top + bt + pt) * sy;
+            var childClip = {{
+              left: clip ? Math.max(clip.left, childOx) : childOx,
+              top: clip ? Math.max(clip.top, childOy) : childOy,
+              right: clip ? Math.min(clip.right, ox + fr.right * sx) : (ox + fr.right * sx),
+              bottom: clip ? Math.min(clip.bottom, oy + fr.bottom * sy) : (oy + fr.bottom * sy)
+            }};
+            if (childClip.right > childClip.left && childClip.bottom > childClip.top) {{
+              collectDoc(childDoc, childOx, childOy, sx, sy, childClip);
+            }}
+          }}
+        }}
+        continue;
+      }}
+      if (!isInteractive(el, tag, win)) continue;
+      var cs = win.getComputedStyle(el);
+      if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) continue;
+      var r = el.getBoundingClientRect();
+      if (!r || r.width < 4 || r.height < 4) continue;
+      var left = ox + r.left * sx;
+      var top = oy + r.top * sy;
+      var right = ox + r.right * sx;
+      var bottom = oy + r.bottom * sy;
+      if (clip) {{
+        left = Math.max(left, clip.left);
+        top = Math.max(top, clip.top);
+        right = Math.min(right, clip.right);
+        bottom = Math.min(bottom, clip.bottom);
+      }}
+      left = Math.max(0, left);
+      top = Math.max(0, top);
+      right = Math.min(vpW, right);
+      bottom = Math.min(vpH, bottom);
+      var w = right - left;
+      var h = bottom - top;
+      if (w < 4 || h < 4) continue;
+
+      var editable = isEditable(el, tag);
+      var id = marks.length + 1;
+      marks.push({{
+        id: id,
+        role: inferredRole(el, tag),
+        label: safeLabel(el, tag, editable),
+        x: Math.round(left * 100) / 100,
+        y: Math.round(top * 100) / 100,
+        width: Math.round(w * 100) / 100,
+        height: Math.round(h * 100) / 100
+      }});
+    }}
+  }};
+
+  collectDoc(document, 0, 0, 1, 1, null);
+
+  var createHtmlEl = function (tag) {{
+    return document.createElementNS
+      ? document.createElementNS('http://www.w3.org/1999/xhtml', tag)
+      : document.createElement(tag);
+  }};
+  var root = document.documentElement;
+  for (var m = 0; m < marks.length; m++) {{
+    var mark = marks[m];
+    var box = createHtmlEl('div');
+    box.setAttribute('data-da-som-badge', '');
+    box.style.cssText = 'position:fixed!important;inset:auto!important;box-sizing:border-box!important;display:block!important;visibility:visible!important;left:' + mark.x + 'px!important;top:' + mark.y + 'px!important;width:' + mark.width + 'px!important;height:' + mark.height + 'px!important;border:1.5px solid #e11d48!important;background:transparent!important;padding:0!important;margin:0!important;z-index:2147483647!important;pointer-events:none!important;';
+    root.appendChild(box);
+
+    var pillTop = mark.y >= 14 ? (mark.y - 13) : (mark.y + mark.height + 1 <= vpH - 13 ? mark.y + mark.height + 1 : 0);
+    var pillLeft = Math.max(0, Math.min(vpW - 22, mark.x));
+    var pill = createHtmlEl('div');
+    pill.setAttribute('data-da-som-badge', '');
+    pill.textContent = String(mark.id);
+    pill.style.cssText = 'position:fixed!important;inset:auto!important;box-sizing:border-box!important;display:block!important;visibility:visible!important;left:' + pillLeft + 'px!important;top:' + pillTop + 'px!important;padding:0 2px!important;margin:0!important;border:1px solid #9f1239!important;background:#fef08a!important;color:#000000!important;font:700 10px/11px monospace!important;z-index:2147483647!important;pointer-events:none!important;white-space:nowrap!important;';
+    root.appendChild(pill);
+  }}
+  return {{ ok: true, marks: marks }};
 }})()"#
     )
 });
@@ -6138,6 +6357,121 @@ impl BrowserSession {
             StepError::Environment(format!("the screenshot data is invalid: {error}"))
         })
     }
+
+    /// Covers editable fields and cross-origin frames in `#000000`, injects
+    /// non-occluding Set-of-Mark badges, captures the viewport PNG, and removes
+    /// every injected mask and badge even if capture fails.
+    fn capture_masked_som_png(
+        &mut self,
+        deadline: Deadline,
+        clip: ViewportClip,
+    ) -> Result<(Vec<u8>, Vec<MaskedSomMark>), StepError> {
+        let scope = self.scope();
+        let mut dialog = DialogContext::fail_fast();
+        let mask_result = page_evaluate(
+            self.connection_mut()?,
+            &scope,
+            MASK_INPUTS_AND_CROSS_ORIGIN_FRAMES_SCRIPT.as_str(),
+            deadline,
+            &mut dialog,
+        )
+        .map_err(|failure| {
+            failure.environment("could not cover the editable fields before the SoM screenshot")
+        })?;
+        if mask_result.get("ok").and_then(Value::as_bool) != Some(true) {
+            let reason = mask_result
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("enclosing frame geometry could not be mapped");
+            return Err(StepError::Execution(format!(
+                "could not cover editable fields before the SoM screenshot: {reason}"
+            )));
+        }
+
+        let som_eval = page_evaluate(
+            self.connection_mut()?,
+            &scope,
+            SOM_ANNOTATE_SCRIPT.as_str(),
+            deadline,
+            &mut dialog,
+        );
+        let screenshot_params = json!({
+            "format": "png",
+            "clip": {
+                "x": clip.x,
+                "y": clip.y,
+                "width": f64::from(clip.width),
+                "height": f64::from(clip.height),
+                "scale": clip.scale,
+            },
+            "captureBeyondViewport": false,
+        });
+        let captured = match &som_eval {
+            Ok(_) => Some(page_call(
+                self.connection_mut()?,
+                &scope,
+                "Page.captureScreenshot",
+                screenshot_params,
+                deadline,
+                &mut dialog,
+            )),
+            Err(_) => None,
+        };
+        let cleaned = page_evaluate(
+            self.connection_mut()?,
+            &scope,
+            REMOVE_MASKS_SCRIPT.as_str(),
+            Deadline::after(MASK_CLEANUP_TIMEOUT),
+            &mut dialog,
+        );
+        if let Err(failure) = cleaned {
+            let mut message =
+                failure.describe("could not remove the screenshot covers and SoM badges");
+            if let Some(Err(capture_error)) = captured {
+                message.push_str(&format!(
+                    "; the screenshot also failed: {}",
+                    capture_error.describe("the screenshot")
+                ));
+            }
+            return Err(StepError::Environment(message));
+        }
+
+        let som_val = som_eval.map_err(|failure| {
+            failure.environment("could not annotate interactive targets for SoM screenshot")
+        })?;
+        let marks: Vec<MaskedSomMark> = som_val
+            .get("marks")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+
+        let reply = captured
+            .ok_or_else(|| {
+                StepError::Environment(
+                    "SoM screenshot capture did not run after annotation".to_string(),
+                )
+            })?
+            .map_err(|failure| {
+                let prefix = if failure.is_timeout() {
+                    format!(
+                        "the SoM screenshot did not finish within {} ms",
+                        deadline.timeout_ms()
+                    )
+                } else {
+                    "could not capture the SoM screenshot".to_string()
+                };
+                failure.step(&prefix, timeout_or_environment)
+            })?;
+        let data = reply.get("data").and_then(Value::as_str).ok_or_else(|| {
+            StepError::Environment(
+                "the browser did not return PNG data for the SoM screenshot".to_string(),
+            )
+        })?;
+        let png = decode_base64(data).map_err(|error| {
+            StepError::Environment(format!("the SoM screenshot data is invalid: {error}"))
+        })?;
+        Ok((png, marks))
+    }
 }
 
 /// Maximum number of target/session CDP events summarized on a target/session failure.
@@ -7810,6 +8144,75 @@ impl Session for BrowserSession {
             .capture_masked_png_with_options(deadline, true, Some(clip), false)
             .map_err(step_error_text)?;
         Ok(Some(MaskedViewportCapture { png, width, height }))
+    }
+
+    fn masked_region_capture(
+        &mut self,
+        x: f64,
+        y: f64,
+        width: u32,
+        height: u32,
+        scale: f64,
+    ) -> Result<Option<MaskedViewportCapture>, String> {
+        self.ensure_current_page_origin_allowed()
+            .map_err(step_error_text)?;
+        if !x.is_finite()
+            || !y.is_finite()
+            || width == 0
+            || height == 0
+            || !scale.is_finite()
+            || !(0.25..=4.0).contains(&scale)
+        {
+            return Err(
+                "invalid region capture bounds: width and height must be >= 1 and scale in 0.25..=4.0"
+                    .to_string(),
+            );
+        }
+        let deadline = Deadline::after(SCREENSHOT_TIMEOUT);
+        let mut dialog = DialogContext::fail_fast();
+        let base_clip = self
+            .viewport_capture_clip(deadline, &mut dialog)
+            .map_err(step_error_text)?;
+        let clamped_x = x.clamp(0.0, f64::from(base_clip.width.saturating_sub(1)));
+        let clamped_y = y.clamp(0.0, f64::from(base_clip.height.saturating_sub(1)));
+        let max_w = (f64::from(base_clip.width) - clamped_x).floor().max(1.0) as u32;
+        let max_h = (f64::from(base_clip.height) - clamped_y).floor().max(1.0) as u32;
+        let region_w = width.min(max_w).max(1);
+        let region_h = height.min(max_h).max(1);
+        let clip = ViewportClip {
+            x: base_clip.x + clamped_x,
+            y: base_clip.y + clamped_y,
+            width: region_w,
+            height: region_h,
+            scale: base_clip.scale * scale,
+        };
+        let png = self
+            .capture_masked_png_with_options(deadline, true, Some(clip), false)
+            .map_err(step_error_text)?;
+        Ok(Some(MaskedViewportCapture {
+            png,
+            width: region_w,
+            height: region_h,
+        }))
+    }
+
+    fn masked_som_capture(&mut self) -> Result<Option<MaskedSomCapture>, String> {
+        self.ensure_current_page_origin_allowed()
+            .map_err(step_error_text)?;
+        let deadline = Deadline::after(SCREENSHOT_TIMEOUT);
+        let mut dialog = DialogContext::fail_fast();
+        let clip = self
+            .viewport_capture_clip(deadline, &mut dialog)
+            .map_err(step_error_text)?;
+        let width = clip.width;
+        let height = clip.height;
+        let (png, marks) = self
+            .capture_masked_som_png(deadline, clip)
+            .map_err(step_error_text)?;
+        Ok(Some(MaskedSomCapture {
+            capture: MaskedViewportCapture { png, width, height },
+            marks,
+        }))
     }
 
     fn synthesize_ref(&mut self, ref_id: &str) -> Result<Option<SynthesizedTarget>, String> {
@@ -17505,6 +17908,15 @@ mod navigation_timeout_tests {
         let cleanup = super::REMOVE_MASKS_SCRIPT.as_str();
         assert!(cleanup.contains("data-da-screenshot-mask-layer"));
         assert!(cleanup.contains("data-da-screenshot-mask-style"));
+        assert!(cleanup.contains("data-da-som-badge"));
+
+        let som = super::SOM_ANNOTATE_SCRIPT.as_str();
+        assert!(som.contains("data-da-som-badge"));
+        assert!(som.contains("if (editable)"));
+        assert!(
+            !som.contains("el.value"),
+            "SoM script must never read editable `.value`"
+        );
     }
 
     #[test]

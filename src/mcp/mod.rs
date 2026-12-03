@@ -513,6 +513,7 @@ impl Server<'_> {
                 endpoint: opt(["endpoint", "model_endpoint"]),
                 api_key_env: opt(["api_key_env", "model_api_key_env"]),
                 reasoning_effort: opt(["reasoning_effort", "model_reasoning_effort"]),
+                coord_mode: None,
             };
             self.record_model_spec_secrets(&spec);
         }

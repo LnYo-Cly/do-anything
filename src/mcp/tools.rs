@@ -22,18 +22,23 @@ use crate::core::report::RunOutcome;
 use crate::core::secrets::Secrets;
 use crate::session::export::ExportOptions;
 use crate::session::model_hook::{
-    BuiltinModelSpec, DEFAULT_HOOK_TIMEOUT_MS, ModelHookSpec, validate_reasoning_effort,
+    BuiltinModelSpec, CoordMode, DEFAULT_HOOK_TIMEOUT_MS, ModelHookSpec, VALID_COORD_MODES,
+    validate_reasoning_effort,
 };
 use crate::session::{
-    self, ActRequest, DEFAULT_ACT_MAX_STEPS, ExtractRequest, JudgeRequest, LocateRequest,
-    MAX_ACT_MAX_STEPS, SelectRefAction, SelectRefRequest, SessionRequest, StepInput,
+    self, ActRequest, DEFAULT_ACT_MAX_STEPS, DEFAULT_WAIT_FOR_INTERVAL_MS,
+    DEFAULT_WAIT_FOR_TIMEOUT_MS, ExtractRequest, JudgeRequest, LocateRequest, MAX_ACT_MAX_STEPS,
+    MAX_WAIT_FOR_TIMEOUT_MS, MIN_WAIT_FOR_INTERVAL_MS, SelectRefAction, SelectRefRequest,
+    SessionRequest, StepInput, WaitForRequest,
 };
 
 /// Names of the base tools, in the order `tools/list` reports them without server model config.
-pub const NAMES: [&str; 8] = [
+pub const NAMES: [&str; 10] = [
     "session_start",
     "step",
     "snapshot",
+    "freeze_context",
+    "unfreeze_context",
     "pause_for_human",
     "resume",
     "export",
@@ -42,10 +47,12 @@ pub const NAMES: [&str; 8] = [
 ];
 
 /// Names of all tools exposed when `--model-hook`, `--model`, or `DA_MODEL` is configured on `da mcp`.
-pub const ALL_NAMES: [&str; 13] = [
+pub const ALL_NAMES: [&str; 16] = [
     "session_start",
     "step",
     "snapshot",
+    "freeze_context",
+    "unfreeze_context",
     "pause_for_human",
     "resume",
     "select_ref",
@@ -53,6 +60,7 @@ pub const ALL_NAMES: [&str; 13] = [
     "judge",
     "extract",
     "act",
+    "wait_for",
     "export",
     "run",
     "session_stop",
@@ -104,6 +112,8 @@ pub fn definitions() -> Vec<Value> {
         session_start_definition(),
         step_definition(),
         snapshot_definition(),
+        freeze_context_definition(),
+        unfreeze_context_definition(),
         pause_for_human_definition(),
         resume_definition(),
         export_definition(),
@@ -153,6 +163,11 @@ fn session_start_definition() -> Value {
                     "type": "string",
                     "enum": ["none", "zero", "minimal", "low", "medium", "high", "xhigh", "max"],
                     "description": "Optional reasoning effort level forwarded to the built-in `genai` model (`none`/`zero`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`).",
+                },
+                "model_coord_mode": {
+                    "type": "string",
+                    "enum": VALID_COORD_MODES,
+                    "description": "Optional default visual coordinate adapter for `locate` and `act` (`auto`/`pixels`/`norm1000`/`norm1`/`bbox-pixels`/`bbox-1000`).",
                 },
             },
         },
@@ -296,6 +311,37 @@ fn session_stop_definition() -> Value {
     })
 }
 
+fn freeze_context_definition() -> Value {
+    json!({
+        "name": "freeze_context",
+        "description": "Captures and caches one redacted snapshot and optional input-masked screenshot for consecutive read-only `snapshot`, `select_ref`, `judge`, `extract`, and `locate` calls. Automatically invalidated by any mutating step.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["session_id"],
+            "properties": {
+                "session_id": {"type": "string", "description": "Identifier returned by `session_start`."},
+                "screenshot": {"type": "boolean", "description": "Capture an input-masked screenshot along with the snapshot (default true)."},
+            },
+        },
+    })
+}
+
+fn unfreeze_context_definition() -> Value {
+    json!({
+        "name": "unfreeze_context",
+        "description": "Clears any cached frozen exploration context on the session so subsequent queries read live state.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["session_id"],
+            "properties": {
+                "session_id": {"type": "string", "description": "Identifier returned by `session_start`."},
+            },
+        },
+    })
+}
+
 fn pause_for_human_definition() -> Value {
     json!({
         "name": "pause_for_human",
@@ -338,8 +384,8 @@ pub fn definitions_for(include_model_hooks: bool) -> Vec<Value> {
         return base;
     }
     let hook_defs = model_hook_definitions();
-    // Insert right after `resume` (index 5) so exploration tools stay grouped.
-    base.splice(5..5, hook_defs);
+    // Insert right after `resume` (index 7) so exploration tools stay grouped.
+    base.splice(7..7, hook_defs);
     base
 }
 
@@ -451,6 +497,18 @@ fn locate_definition() -> Value {
             "click".to_string(),
             json!({"type": "boolean", "description": "Immediately click the located target and record the step for export."}),
         );
+        props.insert(
+            "deep_think".to_string(),
+            json!({"type": "boolean", "description": "Enable two-stage coarse-to-fine CDP `clip + scale` crop locate for tiny icons and dense UIs."}),
+        );
+        props.insert(
+            "som".to_string(),
+            json!({"type": "boolean", "description": "Draw Set-of-Mark (SoM) badges over interactive elements (safe non-value labels over `#000000`-masked inputs)."}),
+        );
+        props.insert(
+            "coord_mode".to_string(),
+            json!({"type": "string", "enum": VALID_COORD_MODES, "description": "Coordinate adapter override (`auto`, `pixels`, `norm1000`, `norm1`, `bbox-pixels`, `bbox-1000`)."}),
+        );
     }
     def
 }
@@ -498,8 +556,27 @@ fn act_definition() -> Value {
             "max_steps": {"type": "integer", "minimum": 1, "maximum": MAX_ACT_MAX_STEPS, "description": "Maximum autonomous steps before stopping (default 8)."},
             "evidence": {"description": "Optional extra JSON context made available to every iteration."},
             "screenshot": {"type": "boolean", "description": "Capture and attach an input-masked PNG screenshot on every iteration (default false)."},
+            "som": {"type": "boolean", "description": "Draw Set-of-Mark (SoM) badges on each iteration's masked screenshot (implies `screenshot: true`)."},
+            "coord_mode": {"type": "string", "enum": VALID_COORD_MODES, "description": "Coordinate adapter override for visual actions (`auto`, `pixels`, `norm1000`, `norm1`, `bbox-pixels`, `bbox-1000`)."},
         }),
         "Per-iteration model/hook timeout in milliseconds (default 30000).",
+    )
+}
+
+fn wait_for_definition() -> Value {
+    model_tool_definition(
+        "wait_for",
+        "Polls a semantic `assertion` during exploration up to `timeout_ms` (default 15000) at `interval_ms` (default 1000), skipping redundant model calls when the page state fingerprint is unchanged; recorded in `steps.jsonl` and omitted from `export`.",
+        &["session_id", "assertion"],
+        json!({
+            "session_id": {"type": "string", "description": "Identifier returned by `session_start`."},
+            "assertion": {"type": "string", "description": "Semantic condition to wait for until true (redacted via `Secrets`)."},
+            "interval_ms": {"type": "integer", "minimum": MIN_WAIT_FOR_INTERVAL_MS, "description": "Polling interval in milliseconds (default 1000)."},
+            "call_timeout_ms": {"type": "integer", "minimum": 1, "description": "Per-check model/hook timeout in milliseconds (default 30000)."},
+            "evidence": {"description": "Optional custom JSON evidence; defaults to redacted session steps and variables."},
+            "screenshot": {"type": "boolean", "description": "Attach an input-masked PNG screenshot on each changed poll (default false)."},
+        }),
+        "Total wait timeout in milliseconds (1 to 300000; default 15000).",
     )
 }
 
@@ -510,6 +587,7 @@ fn model_hook_definitions() -> Vec<Value> {
         judge_definition(),
         extract_definition(),
         act_definition(),
+        wait_for_definition(),
     ]
 }
 
@@ -523,6 +601,8 @@ pub fn call(context: &Context, name: &str, arguments: &Map<String, Value>) -> Op
         "session_start" => session_start(context, arguments),
         "step" => step(context, arguments),
         "snapshot" => snapshot(context, arguments),
+        "freeze_context" => freeze_context(context, arguments),
+        "unfreeze_context" => unfreeze_context(context, arguments),
         "pause_for_human" => pause_for_human(context, arguments),
         "resume" => resume(context, arguments),
         "select_ref" => select_ref(context, arguments),
@@ -530,6 +610,7 @@ pub fn call(context: &Context, name: &str, arguments: &Map<String, Value>) -> Op
         "judge" => judge(context, arguments),
         "extract" => extract(context, arguments),
         "act" => act(context, arguments),
+        "wait_for" => wait_for(context, arguments),
         "export" => export(context, arguments),
         "run" => run(context, arguments),
         "session_stop" => session_stop(context, arguments),
@@ -551,6 +632,7 @@ fn session_start(context: &Context, arguments: &Map<String, Value>) -> ToolOutco
             "model_endpoint",
             "model_api_key_env",
             "model_reasoning_effort",
+            "model_coord_mode",
         ],
     ) {
         return ToolOutcome::failed(refusal(message));
@@ -572,6 +654,49 @@ fn session_start(context: &Context, arguments: &Map<String, Value>) -> ToolOutco
             model: resolved_models.model,
             plugins: context.plugins.to_vec(),
             preview_frames,
+        },
+        context.registry,
+    ))
+}
+
+/// Freezes one redacted snapshot and optional input-masked screenshot for consecutive read-only queries.
+fn freeze_context(context: &Context, arguments: &Map<String, Value>) -> ToolOutcome {
+    if let Err(message) = only(arguments, &["session_id", "screenshot"]) {
+        return ToolOutcome::failed(refusal(message));
+    }
+    let session_id = match text_argument(arguments, "session_id") {
+        Ok(value) => value,
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let screenshot = match optional_flag(arguments, "screenshot") {
+        Ok(flag) => flag.unwrap_or(true),
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let base_directory = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    from_response(session::handle(
+        SessionRequest::FreezeContext {
+            sessions_dir: context.sessions_dir.to_path_buf(),
+            id: session_id,
+            base_directory,
+            screenshot,
+        },
+        context.registry,
+    ))
+}
+
+/// Clears any frozen exploration context on a session.
+fn unfreeze_context(context: &Context, arguments: &Map<String, Value>) -> ToolOutcome {
+    if let Err(message) = only(arguments, &["session_id"]) {
+        return ToolOutcome::failed(refusal(message));
+    }
+    let session_id = match text_argument(arguments, "session_id") {
+        Ok(value) => value,
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    from_response(session::handle(
+        SessionRequest::UnfreezeContext {
+            sessions_dir: context.sessions_dir.to_path_buf(),
+            id: session_id,
         },
         context.registry,
     ))
@@ -817,6 +942,9 @@ fn locate(context: &Context, arguments: &Map<String, Value>) -> ToolOutcome {
             "reasoning_effort",
             "timeout_ms",
             "click",
+            "deep_think",
+            "som",
+            "coord_mode",
         ],
     ) {
         return ToolOutcome::failed(refusal(message));
@@ -841,6 +969,20 @@ fn locate(context: &Context, arguments: &Map<String, Value>) -> ToolOutcome {
         Ok(flag) => flag.unwrap_or(false),
         Err(message) => return ToolOutcome::failed(refusal(message)),
     };
+    let deep_think = match optional_flag(arguments, "deep_think") {
+        Ok(flag) => flag.unwrap_or(false),
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let som = match optional_flag(arguments, "som") {
+        Ok(flag) => flag.unwrap_or(false),
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let coord_mode = match optional_text(arguments, "coord_mode")
+        .and_then(|opt| opt.as_deref().map(CoordMode::parse).transpose())
+    {
+        Ok(mode) => mode,
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
     let base_directory = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     from_response(session::handle(
         SessionRequest::Locate(LocateRequest {
@@ -851,6 +993,9 @@ fn locate(context: &Context, arguments: &Map<String, Value>) -> ToolOutcome {
             hook_override: resolved_models.hook,
             model_override: resolved_models.model,
             reasoning_effort_override: resolved_models.reasoning_effort,
+            coord_mode,
+            deep_think,
+            som,
             timeout_ms,
             click,
         }),
@@ -1005,6 +1150,8 @@ fn act(context: &Context, arguments: &Map<String, Value>) -> ToolOutcome {
             "max_steps",
             "evidence",
             "screenshot",
+            "som",
+            "coord_mode",
             "hook",
             "hook_args",
             "model",
@@ -1040,6 +1187,16 @@ fn act(context: &Context, arguments: &Map<String, Value>) -> ToolOutcome {
         Ok(flag) => flag.unwrap_or(false),
         Err(message) => return ToolOutcome::failed(refusal(message)),
     };
+    let som = match optional_flag(arguments, "som") {
+        Ok(flag) => flag.unwrap_or(false),
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let coord_mode = match optional_text(arguments, "coord_mode")
+        .and_then(|opt| opt.as_deref().map(CoordMode::parse).transpose())
+    {
+        Ok(mode) => mode,
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
     let resolved_models = match resolve_call_models(arguments, &CALL_MODEL_KEYS) {
         Ok(models) => models,
         Err(message) => return ToolOutcome::failed(refusal(message)),
@@ -1058,6 +1215,8 @@ fn act(context: &Context, arguments: &Map<String, Value>) -> ToolOutcome {
             max_steps,
             evidence,
             screenshot,
+            som,
+            coord_mode,
             hook_override: resolved_models.hook,
             model_override: resolved_models.model,
             reasoning_effort_override: resolved_models.reasoning_effort,
@@ -1065,6 +1224,101 @@ fn act(context: &Context, arguments: &Map<String, Value>) -> ToolOutcome {
         }),
         context.registry,
     ))
+}
+
+/// Polls a semantic assertion during exploration until true or timed out.
+fn wait_for(context: &Context, arguments: &Map<String, Value>) -> ToolOutcome {
+    if let Err(message) = only(
+        arguments,
+        &[
+            "session_id",
+            "assertion",
+            "timeout_ms",
+            "interval_ms",
+            "call_timeout_ms",
+            "evidence",
+            "screenshot",
+            "hook",
+            "hook_args",
+            "model",
+            "adapter",
+            "endpoint",
+            "api_key_env",
+            "reasoning_effort",
+        ],
+    ) {
+        return ToolOutcome::failed(refusal(message));
+    }
+    let session_id = match text_argument(arguments, "session_id") {
+        Ok(value) => value,
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let assertion = match text_argument(arguments, "assertion") {
+        Ok(value) => value,
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let timeout_ms = match optional_u64_positive(arguments, "timeout_ms") {
+        Ok(Some(ms)) if ms <= MAX_WAIT_FOR_TIMEOUT_MS => ms,
+        Ok(Some(_)) => {
+            return ToolOutcome::failed(refusal(format!(
+                "`timeout_ms` must be between 1 and {MAX_WAIT_FOR_TIMEOUT_MS}"
+            )));
+        }
+        Ok(None) => DEFAULT_WAIT_FOR_TIMEOUT_MS,
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let interval_ms = match optional_u64_positive(arguments, "interval_ms") {
+        Ok(Some(ms)) if ms >= MIN_WAIT_FOR_INTERVAL_MS => ms,
+        Ok(Some(_)) => {
+            return ToolOutcome::failed(refusal(format!(
+                "`interval_ms` must be at least {MIN_WAIT_FOR_INTERVAL_MS}"
+            )));
+        }
+        Ok(None) => DEFAULT_WAIT_FOR_INTERVAL_MS,
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let call_timeout_ms = match optional_u64_positive(arguments, "call_timeout_ms") {
+        Ok(Some(ms)) => ms,
+        Ok(None) => DEFAULT_HOOK_TIMEOUT_MS,
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let evidence = arguments.get("evidence").filter(|v| !v.is_null()).cloned();
+    let screenshot = match optional_flag(arguments, "screenshot") {
+        Ok(flag) => flag.unwrap_or(false),
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let resolved_models = match resolve_call_models(arguments, &CALL_MODEL_KEYS) {
+        Ok(models) => models,
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let base_directory = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    from_response(session::handle(
+        SessionRequest::WaitFor(WaitForRequest {
+            sessions_dir: context.sessions_dir.to_path_buf(),
+            id: session_id,
+            base_directory,
+            assertion,
+            timeout_ms,
+            interval_ms,
+            evidence,
+            screenshot,
+            hook_override: resolved_models.hook,
+            model_override: resolved_models.model,
+            reasoning_effort_override: resolved_models.reasoning_effort,
+            call_timeout_ms,
+        }),
+        context.registry,
+    ))
+}
+
+fn optional_u64_positive(arguments: &Map<String, Value>, key: &str) -> Result<Option<u64>, String> {
+    match arguments.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => match value.as_u64() {
+            Some(ms) if ms >= 1 => Ok(Some(ms)),
+            _ => Err(format!("`{key}` must be a positive integer")),
+        },
+    }
 }
 
 /// Exports the session's passed steps as a replayable case.
@@ -1344,6 +1598,10 @@ fn optional_model_spec(
         Some(raw) => Some(validate_reasoning_effort(&raw)?),
         None => None,
     };
+    let coord_mode = match optional_text(arguments, "model_coord_mode")? {
+        Some(raw) => Some(CoordMode::parse(&raw)?),
+        None => None,
+    };
     match model {
         Some(model) => Ok((
             Some(BuiltinModelSpec {
@@ -1352,6 +1610,7 @@ fn optional_model_spec(
                 endpoint,
                 api_key_env,
                 reasoning_effort,
+                coord_mode,
             }),
             None,
         )),
@@ -1364,6 +1623,7 @@ fn optional_model_spec(
                     require_model_for_effort && reasoning_effort.is_some(),
                     keys.reasoning_effort,
                 ),
+                (coord_mode.is_some(), "model_coord_mode"),
             ] {
                 if present {
                     return Err(format!("`{name}` requires `{}`", keys.model));
@@ -1809,6 +2069,7 @@ mod tests {
             endpoint: None,
             api_key_env: None,
             reasoning_effort: None,
+            coord_mode: None,
         };
         let mut ctx = context(&registry);
         ctx.model = Some(&default_model);
