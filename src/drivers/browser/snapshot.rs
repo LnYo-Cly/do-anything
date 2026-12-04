@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::cdp::{Connection, Deadline};
+use super::cdp::{CdpError, Connection, Deadline};
 use super::{
-    DialogContext, PageScope, page_call, page_call_function, page_evaluate, step_error_text,
+    DialogContext, PageFailure, PageScope, page_call, page_call_function, page_evaluate,
+    step_error_text,
 };
 use crate::core::registry::StepError;
 
@@ -72,6 +73,15 @@ struct FrameNode {
     children: Vec<FrameNode>,
 }
 
+/// Returns `true` when `failure` is a non-death CDP protocol error (e.g., an
+/// unsupported optional Accessibility method or detached iframe/node) where
+/// falling back to a full tree or skipping a child frame is safe. Fatal
+/// conditions (target death/abort, transport disconnect, deadline expiry, or
+/// fail-fast JS dialog) return `false` and must be propagated immediately.
+fn is_recoverable_method_error(failure: &PageFailure) -> bool {
+    !failure.is_death() && matches!(failure.error(), CdpError::Method { .. })
+}
+
 /// In-memory AX node cache for one document frame (main document or child iframe),
 /// populated initially via a shallow `getFullAXTree({ depth })` or `getPartialAXTree`
 /// seed and expanded lazily in DFS order as `TreeBuilder` traverses frontier nodes.
@@ -80,6 +90,7 @@ struct AxFrameStore {
     loader_id: String,
     owner_backend_node_id: Option<i64>,
     root_node_id: String,
+    scoped_node_id: Option<String>,
     nodes: HashMap<String, Value>,
     complete: bool,
     expanded_parents: HashSet<String>,
@@ -105,6 +116,7 @@ impl AxFrameStore {
             loader_id,
             owner_backend_node_id,
             root_node_id,
+            scoped_node_id: None,
             nodes,
             complete,
             expanded_parents: HashSet::new(),
@@ -120,14 +132,23 @@ impl AxFrameStore {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AxFetchError {
+    /// Non-death `CdpError::Method` eligible for full-tree fallback.
+    Method(String),
+    /// Fatal CDP failure (dialog, target death/abort, transport, timeout)
+    /// that must abort snapshot capture immediately without fallback.
+    Fatal(String),
+}
+
 trait AxChildFetcher {
     fn fetch_children(
         &mut self,
         frame_id: Option<&str>,
         parent_node_id: &str,
-    ) -> Result<Vec<Value>, ()>;
+    ) -> Result<Vec<Value>, AxFetchError>;
 
-    fn fetch_full_tree(&mut self, frame_id: Option<&str>) -> Result<Vec<Value>, ()>;
+    fn fetch_full_tree(&mut self, frame_id: Option<&str>) -> Result<Vec<Value>, AxFetchError>;
 }
 
 struct CdpAxFetcher<'a> {
@@ -142,7 +163,7 @@ impl AxChildFetcher for CdpAxFetcher<'_> {
         &mut self,
         frame_id: Option<&str>,
         parent_node_id: &str,
-    ) -> Result<Vec<Value>, ()> {
+    ) -> Result<Vec<Value>, AxFetchError> {
         let mut params = Map::new();
         params.insert("id".to_string(), Value::String(parent_node_id.to_string()));
         if let Some(fid) = frame_id {
@@ -156,7 +177,14 @@ impl AxChildFetcher for CdpAxFetcher<'_> {
             self.deadline,
             self.dialog,
         )
-        .map_err(|_| ())?;
+        .map_err(|failure| {
+            let msg = failure.describe("could not read the accessibility tree");
+            if is_recoverable_method_error(&failure) {
+                AxFetchError::Method(msg)
+            } else {
+                AxFetchError::Fatal(msg)
+            }
+        })?;
         Ok(reply
             .get("nodes")
             .and_then(Value::as_array)
@@ -164,7 +192,7 @@ impl AxChildFetcher for CdpAxFetcher<'_> {
             .unwrap_or_default())
     }
 
-    fn fetch_full_tree(&mut self, frame_id: Option<&str>) -> Result<Vec<Value>, ()> {
+    fn fetch_full_tree(&mut self, frame_id: Option<&str>) -> Result<Vec<Value>, AxFetchError> {
         let params = match frame_id {
             Some(fid) => json!({ "frameId": fid }),
             None => json!({}),
@@ -177,7 +205,14 @@ impl AxChildFetcher for CdpAxFetcher<'_> {
             self.deadline,
             self.dialog,
         )
-        .map_err(|_| ())?;
+        .map_err(|failure| {
+            let msg = failure.describe("could not read the accessibility tree");
+            if is_recoverable_method_error(&failure) {
+                AxFetchError::Method(msg)
+            } else {
+                AxFetchError::Fatal(msg)
+            }
+        })?;
         Ok(reply
             .get("nodes")
             .and_then(Value::as_array)
@@ -287,7 +322,7 @@ pub fn resolve_ref_object_id(
             return failure.environment(&format!("could not resolve ref `{ref_id}`"));
         }
         match failure.error() {
-            super::cdp::CdpError::Method { .. } => StepError::Execution(format!(
+            CdpError::Method { .. } => StepError::Execution(format!(
                 "ref `{ref_id}` is stale because the element is no longer on the page; run `da session snapshot` to get current element refs"
             )),
             _ => failure.environment(&format!("could not resolve ref `{ref_id}`")),
@@ -334,37 +369,41 @@ fn collect_same_origin_child_frames(
     depth: usize,
     max_frame_depth: usize,
     lazy_supported: bool,
-    scoped_frame_id: Option<&str>,
+    scoped_target: Option<(&str, i64)>,
     deadline: Deadline,
     dialog: &mut DialogContext,
     out: &mut Vec<AxFrameStore>,
-) {
+) -> Result<(), String> {
     if depth > max_frame_depth || deadline.passed() {
-        return;
+        return Ok(());
     }
     for child in children {
-        let Ok(owner) = page_call(
+        let owner = match page_call(
             connection,
             scope,
             "DOM.getFrameOwner",
             json!({ "frameId": child.frame_id }),
             deadline,
             dialog,
-        ) else {
-            continue;
+        ) {
+            Ok(reply) => reply,
+            Err(failure) if is_recoverable_method_error(&failure) => continue,
+            Err(failure) => return Err(failure.describe("could not inspect child frame")),
         };
         let Some(owner_backend_node_id) = owner.get("backendNodeId").and_then(Value::as_i64) else {
             continue;
         };
-        let Ok(resolved_owner) = page_call(
+        let resolved_owner = match page_call(
             connection,
             scope,
             "DOM.resolveNode",
             json!({ "backendNodeId": owner_backend_node_id }),
             deadline,
             dialog,
-        ) else {
-            continue;
+        ) {
+            Ok(reply) => reply,
+            Err(failure) if is_recoverable_method_error(&failure) => continue,
+            Err(failure) => return Err(failure.describe("could not inspect child frame")),
         };
         let Some(owner_object_id) = resolved_owner
             .pointer("/object/objectId")
@@ -372,32 +411,46 @@ fn collect_same_origin_child_frames(
         else {
             continue;
         };
-        let accessible = page_call_function(
+        let accessible = match page_call_function(
             connection,
             scope,
             owner_object_id,
             FRAME_SAME_ORIGIN_ACCESSIBLE_FN,
             deadline,
             dialog,
-        );
-        if !matches!(accessible, Ok(Value::Bool(true))) {
+        ) {
+            Ok(value) => value,
+            Err(failure)
+                if is_recoverable_method_error(&failure)
+                    || matches!(failure.error(), CdpError::Script(_)) =>
+            {
+                continue;
+            }
+            Err(failure) => return Err(failure.describe("could not inspect child frame")),
+        };
+        if accessible != Value::Bool(true) {
             continue;
         }
-        let need_full_frame = !lazy_supported || scoped_frame_id == Some(child.frame_id.as_str());
+        let is_scoped_frame = scoped_target.is_some_and(|(fid, _)| fid == child.frame_id.as_str());
+        let need_full_frame = !lazy_supported || is_scoped_frame;
         let ax_params = if need_full_frame {
             json!({ "frameId": child.frame_id })
         } else {
             json!({ "frameId": child.frame_id, "depth": AX_SEED_DEPTH })
         };
-        let Ok(ax_reply) = page_call(
+        let ax_reply = match page_call(
             connection,
             scope,
             "Accessibility.getFullAXTree",
             ax_params,
             deadline,
             dialog,
-        ) else {
-            continue;
+        ) {
+            Ok(reply) => reply,
+            Err(failure) if is_recoverable_method_error(&failure) => continue,
+            Err(failure) => {
+                return Err(failure.describe("could not read child frame accessibility tree"));
+            }
         };
         let Some(raw_nodes) = ax_reply.get("nodes").and_then(Value::as_array).cloned() else {
             continue;
@@ -405,14 +458,25 @@ fn collect_same_origin_child_frames(
         let Some(root_node_id) = find_ax_root_id(&raw_nodes) else {
             continue;
         };
-        out.push(AxFrameStore::from_nodes(
+        // Resolve the scoped `--ref` node in deterministic CDP document order
+        // before indexing `raw_nodes` into the HashMap.
+        let scoped_node_id = scoped_target.and_then(|(fid, backend_id)| {
+            if fid == child.frame_id.as_str() {
+                find_ax_node_by_backend_id(&raw_nodes, backend_id)
+            } else {
+                None
+            }
+        });
+        let mut store = AxFrameStore::from_nodes(
             Some(child.frame_id.clone()),
             child.loader_id.clone(),
             Some(owner_backend_node_id),
             root_node_id,
             raw_nodes,
             need_full_frame,
-        ));
+        );
+        store.scoped_node_id = scoped_node_id;
+        out.push(store);
         collect_same_origin_child_frames(
             connection,
             scope,
@@ -420,12 +484,13 @@ fn collect_same_origin_child_frames(
             depth + 1,
             max_frame_depth,
             lazy_supported,
-            scoped_frame_id,
+            scoped_target,
             deadline,
             dialog,
             out,
-        );
+        )?;
     }
+    Ok(())
 }
 
 fn find_ax_root_id(raw_nodes: &[Value]) -> Option<String> {
@@ -446,25 +511,6 @@ fn find_ax_node_by_backend_id(raw_nodes: &[Value], backend_id: i64) -> Option<St
         })
         .or_else(|| {
             raw_nodes.iter().find(|node| {
-                node.get("backendDOMNodeId").and_then(Value::as_i64) == Some(backend_id)
-            })
-        })
-        .and_then(|node| node.get("nodeId").and_then(Value::as_str))
-        .map(str::to_string)
-}
-
-fn find_ax_node_in_map_by_backend_id(
-    nodes: &HashMap<String, Value>,
-    backend_id: i64,
-) -> Option<String> {
-    nodes
-        .values()
-        .find(|node| {
-            node.get("backendDOMNodeId").and_then(Value::as_i64) == Some(backend_id)
-                && node.get("ignored").and_then(Value::as_bool) != Some(true)
-        })
-        .or_else(|| {
-            nodes.values().find(|node| {
                 node.get("backendDOMNodeId").and_then(Value::as_i64) == Some(backend_id)
             })
         })
@@ -531,40 +577,51 @@ pub fn capture_snapshot(
 
     // Enable the Accessibility domain so `Accessibility.getChildAXNodes` and
     // `Accessibility.getPartialAXTree` can fetch only the visited DFS frontier.
-    // Falls back cleanly to full `Accessibility.getFullAXTree({})` when unsupported.
-    let lazy_supported = page_call(
+    // Only non-death `CdpError::Method` falls back to full `getFullAXTree({})`;
+    // fatal CDP errors (including fail-fast JS dialogs) propagate immediately.
+    let mut lazy_supported = match page_call(
         connection,
         scope,
         "Accessibility.enable",
         json!({}),
         deadline,
         dialog,
-    )
-    .is_ok();
+    ) {
+        Ok(_) => true,
+        Err(failure) if is_recoverable_method_error(&failure) => false,
+        Err(failure) => return Err(failure.describe("could not enable accessibility")),
+    };
 
-    let scoped_frame_id = scoped_entry
+    let scoped_target = scoped_entry
         .as_ref()
-        .and_then(|(_, chain)| chain.last().map(|f| f.frame_id.clone()));
+        .and_then(|(backend_id, chain)| chain.last().map(|f| (f.frame_id.as_str(), *backend_id)));
 
     // 1. Seed the main-frame AX store (index 0).
     let (main_store, scoped_main_root_id) = match (&scoped_entry, lazy_supported) {
         (Some((backend_id, chain)), true) if chain.is_empty() => {
             // Fast path for main-frame `--ref` scoping: locate the starting AX node via
             // `Accessibility.getPartialAXTree` instead of fetching tens of thousands of nodes.
-            let partial = page_call(
+            let partial = match page_call(
                 connection,
                 scope,
                 "Accessibility.getPartialAXTree",
                 json!({ "backendNodeId": *backend_id, "fetchRelatives": false }),
                 deadline,
                 dialog,
-            )
-            .ok()
-            .and_then(|reply| reply.get("nodes").and_then(Value::as_array).cloned())
-            .and_then(|nodes| {
-                let found_id = find_ax_node_by_backend_id(&nodes, *backend_id)?;
-                Some((nodes, found_id))
-            });
+            ) {
+                Ok(reply) => reply
+                    .get("nodes")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .and_then(|nodes| {
+                        let found_id = find_ax_node_by_backend_id(&nodes, *backend_id)?;
+                        Some((nodes, found_id))
+                    }),
+                Err(failure) if is_recoverable_method_error(&failure) => None,
+                Err(failure) => {
+                    return Err(failure.describe("could not read the accessibility tree"));
+                }
+            };
             if let Some((partial_nodes, found_id)) = partial {
                 (
                     AxFrameStore::from_nodes(
@@ -642,20 +699,45 @@ pub fn capture_snapshot(
             )
         }
         _ => {
-            let ax_params = if lazy_supported {
-                json!({ "depth": AX_SEED_DEPTH })
+            let (ax_reply, main_complete) = if lazy_supported {
+                match page_call(
+                    connection,
+                    scope,
+                    "Accessibility.getFullAXTree",
+                    json!({ "depth": AX_SEED_DEPTH }),
+                    deadline,
+                    dialog,
+                ) {
+                    Ok(reply) => (reply, false),
+                    Err(failure) if is_recoverable_method_error(&failure) => {
+                        lazy_supported = false;
+                        let full = page_call(
+                            connection,
+                            scope,
+                            "Accessibility.getFullAXTree",
+                            json!({}),
+                            deadline,
+                            dialog,
+                        )
+                        .map_err(|f| f.describe("could not read the accessibility tree"))?;
+                        (full, true)
+                    }
+                    Err(failure) => {
+                        return Err(failure.describe("could not read the accessibility tree"));
+                    }
+                }
             } else {
-                json!({})
+                let full = page_call(
+                    connection,
+                    scope,
+                    "Accessibility.getFullAXTree",
+                    json!({}),
+                    deadline,
+                    dialog,
+                )
+                .map_err(|failure| failure.describe("could not read the accessibility tree"))?;
+                (full, true)
             };
-            let ax_reply = page_call(
-                connection,
-                scope,
-                "Accessibility.getFullAXTree",
-                ax_params,
-                deadline,
-                dialog,
-            )
-            .map_err(|failure| failure.describe("could not read the accessibility tree"))?;
             let raw_nodes = ax_reply
                 .get("nodes")
                 .and_then(Value::as_array)
@@ -670,7 +752,7 @@ pub fn capture_snapshot(
                     None,
                     root_id,
                     raw_nodes,
-                    !lazy_supported,
+                    main_complete,
                 ),
                 None,
             )
@@ -686,11 +768,11 @@ pub fn capture_snapshot(
         1,
         max_depth.min(MAX_FRAME_DEPTH),
         lazy_supported,
-        scoped_frame_id.as_deref(),
+        scoped_target,
         deadline,
         dialog,
         &mut frames,
-    );
+    )?;
 
     let mut child_frames_by_owner: HashMap<i64, usize> =
         HashMap::with_capacity(frames.len().saturating_sub(1));
@@ -706,7 +788,7 @@ pub fn capture_snapshot(
     }
 
     let (start_frame_idx, start_root_id, initial_chain) = match scoped_entry {
-        Some((backend_id, frame_chain)) => {
+        Some((_backend_id, frame_chain)) => {
             if let Some(last_frame) = frame_chain.last() {
                 let frame_idx = child_frames_by_id
                     .get(last_frame.frame_id.as_str())
@@ -717,14 +799,12 @@ pub fn capture_snapshot(
                             scope_ref.unwrap_or("")
                         )
                     })?;
-                let found_id =
-                    find_ax_node_in_map_by_backend_id(&frames[frame_idx].nodes, backend_id)
-                        .ok_or_else(|| {
-                            format!(
-                                "ref `{}` is no longer in the accessibility tree; run `da session snapshot` without `--ref`",
-                                scope_ref.unwrap_or("")
-                            )
-                        })?;
+                let found_id = frames[frame_idx].scoped_node_id.clone().ok_or_else(|| {
+                    format!(
+                        "ref `{}` is no longer in the accessibility tree; run `da session snapshot` without `--ref`",
+                        scope_ref.unwrap_or("")
+                    )
+                })?;
                 (frame_idx, found_id, frame_chain)
             } else {
                 let found_id = scoped_main_root_id.ok_or_else(|| {
@@ -762,6 +842,7 @@ pub fn capture_snapshot(
         emitted: 0,
         next_ref: 1,
         truncated: false,
+        fatal_error: None,
         refs: RefStore::default(),
     };
 
@@ -775,6 +856,10 @@ pub fn capture_snapshot(
         scope_ref.is_none(),
         &mut visited_frames,
     );
+
+    if let Some(error) = builder.fatal_error {
+        return Err(error);
+    }
 
     let snapshot = json!({
         "url": url,
@@ -799,20 +884,28 @@ struct TreeBuilder<'a, F: AxChildFetcher> {
     emitted: usize,
     next_ref: usize,
     truncated: bool,
+    fatal_error: Option<String>,
     refs: RefStore,
 }
 
 impl<F: AxChildFetcher> TreeBuilder<'_, F> {
     /// Lazily loads any missing direct children of `parent_node_id` via
     /// `Accessibility.getChildAXNodes`, falling back once to `Accessibility.getFullAXTree`
-    /// if the target does not support incremental child queries.
+    /// on non-death `CdpError::Method` errors. Fatal errors (and failed main-frame
+    /// fallbacks) record `self.fatal_error` so traversal aborts cleanly instead of
+    /// returning a silently partial snapshot.
     fn ensure_children_loaded(
         &mut self,
         frame_idx: usize,
         parent_node_id: &str,
         child_ids: &[String],
+        child_depth: usize,
     ) {
-        if child_ids.is_empty() || self.emitted >= self.max_nodes {
+        if self.fatal_error.is_some()
+            || child_ids.is_empty()
+            || self.emitted >= self.max_nodes
+            || (self.truncated && child_depth > self.max_depth)
+        {
             return;
         }
         let needs_fetch = {
@@ -835,13 +928,52 @@ impl<F: AxChildFetcher> TreeBuilder<'_, F> {
             Ok(children) => {
                 self.frames[frame_idx].insert_nodes(children);
             }
-            Err(()) => {
-                if let Ok(all_nodes) = self.fetcher.fetch_full_tree(frame_id.as_deref()) {
-                    self.frames[frame_idx].insert_nodes(all_nodes);
-                    self.frames[frame_idx].complete = true;
+            Err(AxFetchError::Fatal(msg)) => {
+                self.fatal_error = Some(msg);
+            }
+            Err(AxFetchError::Method(_)) => {
+                match self.fetcher.fetch_full_tree(frame_id.as_deref()) {
+                    Ok(all_nodes) => {
+                        self.frames[frame_idx].insert_nodes(all_nodes);
+                        self.frames[frame_idx].complete = true;
+                    }
+                    Err(AxFetchError::Fatal(msg)) => {
+                        self.fatal_error = Some(msg);
+                    }
+                    Err(AxFetchError::Method(msg)) => {
+                        if frame_idx == 0 {
+                            self.fatal_error = Some(msg);
+                        } else {
+                            // Child iframe became unavailable mid-snapshot: mark complete so
+                            // remaining frontier siblings do not retry doomed RPCs.
+                            self.frames[frame_idx].complete = true;
+                        }
+                    }
                 }
             }
         }
+    }
+
+    fn filter_frame_owner_children(
+        &self,
+        frame_idx: usize,
+        is_frame_owner: bool,
+        child_ids: Vec<String>,
+    ) -> Vec<String> {
+        if !is_frame_owner {
+            return child_ids;
+        }
+        child_ids
+            .into_iter()
+            .filter(|cid| {
+                self.frames[frame_idx]
+                    .nodes
+                    .get(cid)
+                    .and_then(|child| child.pointer("/role/value"))
+                    .and_then(Value::as_str)
+                    != Some("RootWebArea")
+            })
+            .collect()
     }
 
     #[allow(
@@ -859,6 +991,11 @@ impl<F: AxChildFetcher> TreeBuilder<'_, F> {
         unwrap_root_web_area: bool,
         visited_frames: &mut Vec<String>,
     ) -> Vec<Value> {
+        if self.fatal_error.is_some()
+            || (self.truncated && (depth > self.max_depth || self.emitted >= self.max_nodes))
+        {
+            return Vec::new();
+        }
         let Some((ignored, role, name, backend_id, value_prop, states, child_ids)) =
             self.frames[frame_idx].nodes.get(node_id).map(|node| {
                 let ignored = node.get("ignored").and_then(Value::as_bool) == Some(true);
@@ -900,7 +1037,7 @@ impl<F: AxChildFetcher> TreeBuilder<'_, F> {
         }
 
         if ignored {
-            self.ensure_children_loaded(frame_idx, node_id, &child_ids);
+            self.ensure_children_loaded(frame_idx, node_id, &child_ids, depth);
             return self.collect_children(
                 frame_idx,
                 &child_ids,
@@ -935,7 +1072,7 @@ impl<F: AxChildFetcher> TreeBuilder<'_, F> {
         }
 
         if unwrap_root_web_area && role == "RootWebArea" {
-            self.ensure_children_loaded(frame_idx, node_id, &child_ids);
+            self.ensure_children_loaded(frame_idx, node_id, &child_ids, depth);
             return self.collect_children(
                 frame_idx,
                 &child_ids,
@@ -961,29 +1098,21 @@ impl<F: AxChildFetcher> TreeBuilder<'_, F> {
         // never leak an inlined `RootWebArea` from the parent AX tree.
         let is_frame_owner = matching_child_frame_idx.is_some()
             || matches!(role.as_str(), "Iframe" | "IframePresentational");
-        let child_ids: Vec<String> = if is_frame_owner {
-            self.ensure_children_loaded(frame_idx, node_id, &child_ids);
-            child_ids
-                .into_iter()
-                .filter(|cid| {
-                    self.frames[frame_idx]
-                        .nodes
-                        .get(cid)
-                        .and_then(|child| child.pointer("/role/value"))
-                        .and_then(Value::as_str)
-                        != Some("RootWebArea")
-                })
-                .collect()
-        } else {
-            child_ids
-        };
 
         if matches!(role.as_str(), "generic" | "none")
             && name.is_empty()
             && value_prop.is_none()
             && states.is_empty()
         {
-            self.ensure_children_loaded(frame_idx, node_id, &child_ids);
+            if depth > self.max_depth && matching_child_frame_idx.is_some() {
+                self.truncated = true;
+                return Vec::new();
+            }
+            self.ensure_children_loaded(frame_idx, node_id, &child_ids, depth);
+            if self.fatal_error.is_some() {
+                return Vec::new();
+            }
+            let child_ids = self.filter_frame_owner_children(frame_idx, is_frame_owner, child_ids);
             let mut out = self.collect_children(
                 frame_idx,
                 &child_ids,
@@ -1039,17 +1168,22 @@ impl<F: AxChildFetcher> TreeBuilder<'_, F> {
             obj.insert(k, v);
         }
 
+        let child_depth = depth + 1;
         // In Chromium's accessibility tree, `StaticText` nodes only hold
         // `InlineTextBox`/`LineBreak` children which `collect_node` discards;
         // skipping remote `getChildAXNodes` fetches for `StaticText` eliminates
         // unnecessary round-trips on text-heavy pages.
         if role != "StaticText" {
-            self.ensure_children_loaded(frame_idx, node_id, &child_ids);
+            self.ensure_children_loaded(frame_idx, node_id, &child_ids, child_depth);
         }
+        if self.fatal_error.is_some() {
+            return Vec::new();
+        }
+        let child_ids = self.filter_frame_owner_children(frame_idx, is_frame_owner, child_ids);
         let mut children = self.collect_children(
             frame_idx,
             &child_ids,
-            depth + 1,
+            child_depth,
             &role,
             &name,
             frame_chain,
@@ -1058,7 +1192,7 @@ impl<F: AxChildFetcher> TreeBuilder<'_, F> {
         if let Some(child_idx) = matching_child_frame_idx {
             children.extend(self.expand_child_frame(
                 child_idx,
-                depth + 1,
+                child_depth,
                 &role,
                 &name,
                 frame_chain,
@@ -1081,6 +1215,9 @@ impl<F: AxChildFetcher> TreeBuilder<'_, F> {
         frame_chain: &[FrameRef],
         visited_frames: &mut Vec<String>,
     ) -> Vec<Value> {
+        if self.fatal_error.is_some() {
+            return Vec::new();
+        }
         if self.emitted >= self.max_nodes || depth > self.max_depth {
             self.truncated = true;
             return Vec::new();
@@ -1132,6 +1269,11 @@ impl<F: AxChildFetcher> TreeBuilder<'_, F> {
     ) -> Vec<Value> {
         let mut out = Vec::new();
         for child_id in child_ids {
+            if self.fatal_error.is_some()
+                || (self.truncated && (depth > self.max_depth || self.emitted >= self.max_nodes))
+            {
+                break;
+            }
             if self.emitted >= self.max_nodes {
                 self.truncated = true;
                 break;
@@ -1190,18 +1332,19 @@ mod tests {
             &mut self,
             _frame_id: Option<&str>,
             _parent_node_id: &str,
-        ) -> Result<Vec<Value>, ()> {
-            Err(())
+        ) -> Result<Vec<Value>, AxFetchError> {
+            Err(AxFetchError::Method("noop".to_string()))
         }
 
-        fn fetch_full_tree(&mut self, _frame_id: Option<&str>) -> Result<Vec<Value>, ()> {
-            Err(())
+        fn fetch_full_tree(&mut self, _frame_id: Option<&str>) -> Result<Vec<Value>, AxFetchError> {
+            Err(AxFetchError::Method("noop".to_string()))
         }
     }
 
     struct MockLazyFetcher {
         all_nodes: HashMap<String, Value>,
-        fail_children: bool,
+        child_error: Option<AxFetchError>,
+        full_error: Option<AxFetchError>,
         child_calls: Vec<String>,
         full_calls: usize,
     }
@@ -1211,10 +1354,10 @@ mod tests {
             &mut self,
             _frame_id: Option<&str>,
             parent_node_id: &str,
-        ) -> Result<Vec<Value>, ()> {
+        ) -> Result<Vec<Value>, AxFetchError> {
             self.child_calls.push(parent_node_id.to_string());
-            if self.fail_children {
-                return Err(());
+            if let Some(ref err) = self.child_error {
+                return Err(err.clone());
             }
             let Some(parent) = self.all_nodes.get(parent_node_id) else {
                 return Ok(Vec::new());
@@ -1232,8 +1375,11 @@ mod tests {
             Ok(children)
         }
 
-        fn fetch_full_tree(&mut self, _frame_id: Option<&str>) -> Result<Vec<Value>, ()> {
+        fn fetch_full_tree(&mut self, _frame_id: Option<&str>) -> Result<Vec<Value>, AxFetchError> {
             self.full_calls += 1;
+            if let Some(ref err) = self.full_error {
+                return Err(err.clone());
+            }
             Ok(self.all_nodes.values().cloned().collect())
         }
     }
@@ -1366,6 +1512,7 @@ mod tests {
             emitted: 0,
             next_ref: 1,
             truncated: false,
+            fatal_error: None,
             refs: RefStore::default(),
         };
         let mut visited = Vec::new();
@@ -1492,6 +1639,7 @@ mod tests {
             emitted: 0,
             next_ref: 1,
             truncated: false,
+            fatal_error: None,
             refs: RefStore::default(),
         };
         let full_tree = full_builder.collect_node(0, "root", 0, "", "", &[], true, &mut Vec::new());
@@ -1525,7 +1673,8 @@ mod tests {
         )];
         let mut lazy_fetcher = MockLazyFetcher {
             all_nodes: all_map.clone(),
-            fail_children: false,
+            child_error: None,
+            full_error: None,
             child_calls: Vec::new(),
             full_calls: 0,
         };
@@ -1539,10 +1688,12 @@ mod tests {
             emitted: 0,
             next_ref: 1,
             truncated: false,
+            fatal_error: None,
             refs: RefStore::default(),
         };
         let lazy_tree = lazy_builder.collect_node(0, "root", 0, "", "", &[], true, &mut Vec::new());
 
+        assert!(lazy_builder.fatal_error.is_none());
         assert_eq!(lazy_tree, full_tree, "lazy DFS output must match full tree");
         assert_eq!(lazy_builder.emitted, full_builder.emitted);
         assert_eq!(lazy_builder.truncated, full_builder.truncated);
@@ -1562,7 +1713,8 @@ mod tests {
             lazy_fetcher.child_calls
         );
 
-        // 3. Fallback when getChildAXNodes fails: falls back once to fetch_full_tree and matches!
+        // 3. Fallback when getChildAXNodes returns a recoverable Method error:
+        //    falls back once to fetch_full_tree and matches full tree identically.
         let mut fb_frames = vec![AxFrameStore::from_nodes(
             None,
             "L1".to_string(),
@@ -1573,7 +1725,8 @@ mod tests {
         )];
         let mut fb_fetcher = MockLazyFetcher {
             all_nodes: all_map,
-            fail_children: true,
+            child_error: Some(AxFetchError::Method("unsupported".to_string())),
+            full_error: None,
             child_calls: Vec::new(),
             full_calls: 0,
         };
@@ -1587,10 +1740,578 @@ mod tests {
             emitted: 0,
             next_ref: 1,
             truncated: false,
+            fatal_error: None,
             refs: RefStore::default(),
         };
         let fb_tree = fb_builder.collect_node(0, "root", 0, "", "", &[], true, &mut Vec::new());
+        assert!(fb_builder.fatal_error.is_none());
         assert_eq!(fb_tree, full_tree);
         assert_eq!(fb_fetcher.full_calls, 1);
+    }
+
+    #[test]
+    fn lazy_dfs_propagates_fatal_and_failed_fallback_errors_without_retry_storm() {
+        let seed_nodes = vec![
+            json!({
+                "nodeId": "root",
+                "role": { "value": "RootWebArea" },
+                "childIds": ["branch-a", "branch-b", "branch-c"]
+            }),
+            json!({
+                "nodeId": "branch-a",
+                "backendDOMNodeId": 10,
+                "role": { "value": "region" },
+                "name": { "value": "A" },
+                "childIds": ["missing-a"]
+            }),
+            json!({
+                "nodeId": "branch-b",
+                "backendDOMNodeId": 11,
+                "role": { "value": "region" },
+                "name": { "value": "B" },
+                "childIds": ["missing-b"]
+            }),
+            json!({
+                "nodeId": "branch-c",
+                "backendDOMNodeId": 12,
+                "role": { "value": "region" },
+                "name": { "value": "C" },
+                "childIds": ["missing-c"]
+            }),
+        ];
+        let empty_owners = HashMap::new();
+
+        // Case 1: Fatal CDP failure (e.g. fail-fast JS dialog or target death) on
+        // `fetch_children` must NOT fall back to `fetch_full_tree` and must abort
+        // immediately without touching subsequent frontier siblings.
+        let mut dialog_frames = vec![AxFrameStore::from_nodes(
+            None,
+            "L1".to_string(),
+            None,
+            "root".to_string(),
+            seed_nodes.clone(),
+            false,
+        )];
+        let mut dialog_fetcher = MockLazyFetcher {
+            all_nodes: HashMap::new(),
+            child_error: Some(AxFetchError::Fatal(
+                "unexpected JavaScript `alert` dialog opened: boom".to_string(),
+            )),
+            full_error: None,
+            child_calls: Vec::new(),
+            full_calls: 0,
+        };
+        let mut dialog_builder = TreeBuilder {
+            loader_id: "L1",
+            frames: &mut dialog_frames,
+            child_frames_by_owner: &empty_owners,
+            fetcher: &mut dialog_fetcher,
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_nodes: DEFAULT_MAX_NODES,
+            emitted: 0,
+            next_ref: 1,
+            truncated: false,
+            fatal_error: None,
+            refs: RefStore::default(),
+        };
+        let _ = dialog_builder.collect_node(0, "root", 0, "", "", &[], true, &mut Vec::new());
+        assert_eq!(
+            dialog_builder.fatal_error.as_deref(),
+            Some("unexpected JavaScript `alert` dialog opened: boom")
+        );
+        assert_eq!(
+            dialog_fetcher.full_calls, 0,
+            "fatal error must not trigger getFullAXTree fallback"
+        );
+        assert_eq!(
+            dialog_fetcher.child_calls,
+            vec!["branch-a".to_string()],
+            "traversal must stop immediately without retrying sibling frontier nodes"
+        );
+
+        // Case 2: Main-frame `fetch_children` + fallback `fetch_full_tree` both fail:
+        // records `fatal_error` and stops after 1 child call + 1 full call (no retry storm).
+        let mut both_fail_frames = vec![AxFrameStore::from_nodes(
+            None,
+            "L1".to_string(),
+            None,
+            "root".to_string(),
+            seed_nodes,
+            false,
+        )];
+        let mut both_fail_fetcher = MockLazyFetcher {
+            all_nodes: HashMap::new(),
+            child_error: Some(AxFetchError::Method("unsupported".to_string())),
+            full_error: Some(AxFetchError::Method("main tree failed".to_string())),
+            child_calls: Vec::new(),
+            full_calls: 0,
+        };
+        let mut both_fail_builder = TreeBuilder {
+            loader_id: "L1",
+            frames: &mut both_fail_frames,
+            child_frames_by_owner: &empty_owners,
+            fetcher: &mut both_fail_fetcher,
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_nodes: DEFAULT_MAX_NODES,
+            emitted: 0,
+            next_ref: 1,
+            truncated: false,
+            fatal_error: None,
+            refs: RefStore::default(),
+        };
+        let _ = both_fail_builder.collect_node(0, "root", 0, "", "", &[], true, &mut Vec::new());
+        assert_eq!(
+            both_fail_builder.fatal_error.as_deref(),
+            Some("main tree failed")
+        );
+        assert_eq!(both_fail_fetcher.child_calls, vec!["branch-a".to_string()]);
+        assert_eq!(both_fail_fetcher.full_calls, 1);
+
+        // Case 3: Detached child iframe (`frame_idx == 1`) fails both `fetch_children`
+        // and `fetch_full_tree` with recoverable `Method` errors: marks the child
+        // frame complete (zero retries on subsequent child frontier siblings) and
+        // preserves main-frame siblings without aborting the whole snapshot.
+        let main_with_iframe = vec![
+            json!({
+                "nodeId": "main-root",
+                "role": { "value": "RootWebArea" },
+                "childIds": ["iframe-owner", "after-btn"]
+            }),
+            json!({
+                "nodeId": "iframe-owner",
+                "backendDOMNodeId": 100,
+                "role": { "value": "Iframe" },
+                "name": { "value": "Widget" }
+            }),
+            json!({
+                "nodeId": "after-btn",
+                "backendDOMNodeId": 101,
+                "role": { "value": "button" },
+                "name": { "value": "After Iframe" }
+            }),
+        ];
+        let child_seed = vec![
+            json!({
+                "nodeId": "child-root",
+                "role": { "value": "RootWebArea" },
+                "childIds": ["c-branch-1", "c-branch-2"]
+            }),
+            json!({
+                "nodeId": "c-branch-1",
+                "backendDOMNodeId": 201,
+                "role": { "value": "region" },
+                "name": { "value": "C1" },
+                "childIds": ["c-missing-1"]
+            }),
+            json!({
+                "nodeId": "c-branch-2",
+                "backendDOMNodeId": 202,
+                "role": { "value": "region" },
+                "name": { "value": "C2" },
+                "childIds": ["c-missing-2"]
+            }),
+        ];
+        let mut iframe_frames = vec![
+            AxFrameStore::from_nodes(
+                None,
+                "L-main".to_string(),
+                None,
+                "main-root".to_string(),
+                main_with_iframe.clone(),
+                true,
+            ),
+            AxFrameStore::from_nodes(
+                Some("frame-widget".to_string()),
+                "L-child".to_string(),
+                Some(100),
+                "child-root".to_string(),
+                child_seed.clone(),
+                false,
+            ),
+        ];
+        let mut child_owners = HashMap::new();
+        child_owners.insert(100, 1);
+        let mut child_fail_fetcher = MockLazyFetcher {
+            all_nodes: HashMap::new(),
+            child_error: Some(AxFetchError::Method("frame detached".to_string())),
+            full_error: Some(AxFetchError::Method("frame detached".to_string())),
+            child_calls: Vec::new(),
+            full_calls: 0,
+        };
+        let mut iframe_builder = TreeBuilder {
+            loader_id: "L-main",
+            frames: &mut iframe_frames,
+            child_frames_by_owner: &child_owners,
+            fetcher: &mut child_fail_fetcher,
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_nodes: DEFAULT_MAX_NODES,
+            emitted: 0,
+            next_ref: 1,
+            truncated: false,
+            fatal_error: None,
+            refs: RefStore::default(),
+        };
+        let tree =
+            iframe_builder.collect_node(0, "main-root", 0, "", "", &[], true, &mut Vec::new());
+        assert!(iframe_builder.fatal_error.is_none());
+        assert!(
+            iframe_builder.frames[1].complete,
+            "detached child iframe must be marked complete to prevent retry storms"
+        );
+        assert_eq!(
+            child_fail_fetcher.child_calls,
+            vec!["c-branch-1".to_string()]
+        );
+        assert_eq!(child_fail_fetcher.full_calls, 1);
+        let rendered = serde_json::to_string(&tree).expect("serialize tree");
+        assert!(
+            rendered.contains("\"After Iframe\""),
+            "main-frame siblings after detached iframe must still be emitted: {rendered}"
+        );
+
+        // Case 4: Fatal CDP failure during child iframe lazy expansion (e.g. fail-fast
+        // dialog or transport error) must NOT fall back and must abort the whole snapshot.
+        let mut iframe_fatal_frames = vec![
+            AxFrameStore::from_nodes(
+                None,
+                "L-main".to_string(),
+                None,
+                "main-root".to_string(),
+                main_with_iframe,
+                true,
+            ),
+            AxFrameStore::from_nodes(
+                Some("frame-widget".to_string()),
+                "L-child".to_string(),
+                Some(100),
+                "child-root".to_string(),
+                child_seed,
+                false,
+            ),
+        ];
+        let mut child_fatal_fetcher = MockLazyFetcher {
+            all_nodes: HashMap::new(),
+            child_error: Some(AxFetchError::Fatal("transport disconnected".to_string())),
+            full_error: None,
+            child_calls: Vec::new(),
+            full_calls: 0,
+        };
+        let mut iframe_fatal_builder = TreeBuilder {
+            loader_id: "L-main",
+            frames: &mut iframe_fatal_frames,
+            child_frames_by_owner: &child_owners,
+            fetcher: &mut child_fatal_fetcher,
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_nodes: DEFAULT_MAX_NODES,
+            emitted: 0,
+            next_ref: 1,
+            truncated: false,
+            fatal_error: None,
+            refs: RefStore::default(),
+        };
+        let _ = iframe_fatal_builder.collect_node(
+            0,
+            "main-root",
+            0,
+            "",
+            "",
+            &[],
+            true,
+            &mut Vec::new(),
+        );
+        assert_eq!(
+            iframe_fatal_builder.fatal_error.as_deref(),
+            Some("transport disconnected")
+        );
+        assert_eq!(child_fatal_fetcher.full_calls, 0);
+        assert_eq!(
+            child_fatal_fetcher.child_calls,
+            vec!["c-branch-1".to_string()]
+        );
+    }
+
+    #[test]
+    fn lazy_dfs_prunes_wrapper_rpcs_past_max_depth_once_truncated() {
+        // Build a tree with `max_depth = 1` and `max_nodes = 100`:
+        // - `sec` (depth 0) contains `item-0`, `item-1`, `item-2` (depth 1 == max_depth).
+        // - `item-0` has children at depth 2 (> max_depth):
+        //   * `w0-hit` (generic wrapper) -> `btn-deep` (sets truncated=true) + `w0-hit-tail` (unexpanded wrapper)
+        //   * `w0-skip-ignored` (ignored wrapper, unexpanded)
+        //   * `w0-skip-generic` (generic wrapper, unexpanded)
+        // - `item-1` and `item-2` (depth 1 == max_depth) each have unexpanded children at depth 2.
+        // Once `btn-deep` sets `truncated = true`, zero further `fetch_children` RPCs may fire
+        // for any wrapper subtree at `depth > max_depth` OR for `item-1`/`item-2`'s depth-2 children,
+        // while `item-1` and `item-2` themselves are still emitted identically to full-tree mode.
+        let all_vec = vec![
+            json!({
+                "nodeId": "root",
+                "role": { "value": "RootWebArea" },
+                "childIds": ["sec"]
+            }),
+            json!({
+                "nodeId": "sec",
+                "backendDOMNodeId": 10,
+                "role": { "value": "region" },
+                "name": { "value": "List" },
+                "childIds": ["item-0", "item-1", "item-2"]
+            }),
+            json!({
+                "nodeId": "item-0",
+                "backendDOMNodeId": 20,
+                "role": { "value": "listitem" },
+                "name": { "value": "Item 0" },
+                "childIds": ["w0-hit", "w0-skip-ignored", "w0-skip-generic"]
+            }),
+            json!({
+                "nodeId": "w0-hit",
+                "role": { "value": "generic" },
+                "childIds": ["btn-deep", "w0-hit-tail"]
+            }),
+            json!({
+                "nodeId": "btn-deep",
+                "backendDOMNodeId": 30,
+                "role": { "value": "button" },
+                "name": { "value": "Too Deep" }
+            }),
+            json!({
+                "nodeId": "w0-hit-tail",
+                "role": { "value": "generic" },
+                "childIds": ["w0-hit-tail-leaf"]
+            }),
+            json!({
+                "nodeId": "w0-hit-tail-leaf",
+                "backendDOMNodeId": 31,
+                "role": { "value": "button" },
+                "name": { "value": "Tail Leaf" }
+            }),
+            json!({
+                "nodeId": "w0-skip-ignored",
+                "ignored": true,
+                "role": { "value": "generic" },
+                "childIds": ["w0-skip-ignored-leaf"]
+            }),
+            json!({
+                "nodeId": "w0-skip-ignored-leaf",
+                "backendDOMNodeId": 32,
+                "role": { "value": "button" },
+                "name": { "value": "Ignored Leaf" }
+            }),
+            json!({
+                "nodeId": "w0-skip-generic",
+                "role": { "value": "generic" },
+                "childIds": ["w0-skip-generic-leaf"]
+            }),
+            json!({
+                "nodeId": "w0-skip-generic-leaf",
+                "backendDOMNodeId": 33,
+                "role": { "value": "button" },
+                "name": { "value": "Generic Leaf" }
+            }),
+            json!({
+                "nodeId": "item-1",
+                "backendDOMNodeId": 21,
+                "role": { "value": "listitem" },
+                "name": { "value": "Item 1" },
+                "childIds": ["w1-deep"]
+            }),
+            json!({
+                "nodeId": "w1-deep",
+                "role": { "value": "generic" },
+                "childIds": ["w1-leaf"]
+            }),
+            json!({
+                "nodeId": "w1-leaf",
+                "backendDOMNodeId": 34,
+                "role": { "value": "button" },
+                "name": { "value": "Item 1 Deep" }
+            }),
+            json!({
+                "nodeId": "item-2",
+                "backendDOMNodeId": 22,
+                "role": { "value": "listitem" },
+                "name": { "value": "Item 2" },
+                "childIds": ["w2-deep"]
+            }),
+            json!({
+                "nodeId": "w2-deep",
+                "ignored": true,
+                "role": { "value": "generic" },
+                "childIds": ["w2-leaf"]
+            }),
+            json!({
+                "nodeId": "w2-leaf",
+                "backendDOMNodeId": 35,
+                "role": { "value": "button" },
+                "name": { "value": "Item 2 Deep" }
+            }),
+        ];
+
+        let empty_owners = HashMap::new();
+        let mut full_frames = vec![AxFrameStore::from_nodes(
+            None,
+            "L1".to_string(),
+            None,
+            "root".to_string(),
+            all_vec.clone(),
+            true,
+        )];
+        let mut noop = NoopFetcher;
+        let mut full_builder = TreeBuilder {
+            loader_id: "L1",
+            frames: &mut full_frames,
+            child_frames_by_owner: &empty_owners,
+            fetcher: &mut noop,
+            max_depth: 1,
+            max_nodes: 100,
+            emitted: 0,
+            next_ref: 1,
+            truncated: false,
+            fatal_error: None,
+            refs: RefStore::default(),
+        };
+        let full_tree = full_builder.collect_node(0, "root", 0, "", "", &[], true, &mut Vec::new());
+
+        // Seed only through `item-0..item-2` plus the outer wrappers of `item-0` so their
+        // children require lazy `fetch_children` calls if traversed.
+        let seed_nodes: Vec<Value> = all_vec
+            .iter()
+            .filter(|n| {
+                matches!(
+                    n.get("nodeId").and_then(Value::as_str),
+                    Some(
+                        "root"
+                            | "sec"
+                            | "item-0"
+                            | "item-1"
+                            | "item-2"
+                            | "w0-hit"
+                            | "w0-skip-ignored"
+                            | "w0-skip-generic"
+                    )
+                )
+            })
+            .cloned()
+            .collect();
+        let all_map: HashMap<String, Value> = all_vec
+            .iter()
+            .filter_map(|n| {
+                n.get("nodeId")
+                    .and_then(Value::as_str)
+                    .map(|id| (id.to_string(), n.clone()))
+            })
+            .collect();
+        let mut lazy_frames = vec![AxFrameStore::from_nodes(
+            None,
+            "L1".to_string(),
+            None,
+            "root".to_string(),
+            seed_nodes,
+            false,
+        )];
+        let mut lazy_fetcher = MockLazyFetcher {
+            all_nodes: all_map,
+            child_error: None,
+            full_error: None,
+            child_calls: Vec::new(),
+            full_calls: 0,
+        };
+        let mut lazy_builder = TreeBuilder {
+            loader_id: "L1",
+            frames: &mut lazy_frames,
+            child_frames_by_owner: &empty_owners,
+            fetcher: &mut lazy_fetcher,
+            max_depth: 1,
+            max_nodes: 100,
+            emitted: 0,
+            next_ref: 1,
+            truncated: false,
+            fatal_error: None,
+            refs: RefStore::default(),
+        };
+        let lazy_tree = lazy_builder.collect_node(0, "root", 0, "", "", &[], true, &mut Vec::new());
+
+        assert!(lazy_builder.fatal_error.is_none());
+        assert_eq!(
+            lazy_tree, full_tree,
+            "pruned depth traversal must match full tree"
+        );
+        assert_eq!(lazy_builder.emitted, full_builder.emitted);
+        assert_eq!(lazy_builder.emitted, 4, "sec + item-0 + item-1 + item-2");
+        assert!(lazy_builder.truncated);
+        assert_eq!(lazy_builder.refs.refs, full_builder.refs.refs);
+        assert_eq!(
+            lazy_fetcher.child_calls,
+            vec!["w0-hit".to_string()],
+            "only the first depth-2 wrapper needed to observe truncation may be fetched"
+        );
+    }
+
+    #[test]
+    fn find_ax_node_by_backend_id_prefers_first_non_ignored_in_document_order() {
+        let raw_nodes = vec![
+            json!({ "nodeId": "n-ignored", "backendDOMNodeId": 77, "ignored": true }),
+            json!({ "nodeId": "n-first", "backendDOMNodeId": 77, "ignored": false }),
+            json!({ "nodeId": "n-second", "backendDOMNodeId": 77 }),
+        ];
+        assert_eq!(
+            find_ax_node_by_backend_id(&raw_nodes, 77).as_deref(),
+            Some("n-first")
+        );
+    }
+
+    #[test]
+    fn is_recoverable_method_error_distinguishes_method_from_fatal_cdp_errors() {
+        use std::time::Duration;
+
+        use super::super::cdp::OpenedDialog;
+        use super::super::{PageFailureDetail, PageScope};
+
+        let make_failure = |error: CdpError| {
+            PageFailure(Box::new(PageFailureDetail {
+                error,
+                events: Vec::new(),
+                scope: PageScope {
+                    target_id: "t1".to_string(),
+                    session_id: "s1".to_string(),
+                },
+            }))
+        };
+
+        assert!(is_recoverable_method_error(&make_failure(
+            CdpError::Method {
+                method: "Accessibility.getChildAXNodes".to_string(),
+                message: "Method not found".to_string(),
+            }
+        )));
+        assert!(!is_recoverable_method_error(&make_failure(
+            CdpError::Method {
+                method: "Accessibility.getChildAXNodes".to_string(),
+                message: "Target closed".to_string(),
+            }
+        )));
+        assert!(!is_recoverable_method_error(&make_failure(
+            CdpError::Dialog(OpenedDialog {
+                dialog_type: "alert".to_string(),
+                message: "confirm".to_string(),
+                accepted: false,
+            })
+        )));
+        assert!(!is_recoverable_method_error(&make_failure(
+            CdpError::Timeout {
+                waiting_for: "Accessibility.enable".to_string(),
+                timeout: Duration::from_secs(1),
+            }
+        )));
+        assert!(!is_recoverable_method_error(&make_failure(
+            CdpError::Aborted {
+                waiting_for: "Accessibility.enable".to_string(),
+            }
+        )));
+        assert!(!is_recoverable_method_error(&make_failure(
+            CdpError::Transport("socket closed".to_string())
+        )));
+        assert!(!is_recoverable_method_error(&make_failure(
+            CdpError::Script("ReferenceError".to_string())
+        )));
     }
 }
