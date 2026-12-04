@@ -55,6 +55,8 @@ desktop = [
     "dep:png",
     "dep:uiautomation",
     "dep:win-screenshot",
+    "dep:sysinfo",
+    "dep:winsafe",
     "dep:zbus",
     "dep:x11rb",
     "dep:axuielement",
@@ -112,9 +114,13 @@ win-screenshot = { version = "4.0", optional = true }
 # descendants. Reuses `windows` and `indexmap` already in `Cargo.lock`.
 process-wrap = { version = "11.0", default-features = false, features = ["std", "job-object", "kill-on-drop"], optional = true }
 # Safe Win32 process enumeration and command-line inspection (`ProcessCommandLineInformation`)
-# for `browser` session teardown without spawning `powershell.exe` or `tasklist.exe`.
-# Reuses `windows` 0.62 and `memchr` already in `Cargo.lock`.
+# for `browser` teardown and `desktop` Toolhelp process queries without spawning
+# `powershell.exe` or `tasklist.exe`. Reuses `windows` 0.62 and `memchr` already in `Cargo.lock`.
 sysinfo = { version = "0.38", default-features = false, features = ["system"], optional = true }
+# Zero-dependency safe Win32 kernel handle wrappers (`OpenProcess`, `GetProcessTimes`,
+# `WaitForSingleObject`, `GetExitCodeProcess`) for `desktop` exact 100ns `FILETIME`
+# process-identity verification without spawning `powershell.exe`.
+winsafe = { version = "0.0.29", default-features = false, features = ["kernel"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Pure-Rust synchronous D-Bus client (`async-io`, no `tokio`) for AT-SPI2.

@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use uiautomation::UIAutomation;
 use uiautomation::core::{UICacheRequest, UIElement};
 use uiautomation::inputs::{Keyboard, Mouse};
@@ -29,6 +30,7 @@ use uiautomation::types::{
     ControlType, ElementMode, Handle, Point, Rect, TreeScope, UIProperty, WindowVisualState,
 };
 use uiautomation::variants::Value as UiaValue;
+use winsafe::{FILETIME, HPROCESS, co, guard::CloseHandleGuard};
 
 use crate::core::paths;
 use crate::core::registry::StepError;
@@ -1442,7 +1444,6 @@ fn find_top_level_window(
     title_contains: Option<&str>,
 ) -> Result<Option<FoundWindow>, StepError> {
     let cache = build_window_summary_cache(automation)?;
-    let exe_map = exe_filter.map(|_| pid_executable_map());
     let exe_lower = exe_filter.map(|s| s.to_ascii_lowercase());
     let title_lower = title_contains.map(|s| s.to_ascii_lowercase());
 
@@ -1464,6 +1465,17 @@ fn find_top_level_window(
             candidates.push(el);
         }
     }
+
+    let exe_map = exe_filter.map(|_| {
+        let candidate_pids: Vec<u32> = candidates
+            .iter()
+            .filter_map(|win| {
+                let pid = win.get_cached_process_id().unwrap_or(0) as u32;
+                (pid != 0).then_some(pid)
+            })
+            .collect();
+        pid_executable_map_for_pids(&candidate_pids)
+    });
 
     for win in candidates {
         let pid = win.get_cached_process_id().unwrap_or(0) as u32;
@@ -2445,31 +2457,33 @@ fn resolve_command(raw: &str, base_dir: &Path) -> String {
     }
 }
 
-fn pid_executable_map() -> HashMap<u32, String> {
-    let mut map = HashMap::new();
-    let tasklist = windows_system_tool(&["tasklist.exe"], "tasklist");
-    let Ok(output) = Command::new(tasklist)
-        .args(["/FO", "CSV", "/NH"])
-        .stdin(Stdio::null())
-        .output()
-    else {
-        return map;
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        let mut cols = line.split("\",\"");
-        let Some(image) = cols.next() else {
-            continue;
-        };
-        let Some(pid_col) = cols.next() else {
-            continue;
-        };
-        let image_clean = image.trim().trim_start_matches('"');
-        if let Ok(pid) = pid_col.trim().trim_matches('"').parse::<u32>() {
-            map.insert(pid, image_clean.to_string());
-        }
+fn pid_executable_map_for_pids(pids: &[u32]) -> HashMap<u32, String> {
+    let mut query: Vec<Pid> = pids
+        .iter()
+        .copied()
+        .filter(|&pid| pid != 0)
+        .map(Pid::from_u32)
+        .collect();
+    query.sort_unstable();
+    query.dedup();
+    if query.is_empty() {
+        return HashMap::new();
     }
-    map
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&query),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    sys.processes()
+        .iter()
+        .map(|(pid, proc_info)| {
+            (
+                pid.as_u32(),
+                proc_info.name().to_string_lossy().into_owned(),
+            )
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2487,40 +2501,139 @@ enum ProcessIdentityMatch {
 const IDENTITY_PROBE_ATTEMPTS: usize = 3;
 const IDENTITY_PROBE_INTERVAL: Duration = Duration::from_millis(100);
 const TASKKILL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const STILL_ACTIVE_EXIT_CODE: u32 = 259;
 
-fn parse_tasklist_pid_exists(stdout: &str, pid: u32) -> bool {
-    let pid_text = pid.to_string();
-    stdout.lines().any(|line| {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('"') {
-            return false;
-        }
-        let mut fields = trimmed.split("\",\"");
-        let _image = fields.next();
-        fields
-            .next()
-            .is_some_and(|field| field.trim_matches('"') == pid_text)
-    })
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeIdentityOutcome {
+    Resolved(ProcessIdentityMatch),
+    FallbackCim,
+}
+
+fn filetime_to_positive_i64(ft: FILETIME) -> Option<i64> {
+    let ticks = i64::try_from(u64::from(ft)).ok()?;
+    (ticks > 0).then_some(ticks)
+}
+
+fn evaluate_windows_pid_exists(
+    self_present: bool,
+    target_present: bool,
+    target_exited: bool,
+) -> Option<bool> {
+    if !self_present {
+        return None;
+    }
+    Some(target_present && !target_exited)
+}
+
+fn is_pid_handle_signaled_exited(pid: u32) -> bool {
+    let Ok(handle) = HPROCESS::OpenProcess(co::PROCESS::SYNCHRONIZE, false, pid) else {
+        return false;
+    };
+    matches!(handle.WaitForSingleObject(Some(0)), Ok(co::WAIT::OBJECT_0))
 }
 
 fn windows_pid_exists(pid: u32) -> Option<bool> {
-    let tasklist = windows_system_tool(&["tasklist.exe"], "tasklist");
-    let output = Command::new(tasklist)
-        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    if pid == 0 {
+        return Some(false);
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    Some(parse_tasklist_pid_exists(&text, pid))
+    let self_pid = Pid::from_u32(std::process::id());
+    let target_pid = Pid::from_u32(pid);
+    let mut sys = System::new();
+    let query = if target_pid == self_pid {
+        vec![self_pid]
+    } else {
+        vec![target_pid, self_pid]
+    };
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&query),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    let self_present = sys.process(self_pid).is_some();
+    let target_present = sys.process(target_pid).is_some();
+    let target_exited =
+        target_present && target_pid != self_pid && is_pid_handle_signaled_exited(pid);
+    evaluate_windows_pid_exists(self_present, target_present, target_exited)
 }
 
 fn is_pid_running(pid: u32) -> bool {
     windows_pid_exists(pid).unwrap_or(false)
+}
+
+enum OpenedProcessHandle {
+    WithSynchronize(CloseHandleGuard<HPROCESS>),
+    QueryOnly(CloseHandleGuard<HPROCESS>),
+}
+
+fn open_process_for_identity(pid: u32) -> Result<OpenedProcessHandle, co::ERROR> {
+    match HPROCESS::OpenProcess(
+        co::PROCESS::QUERY_LIMITED_INFORMATION | co::PROCESS::SYNCHRONIZE,
+        false,
+        pid,
+    ) {
+        Ok(handle) => Ok(OpenedProcessHandle::WithSynchronize(handle)),
+        Err(co::ERROR::ACCESS_DENIED) => {
+            HPROCESS::OpenProcess(co::PROCESS::QUERY_LIMITED_INFORMATION, false, pid)
+                .map(OpenedProcessHandle::QueryOnly)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn check_opened_handle_still_running(handle: &OpenedProcessHandle) -> Result<bool, co::ERROR> {
+    match handle {
+        OpenedProcessHandle::WithSynchronize(h) => match h.WaitForSingleObject(Some(0))? {
+            co::WAIT::OBJECT_0 => Ok(false),
+            co::WAIT::TIMEOUT => Ok(true),
+            _ => Err(co::ERROR::INVALID_HANDLE),
+        },
+        OpenedProcessHandle::QueryOnly(h) => Ok(h.GetExitCodeProcess()? == STILL_ACTIVE_EXIT_CODE),
+    }
+}
+
+fn opened_handle_creation_filetime(handle: &OpenedProcessHandle) -> Result<FILETIME, co::ERROR> {
+    let h = match handle {
+        OpenedProcessHandle::WithSynchronize(h) | OpenedProcessHandle::QueryOnly(h) => h,
+    };
+    let (creation, _, _, _) = h.GetProcessTimes()?;
+    Ok(creation)
+}
+
+fn classify_native_process_times(
+    still_running: bool,
+    creation_ticks: Option<i64>,
+    expected_start_filetime: i64,
+) -> ProcessIdentityMatch {
+    if expected_start_filetime <= 0 {
+        return ProcessIdentityMatch::Unknown;
+    }
+    if !still_running {
+        return ProcessIdentityMatch::NotRunning;
+    }
+    match creation_ticks {
+        Some(ticks) if ticks > 0 && ticks == expected_start_filetime => {
+            ProcessIdentityMatch::Matches
+        }
+        Some(ticks) if ticks > 0 => ProcessIdentityMatch::Reused,
+        _ => ProcessIdentityMatch::Unknown,
+    }
+}
+
+fn classify_open_process_error(
+    err: co::ERROR,
+    pid_exists_fallback: Option<bool>,
+) -> NativeIdentityOutcome {
+    if err == co::ERROR::ACCESS_DENIED {
+        return NativeIdentityOutcome::FallbackCim;
+    }
+    if err == co::ERROR::INVALID_PARAMETER {
+        return match pid_exists_fallback {
+            Some(false) => NativeIdentityOutcome::Resolved(ProcessIdentityMatch::NotRunning),
+            Some(true) => NativeIdentityOutcome::FallbackCim,
+            None => NativeIdentityOutcome::Resolved(ProcessIdentityMatch::Unknown),
+        };
+    }
+    NativeIdentityOutcome::Resolved(ProcessIdentityMatch::Unknown)
 }
 
 fn parse_process_identity_probe(
@@ -2555,8 +2668,8 @@ fn parse_process_identity_probe(
             return ProcessIdentityMatch::Unknown;
         }
         // WMI CreationDate has 1-microsecond (10 FILETIME-tick) precision. When
-        // Get-Process.StartTime was unreadable (for example, PID recycled by an
-        // elevated or system process), a >= 10-tick difference proves PID reuse;
+        // OpenProcess cannot read the process times (for example, PID recycled by
+        // an elevated or system process), a >= 10-tick difference proves PID reuse;
         // otherwise stay fail-closed (`Unknown`) and never issue taskkill.
         return if expected_start_filetime.abs_diff(ticks) >= 10 {
             ProcessIdentityMatch::Reused
@@ -2567,19 +2680,16 @@ fn parse_process_identity_probe(
     ProcessIdentityMatch::Unknown
 }
 
-fn probe_windows_process_identity(pid: u32, expected_start_filetime: i64) -> ProcessIdentityMatch {
+fn probe_windows_process_identity_cim_fallback(
+    pid: u32,
+    expected_start_filetime: i64,
+) -> ProcessIdentityMatch {
     let ps = windows_system_tool(
         &["WindowsPowerShell", "v1.0", "powershell.exe"],
         "powershell.exe",
     );
     let script = format!(
         "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
-         $p = Get-Process -Id {pid} -ErrorAction SilentlyContinue; \
-         if ($null -eq $p) {{ [Console]::Out.Write('ABSENT'); exit 0 }} \
-         $st = $null; \
-         try {{ $st = $p.StartTime }} catch {{ $st = $null }} \
-         if ($null -ne $st) {{ [Console]::Out.Write('EXACT:' + [string]$st.ToFileTimeUtc()); exit 0 }} \
-         if ($null -eq (Get-Process -Id {pid} -ErrorAction SilentlyContinue)) {{ [Console]::Out.Write('ABSENT'); exit 0 }} \
          $cim = Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}' -ErrorAction SilentlyContinue; \
          if ($null -eq $cim) {{ \
              if ($null -eq (Get-Process -Id {pid} -ErrorAction SilentlyContinue)) {{ [Console]::Out.Write('ABSENT') }} \
@@ -2606,38 +2716,56 @@ fn probe_windows_process_identity(pid: u32, expected_start_filetime: i64) -> Pro
     parse_process_identity_probe(&stdout, expected_start_filetime)
 }
 
+fn probe_windows_process_identity(pid: u32, expected_start_filetime: i64) -> ProcessIdentityMatch {
+    if pid == 0 || expected_start_filetime <= 0 {
+        return ProcessIdentityMatch::Unknown;
+    }
+    match open_process_for_identity(pid) {
+        Ok(handle) => {
+            let Ok(still_running) = check_opened_handle_still_running(&handle) else {
+                return ProcessIdentityMatch::Unknown;
+            };
+            if !still_running {
+                return ProcessIdentityMatch::NotRunning;
+            }
+            let creation_ticks = opened_handle_creation_filetime(&handle)
+                .ok()
+                .and_then(filetime_to_positive_i64);
+            classify_native_process_times(still_running, creation_ticks, expected_start_filetime)
+        }
+        Err(err) => {
+            let exists_fallback = if err == co::ERROR::INVALID_PARAMETER {
+                windows_pid_exists(pid)
+            } else {
+                None
+            };
+            match classify_open_process_error(err, exists_fallback) {
+                NativeIdentityOutcome::Resolved(result) => result,
+                NativeIdentityOutcome::FallbackCim => {
+                    probe_windows_process_identity_cim_fallback(pid, expected_start_filetime)
+                }
+            }
+        }
+    }
+}
+
 fn query_exact_process_start_filetime(pid: u32) -> Result<i64, String> {
-    let ps = windows_system_tool(
-        &["WindowsPowerShell", "v1.0", "powershell.exe"],
-        "powershell.exe",
-    );
-    let script = format!(
-        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
-         $p = Get-Process -Id {pid} -ErrorAction Stop; \
-         [Console]::Out.Write([string]$p.StartTime.ToFileTimeUtc())"
-    );
-    let output = Command::new(ps)
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|err| format!("failed to query StartTime for PID {pid}: {err}"))?;
-    if !output.status.success() {
+    if pid == 0 {
+        return Err("cannot query StartTime for PID 0".to_string());
+    }
+    let handle = open_process_for_identity(pid)
+        .map_err(|err| format!("failed to open PID {pid} to query StartTime: {err}"))?;
+    let still_running = check_opened_handle_still_running(&handle)
+        .map_err(|err| format!("failed to verify liveness of PID {pid}: {err}"))?;
+    if !still_running {
         return Err(format!(
-            "could not query StartTime for PID {pid} (PowerShell exited with {})",
-            output.status
+            "could not query StartTime for PID {pid}: process has already exited"
         ));
     }
-    let raw = String::from_utf8_lossy(&output.stdout);
-    let ticks = raw
-        .trim()
-        .parse::<i64>()
-        .map_err(|err| format!("invalid StartTime `{}` for PID {pid}: {err}", raw.trim()))?;
-    if ticks <= 0 {
-        return Err(format!("non-positive StartTime `{ticks}` for PID {pid}"));
-    }
-    Ok(ticks)
+    let creation = opened_handle_creation_filetime(&handle)
+        .map_err(|err| format!("failed to query StartTime for PID {pid}: {err}"))?;
+    filetime_to_positive_i64(creation)
+        .ok_or_else(|| format!("non-positive StartTime FILETIME for PID {pid}"))
 }
 
 fn validate_owned_start_filetime(
@@ -2894,17 +3022,77 @@ mod tests {
     }
 
     #[test]
-    fn parse_tasklist_pid_exists_matches_only_pid_column() {
-        let csv = "\"notepad.exe\",\"4200\",\"Console\",\"1\",\"12,480 K\"\r\n";
-        assert!(parse_tasklist_pid_exists(csv, 4200));
-        assert!(
-            !parse_tasklist_pid_exists(csv, 1),
-            "session number column `1` must not match PID 1"
+    fn evaluate_windows_pid_exists_enforces_self_sentinel_and_zombie_exit() {
+        assert_eq!(evaluate_windows_pid_exists(false, true, false), None);
+        assert_eq!(evaluate_windows_pid_exists(false, false, false), None);
+        assert_eq!(evaluate_windows_pid_exists(true, true, false), Some(true));
+        assert_eq!(evaluate_windows_pid_exists(true, true, true), Some(false));
+        assert_eq!(evaluate_windows_pid_exists(true, false, false), Some(false));
+    }
+
+    #[test]
+    fn filetime_and_native_identity_classification_enforce_exact_ticks_and_fail_closed() {
+        assert_eq!(
+            filetime_to_positive_i64(FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            }),
+            None
         );
-        assert!(!parse_tasklist_pid_exists(
-            "INFO: No tasks are running which match the specified criteria.\r\n",
-            4200
-        ));
+        let expected = 134_083_940_123_456_789_i64;
+        let ft = FILETIME::from(expected as u64);
+        assert_eq!(filetime_to_positive_i64(ft), Some(expected));
+        assert_eq!(
+            filetime_to_positive_i64(FILETIME::from(u64::MAX)),
+            None,
+            "values above i64::MAX must fail closed"
+        );
+
+        assert_eq!(
+            classify_native_process_times(true, Some(expected), expected),
+            ProcessIdentityMatch::Matches
+        );
+        assert_eq!(
+            classify_native_process_times(true, Some(expected + 1), expected),
+            ProcessIdentityMatch::Reused
+        );
+        assert_eq!(
+            classify_native_process_times(false, Some(expected), expected),
+            ProcessIdentityMatch::NotRunning
+        );
+        assert_eq!(
+            classify_native_process_times(true, None, expected),
+            ProcessIdentityMatch::Unknown
+        );
+        assert_eq!(
+            classify_native_process_times(true, Some(0), expected),
+            ProcessIdentityMatch::Unknown
+        );
+        assert_eq!(
+            classify_native_process_times(true, Some(expected), 0),
+            ProcessIdentityMatch::Unknown
+        );
+
+        assert_eq!(
+            classify_open_process_error(co::ERROR::ACCESS_DENIED, None),
+            NativeIdentityOutcome::FallbackCim
+        );
+        assert_eq!(
+            classify_open_process_error(co::ERROR::INVALID_PARAMETER, Some(false)),
+            NativeIdentityOutcome::Resolved(ProcessIdentityMatch::NotRunning)
+        );
+        assert_eq!(
+            classify_open_process_error(co::ERROR::INVALID_PARAMETER, Some(true)),
+            NativeIdentityOutcome::FallbackCim
+        );
+        assert_eq!(
+            classify_open_process_error(co::ERROR::INVALID_PARAMETER, None),
+            NativeIdentityOutcome::Resolved(ProcessIdentityMatch::Unknown)
+        );
+        assert_eq!(
+            classify_open_process_error(co::ERROR::NOT_ENOUGH_MEMORY, None),
+            NativeIdentityOutcome::Resolved(ProcessIdentityMatch::Unknown)
+        );
     }
 
     #[test]
@@ -3107,6 +3295,138 @@ mod tests {
         assert_eq!(
             probe_windows_process_identity(self_pid, ticks + 1),
             ProcessIdentityMatch::Reused
+        );
+        assert_eq!(
+            probe_windows_process_identity(0, ticks),
+            ProcessIdentityMatch::Unknown
+        );
+        assert_eq!(
+            probe_windows_process_identity(u32::MAX, ticks),
+            ProcessIdentityMatch::NotRunning
+        );
+    }
+
+    #[test]
+    fn live_native_probes_handle_executable_map_zombie_child_and_zero_handle_leak() {
+        let self_pid = std::process::id();
+        assert_eq!(windows_pid_exists(self_pid), Some(true));
+        assert_eq!(windows_pid_exists(0), Some(false));
+        assert_eq!(windows_pid_exists(u32::MAX), Some(false));
+
+        let exe_map = pid_executable_map_for_pids(&[self_pid, 0, self_pid]);
+        let self_exe = exe_map
+            .get(&self_pid)
+            .expect("self PID must appear in pid_executable_map_for_pids");
+        assert!(
+            self_exe.to_ascii_lowercase().ends_with(".exe"),
+            "expected .exe image name for test binary, got `{self_exe}`"
+        );
+        assert!(pid_executable_map_for_pids(&[]).is_empty());
+
+        // Spawn a short-lived child and keep its `Child` handle open after exit so
+        // the kernel retains a zombie process object until dropped.
+        let cmd = windows_system_tool(&["cmd.exe"], "cmd.exe");
+        let mut child = Command::new(cmd)
+            .args(["/C", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn short-lived child");
+        let child_pid = child.id();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().expect("try_wait").is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "short-lived child PID {child_pid} did not exit in time"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // While `child` is still alive in scope (open Win32 HANDLE), probes must
+        // classify the exited zombie as absent / NotRunning rather than Matches.
+        assert_eq!(windows_pid_exists(child_pid), Some(false));
+        assert_eq!(
+            probe_windows_process_identity(child_pid, 134_000_000_000_000_000),
+            ProcessIdentityMatch::NotRunning
+        );
+        assert!(query_exact_process_start_filetime(child_pid).is_err());
+        drop(child);
+
+        // Verify repeated native probes do not leak Win32 handles.
+        let self_ticks = query_exact_process_start_filetime(self_pid).expect("self ticks");
+        let before = HPROCESS::GetCurrentProcess()
+            .GetProcessHandleCount()
+            .expect("handle count before");
+        for _ in 0..50 {
+            assert_eq!(windows_pid_exists(self_pid), Some(true));
+            assert_eq!(
+                probe_windows_process_identity(self_pid, self_ticks),
+                ProcessIdentityMatch::Matches
+            );
+            assert_eq!(
+                query_exact_process_start_filetime(self_pid).expect("query ticks"),
+                self_ticks
+            );
+        }
+        let after = HPROCESS::GetCurrentProcess()
+            .GetProcessHandleCount()
+            .expect("handle count after");
+        assert!(
+            after <= before.saturating_add(4),
+            "native process probes leaked Win32 handles: before={before}, after={after}"
+        );
+    }
+
+    #[test]
+    fn live_terminate_owned_detached_pid_skips_mismatch_and_kills_exact_match() {
+        struct KillOnDrop(u32);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                if self.0 != 0 {
+                    let _ = run_windows_taskkill(&["/PID", &self.0.to_string(), "/T", "/F"]);
+                }
+            }
+        }
+
+        let ping = windows_system_tool(&["PING.EXE"], "ping");
+        let child = Command::new(ping)
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn dummy process");
+        let pid = child.id();
+        let mut guard = KillOnDrop(pid);
+
+        let ticks = query_exact_process_start_filetime(pid)
+            .expect("live dummy process StartTime must be readable");
+        // Drop the Child handle so only the live detached process remains.
+        drop(child);
+
+        assert_eq!(windows_pid_exists(pid), Some(true));
+        assert_eq!(
+            probe_windows_process_identity(pid, ticks),
+            ProcessIdentityMatch::Matches
+        );
+
+        // Off-by-one tick simulates PID reuse: teardown must succeed without killing.
+        assert!(terminate_owned_detached_pid(pid, Some(ticks + 1)).is_ok());
+        assert_eq!(
+            windows_pid_exists(pid),
+            Some(true),
+            "recycled-PID mismatch must never terminate live process"
+        );
+
+        // Exact tick match terminates the detached process and observes exit cleanly.
+        assert!(terminate_owned_detached_pid(pid, Some(ticks)).is_ok());
+        guard.0 = 0;
+        assert_eq!(windows_pid_exists(pid), Some(false));
+        assert_eq!(
+            probe_windows_process_identity(pid, ticks),
+            ProcessIdentityMatch::NotRunning
         );
     }
 }
