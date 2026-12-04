@@ -6266,3 +6266,214 @@ fn playground_attached_to_existing_session_inherits_browser_options_on_api_open(
         &registry,
     );
 }
+
+#[test]
+fn session_snapshot_lazy_dfs_handles_large_deep_dom_and_scoped_ref() {
+    use do_anything::core::registry::Registry;
+    use do_anything::drivers;
+    use do_anything::session::{self, SessionRequest, StepInput};
+
+    let Some(_guard) = chrome_guard() else {
+        return;
+    };
+
+    // Build a large local DOM (>5,000 elements) where the primary interactive controls
+    // sit 12 wrapper <div> levels deep (past `AX_SEED_DEPTH = 7`), followed by a huge
+    // 5,000-row tail that lazy DFS must stop before traversing.
+    let mut html = String::from(
+        r#"<!doctype html><html><head><meta charset="utf-8"><title>Large Deep DOM</title></head><body>"#,
+    );
+    for _ in 0..12 {
+        html.push_str("<div>");
+    }
+    html.push_str(
+        r#"<button id="before-btn" type="button">Before Section</button>
+           <section aria-label="Deep Controls">
+             <h2>Deep Heading</h2>
+             <p>Deep Note</p>
+             <button id="deep-btn" type="button">Deep Action</button>
+             <div id="deep-out">idle</div>
+           </section>
+           <button id="outside-btn" type="button">Outside Sibling</button>"#,
+    );
+    for _ in 0..12 {
+        html.push_str("</div>");
+    }
+    html.push_str(r#"<div id="huge-tail"><table><tbody>"#);
+    for i in 0..2500 {
+        html.push_str(&format!(
+            "<tr><td>Row {i}</td><td><a href=\"#r{i}\">Link {i}</a></td></tr>"
+        ));
+    }
+    html.push_str(
+        r#"</tbody></table></div>
+           <script>
+             document.getElementById('deep-btn').addEventListener('click', () => {
+               document.getElementById('deep-out').textContent = 'clicked-deep';
+             });
+           </script></body></html>"#,
+    );
+
+    let page_server = PageServer::start(BTreeMap::from([("/large".to_string(), html)]));
+    let dir = TempDir::new("browser-large-deep-dom");
+    let sessions_dir = dir.path().join("sessions");
+
+    let mut registry = Registry::new();
+    drivers::register(&mut registry).expect("register drivers");
+    drivers::register_observers(&mut registry).expect("register observers");
+
+    let start = session::handle(
+        SessionRequest::Start {
+            sessions_dir: sessions_dir.clone(),
+            idle_timeout_ms: 60_000,
+            observe: Vec::new(),
+            model_hook: None,
+            model: None,
+            plugins: Vec::new(),
+            preview_frames: false,
+        },
+        &registry,
+    );
+    let session_id = start.payload["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_string();
+
+    let open = session::handle(
+        SessionRequest::Step {
+            sessions_dir: sessions_dir.clone(),
+            id: session_id.clone(),
+            base_directory: dir.path().to_path_buf(),
+            step: StepInput::Flags {
+                action: "browser.open".to_string(),
+                with_raw: Some(
+                    json!({
+                        "url": page_server.url("/large"),
+                        "headless": true,
+                        "width": 1280,
+                        "height": 800
+                    })
+                    .to_string(),
+                ),
+                args: Vec::new(),
+                save: Vec::new(),
+            },
+        },
+        &registry,
+    );
+    assert_eq!(open.payload["ok"], true, "{}", open.payload);
+
+    fn find_ref(node: &Value, role: &str, name: &str) -> Option<String> {
+        if let Some(items) = node.as_array() {
+            for item in items {
+                if let Some(found) = find_ref(item, role, name) {
+                    return Some(found);
+                }
+            }
+            return None;
+        }
+        if node.get("role").and_then(Value::as_str) == Some(role)
+            && node.get("name").and_then(Value::as_str) == Some(name)
+            && let Some(r) = node.get("ref").and_then(Value::as_str)
+        {
+            return Some(r.to_string());
+        }
+        if let Some(children) = node.get("children").and_then(Value::as_array) {
+            for child in children {
+                if let Some(found) = find_ref(child, role, name) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    // 1. Unscoped snapshot expands past 12 nested <div>s, finds Deep Controls + Deep Action,
+    //    and truncates cleanly at max_nodes=150 instead of walking all 5,000+ tail nodes.
+    let snap = session::handle(
+        SessionRequest::Snapshot {
+            sessions_dir: sessions_dir.clone(),
+            id: session_id.clone(),
+            scope_ref: None,
+            max_depth: None,
+            max_nodes: None,
+        },
+        &registry,
+    );
+    assert_eq!(snap.payload["ok"], true, "{}", snap.payload);
+    assert_eq!(snap.payload["snapshot"]["truncated"], true);
+    assert_eq!(snap.payload["snapshot"]["node_count"], 150);
+    let tree = &snap.payload["snapshot"]["tree"];
+    let section_ref = find_ref(tree, "region", "Deep Controls")
+        .unwrap_or_else(|| panic!("expected Deep Controls region past depth 7: {tree}"));
+    let deep_btn_ref = find_ref(tree, "button", "Deep Action")
+        .unwrap_or_else(|| panic!("expected Deep Action button past depth 7: {tree}"));
+    assert!(find_ref(tree, "button", "Outside Sibling").is_some());
+
+    // 2. Scoped `--ref` snapshot uses `getPartialAXTree` + lazy DFS: includes Deep Action
+    //    and Deep Note while excluding Outside Sibling.
+    let scoped = session::handle(
+        SessionRequest::Snapshot {
+            sessions_dir: sessions_dir.clone(),
+            id: session_id.clone(),
+            scope_ref: Some(section_ref),
+            max_depth: None,
+            max_nodes: Some(40),
+        },
+        &registry,
+    );
+    assert_eq!(scoped.payload["ok"], true, "{}", scoped.payload);
+    let scoped_tree = &scoped.payload["snapshot"]["tree"];
+    let scoped_btn_ref = find_ref(scoped_tree, "button", "Deep Action")
+        .unwrap_or_else(|| panic!("expected Deep Action in scoped snapshot: {scoped_tree}"));
+    assert!(
+        find_ref(scoped_tree, "button", "Before Section").is_none(),
+        "scoped snapshot must exclude preceding siblings: {scoped_tree}"
+    );
+    assert!(
+        find_ref(scoped_tree, "button", "Outside Sibling").is_none(),
+        "scoped snapshot must exclude following siblings: {scoped_tree}"
+    );
+    assert_ne!(deep_btn_ref, scoped_btn_ref);
+
+    // 3. Clicking the button via the scoped ref succeeds on the live DOM.
+    let click = session::handle(
+        SessionRequest::Step {
+            sessions_dir: sessions_dir.clone(),
+            id: session_id.clone(),
+            base_directory: dir.path().to_path_buf(),
+            step: StepInput::Flags {
+                action: "browser.click".to_string(),
+                with_raw: Some(json!({ "ref": scoped_btn_ref }).to_string()),
+                args: Vec::new(),
+                save: Vec::new(),
+            },
+        },
+        &registry,
+    );
+    assert_eq!(click.payload["ok"], true, "{}", click.payload);
+
+    let read = session::handle(
+        SessionRequest::Step {
+            sessions_dir: sessions_dir.clone(),
+            id: session_id.clone(),
+            base_directory: dir.path().to_path_buf(),
+            step: StepInput::Flags {
+                action: "browser.read".to_string(),
+                with_raw: Some(json!({ "css": "#deep-out" }).to_string()),
+                args: Vec::new(),
+                save: Vec::new(),
+            },
+        },
+        &registry,
+    );
+    assert_eq!(read.payload["step"]["result"]["text"], "clicked-deep");
+
+    let _ = session::handle(
+        SessionRequest::Stop {
+            sessions_dir,
+            id: session_id,
+        },
+        &registry,
+    );
+}
