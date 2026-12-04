@@ -1,6 +1,6 @@
 //! Accessibility-tree snapshots and stable `ref` tracking for `da session`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -19,6 +19,13 @@ pub const DEFAULT_MAX_NODES: usize = 150;
 
 /// Maximum nested same-origin iframe depth expanded during a snapshot.
 const MAX_FRAME_DEPTH: usize = 8;
+
+/// Initial shallow depth requested from `Accessibility.getFullAXTree` before
+/// lazily expanding only visited frontier nodes via `Accessibility.getChildAXNodes`.
+///
+/// Depth 7 covers typical pages in one fast RPC while avoiding multi-megabyte
+/// full-tree serialization on large production DOMs (e.g. 24k+ node articles).
+const AX_SEED_DEPTH: usize = 7;
 
 /// JavaScript checking whether a resolved `<iframe>`/`<frame>` owner element has
 /// an accessible same-origin `contentDocument` (matching `within` container rules).
@@ -65,20 +72,118 @@ struct FrameNode {
     children: Vec<FrameNode>,
 }
 
-struct ChildFrameAx {
-    frame_id: String,
+/// In-memory AX node cache for one document frame (main document or child iframe),
+/// populated initially via a shallow `getFullAXTree({ depth })` or `getPartialAXTree`
+/// seed and expanded lazily in DFS order as `TreeBuilder` traverses frontier nodes.
+struct AxFrameStore {
+    frame_id: Option<String>,
     loader_id: String,
-    owner_backend_node_id: i64,
+    owner_backend_node_id: Option<i64>,
     root_node_id: String,
-    raw_nodes: Vec<Value>,
+    nodes: HashMap<String, Value>,
+    complete: bool,
+    expanded_parents: HashSet<String>,
 }
 
-struct ChildFrameIndex<'a> {
-    frame_id: &'a str,
-    loader_id: &'a str,
-    owner_backend_node_id: i64,
-    root_node_id: &'a str,
-    by_id: HashMap<&'a str, &'a Value>,
+impl AxFrameStore {
+    fn from_nodes(
+        frame_id: Option<String>,
+        loader_id: String,
+        owner_backend_node_id: Option<i64>,
+        root_node_id: String,
+        raw_nodes: Vec<Value>,
+        complete: bool,
+    ) -> Self {
+        let mut nodes = HashMap::with_capacity(raw_nodes.len());
+        for node in raw_nodes {
+            if let Some(id) = node.get("nodeId").and_then(Value::as_str) {
+                nodes.insert(id.to_string(), node);
+            }
+        }
+        Self {
+            frame_id,
+            loader_id,
+            owner_backend_node_id,
+            root_node_id,
+            nodes,
+            complete,
+            expanded_parents: HashSet::new(),
+        }
+    }
+
+    fn insert_nodes(&mut self, raw_nodes: Vec<Value>) {
+        for node in raw_nodes {
+            if let Some(id) = node.get("nodeId").and_then(Value::as_str) {
+                self.nodes.insert(id.to_string(), node);
+            }
+        }
+    }
+}
+
+trait AxChildFetcher {
+    fn fetch_children(
+        &mut self,
+        frame_id: Option<&str>,
+        parent_node_id: &str,
+    ) -> Result<Vec<Value>, ()>;
+
+    fn fetch_full_tree(&mut self, frame_id: Option<&str>) -> Result<Vec<Value>, ()>;
+}
+
+struct CdpAxFetcher<'a> {
+    connection: &'a mut Connection,
+    scope: &'a PageScope,
+    deadline: Deadline,
+    dialog: &'a mut DialogContext,
+}
+
+impl AxChildFetcher for CdpAxFetcher<'_> {
+    fn fetch_children(
+        &mut self,
+        frame_id: Option<&str>,
+        parent_node_id: &str,
+    ) -> Result<Vec<Value>, ()> {
+        let mut params = Map::new();
+        params.insert("id".to_string(), Value::String(parent_node_id.to_string()));
+        if let Some(fid) = frame_id {
+            params.insert("frameId".to_string(), Value::String(fid.to_string()));
+        }
+        let reply = page_call(
+            self.connection,
+            self.scope,
+            "Accessibility.getChildAXNodes",
+            Value::Object(params),
+            self.deadline,
+            self.dialog,
+        )
+        .map_err(|_| ())?;
+        Ok(reply
+            .get("nodes")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn fetch_full_tree(&mut self, frame_id: Option<&str>) -> Result<Vec<Value>, ()> {
+        let params = match frame_id {
+            Some(fid) => json!({ "frameId": fid }),
+            None => json!({}),
+        };
+        let reply = page_call(
+            self.connection,
+            self.scope,
+            "Accessibility.getFullAXTree",
+            params,
+            self.deadline,
+            self.dialog,
+        )
+        .map_err(|_| ())?;
+        Ok(reply
+            .get("nodes")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
 }
 
 fn parse_frame_node(value: &Value) -> Option<FrameNode> {
@@ -220,7 +325,7 @@ pub fn resolve_ref_object_id(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "recursive frame-tree collector passing CDP connection and deadline directly"
+    reason = "recursive frame-tree collector passing CDP connection, scoping hints, and deadline directly"
 )]
 fn collect_same_origin_child_frames(
     connection: &mut Connection,
@@ -228,9 +333,11 @@ fn collect_same_origin_child_frames(
     children: &[FrameNode],
     depth: usize,
     max_frame_depth: usize,
+    lazy_supported: bool,
+    scoped_frame_id: Option<&str>,
     deadline: Deadline,
     dialog: &mut DialogContext,
-    out: &mut Vec<ChildFrameAx>,
+    out: &mut Vec<AxFrameStore>,
 ) {
     if depth > max_frame_depth || deadline.passed() {
         return;
@@ -276,11 +383,17 @@ fn collect_same_origin_child_frames(
         if !matches!(accessible, Ok(Value::Bool(true))) {
             continue;
         }
+        let need_full_frame = !lazy_supported || scoped_frame_id == Some(child.frame_id.as_str());
+        let ax_params = if need_full_frame {
+            json!({ "frameId": child.frame_id })
+        } else {
+            json!({ "frameId": child.frame_id, "depth": AX_SEED_DEPTH })
+        };
         let Ok(ax_reply) = page_call(
             connection,
             scope,
             "Accessibility.getFullAXTree",
-            json!({ "frameId": child.frame_id }),
+            ax_params,
             deadline,
             dialog,
         ) else {
@@ -292,19 +405,22 @@ fn collect_same_origin_child_frames(
         let Some(root_node_id) = find_ax_root_id(&raw_nodes) else {
             continue;
         };
-        out.push(ChildFrameAx {
-            frame_id: child.frame_id.clone(),
-            loader_id: child.loader_id.clone(),
-            owner_backend_node_id,
+        out.push(AxFrameStore::from_nodes(
+            Some(child.frame_id.clone()),
+            child.loader_id.clone(),
+            Some(owner_backend_node_id),
             root_node_id,
             raw_nodes,
-        });
+            need_full_frame,
+        ));
         collect_same_origin_child_frames(
             connection,
             scope,
             &child.children,
             depth + 1,
             max_frame_depth,
+            lazy_supported,
+            scoped_frame_id,
             deadline,
             dialog,
             out,
@@ -321,7 +437,7 @@ fn find_ax_root_id(raw_nodes: &[Value]) -> Option<String> {
         .map(str::to_string)
 }
 
-fn find_ax_node_by_backend_id(raw_nodes: &[Value], backend_id: i64) -> Option<&str> {
+fn find_ax_node_by_backend_id(raw_nodes: &[Value], backend_id: i64) -> Option<String> {
     raw_nodes
         .iter()
         .find(|node| {
@@ -334,20 +450,35 @@ fn find_ax_node_by_backend_id(raw_nodes: &[Value], backend_id: i64) -> Option<&s
             })
         })
         .and_then(|node| node.get("nodeId").and_then(Value::as_str))
+        .map(str::to_string)
 }
 
-fn build_ax_index(raw_nodes: &[Value]) -> HashMap<&str, &Value> {
-    let mut by_id = HashMap::with_capacity(raw_nodes.len());
-    for node in raw_nodes {
-        if let Some(id) = node.get("nodeId").and_then(Value::as_str) {
-            by_id.insert(id, node);
-        }
-    }
-    by_id
+fn find_ax_node_in_map_by_backend_id(
+    nodes: &HashMap<String, Value>,
+    backend_id: i64,
+) -> Option<String> {
+    nodes
+        .values()
+        .find(|node| {
+            node.get("backendDOMNodeId").and_then(Value::as_i64) == Some(backend_id)
+                && node.get("ignored").and_then(Value::as_bool) != Some(true)
+        })
+        .or_else(|| {
+            nodes.values().find(|node| {
+                node.get("backendDOMNodeId").and_then(Value::as_i64) == Some(backend_id)
+            })
+        })
+        .and_then(|node| node.get("nodeId").and_then(Value::as_str))
+        .map(str::to_string)
 }
 
 /// Captures a compact accessibility-tree snapshot (expanding accessible
 /// same-origin `<iframe>`/`<frame>` child documents) and refreshes `RefStore`.
+///
+/// Uses a shallow `Accessibility.getFullAXTree({ depth: 7 })` seed (or
+/// `Accessibility.getPartialAXTree` for main-frame `--ref` scoping) followed by
+/// lazy DFS `Accessibility.getChildAXNodes` expansion so large production DOMs
+/// avoid serializing and parsing tens of thousands of unused AX nodes.
 #[allow(
     clippy::too_many_arguments,
     reason = "explicit snapshot options avoid wrapping parameters in a single-use struct"
@@ -380,67 +511,201 @@ pub fn capture_snapshot(
         None => None,
     };
 
-    let url = page_evaluate(connection, scope, "location.href", deadline, dialog)
-        .map_err(|failure| failure.describe("could not read the current URL"))?
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let title = page_evaluate(connection, scope, "document.title", deadline, dialog)
-        .map_err(|failure| failure.describe("could not read the document title"))?
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
+    let (url, title) = match page_evaluate(
+        connection,
+        scope,
+        "([location.href, document.title])",
+        deadline,
+        dialog,
+    ) {
+        Ok(Value::Array(items)) if items.len() >= 2 => (
+            items[0].as_str().unwrap_or_default().to_string(),
+            items[1].as_str().unwrap_or_default().to_string(),
+        ),
+        Ok(_) => (String::new(), String::new()),
+        Err(failure) => return Err(failure.describe("could not read the current URL and title")),
+    };
     let frame_tree =
         fetch_frame_tree(connection, scope, deadline, dialog).map_err(step_error_text)?;
     let loader_id = frame_tree.loader_id.clone();
 
-    let ax_reply = page_call(
+    // Enable the Accessibility domain so `Accessibility.getChildAXNodes` and
+    // `Accessibility.getPartialAXTree` can fetch only the visited DFS frontier.
+    // Falls back cleanly to full `Accessibility.getFullAXTree({})` when unsupported.
+    let lazy_supported = page_call(
         connection,
         scope,
-        "Accessibility.getFullAXTree",
+        "Accessibility.enable",
         json!({}),
         deadline,
         dialog,
     )
-    .map_err(|failure| failure.describe("could not read the accessibility tree"))?;
+    .is_ok();
 
-    let raw_nodes = ax_reply
-        .get("nodes")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "the browser did not return accessibility nodes".to_string())?;
+    let scoped_frame_id = scoped_entry
+        .as_ref()
+        .and_then(|(_, chain)| chain.last().map(|f| f.frame_id.clone()));
 
-    let mut child_frames_raw = Vec::new();
+    // 1. Seed the main-frame AX store (index 0).
+    let (main_store, scoped_main_root_id) = match (&scoped_entry, lazy_supported) {
+        (Some((backend_id, chain)), true) if chain.is_empty() => {
+            // Fast path for main-frame `--ref` scoping: locate the starting AX node via
+            // `Accessibility.getPartialAXTree` instead of fetching tens of thousands of nodes.
+            let partial = page_call(
+                connection,
+                scope,
+                "Accessibility.getPartialAXTree",
+                json!({ "backendNodeId": *backend_id, "fetchRelatives": false }),
+                deadline,
+                dialog,
+            )
+            .ok()
+            .and_then(|reply| reply.get("nodes").and_then(Value::as_array).cloned())
+            .and_then(|nodes| {
+                let found_id = find_ax_node_by_backend_id(&nodes, *backend_id)?;
+                Some((nodes, found_id))
+            });
+            if let Some((partial_nodes, found_id)) = partial {
+                (
+                    AxFrameStore::from_nodes(
+                        None,
+                        loader_id.clone(),
+                        None,
+                        found_id.clone(),
+                        partial_nodes,
+                        false,
+                    ),
+                    Some(found_id),
+                )
+            } else {
+                let ax_reply = page_call(
+                    connection,
+                    scope,
+                    "Accessibility.getFullAXTree",
+                    json!({}),
+                    deadline,
+                    dialog,
+                )
+                .map_err(|failure| failure.describe("could not read the accessibility tree"))?;
+                let raw_nodes = ax_reply
+                    .get("nodes")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .ok_or_else(|| "the browser did not return accessibility nodes".to_string())?;
+                let found_id = find_ax_node_by_backend_id(&raw_nodes, *backend_id).ok_or_else(
+                    || {
+                        format!(
+                            "ref `{}` is no longer in the accessibility tree; run `da session snapshot` without `--ref`",
+                            scope_ref.unwrap_or("")
+                        )
+                    },
+                )?;
+                let root_id = find_ax_root_id(&raw_nodes).unwrap_or_else(|| found_id.clone());
+                (
+                    AxFrameStore::from_nodes(
+                        None,
+                        loader_id.clone(),
+                        None,
+                        root_id,
+                        raw_nodes,
+                        true,
+                    ),
+                    Some(found_id),
+                )
+            }
+        }
+        (Some((backend_id, chain)), false) if chain.is_empty() => {
+            let ax_reply = page_call(
+                connection,
+                scope,
+                "Accessibility.getFullAXTree",
+                json!({}),
+                deadline,
+                dialog,
+            )
+            .map_err(|failure| failure.describe("could not read the accessibility tree"))?;
+            let raw_nodes = ax_reply
+                .get("nodes")
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or_else(|| "the browser did not return accessibility nodes".to_string())?;
+            let found_id = find_ax_node_by_backend_id(&raw_nodes, *backend_id).ok_or_else(|| {
+                format!(
+                    "ref `{}` is no longer in the accessibility tree; run `da session snapshot` without `--ref`",
+                    scope_ref.unwrap_or("")
+                )
+            })?;
+            let root_id = find_ax_root_id(&raw_nodes).unwrap_or_else(|| found_id.clone());
+            (
+                AxFrameStore::from_nodes(None, loader_id.clone(), None, root_id, raw_nodes, true),
+                Some(found_id),
+            )
+        }
+        _ => {
+            let ax_params = if lazy_supported {
+                json!({ "depth": AX_SEED_DEPTH })
+            } else {
+                json!({})
+            };
+            let ax_reply = page_call(
+                connection,
+                scope,
+                "Accessibility.getFullAXTree",
+                ax_params,
+                deadline,
+                dialog,
+            )
+            .map_err(|failure| failure.describe("could not read the accessibility tree"))?;
+            let raw_nodes = ax_reply
+                .get("nodes")
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or_else(|| "the browser did not return accessibility nodes".to_string())?;
+            let root_id = find_ax_root_id(&raw_nodes)
+                .ok_or_else(|| "the accessibility tree is empty".to_string())?;
+            (
+                AxFrameStore::from_nodes(
+                    None,
+                    loader_id.clone(),
+                    None,
+                    root_id,
+                    raw_nodes,
+                    !lazy_supported,
+                ),
+                None,
+            )
+        }
+    };
+
+    // 2. Collect accessible same-origin child frames (indices 1..).
+    let mut frames = vec![main_store];
     collect_same_origin_child_frames(
         connection,
         scope,
         &frame_tree.children,
         1,
         max_depth.min(MAX_FRAME_DEPTH),
+        lazy_supported,
+        scoped_frame_id.as_deref(),
         deadline,
         dialog,
-        &mut child_frames_raw,
+        &mut frames,
     );
 
-    let main_by_id = build_ax_index(raw_nodes);
-    let mut child_frames_by_owner: HashMap<i64, ChildFrameIndex<'_>> =
-        HashMap::with_capacity(child_frames_raw.len());
-    let mut child_frames_by_id: HashMap<&str, usize> =
-        HashMap::with_capacity(child_frames_raw.len());
-    for (idx, frame) in child_frames_raw.iter().enumerate() {
-        child_frames_by_id.insert(frame.frame_id.as_str(), idx);
-        child_frames_by_owner.insert(
-            frame.owner_backend_node_id,
-            ChildFrameIndex {
-                frame_id: frame.frame_id.as_str(),
-                loader_id: frame.loader_id.as_str(),
-                owner_backend_node_id: frame.owner_backend_node_id,
-                root_node_id: frame.root_node_id.as_str(),
-                by_id: build_ax_index(&frame.raw_nodes),
-            },
-        );
+    let mut child_frames_by_owner: HashMap<i64, usize> =
+        HashMap::with_capacity(frames.len().saturating_sub(1));
+    let mut child_frames_by_id: HashMap<String, usize> =
+        HashMap::with_capacity(frames.len().saturating_sub(1));
+    for (idx, frame) in frames.iter().enumerate().skip(1) {
+        if let Some(ref fid) = frame.frame_id {
+            child_frames_by_id.insert(fid.clone(), idx);
+        }
+        if let Some(owner_id) = frame.owner_backend_node_id {
+            child_frames_by_owner.insert(owner_id, idx);
+        }
     }
 
-    let (start_by_id, root_id, initial_chain) = match scoped_entry {
+    let (start_frame_idx, start_root_id, initial_chain) = match scoped_entry {
         Some((backend_id, frame_chain)) => {
             if let Some(last_frame) = frame_chain.last() {
                 let frame_idx = child_frames_by_id
@@ -452,39 +717,28 @@ pub fn capture_snapshot(
                             scope_ref.unwrap_or("")
                         )
                     })?;
-                let frame = &child_frames_raw[frame_idx];
                 let found_id =
-                    find_ax_node_by_backend_id(&frame.raw_nodes, backend_id).ok_or_else(|| {
-                        format!(
-                            "ref `{}` is no longer in the accessibility tree; run `da session snapshot` without `--ref`",
-                            scope_ref.unwrap_or("")
-                        )
-                    })?;
-                let target_index = child_frames_by_owner
-                    .get(&frame.owner_backend_node_id)
-                    .map(|idx| &idx.by_id)
-                    .unwrap_or(&main_by_id);
-                (target_index, found_id, frame_chain)
+                    find_ax_node_in_map_by_backend_id(&frames[frame_idx].nodes, backend_id)
+                        .ok_or_else(|| {
+                            format!(
+                                "ref `{}` is no longer in the accessibility tree; run `da session snapshot` without `--ref`",
+                                scope_ref.unwrap_or("")
+                            )
+                        })?;
+                (frame_idx, found_id, frame_chain)
             } else {
-                let found_id = find_ax_node_by_backend_id(raw_nodes, backend_id).ok_or_else(
-                    || {
-                        format!(
-                            "ref `{}` is no longer in the accessibility tree; run `da session snapshot` without `--ref`",
-                            scope_ref.unwrap_or("")
-                        )
-                    },
-                )?;
-                (&main_by_id, found_id, Vec::new())
+                let found_id = scoped_main_root_id.ok_or_else(|| {
+                    format!(
+                        "ref `{}` is no longer in the accessibility tree; run `da session snapshot` without `--ref`",
+                        scope_ref.unwrap_or("")
+                    )
+                })?;
+                (0, found_id, Vec::new())
             }
         }
         None => {
-            let root = raw_nodes
-                .iter()
-                .find(|node| node.get("parentId").is_none())
-                .or_else(|| raw_nodes.first())
-                .and_then(|node| node.get("nodeId").and_then(Value::as_str))
-                .ok_or_else(|| "the accessibility tree is empty".to_string())?;
-            (&main_by_id, root, Vec::new())
+            let root = frames[0].root_node_id.clone();
+            (0, root, Vec::new())
         }
     };
 
@@ -492,9 +746,17 @@ pub fn capture_snapshot(
         .iter()
         .map(|entry| entry.frame_id.clone())
         .collect();
+    let mut fetcher = CdpAxFetcher {
+        connection,
+        scope,
+        deadline,
+        dialog,
+    };
     let mut builder = TreeBuilder {
         loader_id: &loader_id,
-        child_frames: &child_frames_by_owner,
+        frames: &mut frames,
+        child_frames_by_owner: &child_frames_by_owner,
+        fetcher: &mut fetcher,
         max_depth,
         max_nodes,
         emitted: 0,
@@ -504,8 +766,8 @@ pub fn capture_snapshot(
     };
 
     let tree = builder.collect_node(
-        start_by_id,
-        root_id,
+        start_frame_idx,
+        &start_root_id,
         0,
         "",
         "",
@@ -527,9 +789,11 @@ pub fn capture_snapshot(
     Ok((snapshot, builder.refs))
 }
 
-struct TreeBuilder<'a> {
+struct TreeBuilder<'a, F: AxChildFetcher> {
     loader_id: &'a str,
-    child_frames: &'a HashMap<i64, ChildFrameIndex<'a>>,
+    frames: &'a mut [AxFrameStore],
+    child_frames_by_owner: &'a HashMap<i64, usize>,
+    fetcher: &'a mut F,
     max_depth: usize,
     max_nodes: usize,
     emitted: usize,
@@ -538,14 +802,55 @@ struct TreeBuilder<'a> {
     refs: RefStore,
 }
 
-impl<'a> TreeBuilder<'a> {
+impl<F: AxChildFetcher> TreeBuilder<'_, F> {
+    /// Lazily loads any missing direct children of `parent_node_id` via
+    /// `Accessibility.getChildAXNodes`, falling back once to `Accessibility.getFullAXTree`
+    /// if the target does not support incremental child queries.
+    fn ensure_children_loaded(
+        &mut self,
+        frame_idx: usize,
+        parent_node_id: &str,
+        child_ids: &[String],
+    ) {
+        if child_ids.is_empty() || self.emitted >= self.max_nodes {
+            return;
+        }
+        let needs_fetch = {
+            let frame = &self.frames[frame_idx];
+            !frame.complete
+                && !frame.expanded_parents.contains(parent_node_id)
+                && child_ids.iter().any(|cid| !frame.nodes.contains_key(cid))
+        };
+        if !needs_fetch {
+            return;
+        }
+        let frame_id = self.frames[frame_idx].frame_id.clone();
+        self.frames[frame_idx]
+            .expanded_parents
+            .insert(parent_node_id.to_string());
+        match self
+            .fetcher
+            .fetch_children(frame_id.as_deref(), parent_node_id)
+        {
+            Ok(children) => {
+                self.frames[frame_idx].insert_nodes(children);
+            }
+            Err(()) => {
+                if let Ok(all_nodes) = self.fetcher.fetch_full_tree(frame_id.as_deref()) {
+                    self.frames[frame_idx].insert_nodes(all_nodes);
+                    self.frames[frame_idx].complete = true;
+                }
+            }
+        }
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "recursive AX tree walk carries active frame index, chain, and cycle guard"
     )]
     fn collect_node(
         &mut self,
-        by_id: &HashMap<&'a str, &'a Value>,
+        frame_idx: usize,
         node_id: &str,
         depth: usize,
         parent_role: &str,
@@ -554,35 +859,50 @@ impl<'a> TreeBuilder<'a> {
         unwrap_root_web_area: bool,
         visited_frames: &mut Vec<String>,
     ) -> Vec<Value> {
-        let Some(&node) = by_id.get(node_id) else {
+        let Some((ignored, role, name, backend_id, value_prop, states, child_ids)) =
+            self.frames[frame_idx].nodes.get(node_id).map(|node| {
+                let ignored = node.get("ignored").and_then(Value::as_bool) == Some(true);
+                let role = node
+                    .pointer("/role/value")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let name = node
+                    .pointer("/name/value")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let backend_id = node.get("backendDOMNodeId").and_then(Value::as_i64);
+                let value_prop = node.pointer("/value/value").cloned();
+                let states = extract_states(node);
+                let child_ids: Vec<String> = node
+                    .get("childIds")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (
+                    ignored, role, name, backend_id, value_prop, states, child_ids,
+                )
+            })
+        else {
             return Vec::new();
         };
 
-        let ignored = node.get("ignored").and_then(Value::as_bool) == Some(true);
-        let role = node
-            .pointer("/role/value")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-
-        if matches!(role, "InlineTextBox" | "LineBreak") {
+        if matches!(role.as_str(), "InlineTextBox" | "LineBreak") {
             return Vec::new();
         }
 
-        let name = node
-            .pointer("/name/value")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim();
-
-        let child_ids: Vec<&str> = node
-            .get("childIds")
-            .and_then(Value::as_array)
-            .map(|items| items.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-
         if ignored {
+            self.ensure_children_loaded(frame_idx, node_id, &child_ids);
             return self.collect_children(
-                by_id,
+                frame_idx,
                 &child_ids,
                 depth,
                 parent_role,
@@ -615,31 +935,39 @@ impl<'a> TreeBuilder<'a> {
         }
 
         if unwrap_root_web_area && role == "RootWebArea" {
+            self.ensure_children_loaded(frame_idx, node_id, &child_ids);
             return self.collect_children(
-                by_id,
+                frame_idx,
                 &child_ids,
                 depth,
-                role,
-                name,
+                &role,
+                &name,
                 frame_chain,
                 visited_frames,
             );
         }
 
-        let backend_id = node.get("backendDOMNodeId").and_then(Value::as_i64);
-        let matching_child_frame = backend_id
-            .and_then(|id| self.child_frames.get(&id))
-            .filter(|frame| !visited_frames.iter().any(|seen| seen == frame.frame_id));
+        let matching_child_frame_idx = backend_id
+            .and_then(|id| self.child_frames_by_owner.get(&id).copied())
+            .filter(|&child_idx| {
+                let Some(ref fid) = self.frames[child_idx].frame_id else {
+                    return false;
+                };
+                !visited_frames.iter().any(|seen| seen == fid)
+            });
+
         // Always route frame expansion through `expand_child_frame` so same-origin
         // child frames record `FrameRef` in `frame_chain` and inaccessible frames
         // never leak an inlined `RootWebArea` from the parent AX tree.
-        let is_frame_owner =
-            matching_child_frame.is_some() || matches!(role, "Iframe" | "IframePresentational");
-        let child_ids: Vec<&str> = if is_frame_owner {
+        let is_frame_owner = matching_child_frame_idx.is_some()
+            || matches!(role.as_str(), "Iframe" | "IframePresentational");
+        let child_ids: Vec<String> = if is_frame_owner {
+            self.ensure_children_loaded(frame_idx, node_id, &child_ids);
             child_ids
                 .into_iter()
                 .filter(|cid| {
-                    by_id
+                    self.frames[frame_idx]
+                        .nodes
                         .get(cid)
                         .and_then(|child| child.pointer("/role/value"))
                         .and_then(Value::as_str)
@@ -650,16 +978,14 @@ impl<'a> TreeBuilder<'a> {
             child_ids
         };
 
-        let value_prop = node.pointer("/value/value").cloned();
-        let states = extract_states(node);
-
-        if matches!(role, "generic" | "none")
+        if matches!(role.as_str(), "generic" | "none")
             && name.is_empty()
             && value_prop.is_none()
             && states.is_empty()
         {
+            self.ensure_children_loaded(frame_idx, node_id, &child_ids);
             let mut out = self.collect_children(
-                by_id,
+                frame_idx,
                 &child_ids,
                 depth,
                 parent_role,
@@ -667,9 +993,9 @@ impl<'a> TreeBuilder<'a> {
                 frame_chain,
                 visited_frames,
             );
-            if let Some(child_frame) = matching_child_frame {
+            if let Some(child_idx) = matching_child_frame_idx {
                 out.extend(self.expand_child_frame(
-                    child_frame,
+                    child_idx,
                     depth,
                     parent_role,
                     parent_name,
@@ -702,9 +1028,9 @@ impl<'a> TreeBuilder<'a> {
             obj.insert("ref".to_string(), Value::String(ref_id));
         }
 
-        obj.insert("role".to_string(), Value::String(role.to_string()));
+        obj.insert("role".to_string(), Value::String(role.clone()));
         if !name.is_empty() {
-            obj.insert("name".to_string(), Value::String(name.to_string()));
+            obj.insert("name".to_string(), Value::String(name.clone()));
         }
         if let Some(val) = value_prop {
             obj.insert("value".to_string(), val);
@@ -713,21 +1039,28 @@ impl<'a> TreeBuilder<'a> {
             obj.insert(k, v);
         }
 
+        // In Chromium's accessibility tree, `StaticText` nodes only hold
+        // `InlineTextBox`/`LineBreak` children which `collect_node` discards;
+        // skipping remote `getChildAXNodes` fetches for `StaticText` eliminates
+        // unnecessary round-trips on text-heavy pages.
+        if role != "StaticText" {
+            self.ensure_children_loaded(frame_idx, node_id, &child_ids);
+        }
         let mut children = self.collect_children(
-            by_id,
+            frame_idx,
             &child_ids,
             depth + 1,
-            role,
-            name,
+            &role,
+            &name,
             frame_chain,
             visited_frames,
         );
-        if let Some(child_frame) = matching_child_frame {
+        if let Some(child_idx) = matching_child_frame_idx {
             children.extend(self.expand_child_frame(
-                child_frame,
+                child_idx,
                 depth + 1,
-                role,
-                name,
+                &role,
+                &name,
                 frame_chain,
                 visited_frames,
             ));
@@ -741,7 +1074,7 @@ impl<'a> TreeBuilder<'a> {
 
     fn expand_child_frame(
         &mut self,
-        child_frame: &ChildFrameIndex<'a>,
+        child_idx: usize,
         depth: usize,
         parent_role: &str,
         parent_name: &str,
@@ -752,17 +1085,26 @@ impl<'a> TreeBuilder<'a> {
             self.truncated = true;
             return Vec::new();
         }
-        visited_frames.push(child_frame.frame_id.to_string());
+        let Some(frame_id) = self.frames[child_idx].frame_id.clone() else {
+            return Vec::new();
+        };
+        let Some(owner_backend_node_id) = self.frames[child_idx].owner_backend_node_id else {
+            return Vec::new();
+        };
+        let child_loader_id = self.frames[child_idx].loader_id.clone();
+        let child_root_id = self.frames[child_idx].root_node_id.clone();
+
+        visited_frames.push(frame_id.clone());
         let mut next_chain = Vec::with_capacity(frame_chain.len() + 1);
         next_chain.extend_from_slice(frame_chain);
         next_chain.push(FrameRef {
-            frame_id: child_frame.frame_id.to_string(),
-            loader_id: child_frame.loader_id.to_string(),
-            owner_backend_node_id: child_frame.owner_backend_node_id,
+            frame_id,
+            loader_id: child_loader_id,
+            owner_backend_node_id,
         });
         let out = self.collect_node(
-            &child_frame.by_id,
-            child_frame.root_node_id,
+            child_idx,
+            &child_root_id,
             depth,
             parent_role,
             parent_name,
@@ -780,8 +1122,8 @@ impl<'a> TreeBuilder<'a> {
     )]
     fn collect_children(
         &mut self,
-        by_id: &HashMap<&'a str, &'a Value>,
-        child_ids: &[&str],
+        frame_idx: usize,
+        child_ids: &[String],
         depth: usize,
         parent_role: &str,
         parent_name: &str,
@@ -795,7 +1137,7 @@ impl<'a> TreeBuilder<'a> {
                 break;
             }
             out.extend(self.collect_node(
-                by_id,
+                frame_idx,
                 child_id,
                 depth,
                 parent_role,
@@ -840,6 +1182,61 @@ fn extract_states(node: &Value) -> Vec<(String, Value)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct NoopFetcher;
+
+    impl AxChildFetcher for NoopFetcher {
+        fn fetch_children(
+            &mut self,
+            _frame_id: Option<&str>,
+            _parent_node_id: &str,
+        ) -> Result<Vec<Value>, ()> {
+            Err(())
+        }
+
+        fn fetch_full_tree(&mut self, _frame_id: Option<&str>) -> Result<Vec<Value>, ()> {
+            Err(())
+        }
+    }
+
+    struct MockLazyFetcher {
+        all_nodes: HashMap<String, Value>,
+        fail_children: bool,
+        child_calls: Vec<String>,
+        full_calls: usize,
+    }
+
+    impl AxChildFetcher for MockLazyFetcher {
+        fn fetch_children(
+            &mut self,
+            _frame_id: Option<&str>,
+            parent_node_id: &str,
+        ) -> Result<Vec<Value>, ()> {
+            self.child_calls.push(parent_node_id.to_string());
+            if self.fail_children {
+                return Err(());
+            }
+            let Some(parent) = self.all_nodes.get(parent_node_id) else {
+                return Ok(Vec::new());
+            };
+            let children = parent
+                .get("childIds")
+                .and_then(Value::as_array)
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(Value::as_str)
+                        .filter_map(|id| self.all_nodes.get(id).cloned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(children)
+        }
+
+        fn fetch_full_tree(&mut self, _frame_id: Option<&str>) -> Result<Vec<Value>, ()> {
+            self.full_calls += 1;
+            Ok(self.all_nodes.values().cloned().collect())
+        }
+    }
 
     #[test]
     fn ref_entry_deserializes_legacy_handles_without_frame_chain() {
@@ -937,23 +1334,33 @@ mod tests {
             }),
         ];
 
-        let main_by_id = build_ax_index(&main_nodes);
-        let child_by_id = build_ax_index(&child_nodes);
-        let mut child_frames = HashMap::new();
-        child_frames.insert(
-            100,
-            ChildFrameIndex {
-                frame_id: "frame-pay",
-                loader_id: "loader-pay",
-                owner_backend_node_id: 100,
-                root_node_id: "child-root",
-                by_id: child_by_id,
-            },
-        );
+        let mut frames = vec![
+            AxFrameStore::from_nodes(
+                None,
+                "loader-main".to_string(),
+                None,
+                "main-root".to_string(),
+                main_nodes,
+                true,
+            ),
+            AxFrameStore::from_nodes(
+                Some("frame-pay".to_string()),
+                "loader-pay".to_string(),
+                Some(100),
+                "child-root".to_string(),
+                child_nodes,
+                true,
+            ),
+        ];
+        let mut child_frames_by_owner = HashMap::new();
+        child_frames_by_owner.insert(100, 1);
 
+        let mut fetcher = NoopFetcher;
         let mut builder = TreeBuilder {
             loader_id: "loader-main",
-            child_frames: &child_frames,
+            frames: &mut frames,
+            child_frames_by_owner: &child_frames_by_owner,
+            fetcher: &mut fetcher,
             max_depth: DEFAULT_MAX_DEPTH,
             max_nodes: DEFAULT_MAX_NODES,
             emitted: 0,
@@ -962,8 +1369,7 @@ mod tests {
             refs: RefStore::default(),
         };
         let mut visited = Vec::new();
-        let tree =
-            builder.collect_node(&main_by_id, "main-root", 0, "", "", &[], true, &mut visited);
+        let tree = builder.collect_node(0, "main-root", 0, "", "", &[], true, &mut visited);
 
         let rendered = serde_json::to_string(&tree).expect("serialize tree");
         assert!(
@@ -993,5 +1399,198 @@ mod tests {
                 owner_backend_node_id: 100,
             }]
         );
+    }
+
+    #[test]
+    fn lazy_dfs_matches_full_tree_stops_at_max_nodes_and_skips_static_text_children() {
+        // Build a synthetic AX tree with 10 generic/ignored wrapper levels (past AX_SEED_DEPTH),
+        // followed by a list containing 20 items: each item has a StaticText with an InlineTextBox
+        // child plus a button, and a second huge sibling subtree that must never be fetched once
+        // `max_nodes = 8` is reached.
+        let mut all_vec = Vec::new();
+        all_vec.push(json!({
+            "nodeId": "root",
+            "role": { "value": "RootWebArea" },
+            "childIds": ["wrap-0", "huge-tail"]
+        }));
+        for i in 0..10 {
+            let next = if i == 9 {
+                "list".to_string()
+            } else {
+                format!("wrap-{}", i + 1)
+            };
+            all_vec.push(json!({
+                "nodeId": format!("wrap-{i}"),
+                "ignored": i % 2 == 0,
+                "role": { "value": "generic" },
+                "childIds": [next]
+            }));
+        }
+        let item_ids: Vec<String> = (0..10).map(|i| format!("item-{i}")).collect();
+        all_vec.push(json!({
+            "nodeId": "list",
+            "backendDOMNodeId": 500,
+            "role": { "value": "list" },
+            "childIds": item_ids
+        }));
+        for i in 0..10 {
+            all_vec.push(json!({
+                "nodeId": format!("item-{i}"),
+                "backendDOMNodeId": 600 + i as i64,
+                "role": { "value": "listitem" },
+                "childIds": [format!("txt-{i}"), format!("btn-{i}")]
+            }));
+            all_vec.push(json!({
+                "nodeId": format!("txt-{i}"),
+                "backendDOMNodeId": 700 + i as i64,
+                "role": { "value": "StaticText" },
+                "name": { "value": format!("Row {i}") },
+                "childIds": [format!("inline-{i}")]
+            }));
+            all_vec.push(json!({
+                "nodeId": format!("inline-{i}"),
+                "role": { "value": "InlineTextBox" },
+                "name": { "value": format!("Row {i}") }
+            }));
+            all_vec.push(json!({
+                "nodeId": format!("btn-{i}"),
+                "backendDOMNodeId": 800 + i as i64,
+                "role": { "value": "button" },
+                "name": { "value": format!("Open {i}") }
+            }));
+        }
+        all_vec.push(json!({
+            "nodeId": "huge-tail",
+            "role": { "value": "generic" },
+            "childIds": ["tail-leaf"]
+        }));
+        all_vec.push(json!({
+            "nodeId": "tail-leaf",
+            "backendDOMNodeId": 9999,
+            "role": { "value": "button" },
+            "name": { "value": "Unreachable" }
+        }));
+
+        // 1. Full-tree reference run.
+        let mut full_frames = vec![AxFrameStore::from_nodes(
+            None,
+            "L1".to_string(),
+            None,
+            "root".to_string(),
+            all_vec.clone(),
+            true,
+        )];
+        let empty_owners = HashMap::new();
+        let mut noop = NoopFetcher;
+        let mut full_builder = TreeBuilder {
+            loader_id: "L1",
+            frames: &mut full_frames,
+            child_frames_by_owner: &empty_owners,
+            fetcher: &mut noop,
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_nodes: 8,
+            emitted: 0,
+            next_ref: 1,
+            truncated: false,
+            refs: RefStore::default(),
+        };
+        let full_tree = full_builder.collect_node(0, "root", 0, "", "", &[], true, &mut Vec::new());
+
+        // 2. Shallow seed (only root + wrap-0..wrap-3) + lazy DFS run.
+        let seed_nodes: Vec<Value> = all_vec
+            .iter()
+            .filter(|n| {
+                matches!(
+                    n.get("nodeId").and_then(Value::as_str),
+                    Some("root" | "wrap-0" | "wrap-1" | "wrap-2" | "wrap-3")
+                )
+            })
+            .cloned()
+            .collect();
+        let all_map: HashMap<String, Value> = all_vec
+            .iter()
+            .filter_map(|n| {
+                n.get("nodeId")
+                    .and_then(Value::as_str)
+                    .map(|id| (id.to_string(), n.clone()))
+            })
+            .collect();
+        let mut lazy_frames = vec![AxFrameStore::from_nodes(
+            None,
+            "L1".to_string(),
+            None,
+            "root".to_string(),
+            seed_nodes.clone(),
+            false,
+        )];
+        let mut lazy_fetcher = MockLazyFetcher {
+            all_nodes: all_map.clone(),
+            fail_children: false,
+            child_calls: Vec::new(),
+            full_calls: 0,
+        };
+        let mut lazy_builder = TreeBuilder {
+            loader_id: "L1",
+            frames: &mut lazy_frames,
+            child_frames_by_owner: &empty_owners,
+            fetcher: &mut lazy_fetcher,
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_nodes: 8,
+            emitted: 0,
+            next_ref: 1,
+            truncated: false,
+            refs: RefStore::default(),
+        };
+        let lazy_tree = lazy_builder.collect_node(0, "root", 0, "", "", &[], true, &mut Vec::new());
+
+        assert_eq!(lazy_tree, full_tree, "lazy DFS output must match full tree");
+        assert_eq!(lazy_builder.emitted, full_builder.emitted);
+        assert_eq!(lazy_builder.truncated, full_builder.truncated);
+        assert_eq!(lazy_builder.refs.refs, full_builder.refs.refs);
+        assert_eq!(lazy_fetcher.full_calls, 0);
+        assert!(
+            !lazy_fetcher
+                .child_calls
+                .iter()
+                .any(|id| id.starts_with("txt-")),
+            "StaticText nodes must not trigger getChildAXNodes: {:?}",
+            lazy_fetcher.child_calls
+        );
+        assert!(
+            !lazy_fetcher.child_calls.iter().any(|id| id == "huge-tail"),
+            "subtrees past max_nodes must never be fetched: {:?}",
+            lazy_fetcher.child_calls
+        );
+
+        // 3. Fallback when getChildAXNodes fails: falls back once to fetch_full_tree and matches!
+        let mut fb_frames = vec![AxFrameStore::from_nodes(
+            None,
+            "L1".to_string(),
+            None,
+            "root".to_string(),
+            seed_nodes,
+            false,
+        )];
+        let mut fb_fetcher = MockLazyFetcher {
+            all_nodes: all_map,
+            fail_children: true,
+            child_calls: Vec::new(),
+            full_calls: 0,
+        };
+        let mut fb_builder = TreeBuilder {
+            loader_id: "L1",
+            frames: &mut fb_frames,
+            child_frames_by_owner: &empty_owners,
+            fetcher: &mut fb_fetcher,
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_nodes: 8,
+            emitted: 0,
+            next_ref: 1,
+            truncated: false,
+            refs: RefStore::default(),
+        };
+        let fb_tree = fb_builder.collect_node(0, "root", 0, "", "", &[], true, &mut Vec::new());
+        assert_eq!(fb_tree, full_tree);
+        assert_eq!(fb_fetcher.full_calls, 1);
     }
 }
