@@ -380,6 +380,12 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("pattern: da-*", release_yml)
         self.assertNotIn("Missing release notes docs/releases/", release_yml)
         self.assertIn("github.event_name == 'workflow_dispatch' && inputs.publish_crates_io == true", auto_yml)
+        # Reusable workflows inherit the caller's github.event_name (workflow_run / workflow_dispatch),
+        # never 'workflow_call'; guard against branching on github.event_name == 'workflow_call'.
+        self.assertNotIn("github.event_name == 'workflow_call'", release_yml)
+        self.assertNotIn("workflow_call)", release_yml)
+        self.assertIn("workflow_run|workflow_dispatch)", release_yml)
+        self.assertIn("if: inputs.notes_artifact != ''", release_yml)
 
 
 if __name__ == "__main__":

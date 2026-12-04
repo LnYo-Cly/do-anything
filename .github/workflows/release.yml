@@ -65,18 +65,19 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
       ref: ${{ steps.version.outputs.ref }}
+      checkout_ref: ${{ steps.version.outputs.checkout_ref }}
       sync_version: ${{ steps.version.outputs.sync_version }}
       should_publish: ${{ steps.version.outputs.should_publish }}
       publish_crates_io: ${{ steps.version.outputs.publish_crates_io }}
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.ref || '' }}
+          ref: ${{ inputs.ref || '' }}
           fetch-depth: 0
           fetch-tags: true
 
       - name: Verify release automation scripts
-        run: python3 -m unittest discover -s scripts/release -p "test_*.py" -v
+        run: python3 -B -m unittest discover -s scripts/release -p "test_*.py" -v
 
       - id: version
         name: Resolve version and sync manifest
@@ -93,19 +94,16 @@ jobs:
           fi
 
           resolved_ref=$(git rev-parse HEAD)
+          checkout_ref="$resolved_ref"
           version="$cargo_version"
           should_publish="false"
           publish_crates_io="false"
 
+          # In reusable workflows called via `workflow_call`, GitHub Actions sets
+          # `github.event_name` to the caller's event (`workflow_run` or
+          # `workflow_dispatch`), never `'workflow_call'`.
           case "$EVENT_NAME" in
-            workflow_call)
-              version="${INPUT_VERSION#v}"
-              should_publish="true"
-              if [ "${INPUT_PUBLISH_CRATES_IO}" = "true" ]; then
-                publish_crates_io="true"
-              fi
-              ;;
-            workflow_dispatch)
+            workflow_run|workflow_dispatch)
               if [ -n "${INPUT_VERSION}" ]; then
                 version="${INPUT_VERSION#v}"
               fi
@@ -126,7 +124,12 @@ jobs:
               ;;
             pull_request)
               version="$cargo_version"
+              checkout_ref=""
               should_publish="false"
+              ;;
+            *)
+              echo "::error::Unsupported event '${EVENT_NAME}' for release workflow"
+              exit 1
               ;;
           esac
 
@@ -137,7 +140,7 @@ jobs:
 
           sync_version="false"
           if [ "$version" != "$cargo_version" ]; then
-            python3 scripts/release/sync-cargo-version.py --version "$version"
+            python3 -B scripts/release/sync-cargo-version.py --version "$version"
             sync_version="true"
           fi
 
@@ -145,6 +148,7 @@ jobs:
             echo "version=${version}"
             echo "tag=v${version}"
             echo "ref=${resolved_ref}"
+            echo "checkout_ref=${checkout_ref}"
             echo "sync_version=${sync_version}"
             echo "should_publish=${should_publish}"
             echo "publish_crates_io=${publish_crates_io}"
@@ -185,7 +189,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_call' && needs.prepare.outputs.ref || '' }}
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
 
       - name: Apply synced Cargo manifest
         if: needs.prepare.outputs.sync_version == 'true'
@@ -268,7 +272,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_call' && needs.prepare.outputs.ref || '' }}
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
           fetch-depth: 0
           fetch-tags: true
 
@@ -280,7 +284,7 @@ jobs:
           merge-multiple: true
 
       - name: Download pre-generated release notes
-        if: github.event_name == 'workflow_call' && inputs.notes_artifact != ''
+        if: inputs.notes_artifact != ''
         uses: actions/download-artifact@v8
         with:
           name: ${{ inputs.notes_artifact }}
