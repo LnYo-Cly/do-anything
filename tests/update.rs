@@ -110,10 +110,27 @@ impl MockServer {
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                        let mut buf = [0u8; 4096];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let mut req_bytes = Vec::with_capacity(512);
+                        let mut chunk = [0u8; 1024];
+                        while req_bytes.len() < 16 * 1024 {
+                            match stream.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    req_bytes.extend_from_slice(&chunk[..n]);
+                                    if req_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&req_bytes);
                         let first_line = req.lines().next().unwrap_or("");
                         let mut parts = first_line.split_whitespace();
                         let method = parts.next().unwrap_or("GET");
