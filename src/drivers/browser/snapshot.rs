@@ -1,6 +1,6 @@
 //! Accessibility-tree snapshots and stable `ref` tracking for `da session`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -1268,24 +1268,29 @@ impl<F: AxChildFetcher> TreeBuilder<'_, F> {
         visited_frames: &mut Vec<String>,
     ) -> Vec<Value> {
         let prioritized: Vec<String>;
-        let ordered_ids: &[String] = if depth == 0
-            && child_ids.len() > 1
-            && child_ids
+        let ordered_ids: &[String] = if depth == 0 && child_ids.len() > 1 {
+            let priorities: Vec<TopLevelPriority> = child_ids
                 .iter()
-                .any(|cid| subtree_contains_modal(&self.frames[frame_idx], cid))
-        {
-            let mut modal_first = Vec::with_capacity(child_ids.len());
-            let mut rest = Vec::new();
-            for cid in child_ids {
-                if subtree_contains_modal(&self.frames[frame_idx], cid) {
-                    modal_first.push(cid.clone());
-                } else {
-                    rest.push(cid.clone());
+                .map(|cid| classify_top_level_subtree(&self.frames[frame_idx], cid))
+                .collect();
+            if priorities.windows(2).all(|pair| pair[0] <= pair[1]) {
+                child_ids
+            } else {
+                let mut modal = Vec::new();
+                let mut primary = Vec::with_capacity(child_ids.len());
+                let mut secondary = Vec::new();
+                for (cid, priority) in child_ids.iter().zip(priorities) {
+                    match priority {
+                        TopLevelPriority::Modal => modal.push(cid.clone()),
+                        TopLevelPriority::Primary => primary.push(cid.clone()),
+                        TopLevelPriority::Secondary => secondary.push(cid.clone()),
+                    }
                 }
+                modal.extend(primary);
+                modal.extend(secondary);
+                prioritized = modal;
+                &prioritized
             }
-            modal_first.extend(rest);
-            prioritized = modal_first;
-            &prioritized
         } else {
             child_ids
         };
@@ -1316,57 +1321,118 @@ impl<F: AxChildFetcher> TreeBuilder<'_, F> {
     }
 }
 
-/// Checks already-loaded AX nodes in `frame` within a tight depth/node budget
-/// for an active modal/dialog portal (`dialog`, `alertdialog`, or `modal: true`)
-/// so top-level portals appended to `<body>` are surfaced before `max_nodes`
-/// truncates them.
-fn subtree_contains_modal(frame: &AxFrameStore, start_id: &str) -> bool {
+/// Ordering tier for top-level (`depth == 0`) AX subtrees before `max_nodes`
+/// truncation: active modals first, primary page content second, and unfocused
+/// ancillary landmarks (`complementary` sidebars, `contentinfo` footers) last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TopLevelPriority {
+    Modal,
+    Primary,
+    Secondary,
+}
+
+/// Classifies an already-loaded top-level AX subtree in `frame` within a tight
+/// BFS depth/node budget (zero extra CDP RPCs):
+/// - `Modal`: contains a non-ignored `dialog`, `alertdialog`, or `modal: true`.
+/// - `Secondary`: every unwrapped semantic root is `complementary` or
+///   `contentinfo`, with no modal and no focused descendant within the scan.
+/// - `Primary`: everything else (including focused sidebars, mixed layout
+///   wrappers, or incomplete/unloaded containers).
+fn classify_top_level_subtree(frame: &AxFrameStore, start_id: &str) -> TopLevelPriority {
     const MAX_SCAN_DEPTH: usize = 6;
     const MAX_SCAN_NODES: usize = 64;
 
-    let mut stack: Vec<(&str, usize)> = vec![(start_id, 0)];
+    let mut queue: VecDeque<(&str, usize, bool)> = VecDeque::from([(start_id, 0, false)]);
     let mut seen: HashSet<&str> = HashSet::new();
     let mut visited = 0usize;
+    let mut saw_semantic_root = false;
+    let mut all_semantic_roots_secondary = true;
+    let mut has_focus = false;
+    let mut unwrapped_incomplete = false;
 
-    while let Some((id, depth)) = stack.pop() {
-        if visited >= MAX_SCAN_NODES || !seen.insert(id) {
+    while let Some((id, depth, inside_semantic_root)) = queue.pop_front() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if visited >= MAX_SCAN_NODES {
+            if !inside_semantic_root {
+                unwrapped_incomplete = true;
+            }
             continue;
         }
         visited += 1;
         let Some(node) = frame.nodes.get(id) else {
+            if !inside_semantic_root {
+                unwrapped_incomplete = true;
+            }
             continue;
         };
         let ignored = node.get("ignored").and_then(Value::as_bool) == Some(true);
+        let role = node
+            .pointer("/role/value")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if matches!(role, "InlineTextBox" | "LineBreak") {
+            continue;
+        }
+
+        let states = extract_states(node, role);
         if !ignored {
-            let role = node
-                .pointer("/role/value")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if matches!(role, "dialog" | "alertdialog") {
-                return true;
+            if matches!(role, "dialog" | "alertdialog")
+                || states
+                    .iter()
+                    .any(|(k, v)| k == "modal" && v == &Value::Bool(true))
+            {
+                return TopLevelPriority::Modal;
             }
-            let has_modal_prop = node
-                .get("properties")
-                .and_then(Value::as_array)
-                .is_some_and(|props| {
-                    props.iter().any(|prop| {
-                        prop.get("name").and_then(Value::as_str) == Some("modal")
-                            && prop.pointer("/value/value") == Some(&Value::Bool(true))
-                    })
-                });
-            if has_modal_prop {
-                return true;
+            if states
+                .iter()
+                .any(|(k, v)| k == "focused" && v == &Value::Bool(true))
+            {
+                has_focus = true;
             }
         }
-        if depth < MAX_SCAN_DEPTH
-            && let Some(children) = node.get("childIds").and_then(Value::as_array)
-        {
-            for cid in children.iter().rev().filter_map(Value::as_str) {
-                stack.push((cid, depth + 1));
+
+        let name = node
+            .pointer("/name/value")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        let value_prop = node.pointer("/value/value");
+        let is_transparent = ignored
+            || (matches!(role, "generic" | "none")
+                && name.is_empty()
+                && value_prop.is_none()
+                && states.is_empty());
+
+        let next_inside_semantic = if inside_semantic_root {
+            true
+        } else if is_transparent {
+            false
+        } else {
+            saw_semantic_root = true;
+            if !matches!(role, "complementary" | "contentinfo") {
+                all_semantic_roots_secondary = false;
+            }
+            true
+        };
+
+        if let Some(children) = node.get("childIds").and_then(Value::as_array) {
+            if depth < MAX_SCAN_DEPTH {
+                for cid in children.iter().filter_map(Value::as_str) {
+                    queue.push_back((cid, depth + 1, next_inside_semantic));
+                }
+            } else if !next_inside_semantic && !children.is_empty() {
+                unwrapped_incomplete = true;
             }
         }
     }
-    false
+
+    if !unwrapped_incomplete && saw_semantic_root && all_semantic_roots_secondary && !has_focus {
+        TopLevelPriority::Secondary
+    } else {
+        TopLevelPriority::Primary
+    }
 }
 
 fn extract_states(node: &Value, role: &str) -> Vec<(String, Value)> {
@@ -2510,6 +2576,212 @@ mod tests {
         assert_eq!(
             extract_states(&root_focus_node, "searchbox"),
             vec![("focused".to_string(), Value::Bool(true))]
+        );
+    }
+
+    #[test]
+    fn unfocused_complementary_and_contentinfo_are_deferred_behind_main_while_focused_and_modals_stay_prioritized()
+     {
+        let build_page = |sidebar_focused: bool, include_modal: bool, max_nodes: usize| {
+            let mut raw_nodes: Vec<Value> = Vec::new();
+            let mut sidebar_children: Vec<Value> = Vec::new();
+            for idx in 0..10 {
+                let id = format!("side-link-{idx}");
+                sidebar_children.push(json!(id));
+                let props = if sidebar_focused && idx == 0 {
+                    json!([{ "name": "focused", "value": { "value": true } }])
+                } else {
+                    json!([])
+                };
+                raw_nodes.push(json!({
+                    "nodeId": id,
+                    "role": { "value": "link" },
+                    "name": { "value": format!("Sidebar Link {idx}") },
+                    "properties": props,
+                    "backendDOMNodeId": 200 + idx as i64
+                }));
+            }
+
+            let mut root_children = vec![json!("banner"), json!("layout-shell"), json!("footer")];
+            if include_modal {
+                root_children.push(json!("modal-wrap"));
+            }
+
+            raw_nodes.insert(
+                0,
+                json!({
+                    "nodeId": "root",
+                    "role": { "value": "RootWebArea" },
+                    "name": { "value": "Enterprise Table Docs" },
+                    "childIds": root_children
+                }),
+            );
+            raw_nodes.push(json!({
+                "nodeId": "banner",
+                "role": { "value": "banner" },
+                "backendDOMNodeId": 10,
+                "childIds": ["top-nav"]
+            }));
+            raw_nodes.push(json!({
+                "nodeId": "top-nav",
+                "role": { "value": "link" },
+                "name": { "value": "Home" },
+                "backendDOMNodeId": 11
+            }));
+            // Transparent layout wrapper holding both `<aside>` and `<main>`,
+            // matching real docs/enterprise DOM shells (DataTables, Docusaurus).
+            raw_nodes.push(json!({
+                "nodeId": "layout-shell",
+                "role": { "value": "generic" },
+                "childIds": ["sidebar", "main-area"]
+            }));
+            raw_nodes.push(json!({
+                "nodeId": "sidebar",
+                "role": { "value": "complementary" },
+                "backendDOMNodeId": 20,
+                "childIds": sidebar_children
+            }));
+            raw_nodes.push(json!({
+                "nodeId": "main-area",
+                "role": { "value": "main" },
+                "backendDOMNodeId": 30,
+                "childIds": ["table-search", "age-th"]
+            }));
+            raw_nodes.push(json!({
+                "nodeId": "table-search",
+                "role": { "value": "searchbox" },
+                "name": { "value": "Search:" },
+                "backendDOMNodeId": 31
+            }));
+            raw_nodes.push(json!({
+                "nodeId": "age-th",
+                "role": { "value": "columnheader" },
+                "name": { "value": "Age Age: Activate to sort" },
+                "backendDOMNodeId": 32,
+                "childIds": ["age-sort-btn"]
+            }));
+            raw_nodes.push(json!({
+                "nodeId": "age-sort-btn",
+                "role": { "value": "button" },
+                "name": { "value": "Age: Activate to sort" },
+                "backendDOMNodeId": 33
+            }));
+            raw_nodes.push(json!({
+                "nodeId": "footer",
+                "role": { "value": "contentinfo" },
+                "backendDOMNodeId": 40,
+                "childIds": ["footer-link"]
+            }));
+            raw_nodes.push(json!({
+                "nodeId": "footer-link",
+                "role": { "value": "link" },
+                "name": { "value": "Privacy" },
+                "backendDOMNodeId": 41
+            }));
+            if include_modal {
+                raw_nodes.push(json!({
+                    "nodeId": "modal-wrap",
+                    "role": { "value": "generic" },
+                    "childIds": ["modal-dlg"]
+                }));
+                raw_nodes.push(json!({
+                    "nodeId": "modal-dlg",
+                    "role": { "value": "dialog" },
+                    "name": { "value": "Quick Search" },
+                    "backendDOMNodeId": 50,
+                    "properties": [{ "name": "modal", "value": { "value": true } }]
+                }));
+            }
+
+            let mut frames = vec![AxFrameStore::from_nodes(
+                None,
+                "loader-1".to_string(),
+                None,
+                "root".to_string(),
+                raw_nodes,
+                true,
+            )];
+            let child_frames_by_owner = HashMap::new();
+            let mut fetcher = NoopFetcher;
+            let mut builder = TreeBuilder {
+                loader_id: "loader-1",
+                frames: &mut frames,
+                child_frames_by_owner: &child_frames_by_owner,
+                fetcher: &mut fetcher,
+                max_depth: DEFAULT_MAX_DEPTH,
+                max_nodes,
+                emitted: 0,
+                next_ref: 1,
+                truncated: false,
+                fatal_error: None,
+                refs: RefStore::default(),
+            };
+            let mut visited_frames = Vec::new();
+            let tree = builder.collect_node(0, "root", 0, "", "", &[], true, &mut visited_frames);
+            (tree, builder.truncated, builder.fatal_error)
+        };
+
+        // Case 1: Under tight `max_nodes = 10`, unfocused `complementary` (10 links)
+        // must be deferred behind `main`, surfacing `searchbox` and `Age: Activate to sort`.
+        let (tree, truncated, fatal) = build_page(false, false, 10);
+        assert!(fatal.is_none());
+        assert!(truncated);
+        let roles: Vec<&str> = tree
+            .iter()
+            .filter_map(|n| n.get("role").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            &roles[..2],
+            &["banner", "main"],
+            "banner and main must precede deferred complementary sidebar: {tree:?}"
+        );
+        let main_json = serde_json::to_string(&tree[1]).expect("serialize main");
+        assert!(
+            main_json.contains("Age: Activate to sort"),
+            "sortable thead button inside main must survive truncation: {main_json}"
+        );
+
+        // Case 2: With ample budget (`max_nodes = 100`), secondary landmarks are
+        // deferred behind `main` but still emitted in full (never dropped).
+        let (full_tree, full_truncated, full_fatal) = build_page(false, false, 100);
+        assert!(full_fatal.is_none());
+        assert!(!full_truncated);
+        let full_roles: Vec<&str> = full_tree
+            .iter()
+            .filter_map(|n| n.get("role").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            full_roles,
+            vec!["banner", "main", "complementary", "contentinfo"],
+            "secondary landmarks must remain present after main when budget permits"
+        );
+
+        // Case 3: Negative control — when `complementary` contains a focused control,
+        // it must stay at primary priority ahead of `main`.
+        let (focused_tree, _, focused_fatal) = build_page(true, false, 100);
+        assert!(focused_fatal.is_none());
+        let focused_roles: Vec<&str> = focused_tree
+            .iter()
+            .filter_map(|n| n.get("role").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            focused_roles,
+            vec!["banner", "complementary", "main", "contentinfo"],
+            "focused complementary sidebar must not be deferred behind main"
+        );
+
+        // Case 4: Modal dominance — active `dialog` still orders strictly ahead of
+        // `banner`, `main`, `complementary`, and `contentinfo`.
+        let (modal_tree, _, modal_fatal) = build_page(false, true, 100);
+        assert!(modal_fatal.is_none());
+        let modal_roles: Vec<&str> = modal_tree
+            .iter()
+            .filter_map(|n| n.get("role").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            modal_roles,
+            vec!["dialog", "banner", "main", "complementary", "contentinfo"],
+            "modal portal must strictly precede primary and secondary landmarks"
         );
     }
 }
