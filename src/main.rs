@@ -31,6 +31,7 @@ use do_anything::session::{
     DEFAULT_WAIT_FOR_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS, ExtractRequest, JudgeRequest,
     LocateRequest, SelectRefAction, SelectRefRequest, SessionRequest, StepInput, WaitForRequest,
 };
+use do_anything::update::{self, UpdateOptions};
 
 /// An agent-friendly, cross-layer testing tool.
 #[derive(Debug, Parser)]
@@ -344,6 +345,25 @@ struct McpArgs {
     model: ModelStartArgs,
 }
 
+#[derive(Debug, Args)]
+struct UpdateArgs {
+    /// Check whether a newer release is available without modifying the installed binary.
+    #[arg(long)]
+    check: bool,
+    /// Install a specific release tag (for example `v0.2.0` or `0.2.0`).
+    #[arg(long, value_name = "TAG")]
+    version: Option<String>,
+    /// Reinstall even when the current binary is already at or ahead of the target version.
+    #[arg(long)]
+    force: bool,
+    /// Base URL holding release archives and `SHA256SUMS` (defaults to `DA_DOWNLOAD_URL` or GitHub Releases).
+    #[arg(long, value_name = "URL")]
+    download_url: Option<String>,
+    /// URL whose redirect resolves the latest release tag (defaults to `DA_RELEASES_URL` or GitHub Releases).
+    #[arg(long, value_name = "URL")]
+    releases_url: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Run test cases from the given files or directories.
@@ -364,6 +384,8 @@ enum Command {
     BrowserBridge(Box<BrowserBridgeArgs>),
     /// Print the JSON Schema for the case file format.
     Schema,
+    /// Check for or install a verified `da` release from GitHub Releases.
+    Update(Box<UpdateArgs>),
     /// Serve the Model Context Protocol on standard input and output.
     #[cfg(feature = "mcp")]
     Mcp(Box<McpArgs>),
@@ -797,6 +819,7 @@ fn run_main() -> ExitCode {
         #[cfg(feature = "live-preview")]
         Command::BrowserBridge(args) => dispatch_browser_bridge(default_output, *args),
         Command::Schema => print_schema(&registry, default_output),
+        Command::Update(args) => dispatch_update(default_output, *args),
         #[cfg(feature = "mcp")]
         Command::Mcp(args) => dispatch_mcp(&registry, &activated_plugins, *args),
         Command::Session {
@@ -811,6 +834,57 @@ fn run_main() -> ExitCode {
             &session_plugins,
             *action,
         ),
+    }
+}
+
+fn dispatch_update(default_output: OutputFormat, args: UpdateArgs) -> ExitCode {
+    let mut options = UpdateOptions {
+        check_only: args.check,
+        version: args.version,
+        force: args.force,
+        ..UpdateOptions::default()
+    };
+    if let Some(download_url) = args.download_url {
+        options.download_url = download_url;
+    }
+    if let Some(releases_url) = args.releases_url {
+        options.releases_url = releases_url;
+    }
+
+    match update::run_update(&options) {
+        Ok(outcome) => {
+            match default_output {
+                OutputFormat::Json => {
+                    let line =
+                        serde_json::to_string_pretty(&outcome).unwrap_or_else(|_| "{}".to_string());
+                    let _ = write_stdout(&format!("{line}\n"));
+                }
+                OutputFormat::Text => {
+                    let _ = write_stdout(&format!("{}\n", outcome.message));
+                }
+            }
+            DaExitCode::Success.into()
+        }
+        Err(error) => {
+            match default_output {
+                OutputFormat::Json => {
+                    let payload = serde_json::json!({
+                        "ok": false,
+                        "error": {
+                            "kind": error.kind.as_str(),
+                            "message": error.message,
+                        }
+                    });
+                    let line =
+                        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
+                    let _ = write_stdout(&format!("{line}\n"));
+                }
+                OutputFormat::Text => {
+                    let _ = write_stderr(&format!("da update: {}\n", error.message));
+                }
+            }
+            error.exit_code().into()
+        }
     }
 }
 
