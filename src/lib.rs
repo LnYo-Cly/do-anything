@@ -18,6 +18,7 @@ pub mod plugin;
 pub mod repair;
 pub mod report;
 pub mod session;
+pub mod update;
 
 /// Dialect identifier of the case file schema.
 ///
