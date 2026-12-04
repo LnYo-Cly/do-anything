@@ -11,6 +11,8 @@
 //! path, so no browser survives the run.
 
 use std::collections::BTreeSet;
+#[cfg(any(windows, test))]
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -22,6 +24,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use super::cdp::Deadline;
 
@@ -1790,14 +1794,25 @@ where
                 };
             }
             // Give a closing browser a brief window to exit cleanly after closing
-            // its debug port so the fast `tasklist` check avoids spawning PowerShell.
+            // its debug port, polling so we return immediately once it exits.
             Some(true) if !grace_window.is_zero() => {
-                thread::sleep(grace_window);
-                if pid_exists(pid) == Some(false) {
-                    return StopCheckOutcome {
-                        ownership_confirmed: false,
-                        kill_attempted: false,
-                    };
+                let grace_deadline = Instant::now() + grace_window;
+                loop {
+                    let remaining = grace_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    thread::sleep(POLL_INTERVAL.min(remaining));
+                    match pid_exists(pid) {
+                        Some(false) => {
+                            return StopCheckOutcome {
+                                ownership_confirmed: false,
+                                kill_attempted: false,
+                            };
+                        }
+                        Some(true) => {}
+                        None => break,
+                    }
                 }
             }
             Some(true) | None => {}
@@ -2041,7 +2056,7 @@ const OWNERSHIP_PROBE_ATTEMPTS: usize = 3;
 const OWNERSHIP_PROBE_INTERVAL: Duration = Duration::from_millis(150);
 
 /// Resolves a pid's ownership after `taskkill`, retrying a probe that could not
-/// read the command line (a transient PowerShell/WMI failure under load).
+/// read the command line (a transient OS process-inspection failure under load).
 ///
 /// A definitive [`PidProfileMatch::DoesNotMatch`] proves the recorded pid now
 /// belongs to another process, so the browser that owned the profile is gone.
@@ -2368,25 +2383,70 @@ fn find_profile_pids_unix(profile: &Path) -> Result<Vec<u32>, String> {
 }
 
 #[cfg(any(windows, test))]
-fn parse_windows_profile_pids(stdout: &str, profile: &Path, self_pid: u32) -> Vec<u32> {
-    let mut pids = Vec::new();
-    for line in stdout.lines() {
-        let Some((pid_part, cmdline)) = line.split_once('\t') else {
-            continue;
-        };
-        let Ok(pid) = pid_part.trim().parse::<u32>() else {
-            continue;
-        };
-        if pid == 0 || pid == self_pid {
-            continue;
-        }
-        if cmdline_matches_profile(cmdline, profile) {
-            pids.push(pid);
-        }
+fn cmdline_args_match_profile(args: &[OsString], profile: &Path) -> bool {
+    if args.is_empty() {
+        return false;
     }
+    let mut joined = String::new();
+    for (idx, arg) in args.iter().enumerate() {
+        if idx > 0 {
+            joined.push('\0');
+        }
+        joined.push_str(&arg.to_string_lossy());
+    }
+    cmdline_matches_profile(&joined, profile)
+}
+
+#[cfg(any(windows, test))]
+fn evaluate_windows_pid_exists(self_present: bool, target_present: bool) -> Option<bool> {
+    if !self_present {
+        return None;
+    }
+    Some(target_present)
+}
+
+#[cfg(any(windows, test))]
+fn evaluate_windows_pid_match(
+    self_cmd: Option<&[OsString]>,
+    target_cmd: Option<&[OsString]>,
+    profile: &Path,
+) -> PidProfileMatch {
+    // Fail closed if the OS process snapshot or `ProcessCommandLineInformation`
+    // could not even inspect our own process.
+    if self_cmd.is_none_or(<[OsString]>::is_empty) {
+        return PidProfileMatch::Unknown;
+    }
+    match target_cmd {
+        Some(args) if cmdline_args_match_profile(args, profile) => PidProfileMatch::Matches,
+        Some(_) | None => PidProfileMatch::DoesNotMatch,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn collect_matching_windows_pids<'a>(
+    self_pid: u32,
+    self_cmd_ok: bool,
+    entries: impl IntoIterator<Item = (u32, &'a [OsString])>,
+    profile: &Path,
+) -> Result<Vec<u32>, String> {
+    if !self_cmd_ok {
+        return Err(format!(
+            "could not inspect running processes for temporary profile `{}`",
+            profile.display()
+        ));
+    }
+    let mut pids: Vec<u32> = entries
+        .into_iter()
+        .filter_map(|(pid, args)| {
+            if pid == 0 || pid == self_pid {
+                return None;
+            }
+            cmdline_args_match_profile(args, profile).then_some(pid)
+        })
+        .collect();
     pids.sort_unstable();
     pids.dedup();
-    pids
+    Ok(pids)
 }
 
 #[cfg(windows)]
@@ -2394,38 +2454,25 @@ fn find_profile_pids_windows(profile: &Path) -> Result<Vec<u32>, String> {
     if !profile.exists() {
         return Ok(Vec::new());
     }
-    let powershell = windows_system_tool(
-        &["WindowsPowerShell", "v1.0", "powershell.exe"],
-        "powershell.exe",
+    let self_pid = std::process::id();
+    let self_key = Pid::from_u32(self_pid);
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
     );
-    let script = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
-                  Get-CimInstance Win32_Process | Where-Object { $_.CommandLine } | \
-                  ForEach-Object { ([string]$_.ProcessId) + [char]9 + $_.CommandLine }";
-    let output = Command::new(powershell)
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|error| {
-            format!(
-                "could not inspect running processes for temporary profile `{}`: {error}",
-                profile.display()
-            )
-        })?;
-    if !output.status.success() {
-        return Err(format!(
-            "could not inspect running processes for temporary profile `{}` (PowerShell exited with {})",
-            profile.display(),
-            output.status
-        ));
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_windows_profile_pids(
-        &stdout,
+    let self_cmd_ok = sys
+        .process(self_key)
+        .is_some_and(|process| !process.cmd().is_empty());
+    collect_matching_windows_pids(
+        self_pid,
+        self_cmd_ok,
+        sys.processes()
+            .iter()
+            .map(|(pid, process)| (pid.as_u32(), process.cmd())),
         profile,
-        std::process::id(),
-    ))
+    )
 }
 
 #[cfg(unix)]
@@ -2609,70 +2656,47 @@ fn windows_system_tool(parts: &[&str], fallback: &str) -> PathBuf {
     }
 }
 
-#[cfg(any(windows, test))]
-fn parse_tasklist_pid_exists(stdout: &str, pid: u32) -> bool {
-    let pid_text = pid.to_string();
-    stdout.lines().any(|line| {
-        let trimmed = line.trim();
-        // CSV rows start with `"<image>","<pid>",...`; locale-specific INFO messages do not.
-        if !trimmed.starts_with('"') {
-            return false;
-        }
-        let mut fields = trimmed.split("\",\"");
-        let _image = fields.next();
-        fields
-            .next()
-            .is_some_and(|field| field.trim_matches('"') == pid_text)
-    })
-}
-
 #[cfg(windows)]
 fn windows_pid_exists(pid: u32) -> Option<bool> {
-    let tasklist = windows_system_tool(&["tasklist.exe"], "tasklist");
-    let filter = format!("PID eq {pid}");
-    let output = Command::new(tasklist)
-        .args(["/FI", &filter, "/FO", "CSV", "/NH"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Some(parse_tasklist_pid_exists(&stdout, pid))
+    let self_pid = Pid::from_u32(std::process::id());
+    let target_pid = Pid::from_u32(pid);
+    let mut sys = System::new();
+    let query = if target_pid == self_pid {
+        vec![self_pid]
+    } else {
+        vec![target_pid, self_pid]
+    };
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&query),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    evaluate_windows_pid_exists(
+        sys.process(self_pid).is_some(),
+        sys.process(target_pid).is_some(),
+    )
 }
 
 #[cfg(windows)]
 fn windows_pid_matches_profile(pid: u32, profile: &Path) -> PidProfileMatch {
-    let powershell = windows_system_tool(
-        &["WindowsPowerShell", "v1.0", "powershell.exe"],
-        "powershell.exe",
-    );
-    let script = format!(
-        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
-         $p = Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}'; \
-         if ($p -and $p.CommandLine) {{ [Console]::Out.Write($p.CommandLine) }}"
-    );
-    let Ok(output) = Command::new(powershell)
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return PidProfileMatch::Unknown;
-    };
-    if !output.status.success() {
-        return PidProfileMatch::Unknown;
-    }
-    let cmdline = String::from_utf8_lossy(&output.stdout);
-    if cmdline_matches_profile(&cmdline, profile) {
-        PidProfileMatch::Matches
+    let self_pid = Pid::from_u32(std::process::id());
+    let target_pid = Pid::from_u32(pid);
+    let mut sys = System::new();
+    let query = if target_pid == self_pid {
+        vec![self_pid]
     } else {
-        PidProfileMatch::DoesNotMatch
-    }
+        vec![target_pid, self_pid]
+    };
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&query),
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
+    evaluate_windows_pid_match(
+        sys.process(self_pid).map(sysinfo::Process::cmd),
+        sys.process(target_pid).map(sysinfo::Process::cmd),
+        profile,
+    )
 }
 
 #[cfg(unix)]
@@ -3191,19 +3215,64 @@ mod tests {
     }
 
     #[test]
-    fn parse_tasklist_pid_exists_handles_csv_and_localized_info() {
-        assert!(parse_tasklist_pid_exists(
-            "\"chrome.exe\",\"4242\",\"Console\",\"1\",\"70,328 K\"\r\n",
-            4242
-        ));
-        assert!(!parse_tasklist_pid_exists(
-            "INFO: No tasks are running which match the specified criteria.\r\n",
-            4242
-        ));
-        assert!(!parse_tasklist_pid_exists(
-            "\"chrome.exe\",\"42420\",\"Console\",\"1\",\"70,328 K\"\r\n",
-            4242
-        ));
+    fn windows_pid_probe_evaluators_fail_closed_without_self_sentinel() {
+        let profile = Path::new(r"G:\Temp With Spaces\da-chrome-profile-10-0");
+        let self_cmd = vec![OsString::from("da.exe")];
+        let matching_eq = vec![
+            OsString::from(r"C:\Program Files\Google\Chrome\chrome.exe"),
+            OsString::from(r"--user-data-dir=G:\Temp With Spaces\da-chrome-profile-10-0"),
+        ];
+        let matching_split = vec![
+            OsString::from("chrome.exe"),
+            OsString::from("--user-data-dir"),
+            OsString::from(r"G:\Temp With Spaces\da-chrome-profile-10-0"),
+        ];
+        let prefix_collision = vec![
+            OsString::from("chrome.exe"),
+            OsString::from(r"--user-data-dir=G:\Temp With Spaces\da-chrome-profile-10-00"),
+        ];
+        let subpath_collision = vec![
+            OsString::from("chrome.exe"),
+            OsString::from(r"--user-data-dir=G:\Temp With Spaces\da-chrome-profile-10-0\sub"),
+        ];
+
+        assert_eq!(evaluate_windows_pid_exists(false, true), None);
+        assert_eq!(evaluate_windows_pid_exists(false, false), None);
+        assert_eq!(evaluate_windows_pid_exists(true, true), Some(true));
+        assert_eq!(evaluate_windows_pid_exists(true, false), Some(false));
+
+        assert_eq!(
+            evaluate_windows_pid_match(None, Some(&matching_eq), profile),
+            PidProfileMatch::Unknown
+        );
+        assert_eq!(
+            evaluate_windows_pid_match(Some(&[]), Some(&matching_eq), profile),
+            PidProfileMatch::Unknown
+        );
+        assert_eq!(
+            evaluate_windows_pid_match(Some(&self_cmd), Some(&matching_eq), profile),
+            PidProfileMatch::Matches
+        );
+        assert_eq!(
+            evaluate_windows_pid_match(Some(&self_cmd), Some(&matching_split), profile),
+            PidProfileMatch::Matches
+        );
+        assert_eq!(
+            evaluate_windows_pid_match(Some(&self_cmd), Some(&prefix_collision), profile),
+            PidProfileMatch::DoesNotMatch
+        );
+        assert_eq!(
+            evaluate_windows_pid_match(Some(&self_cmd), Some(&subpath_collision), profile),
+            PidProfileMatch::DoesNotMatch
+        );
+        assert_eq!(
+            evaluate_windows_pid_match(Some(&self_cmd), Some(&[]), profile),
+            PidProfileMatch::DoesNotMatch
+        );
+        assert_eq!(
+            evaluate_windows_pid_match(Some(&self_cmd), None, profile),
+            PidProfileMatch::DoesNotMatch
+        );
     }
 
     #[test]
@@ -4953,17 +5022,91 @@ mod tests {
     }
 
     #[test]
-    fn parse_windows_profile_pids_filters_self_and_matches_exact_profile() {
+    fn collect_matching_windows_pids_filters_self_matches_exact_profile_and_fails_closed() {
         let profile = Path::new(r"G:\Temp\da-chrome-profile-42-0");
-        let output = "\
-101\t\"C:\\Program Files\\Google\\Chrome\\chrome.exe\" --user-data-dir=G:\\Temp\\da-chrome-profile-42-0\n\
-102\t\"C:\\Program Files\\Google\\Chrome\\chrome.exe\" --type=utility --user-data-dir=\"G:\\Temp\\da-chrome-profile-42-0\"\n\
-103\t\"C:\\Program Files\\Google\\Chrome\\chrome.exe\" --user-data-dir=G:\\Temp\\da-chrome-profile-42-00\n\
-999\tda.exe --user-data-dir=G:\\Temp\\da-chrome-profile-42-0\n";
+        let a = vec![
+            OsString::from(r"C:\Program Files\Google\Chrome\chrome.exe"),
+            OsString::from(r"--user-data-dir=G:\Temp\da-chrome-profile-42-0"),
+        ];
+        let b = vec![
+            OsString::from(r"C:\Program Files\Google\Chrome\chrome.exe"),
+            OsString::from("--type=utility"),
+            OsString::from(r"--user-data-dir=G:\Temp\da-chrome-profile-42-0"),
+        ];
+        let c = vec![
+            OsString::from(r"C:\Program Files\Google\Chrome\chrome.exe"),
+            OsString::from(r"--user-data-dir=G:\Temp\da-chrome-profile-42-00"),
+        ];
+        let self_args = vec![
+            OsString::from("da.exe"),
+            OsString::from(r"--user-data-dir=G:\Temp\da-chrome-profile-42-0"),
+        ];
+        let entries: Vec<(u32, &[OsString])> = vec![
+            (0, a.as_slice()),
+            (102, b.as_slice()),
+            (101, a.as_slice()),
+            (102, b.as_slice()),
+            (103, c.as_slice()),
+            (999, self_args.as_slice()),
+        ];
         assert_eq!(
-            parse_windows_profile_pids(output, profile, 999),
+            collect_matching_windows_pids(999, true, entries.iter().copied(), profile)
+                .expect("healthy snapshot must return matching pids"),
             vec![101, 102]
         );
+        let err = collect_matching_windows_pids(999, false, entries, profile)
+            .expect_err("missing self sentinel must fail closed");
+        assert!(
+            err.contains("could not inspect running processes"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sysinfo_probes_inspect_self_and_child_profile() {
+        assert_eq!(windows_pid_exists(std::process::id()), Some(true));
+        assert_eq!(windows_pid_exists(u32::MAX), Some(false));
+
+        let profile = create_profile().expect("create temp profile");
+        let other_profile = create_profile().expect("create unrelated temp profile");
+        let mut child = spawn_sleeping_process_for_profile(Some(&profile));
+        let pid = child.id();
+
+        // Wait briefly for the spawned helper to become visible to Win32 process queries.
+        let mut matched = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if windows_pid_matches_profile(pid, &profile) == PidProfileMatch::Matches {
+                matched = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(matched, "expected sysinfo to match spawned child pid {pid}");
+        assert_eq!(
+            windows_pid_matches_profile(pid, &other_profile),
+            PidProfileMatch::DoesNotMatch
+        );
+        assert_eq!(
+            find_profile_pids_windows(&profile).expect("scan matching profile"),
+            vec![pid]
+        );
+        assert!(
+            find_profile_pids_windows(&other_profile)
+                .expect("scan unrelated profile")
+                .is_empty()
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(windows_pid_exists(pid), Some(false));
+        assert_eq!(
+            windows_pid_matches_profile(pid, &profile),
+            PidProfileMatch::DoesNotMatch
+        );
+        let _ = fs::remove_dir_all(&profile);
+        let _ = fs::remove_dir_all(&other_profile);
     }
 
     #[test]

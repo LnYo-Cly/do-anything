@@ -39,7 +39,7 @@ db = [
     "dep:rustls",
 ]
 # The `browser.*` steps and the Chrome DevTools Protocol client they need.
-browser = ["dep:schemars", "dep:tungstenite"]
+browser = ["dep:schemars", "dep:tungstenite", "dep:sysinfo"]
 # Loopback-only (`127.0.0.1`) CDP Screencast & human takeover bridge
 # (`da session preview-bridge`), single-file `da playground`, and MV3 Chrome
 # extension bridge (`da browser-bridge`). Enabled by default with zero new crates.
@@ -111,6 +111,10 @@ win-screenshot = { version = "4.0", optional = true }
 # before resuming the child, so intermediate parent exits never orphan
 # descendants. Reuses `windows` and `indexmap` already in `Cargo.lock`.
 process-wrap = { version = "11.0", default-features = false, features = ["std", "job-object", "kill-on-drop"], optional = true }
+# Safe Win32 process enumeration and command-line inspection (`ProcessCommandLineInformation`)
+# for `browser` session teardown without spawning `powershell.exe` or `tasklist.exe`.
+# Reuses `windows` 0.62 and `memchr` already in `Cargo.lock`.
+sysinfo = { version = "0.38", default-features = false, features = ["system"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Pure-Rust synchronous D-Bus client (`async-io`, no `tokio`) for AT-SPI2.
