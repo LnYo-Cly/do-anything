@@ -61,7 +61,7 @@ for workflow in "$@"; do
       indent = index($0, "RUST_TEST_THREADS:") - 1
       if (value == want && indent <= steps_indent) bound = 1
     }
-    /cargo[[:space:]]+test[^\n]*--test[[:space:]]+browser/ {
+    /cargo[[:space:]]+test[^\n]*(--test[[:space:]]+(browser|browser_session|live_preview|shadow_dom)|--features[[:space:]]+browser)/ {
       runs_browser = 1
       if ($0 ~ /--test-threads=2/ || $0 ~ /RUST_TEST_THREADS=2/) bound = 1
     }

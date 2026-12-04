@@ -109,6 +109,15 @@ jobs:
   other_tests:
     name: Other tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      # `other_tests` also executes Chrome-launching suites (`browser_session`,
+      # `shadow_dom`, `live_preview`, `repair`, etc.) under both default and
+      # `--features browser` matrices. Match the `browser` job's thread cap and
+      # runner-contention timeouts; explicit `--test-threads=1` on desktop steps
+      # still takes precedence.
+      RUST_TEST_THREADS: "2"
+      DA_BROWSER_NAVIGATION_TIMEOUT_MS: "90000"
+      DA_BROWSER_LAUNCH_TIMEOUT_MS: "90000"
     strategy:
       fail-fast: false
       matrix:
