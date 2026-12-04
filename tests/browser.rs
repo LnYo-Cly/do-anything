@@ -12171,3 +12171,188 @@ steps:
     stop.store(true, Ordering::Relaxed);
     let _ = srv_handle.join();
 }
+
+#[test]
+fn click_settles_deferred_dom_sort_before_immediate_read() {
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    let server = TestServer::start();
+    let Some(_guard) = chrome_test(&server) else {
+        return;
+    };
+    let dir = TempDir::new("browser-click-settle");
+
+    let listener = support::bind_browser_safe_listener();
+    let port = listener.local_addr().expect("addr").port();
+    let origin = format!("http://127.0.0.1:{port}");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let html = r#"<!doctype html><html><body>
+      <table id="tbl">
+        <thead><tr><th>Name</th><th id="age-col" style="cursor:pointer;padding:12px;">Age</th></tr></thead>
+        <tbody><tr id="first-row"><td>Airi Satou</td><td>33</td></tr></tbody>
+      </table>
+      <script>
+        const th = document.getElementById('age-col');
+        th.addEventListener('click', () => {
+          // Mimics DataTables 2.x deferred sort redraw via setTimeout(..., 10).
+          setTimeout(() => {
+            document.getElementById('first-row').innerHTML = '<td>Shou Itou</td><td>20</td>';
+          }, 10);
+        });
+      </script>
+    </body></html>"#;
+
+    let srv_handle = thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                        html.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let case = dir.write(
+        "click-settle.yaml",
+        &format!(
+            r##"name: Click settles deferred macrotask DOM redraw before immediate read
+steps:
+  - browser.open:
+      url: "{origin}/sort"
+      headless: true
+      width: 1280
+      height: 800
+  - browser.click:
+      css: "#age-col"
+  - browser.read:
+      css: "#first-row"
+    expect:
+      - path: $.text
+        contains: "Shou Itou"
+"##
+        ),
+    );
+
+    let out = run_da_in(
+        dir.path(),
+        &["--output", "json", "run", path_str(&case), "--no-bundle"],
+    );
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
+
+    assert_eq!(
+        exit_code(&out),
+        Some(0),
+        "deferred click settle case must pass: stdout={}\nstderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+}
+
+#[test]
+fn click_settle_propagates_deferred_unhandled_dialog() {
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    let server = TestServer::start();
+    let Some(_guard) = chrome_test(&server) else {
+        return;
+    };
+    let dir = TempDir::new("browser-click-settle-dialog");
+
+    let listener = support::bind_browser_safe_listener();
+    let port = listener.local_addr().expect("addr").port();
+    let origin = format!("http://127.0.0.1:{port}");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let html = r#"<!doctype html><html><body>
+      <button id="deferred-alert" style="padding:12px;">Trigger</button>
+      <script>
+        document.getElementById('deferred-alert').addEventListener('click', () => {
+          setTimeout(() => alert('deferred boom'), 0);
+        });
+      </script>
+    </body></html>"#;
+
+    let srv_handle = thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                        html.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let case = dir.write(
+        "click-settle-dialog.yaml",
+        &format!(
+            r##"name: Deferred alert during post-click settle still fails fast
+steps:
+  - browser.open:
+      url: "{origin}/dialog"
+      headless: true
+      width: 1280
+      height: 800
+  - browser.click:
+      css: "#deferred-alert"
+"##
+        ),
+    );
+
+    let out = run_da_in(
+        dir.path(),
+        &["--output", "json", "run", path_str(&case), "--no-bundle"],
+    );
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
+
+    assert_eq!(
+        exit_code(&out),
+        Some(1),
+        "deferred unhandled dialog must fail fast: stdout={}\nstderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let body = stdout(&out);
+    assert!(
+        body.contains("deferred boom") && body.contains("dialog"),
+        "failure output must mention the deferred dialog message: {body}"
+    );
+}

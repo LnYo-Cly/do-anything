@@ -502,6 +502,32 @@ pub(crate) fn call_extract(
 }
 
 /// Requests the next bounded autonomous action or terminal verdict from `genai`.
+fn build_act_step_system_prompt(
+    has_visual: bool,
+    visual_coord_hint: &str,
+    som_hint: &str,
+) -> String {
+    if has_visual {
+        format!(
+            "You drive one step of a bounded interactive automation loop to accomplish `goal` (see `step_index` of `max_steps`, `snapshot`, `history`, `available_actions`, and optional masked screenshot). Reply ONLY with a JSON object.\n\
+         When another action is needed, set `status` to \"continue\" and return ONE `action`:\n\
+         - {{\"status\":\"continue\",\"summary\":\"<short step note>\",\"action\":{{\"kind\":\"step\",\"use\":\"<action from available_actions>\",\"with\":{{...}}}},\"confidence\":<0..1 or null>}}\n\
+         - {visual_coord_hint}:\n\
+           {{\"status\":\"continue\",\"summary\":\"<short note>\",\"action\":{{\"kind\":\"locate_click\",\"x\":<number>,\"y\":<number>}},\"confidence\":<0..1 or null>}}\n\
+           OR {{\"status\":\"continue\",\"summary\":\"<short note>\",\"action\":{{\"kind\":\"locate_type\",\"x\":<number>,\"y\":<number>,\"text\":\"<text>\"}},\"confidence\":<0..1 or null>}}{som_hint}\n\
+         Action conventions for `step`: pass top-level `ref` from `snapshot` when available (e.g. `browser.click` with `{{\"ref\":\"e1\"}}` plus optional `\"button\":\"left\"|\"right\"|\"middle\"` and `\"count\":1|2`, `browser.type` with `{{\"ref\":\"e2\",\"text\":\"...\"}}`, `browser.select` with `{{\"ref\":\"e3\",\"value\":\"...\"}}` or `\"label\"`/`\"index\"`, `browser.press` with `{{\"key\":\"Enter\"}}` or chords like `\"Control+s\"`/`\"Ctrl+Shift+Z\"`, `browser.wait` with a unique locator such as `{{\"role\":\"searchbox\"}}`, `{{\"role\":\"option\",\"nth\":0}}`, `{{\"role\":\"option\",\"name\":\"...\"}}`, `{{\"text\":\"...\"}}`, `{{\"css\":\"...\"}}`, or `{{\"url_contains\":\"...\"}}` plus optional `\"timeout_ms\":5000` — never `\"timeout\"`); never nest arguments under a `target` field.\n\
+         For lazy modals or live search/autocomplete inputs, if the modal or suggestions have not appeared yet, call `browser.wait` for the expected control or option (e.g. `{{\"role\":\"searchbox\",\"timeout_ms\":5000}}` or `{{\"role\":\"option\",\"nth\":0,\"timeout_ms\":5000}}`) and prefer clicking the matching result `ref` once loaded rather than pressing `Enter` before results appear; note that masked inputs in screenshots still expose their live `value` and `focused` state in `snapshot`.\n\
+         When `goal` is complete and verified, return {{\"status\":\"done\",\"summary\":\"<what succeeded>\",\"reason\":\"<evidence>\",\"action\":null,\"confidence\":<0..1 or null>}}.\n\
+         If `goal` cannot succeed, return {{\"status\":\"failed\",\"summary\":\"<what blocked progress>\",\"reason\":\"<details>\",\"action\":null,\"confidence\":<0..1 or null>}}."
+        )
+    } else {
+        "You drive one step of a bounded interactive automation loop to accomplish `goal` (see `step_index` of `max_steps`, `history`, `available_actions`, and `evidence`). Reply ONLY with a JSON object:\n\
+         - Next step: {\"status\":\"continue\",\"summary\":\"<short note>\",\"action\":{\"kind\":\"step\",\"use\":\"<action from available_actions>\",\"with\":{...}},\"confidence\":<0..1 or null>}\n\
+         - Complete: {\"status\":\"done\",\"summary\":\"<what succeeded>\",\"reason\":\"<evidence>\",\"action\":null,\"confidence\":<0..1 or null>}\n\
+         - Impossible/blocked: {\"status\":\"failed\",\"summary\":\"<what failed>\",\"reason\":\"<details>\",\"action\":null,\"confidence\":<0..1 or null>}.".to_string()
+    }
+}
+
 pub(crate) fn call_act_step(
     spec: &BuiltinModelSpec,
     timeout_ms: u64,
@@ -556,24 +582,7 @@ pub(crate) fn call_act_step(
     } else {
         ""
     };
-    let system_prompt = if has_visual {
-        format!(
-            "You drive one step of a bounded interactive automation loop to accomplish `goal` (see `step_index` of `max_steps`, `snapshot`, `history`, `available_actions`, and optional masked screenshot). Reply ONLY with a JSON object.\n\
-         When another action is needed, set `status` to \"continue\" and return ONE `action`:\n\
-         - {{\"status\":\"continue\",\"summary\":\"<short step note>\",\"action\":{{\"kind\":\"step\",\"use\":\"<action from available_actions>\",\"with\":{{...}}}},\"confidence\":<0..1 or null>}}\n\
-         - {visual_coord_hint}:\n\
-           {{\"status\":\"continue\",\"summary\":\"<short note>\",\"action\":{{\"kind\":\"locate_click\",\"x\":<number>,\"y\":<number>}},\"confidence\":<0..1 or null>}}\n\
-           OR {{\"status\":\"continue\",\"summary\":\"<short note>\",\"action\":{{\"kind\":\"locate_type\",\"x\":<number>,\"y\":<number>,\"text\":\"<text>\"}},\"confidence\":<0..1 or null>}}{som_hint}\n\
-         Action conventions for `step`: pass top-level `ref` from `snapshot` when available (e.g. `browser.click` with `{{\"ref\":\"e1\"}}` plus optional `\"button\":\"left\"|\"right\"|\"middle\"` and `\"count\":1|2`, `browser.type` with `{{\"ref\":\"e2\",\"text\":\"...\"}}`, `browser.select` with `{{\"ref\":\"e3\",\"value\":\"...\"}}` or `\"label\"`/`\"index\"`, `browser.press` with `{{\"key\":\"Enter\"}}` or chords like `\"Control+s\"`/`\"Ctrl+Shift+Z\"`); never nest arguments under a `target` field.\n\
-         When `goal` is complete and verified, return {{\"status\":\"done\",\"summary\":\"<what succeeded>\",\"reason\":\"<evidence>\",\"action\":null,\"confidence\":<0..1 or null>}}.\n\
-         If `goal` cannot succeed, return {{\"status\":\"failed\",\"summary\":\"<what blocked progress>\",\"reason\":\"<details>\",\"action\":null,\"confidence\":<0..1 or null>}}."
-        )
-    } else {
-        "You drive one step of a bounded interactive automation loop to accomplish `goal` (see `step_index` of `max_steps`, `history`, `available_actions`, and `evidence`). Reply ONLY with a JSON object:\n\
-         - Next step: {\"status\":\"continue\",\"summary\":\"<short note>\",\"action\":{\"kind\":\"step\",\"use\":\"<action from available_actions>\",\"with\":{...}},\"confidence\":<0..1 or null>}\n\
-         - Complete: {\"status\":\"done\",\"summary\":\"<what succeeded>\",\"reason\":\"<evidence>\",\"action\":null,\"confidence\":<0..1 or null>}\n\
-         - Impossible/blocked: {\"status\":\"failed\",\"summary\":\"<what failed>\",\"reason\":\"<details>\",\"action\":null,\"confidence\":<0..1 or null>}.".to_string()
-    };
+    let system_prompt = build_act_step_system_prompt(has_visual, visual_coord_hint, som_hint);
 
     let (obj, audit) = exec_structured_op(
         spec,
@@ -1350,5 +1359,15 @@ mod tests {
             coord_mode: None,
         };
         assert!(validate_spec(&bad_env).is_err());
+    }
+
+    #[test]
+    fn act_step_system_prompt_documents_browser_wait_and_async_modal_conventions() {
+        let prompt = build_act_step_system_prompt(true, "visual hint", "");
+        assert!(prompt.contains("browser.wait"));
+        assert!(prompt.contains("\"timeout_ms\":5000"));
+        assert!(prompt.contains("never `\"timeout\"`"));
+        assert!(prompt.contains("{\"role\":\"option\",\"nth\":0}"));
+        assert!(prompt.contains("focused"));
     }
 }
