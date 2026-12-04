@@ -1,0 +1,172 @@
+name: Auto Release
+
+# Automatically cuts a GitHub Release (`vX.Y.Z` cross-platform binaries and
+# SHA256SUMS) immediately after green `CI` on `main`, scoped to product/runtime
+# changes. Serialized concurrency (`cancel-in-progress: false`) ships single
+# fixes immediately while coalescing rapid merge bursts into one queued build.
+#
+# Publishing to crates.io stays disabled by default and is only triggered when
+# explicitly opted in via `workflow_dispatch`.
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional explicit version (e.g. 0.2.0); leave blank to auto-detect"
+        required: false
+        default: ""
+        type: string
+      force:
+        description: "Force a release even if no qualifying product files changed since last v* tag"
+        required: false
+        default: false
+        type: boolean
+      publish_crates_io:
+        description: "Also publish to crates.io (disabled by default)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan release
+    if: >-
+      github.repository == 'LnYo-Cly/do-anything'
+      && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      should_release: ${{ steps.plan.outputs.should_release }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      head_sha: ${{ steps.plan.outputs.head_sha }}
+      bump: ${{ steps.plan.outputs.bump }}
+      reason: ${{ steps.plan.outputs.reason }}
+    steps:
+      - name: Checkout main with full history and tags
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Select verified green commit
+        id: target
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          MAIN_SHA="$(git rev-parse HEAD)"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "sha=$MAIN_SHA" >> "$GITHUB_OUTPUT"
+            echo "Manual dispatch targeting main HEAD: $MAIN_SHA"
+            exit 0
+          fi
+
+          ci_green() {
+            local sha="$1"
+            local state
+            state="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?branch=main&head_sha=${sha}&per_page=5" \
+              -q '.workflow_runs | if length == 0 then "none"
+                  elif any(.[]; .status == "completed" and .conclusion == "success") then "success"
+                  elif any(.[]; .status != "completed") then "pending"
+                  else "failed" end' 2>/dev/null || echo "unknown")"
+            echo "CI state on ${sha}: ${state}" >&2
+            [[ "$state" == "success" ]]
+          }
+
+          # Coalesce rapid merges to main HEAD only when CI is already green there;
+          # otherwise release the verified commit that triggered this workflow_run.
+          if ci_green "$MAIN_SHA"; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "sha=$MAIN_SHA" >> "$GITHUB_OUTPUT"
+            echo "Coalescing to verified green main HEAD: $MAIN_SHA"
+          elif [[ -n "${RUN_SHA:-}" && "$RUN_SHA" != "$MAIN_SHA" ]] && ci_green "$RUN_SHA"; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "sha=$RUN_SHA" >> "$GITHUB_OUTPUT"
+            echo "Releasing verified green triggering commit: $RUN_SHA"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "sha=${RUN_SHA:-$MAIN_SHA}" >> "$GITHUB_OUTPUT"
+            echo "Waiting for CI to complete green on target commit."
+          fi
+
+      - name: Plan release
+        id: plan
+        env:
+          READY: ${{ steps.target.outputs.ready }}
+          TARGET_SHA: ${{ steps.target.outputs.sha }}
+          OVERRIDE_VERSION: ${{ inputs.version }}
+          FORCE_RELEASE: ${{ inputs.force }}
+          RELEASE_AI_API_KEY: ${{ secrets.RELEASE_AI_API_KEY }}
+          RELEASE_AI_BASE_URL: ${{ secrets.RELEASE_AI_BASE_URL || vars.RELEASE_AI_BASE_URL }}
+          RELEASE_AI_MODEL: ${{ secrets.RELEASE_AI_MODEL || vars.RELEASE_AI_MODEL }}
+        run: |
+          set -euo pipefail
+          if [[ "$READY" != "true" ]]; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "reason=waiting_for_green_ci" >> "$GITHUB_OUTPUT"
+            echo "head_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
+            echo "version=" >> "$GITHUB_OUTPUT"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            echo "bump=none" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          ARGS=(plan --head "$TARGET_SHA" --notes-out "${RUNNER_TEMP}/release-notes.md" --github-output "$GITHUB_OUTPUT")
+          if [[ -n "${OVERRIDE_VERSION:-}" ]]; then
+            ARGS+=(--override-version "$OVERRIDE_VERSION")
+          fi
+          if [[ "${FORCE_RELEASE:-false}" == "true" ]]; then
+            ARGS+=(--force)
+          fi
+          python3 scripts/release/detect-release.py "${ARGS[@]}"
+
+      - name: Upload planned release notes
+        if: steps.plan.outputs.should_release == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: auto-release-notes-${{ github.run_id }}
+          path: ${{ runner.temp }}/release-notes.md
+          if-no-files-found: ignore
+          retention-days: 1
+
+      - name: Summary
+        run: |
+          {
+            echo "### Auto Release Plan"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Should release | \`${{ steps.plan.outputs.should_release }}\` |"
+            echo "| Reason | \`${{ steps.plan.outputs.reason }}\` |"
+            echo "| Target SHA | \`${{ steps.plan.outputs.head_sha }}\` |"
+            echo "| Next tag | \`${{ steps.plan.outputs.tag }}\` (\`${{ steps.plan.outputs.bump }}\`) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Release
+    needs: plan
+    if: needs.plan.outputs.should_release == 'true'
+    uses: ./.github/workflows/release.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      ref: ${{ needs.plan.outputs.head_sha }}
+      notes_artifact: auto-release-notes-${{ github.run_id }}
+      publish_crates_io: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_crates_io == true }}
+    secrets: inherit
