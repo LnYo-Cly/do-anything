@@ -10032,6 +10032,9 @@ fn click_actionable(
     let bounds = bounds_from_actionable(&actionable, (session.width, session.height));
     let located = actionable.located;
     let (x, y) = (actionable.x, actionable.y);
+    // Omit a preceding `mouseMoved`: in Chromium `--headless=new`, `mouseMoved`
+    // waits for `BeginMainFrame` and can hang on a backgrounded tab (for example
+    // right after an earlier click opened a new foreground tab).
     let cdp_button = button.as_cdp();
     let mask = button.buttons_mask();
     for click_index in 1..=count {
@@ -10053,6 +10056,7 @@ fn click_actionable(
             )?;
         }
     }
+    settle_post_click_frames(session, deadline, dialog)?;
     session.last_target_bounds = Some(bounds);
     // A click may navigate, which detaches the element. The click itself
     // succeeded, so a text that can no longer be read is not a failure unless
@@ -10754,6 +10758,7 @@ fn click_at(
         }));
     }
     dispatch_pointer_click(session, at, button, count, deadline, dialog)?;
+    settle_post_click_frames(session, deadline, dialog)?;
     session.ensure_current_page_origin_allowed_with_dialog(dialog)?;
     session.last_target_bounds = Some(bounds_from_point(at.x, at.y, width, height));
     Ok(attach_dialog(coordinate_result(at, width, height), dialog))
@@ -11615,6 +11620,45 @@ fn flush_scroll_frames(
     )
     .map(|_| ())
     .map_err(|failure| failure.step("could not settle scroll state", timeout_or_execution))
+}
+
+/// Waits up to two animation frames (capped at 50 ms for throttled tabs, and
+/// resolving immediately when the tab is or becomes hidden) so deferred click
+/// handlers such as framework commits or short `setTimeout` redraws settle
+/// before a subsequent read inspects the DOM.
+///
+/// Calls `Connection::evaluate_async` directly instead of `page_evaluate_async`
+/// so a non-fatal settle timeout or navigation never calls `PageScope::failure`
+/// (which drains `Target.*` and `Network.*` events from the connection queue).
+/// Fail-fast JS dialogs opened by deferred handlers still propagate immediately.
+fn settle_post_click_frames(
+    session: &mut BrowserSession,
+    deadline: Deadline,
+    dialog: &mut DialogContext,
+) -> Result<(), StepError> {
+    if dialog.is_fail_fast_triggered() || deadline.passed() {
+        return Ok(());
+    }
+    let scope = session.scope();
+    let Ok(connection) = session.connection_mut() else {
+        return Ok(());
+    };
+    let settle_deadline = deadline.capped(Duration::from_millis(250));
+    let watch = dialog.watch(&scope.session_id);
+    match connection.evaluate_async(
+        &scope.session_id,
+        "new Promise(resolve => { let done = false; const finish = () => { if (!done) { done = true; document.removeEventListener('visibilitychange', onVis); resolve(true); } }; const onVis = () => { if (document.visibilityState === 'hidden') finish(); }; if (document.visibilityState === 'hidden') { finish(); return; } document.addEventListener('visibilitychange', onVis, { once: true }); setTimeout(finish, 50); requestAnimationFrame(() => requestAnimationFrame(finish)); })",
+        false,
+        settle_deadline,
+        |event| scope.is_terminal(event),
+        Some(watch),
+    ) {
+        Ok(_) => Ok(()),
+        Err(error) if dialog.is_fail_fast_triggered() => Err(scope
+            .failure(connection, error)
+            .step("could not settle click state", timeout_or_execution)),
+        Err(_) => Ok(()),
+    }
 }
 
 /// JavaScript capturing the current scroll offsets across the top document,

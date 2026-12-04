@@ -1012,7 +1012,7 @@ impl<F: AxChildFetcher> TreeBuilder<'_, F> {
                     .to_string();
                 let backend_id = node.get("backendDOMNodeId").and_then(Value::as_i64);
                 let value_prop = node.pointer("/value/value").cloned();
-                let states = extract_states(node);
+                let states = extract_states(node, &role);
                 let child_ids: Vec<String> = node
                     .get("childIds")
                     .and_then(Value::as_array)
@@ -1267,8 +1267,31 @@ impl<F: AxChildFetcher> TreeBuilder<'_, F> {
         frame_chain: &[FrameRef],
         visited_frames: &mut Vec<String>,
     ) -> Vec<Value> {
+        let prioritized: Vec<String>;
+        let ordered_ids: &[String] = if depth == 0
+            && child_ids.len() > 1
+            && child_ids
+                .iter()
+                .any(|cid| subtree_contains_modal(&self.frames[frame_idx], cid))
+        {
+            let mut modal_first = Vec::with_capacity(child_ids.len());
+            let mut rest = Vec::new();
+            for cid in child_ids {
+                if subtree_contains_modal(&self.frames[frame_idx], cid) {
+                    modal_first.push(cid.clone());
+                } else {
+                    rest.push(cid.clone());
+                }
+            }
+            modal_first.extend(rest);
+            prioritized = modal_first;
+            &prioritized
+        } else {
+            child_ids
+        };
+
         let mut out = Vec::new();
-        for child_id in child_ids {
+        for child_id in ordered_ids {
             if self.fatal_error.is_some()
                 || (self.truncated && (depth > self.max_depth || self.emitted >= self.max_nodes))
             {
@@ -1293,7 +1316,60 @@ impl<F: AxChildFetcher> TreeBuilder<'_, F> {
     }
 }
 
-fn extract_states(node: &Value) -> Vec<(String, Value)> {
+/// Checks already-loaded AX nodes in `frame` within a tight depth/node budget
+/// for an active modal/dialog portal (`dialog`, `alertdialog`, or `modal: true`)
+/// so top-level portals appended to `<body>` are surfaced before `max_nodes`
+/// truncates them.
+fn subtree_contains_modal(frame: &AxFrameStore, start_id: &str) -> bool {
+    const MAX_SCAN_DEPTH: usize = 6;
+    const MAX_SCAN_NODES: usize = 64;
+
+    let mut stack: Vec<(&str, usize)> = vec![(start_id, 0)];
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut visited = 0usize;
+
+    while let Some((id, depth)) = stack.pop() {
+        if visited >= MAX_SCAN_NODES || !seen.insert(id) {
+            continue;
+        }
+        visited += 1;
+        let Some(node) = frame.nodes.get(id) else {
+            continue;
+        };
+        let ignored = node.get("ignored").and_then(Value::as_bool) == Some(true);
+        if !ignored {
+            let role = node
+                .pointer("/role/value")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if matches!(role, "dialog" | "alertdialog") {
+                return true;
+            }
+            let has_modal_prop = node
+                .get("properties")
+                .and_then(Value::as_array)
+                .is_some_and(|props| {
+                    props.iter().any(|prop| {
+                        prop.get("name").and_then(Value::as_str) == Some("modal")
+                            && prop.pointer("/value/value") == Some(&Value::Bool(true))
+                    })
+                });
+            if has_modal_prop {
+                return true;
+            }
+        }
+        if depth < MAX_SCAN_DEPTH
+            && let Some(children) = node.get("childIds").and_then(Value::as_array)
+        {
+            for cid in children.iter().rev().filter_map(Value::as_str) {
+                stack.push((cid, depth + 1));
+            }
+        }
+    }
+    false
+}
+
+fn extract_states(node: &Value, role: &str) -> Vec<(String, Value)> {
     let mut out = Vec::new();
     let Some(props) = node.get("properties").and_then(Value::as_array) else {
         return out;
@@ -1306,7 +1382,10 @@ fn extract_states(node: &Value) -> Vec<(String, Value)> {
             continue;
         };
         match prop_name {
-            "disabled" | "selected" if val == &Value::Bool(true) => {
+            "disabled" | "selected" | "modal" if val == &Value::Bool(true) => {
+                out.push((prop_name.to_string(), Value::Bool(true)));
+            }
+            "focused" if role != "RootWebArea" && val == &Value::Bool(true) => {
                 out.push((prop_name.to_string(), Value::Bool(true)));
             }
             "expanded" if val.is_boolean() => {
@@ -2313,5 +2392,124 @@ mod tests {
         assert!(!is_recoverable_method_error(&make_failure(
             CdpError::Script("ReferenceError".to_string())
         )));
+    }
+
+    #[test]
+    fn modal_portal_at_end_of_body_is_prioritized_before_max_nodes_and_exposes_focus_and_modal_states()
+     {
+        // Build a large page with 12 background buttons before an end-of-body
+        // modal portal (`dialog` with `modal: true`, focused `searchbox`, selected `option`),
+        // then build with `max_nodes = 8` so background siblings would otherwise truncate the modal.
+        let mut child_ids: Vec<Value> = Vec::new();
+        let mut raw_nodes: Vec<Value> = Vec::new();
+
+        for idx in 0..12 {
+            let id = format!("bg-{idx}");
+            child_ids.push(json!(id));
+            raw_nodes.push(json!({
+                "nodeId": id,
+                "role": { "value": "button" },
+                "name": { "value": format!("Background {idx}") },
+                "backendDOMNodeId": 100 + idx as i64
+            }));
+        }
+        child_ids.push(json!("portal-wrap"));
+        raw_nodes.insert(
+            0,
+            json!({
+                "nodeId": "root",
+                "role": { "value": "RootWebArea" },
+                "name": { "value": "SPA App" },
+                "properties": [{ "name": "focused", "value": { "value": true } }],
+                "childIds": child_ids
+            }),
+        );
+        raw_nodes.push(json!({
+            "nodeId": "portal-wrap",
+            "role": { "value": "generic" },
+            "childIds": ["modal-dlg"]
+        }));
+        raw_nodes.push(json!({
+            "nodeId": "modal-dlg",
+            "role": { "value": "dialog" },
+            "name": { "value": "Search docs" },
+            "backendDOMNodeId": 500,
+            "properties": [{ "name": "modal", "value": { "value": true } }],
+            "childIds": ["search-input", "results-list"]
+        }));
+        raw_nodes.push(json!({
+            "nodeId": "search-input",
+            "role": { "value": "searchbox" },
+            "name": { "value": "Search" },
+            "value": { "value": "Locators" },
+            "backendDOMNodeId": 501,
+            "properties": [{ "name": "focused", "value": { "value": true } }]
+        }));
+        raw_nodes.push(json!({
+            "nodeId": "results-list",
+            "role": { "value": "listbox" },
+            "backendDOMNodeId": 502,
+            "childIds": ["opt-1"]
+        }));
+        raw_nodes.push(json!({
+            "nodeId": "opt-1",
+            "role": { "value": "option" },
+            "name": { "value": "Locators" },
+            "backendDOMNodeId": 503,
+            "properties": [{ "name": "selected", "value": { "value": true } }]
+        }));
+
+        let mut frames = vec![AxFrameStore::from_nodes(
+            None,
+            "loader-1".to_string(),
+            None,
+            "root".to_string(),
+            raw_nodes,
+            true,
+        )];
+        let child_frames_by_owner = HashMap::new();
+        let mut fetcher = NoopFetcher;
+        let mut builder = TreeBuilder {
+            loader_id: "loader-1",
+            frames: &mut frames,
+            child_frames_by_owner: &child_frames_by_owner,
+            fetcher: &mut fetcher,
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_nodes: 8,
+            emitted: 0,
+            next_ref: 1,
+            truncated: false,
+            fatal_error: None,
+            refs: RefStore::default(),
+        };
+        let mut visited_frames = Vec::new();
+        let tree = builder.collect_node(0, "root", 0, "", "", &[], true, &mut visited_frames);
+
+        assert!(builder.fatal_error.is_none());
+        assert!(builder.truncated);
+        assert_eq!(
+            tree[0]["role"], "dialog",
+            "end-of-body modal portal must be surfaced first before background siblings: {tree:?}"
+        );
+        assert_eq!(tree[0]["modal"], true);
+        let search_node = &tree[0]["children"][0];
+        assert_eq!(search_node["role"], "searchbox");
+        assert_eq!(search_node["focused"], true);
+        assert_eq!(search_node["value"], "Locators");
+        let option_node = &tree[0]["children"][1]["children"][0];
+        assert_eq!(option_node["role"], "option");
+        assert_eq!(option_node["name"], "Locators");
+        assert_eq!(option_node["selected"], true);
+
+        // `RootWebArea` must not emit `"focused": true`, whereas focused controls must.
+        let root_focus_node = json!({
+            "role": { "value": "RootWebArea" },
+            "properties": [{ "name": "focused", "value": { "value": true } }]
+        });
+        assert!(extract_states(&root_focus_node, "RootWebArea").is_empty());
+        assert_eq!(
+            extract_states(&root_focus_node, "searchbox"),
+            vec![("focused".to_string(), Value::Bool(true))]
+        );
     }
 }
