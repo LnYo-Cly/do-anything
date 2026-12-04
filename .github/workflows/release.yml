@@ -1,11 +1,55 @@
 name: Release
 
 on:
+  workflow_call:
+    inputs:
+      version:
+        description: "Release version (SemVer without leading v, e.g. 0.2.0)"
+        required: true
+        type: string
+      ref:
+        description: "Git ref or commit SHA to build and release"
+        required: false
+        default: "main"
+        type: string
+      notes_artifact:
+        description: "Optional pre-generated release notes artifact name from caller workflow"
+        required: false
+        default: ""
+        type: string
+      publish_crates_io:
+        description: "Publish to crates.io after GitHub Release (disabled by default)"
+        required: false
+        default: false
+        type: boolean
+    secrets:
+      CARGO_REGISTRY_TOKEN:
+        required: false
+      RELEASE_AI_API_KEY:
+        required: false
+      RELEASE_AI_BASE_URL:
+        required: false
+      RELEASE_AI_MODEL:
+        required: false
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version override (e.g. 0.2.0); leave blank to use Cargo.toml version"
+        required: false
+        default: ""
+        type: string
+      publish_crates_io:
+        description: "Publish to crates.io after GitHub Release (disabled by default)"
+        required: false
+        default: false
+        type: boolean
   push:
     tags: ["v*"]
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - .github/workflows/auto-release.yml
+      - scripts/release/**
       - docs/releases/**
       - Cargo.toml
       - Cargo.lock
@@ -19,25 +63,107 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      ref: ${{ steps.version.outputs.ref }}
+      checkout_ref: ${{ steps.version.outputs.checkout_ref }}
+      sync_version: ${{ steps.version.outputs.sync_version }}
+      should_publish: ${{ steps.version.outputs.should_publish }}
+      publish_crates_io: ${{ steps.version.outputs.publish_crates_io }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || '' }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Verify release automation scripts
+        run: python3 -B -m unittest discover -s scripts/release -p "test_*.py" -v
+
       - id: version
-        name: Check version and release notes
+        name: Resolve version and sync manifest
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH_CRATES_IO: ${{ inputs.publish_crates_io }}
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          if [ -z "$version" ]; then
+          set -euo pipefail
+          cargo_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ -z "$cargo_version" ]; then
             echo "::error::Could not read the version from Cargo.toml"
             exit 1
           fi
-          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
-            echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"
+
+          resolved_ref=$(git rev-parse HEAD)
+          checkout_ref="$resolved_ref"
+          version="$cargo_version"
+          should_publish="false"
+          publish_crates_io="false"
+
+          # In reusable workflows called via `workflow_call`, GitHub Actions sets
+          # `github.event_name` to the caller's event (`workflow_run` or
+          # `workflow_dispatch`), never `'workflow_call'`.
+          case "$EVENT_NAME" in
+            workflow_run|workflow_dispatch)
+              if [ -n "${INPUT_VERSION}" ]; then
+                version="${INPUT_VERSION#v}"
+              fi
+              should_publish="true"
+              if [ "${INPUT_PUBLISH_CRATES_IO}" = "true" ]; then
+                publish_crates_io="true"
+              fi
+              ;;
+            push)
+              if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+                if [ "${GITHUB_REF_NAME}" != "v${cargo_version}" ]; then
+                  echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${cargo_version}"
+                  exit 1
+                fi
+                version="$cargo_version"
+                should_publish="true"
+              fi
+              ;;
+            pull_request)
+              version="$cargo_version"
+              checkout_ref=""
+              should_publish="false"
+              ;;
+            *)
+              echo "::error::Unsupported event '${EVENT_NAME}' for release workflow"
+              exit 1
+              ;;
+          esac
+
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid SemVer version: ${version}"
             exit 1
           fi
-          if [ ! -f "docs/releases/v${version}.md" ]; then
-            echo "::error::Missing release notes docs/releases/v${version}.md"
-            exit 1
+
+          sync_version="false"
+          if [ "$version" != "$cargo_version" ]; then
+            python3 -B scripts/release/sync-cargo-version.py --version "$version"
+            sync_version="true"
           fi
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "version=${version}"
+            echo "tag=v${version}"
+            echo "ref=${resolved_ref}"
+            echo "checkout_ref=${checkout_ref}"
+            echo "sync_version=${sync_version}"
+            echo "should_publish=${should_publish}"
+            echo "publish_crates_io=${publish_crates_io}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload synced Cargo manifest
+        if: steps.version.outputs.sync_version == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: synced-manifest-${{ github.run_id }}
+          path: |
+            Cargo.toml
+            Cargo.lock
+          if-no-files-found: error
+          retention-days: 1
 
   build:
     name: Build (${{ matrix.target }})
@@ -62,13 +188,30 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      - name: Apply synced Cargo manifest
+        if: needs.prepare.outputs.sync_version == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: synced-manifest-${{ github.run_id }}
+          path: .
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-${{ matrix.target }}
+
       - if: matrix.musl
         run: sudo apt-get update && sudo apt-get install -y musl-tools
+
       - name: Build
         run: cargo build --release --locked --target "$TARGET"
+
       - name: Smoke test
         run: |
           set -u
@@ -92,6 +235,7 @@ jobs:
             exit 1
           fi
           echo "Smoke test passed on ${TARGET}"
+
       - name: Package
         run: |
           name="da-v${VERSION}-${TARGET}"
@@ -105,6 +249,7 @@ jobs:
           fi
           rm -rf "${name}"
           ls -l
+
       - uses: actions/upload-artifact@v7
         with:
           name: da-${{ matrix.target }}
@@ -114,41 +259,137 @@ jobs:
   publish:
     name: Publish
     needs: [prepare, build]
-    if: github.ref_type == 'tag'
+    if: needs.prepare.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      RELEASE_REF: ${{ needs.prepare.outputs.ref }}
+      SYNC_VERSION: ${{ needs.prepare.outputs.sync_version }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
         with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Download built archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: da-*
           path: dist
           merge-multiple: true
+
+      - name: Download pre-generated release notes
+        if: inputs.notes_artifact != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.notes_artifact }}
+          path: ${{ runner.temp }}/planned-notes
+
+      - name: Apply synced Cargo manifest for detached release tag
+        if: needs.prepare.outputs.sync_version == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: synced-manifest-${{ github.run_id }}
+          path: .
+
+      - name: Resolve release notes
+        env:
+          RELEASE_AI_API_KEY: ${{ secrets.RELEASE_AI_API_KEY }}
+          RELEASE_AI_BASE_URL: ${{ secrets.RELEASE_AI_BASE_URL || vars.RELEASE_AI_BASE_URL }}
+          RELEASE_AI_MODEL: ${{ secrets.RELEASE_AI_MODEL || vars.RELEASE_AI_MODEL }}
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/final-release-notes.md"
+          if [ -f "docs/releases/${TAG}.md" ]; then
+            echo "Using hand-written docs/releases/${TAG}.md"
+            cp "docs/releases/${TAG}.md" "$out"
+          elif [ -s "${RUNNER_TEMP}/planned-notes/release-notes.md" ]; then
+            echo "Using pre-generated release notes artifact"
+            cp "${RUNNER_TEMP}/planned-notes/release-notes.md" "$out"
+          else
+            echo "Generating release notes for ${TAG}"
+            python3 scripts/release/detect-release.py notes \
+              --tag "${TAG}" \
+              --head "${RELEASE_REF}" \
+              --notes-out "$out"
+          fi
+
+      - name: Create and push detached release tag if absent
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Tag ${TAG} already exists on origin; reusing it."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if ! git diff --quiet Cargo.toml Cargo.lock; then
+            git checkout --detach HEAD
+            git add Cargo.toml Cargo.lock
+            git commit -m "chore(release): prepare ${TAG}"
+          fi
+
+          git tag -a "${TAG}" -m "Release ${TAG}"
+          git push origin "refs/tags/${TAG}"
+
       - name: Write checksums
         run: |
+          set -euo pipefail
           cd dist
-          sha256sum * > SHA256SUMS
+          sha256sum da-* > SHA256SUMS
           cat SHA256SUMS
-      - name: Create release
-        run: |
-          prerelease=""
-          case "${GITHUB_REF_NAME}" in *-*) prerelease="--prerelease" ;; esac
-          gh release create "${GITHUB_REF_NAME}" dist/* \
-            --verify-tag \
-            --title "${GITHUB_REF_NAME}" \
-            --notes-file "docs/releases/${GITHUB_REF_NAME}.md" \
-            ${prerelease}
 
-  # Retry a failed crates.io publish with "Re-run failed jobs", not a full
-  # workflow re-run: the GitHub Release job above fails when the release already
-  # exists, while a failed-job re-run keeps the successful jobs.
+      - name: Publish GitHub Release
+        run: |
+          set -euo pipefail
+          notes="${RUNNER_TEMP}/final-release-notes.md"
+          is_prerelease="false"
+          case "${TAG}" in *-*) is_prerelease="true" ;; esac
+
+          is_newest=$(git tag --list 'v*' | python3 scripts/release/detect-release.py is-newest --tag "${TAG}" --existing-tags -)
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" \
+              --title "${TAG}" \
+              --notes-file "$notes"
+          else
+            if [ "$is_prerelease" = "true" ]; then
+              gh release create "${TAG}" \
+                --draft \
+                --prerelease \
+                --verify-tag \
+                --title "${TAG}" \
+                --notes-file "$notes"
+            else
+              gh release create "${TAG}" \
+                --draft \
+                --verify-tag \
+                --title "${TAG}" \
+                --notes-file "$notes"
+            fi
+          fi
+
+          gh release upload "${TAG}" dist/* --clobber
+
+          if [ "$is_prerelease" = "true" ]; then
+            gh release edit "${TAG}" --draft=false --prerelease --latest=false
+          else
+            gh release edit "${TAG}" --draft=false --latest="${is_newest}"
+          fi
+
+  # Publishing to crates.io is explicitly opt-in (`publish_crates_io: true` via
+  # workflow_dispatch) and stays disabled by default until ready.
   crates-io:
     name: Publish to crates.io
     needs: [prepare, publish]
-    if: github.ref_type == 'tag'
+    if: needs.prepare.outputs.publish_crates_io == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -157,6 +398,8 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
       # Read-only lookup first: re-running an already published version needs no
       # credentials, and the token reaches only the two steps that need it.
