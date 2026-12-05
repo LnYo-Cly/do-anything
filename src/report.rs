@@ -1155,7 +1155,7 @@ fn render_page(cases: &[CaseRecord], shareable: bool, budget: &mut ImageBudget) 
         );
     } else {
         html.push_str(
-            "<p class=\"lede\">An interactive, self-contained offline viewer of recorded cases, steps, SVG action target overlays, and cross-layer evidence. It makes no network requests. Keys: <kbd>&larr;</kbd>/<kbd>&rarr;</kbd> step, <kbd>Space</kbd> play/pause, <kbd>f</kbd> failures only, <kbd>o</kbd> toggle overlays.</p>\n",
+            "<p class=\"lede\">Self-contained offline replay viewer with step frames, target overlays, and cross-layer evidence. Makes no network requests. Keys: <kbd>&larr;</kbd>/<kbd>&rarr;</kbd> step, <kbd>Space</kbd> play/pause, <kbd>z</kbd> zoom, <kbd>o</kbd> overlays, <kbd>f</kbd> failures only.</p>\n",
         );
     }
 
@@ -1285,9 +1285,23 @@ fn render_case(
     let status = case.status();
     let status_class = status_class(&status);
     let case_id = format!("case-{}", index + 1);
+    let main_steps = case
+        .report
+        .get("steps")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let finally_steps = case
+        .report
+        .get("finally")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let total_steps = main_steps.len() + finally_steps.len();
+    let case_mode_cls = if total_steps > 0 { " focus-mode" } else { "" };
     let _ = write!(
         html,
-        "<section class=\"case\" id=\"{case_id}\" data-case-id=\"{case_id}\">\n<header class=\"case-head\">\n<div class=\"status {status_class}\">{}</div>\n<div class=\"case-title\"><h2>{}</h2>\n",
+        "<section class=\"case{case_mode_cls}\" id=\"{case_id}\" data-case-id=\"{case_id}\">\n<header class=\"case-head\">\n<div class=\"status {status_class}\">{}</div>\n<div class=\"case-title\"><h2>{}</h2>\n",
         escape_text(&status.to_uppercase()),
         escape_text(&case.name())
     );
@@ -1350,28 +1364,14 @@ fn render_case(
         html.push_str("</ul></div>\n");
     }
 
-    let main_steps = case
-        .report
-        .get("steps")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let finally_steps = case
-        .report
-        .get("finally")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let total_steps = main_steps.len() + finally_steps.len();
-
     if total_steps > 0 {
+        html.push_str("<div class=\"replay-workspace\">\n<div class=\"replay-main\">\n");
+        render_replay_stage(html, main_steps, finally_steps);
         render_timeline_bar(html, main_steps, finally_steps);
-    }
-
-    if case.report.get("steps").and_then(Value::as_array).is_some() {
-        if main_steps.is_empty() {
-            html.push_str("<p class=\"note\">This case recorded no steps.</p>\n");
-        } else {
+        html.push_str("</div>\n<aside class=\"replay-sidebar\">\n");
+        render_step_list_panel(html, main_steps, finally_steps);
+        html.push_str("<div class=\"steps-wrap\">\n");
+        if !main_steps.is_empty() {
             html.push_str("<div class=\"steps\">\n");
             for (position, step) in main_steps.iter().enumerate() {
                 render_step(
@@ -1380,27 +1380,445 @@ fn render_case(
             }
             html.push_str("</div>\n");
         }
-    }
-
-    if !finally_steps.is_empty() {
-        html.push_str("<div class=\"steps finally\"><h3>Cleanup (finally)</h3>\n");
-        for (position, step) in finally_steps.iter().enumerate() {
-            render_step(
-                html,
-                true,
-                position,
-                main_steps.len() + position,
-                step,
-                case,
-                shareable,
-                budget,
-            );
+        if !finally_steps.is_empty() {
+            html.push_str("<div class=\"steps finally\"><h3>Cleanup (finally)</h3>\n");
+            for (position, step) in finally_steps.iter().enumerate() {
+                render_step(
+                    html,
+                    true,
+                    position,
+                    main_steps.len() + position,
+                    step,
+                    case,
+                    shareable,
+                    budget,
+                );
+            }
+            html.push_str("</div>\n");
         }
-        html.push_str("</div>\n");
+        html.push_str("</div>\n</aside>\n</div>\n");
+    } else if case.report.get("steps").and_then(Value::as_array).is_some() {
+        html.push_str("<p class=\"note\">This case recorded no steps.</p>\n");
     }
 
     render_case_evidence(html, case, shareable, budget);
     html.push_str("</section>\n");
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TargetFocus {
+    x_pct: f64,
+    y_pct: f64,
+    zoomable: bool,
+}
+
+fn extract_target_focus(bounds: &Value) -> Option<TargetFocus> {
+    let vp = bounds.get("viewport")?;
+    let vw = vp.get("width").and_then(Value::as_f64)?;
+    let vh = vp.get("height").and_then(Value::as_f64)?;
+    if !vw.is_finite() || !vh.is_finite() || vw <= 0.0 || vh <= 0.0 {
+        return None;
+    }
+
+    if let (Some(from), Some(to)) = (bounds.get("from"), bounds.get("to"))
+        && let (Some(fx), Some(fy), Some(tx), Some(ty)) = (
+            from.get("x").and_then(Value::as_f64),
+            from.get("y").and_then(Value::as_f64),
+            to.get("x").and_then(Value::as_f64),
+            to.get("y").and_then(Value::as_f64),
+        )
+        && fx.is_finite()
+        && fy.is_finite()
+        && tx.is_finite()
+        && ty.is_finite()
+    {
+        return Some(TargetFocus {
+            x_pct: ((tx / vw) * 100.0).clamp(0.0, 100.0),
+            y_pct: ((ty / vh) * 100.0).clamp(0.0, 100.0),
+            zoomable: false,
+        });
+    }
+
+    let (px, py) = bounds
+        .get("point")
+        .and_then(|p| {
+            Some((
+                p.get("x").and_then(Value::as_f64)?,
+                p.get("y").and_then(Value::as_f64)?,
+            ))
+        })
+        .or_else(|| {
+            let x = bounds.get("x").and_then(Value::as_f64)?;
+            let y = bounds.get("y").and_then(Value::as_f64)?;
+            let w = bounds.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+            let h = bounds.get("height").and_then(Value::as_f64).unwrap_or(0.0);
+            Some((x + w / 2.0, y + h / 2.0))
+        })?;
+
+    if !px.is_finite() || !py.is_finite() {
+        return None;
+    }
+
+    Some(TargetFocus {
+        x_pct: ((px / vw) * 100.0).clamp(0.0, 100.0),
+        y_pct: ((py / vh) * 100.0).clamp(0.0, 100.0),
+        zoomable: true,
+    })
+}
+
+fn duration_track_weight(duration_ms: u64) -> u64 {
+    let scaled = 12.0 + ((duration_ms as f64) + 1.0).log10() * 24.0;
+    scaled.round().clamp(12.0, 120.0) as u64
+}
+
+fn step_action_kind(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".click") || lower.ends_with("/click") {
+        "click"
+    } else if lower.ends_with(".type")
+        || lower.ends_with(".fill")
+        || lower.ends_with("/type")
+        || lower.ends_with("/fill")
+    {
+        "type"
+    } else if lower.ends_with(".drag") || lower.ends_with("/drag") {
+        "drag"
+    } else if lower.ends_with(".hover") || lower.ends_with("/hover") {
+        "hover"
+    } else if lower.ends_with(".select") || lower.ends_with("/select") {
+        "select"
+    } else if lower.ends_with(".press") || lower.ends_with("/press") {
+        "press"
+    } else if lower.ends_with(".scroll") || lower.ends_with("/scroll") {
+        "scroll"
+    } else if lower.ends_with(".open") || lower.ends_with(".goto") {
+        "open"
+    } else if lower.ends_with(".wait") {
+        "wait"
+    } else if lower.ends_with(".read") || lower.ends_with(".snapshot") {
+        "read"
+    } else {
+        "step"
+    }
+}
+
+fn compact_text(raw: &str, max_chars: usize) -> String {
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = normalized.chars();
+    let mut out = String::new();
+    for _ in 0..max_chars {
+        if let Some(ch) = chars.next() {
+            out.push(ch);
+        } else {
+            return out;
+        }
+    }
+    if chars.next().is_some() {
+        out.push_str("...");
+    }
+    out
+}
+
+fn strip_scheme(url: &str) -> &str {
+    url.strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url)
+}
+
+fn locator_label(args: &Map<String, Value>, include_text: bool) -> Option<(String, bool)> {
+    for key in ["name", "label", "placeholder"] {
+        if let Some(s) = args.get(key).and_then(Value::as_str)
+            && !s.trim().is_empty()
+        {
+            return Some((compact_text(s, 44), true));
+        }
+    }
+    if include_text
+        && let Some(s) = args.get("text").and_then(Value::as_str)
+        && !s.trim().is_empty()
+    {
+        return Some((compact_text(s, 44), true));
+    }
+    if let Some(s) = args.get("testid").and_then(Value::as_str)
+        && !s.trim().is_empty()
+    {
+        return Some((compact_text(s, 44), true));
+    }
+    if let Some(s) = args.get("css").and_then(Value::as_str)
+        && !s.trim().is_empty()
+    {
+        return Some((compact_text(s, 40), false));
+    }
+    if let Some(s) = args.get("ref").and_then(Value::as_str)
+        && !s.trim().is_empty()
+    {
+        return Some((format!("ref {}", compact_text(s, 16)), false));
+    }
+    if let Some(at) = args.get("at").and_then(Value::as_object)
+        && let (Some(x), Some(y)) = (
+            at.get("x").and_then(Value::as_f64),
+            at.get("y").and_then(Value::as_f64),
+        )
+    {
+        return Some((
+            format!("({}, {})", format_svg_num(x), format_svg_num(y)),
+            false,
+        ));
+    }
+    if let Some(s) = args.get("role").and_then(Value::as_str)
+        && !s.trim().is_empty()
+    {
+        return Some((compact_text(s, 24), false));
+    }
+    None
+}
+
+fn format_target(target: (String, bool)) -> String {
+    if target.1 {
+        format!("\"{}\"", target.0)
+    } else {
+        target.0
+    }
+}
+
+fn first_assertion_summary(step: &Value) -> Option<String> {
+    let first = step.get("assertions").and_then(Value::as_array)?.first()?;
+    let cmp = first
+        .get("comparison")
+        .and_then(Value::as_str)
+        .unwrap_or("matches");
+    let expected = first.get("expected")?;
+    let val = match expected {
+        Value::String(s) if !s.trim().is_empty() => format!("\"{}\"", compact_text(s, 36)),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        _ => return None,
+    };
+    Some(format!("Check {cmp} {val}"))
+}
+
+fn summarize_step(step: &Value) -> String {
+    let name = step.get("name").and_then(Value::as_str).unwrap_or("step");
+    let args = step.get("args").and_then(Value::as_object);
+
+    match name {
+        "browser.open" | "browser.goto" => {
+            if let Some(url) = args.and_then(|a| a.get("url")).and_then(Value::as_str)
+                && !url.trim().is_empty()
+            {
+                return format!("Open {}", compact_text(strip_scheme(url.trim()), 56));
+            }
+            "Open page".to_string()
+        }
+        "browser.click" | "desktop.click" => {
+            if let Some(target) = args.and_then(|a| locator_label(a, true)) {
+                format!("Click {}", format_target(target))
+            } else {
+                "Click".to_string()
+            }
+        }
+        "browser.type" | "browser.fill" | "desktop.type" => {
+            let typed = args
+                .and_then(|a| a.get("text").or_else(|| a.get("value")))
+                .and_then(Value::as_str)
+                .map(|s| compact_text(s, 32))
+                .filter(|s| !s.is_empty());
+            let target = args.and_then(|a| locator_label(a, false));
+            match (typed, target) {
+                (Some(val), Some(tgt)) => format!("Type \"{val}\" into {}", format_target(tgt)),
+                (Some(val), None) => format!("Type \"{val}\""),
+                (None, Some(tgt)) => format!("Type into {}", format_target(tgt)),
+                (None, None) => "Type text".to_string(),
+            }
+        }
+        "browser.drag" | "desktop.drag" => {
+            let from = args
+                .and_then(|a| a.get("from"))
+                .and_then(Value::as_object)
+                .and_then(|o| locator_label(o, true))
+                .map(format_target);
+            let to = args
+                .and_then(|a| a.get("to"))
+                .and_then(Value::as_object)
+                .and_then(|o| locator_label(o, true))
+                .map(format_target);
+            match (from, to) {
+                (Some(f), Some(t)) => format!("Drag {f} -> {t}"),
+                _ => "Drag".to_string(),
+            }
+        }
+        "browser.hover" => {
+            if let Some(target) = args.and_then(|a| locator_label(a, true)) {
+                format!("Hover {}", format_target(target))
+            } else {
+                "Hover".to_string()
+            }
+        }
+        "browser.select" => {
+            let opt = args
+                .and_then(|a| a.get("label").or_else(|| a.get("value")))
+                .and_then(Value::as_str)
+                .map(|s| compact_text(s, 32))
+                .filter(|s| !s.is_empty());
+            match opt {
+                Some(val) => format!("Select \"{val}\""),
+                None => "Select option".to_string(),
+            }
+        }
+        "browser.press" | "desktop.press" => {
+            if let Some(key) = args.and_then(|a| a.get("key")).and_then(Value::as_str)
+                && !key.trim().is_empty()
+            {
+                return format!("Press {}", compact_text(key, 24));
+            }
+            "Press key".to_string()
+        }
+        "browser.scroll" => {
+            if let Some(dir) = args
+                .and_then(|a| a.get("direction"))
+                .and_then(Value::as_str)
+            {
+                format!("Scroll {}", compact_text(dir, 20))
+            } else if let Some(target) = args.and_then(|a| locator_label(a, true)) {
+                format!("Scroll to {}", format_target(target))
+            } else {
+                "Scroll".to_string()
+            }
+        }
+        "browser.wait" => {
+            if let Some(text) = args.and_then(|a| a.get("text")).and_then(Value::as_str)
+                && !text.trim().is_empty()
+            {
+                return format!("Wait for \"{}\"", compact_text(text, 40));
+            }
+            if let Some(target) = args.and_then(|a| locator_label(a, false)) {
+                return format!("Wait for {}", format_target(target));
+            }
+            if let Some(ms) = args.and_then(|a| a.get("ms")).and_then(Value::as_u64) {
+                return format!("Wait {ms} ms");
+            }
+            "Wait".to_string()
+        }
+        "browser.read" => {
+            if let Some(check) = first_assertion_summary(step) {
+                return check;
+            }
+            if let Some(target) = args.and_then(|a| locator_label(a, true)) {
+                format!("Read {}", format_target(target))
+            } else {
+                "Read page".to_string()
+            }
+        }
+        "browser.snapshot" => "Capture page snapshot".to_string(),
+        "browser.screenshot" => "Capture screenshot".to_string(),
+        "http.request" => {
+            let method = args
+                .and_then(|a| a.get("method"))
+                .and_then(Value::as_str)
+                .unwrap_or("GET");
+            if let Some(url) = args.and_then(|a| a.get("url")).and_then(Value::as_str)
+                && !url.trim().is_empty()
+            {
+                return format!(
+                    "{} {}",
+                    method.to_ascii_uppercase(),
+                    compact_text(strip_scheme(url.trim()), 48)
+                );
+            }
+            name.to_string()
+        }
+        "db.query" => {
+            if let Some(sql) = args.and_then(|a| a.get("sql")).and_then(Value::as_str)
+                && !sql.trim().is_empty()
+            {
+                return format!("Query: {}", compact_text(sql, 48));
+            }
+            "Query database".to_string()
+        }
+        "cli.run" => {
+            if let Some(cmd) = args.and_then(|a| a.get("command")).and_then(Value::as_str)
+                && !cmd.trim().is_empty()
+            {
+                let bin = Path::new(cmd)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(cmd);
+                return format!("Run {}", compact_text(bin, 40));
+            }
+            "Run command".to_string()
+        }
+        "model.act" | "model/act" => {
+            if let Some(goal) = args.and_then(|a| a.get("goal")).and_then(Value::as_str)
+                && !goal.trim().is_empty()
+            {
+                return format!("Model: {}", compact_text(goal, 48));
+            }
+            name.to_string()
+        }
+        "model.select_ref" | "model/select_ref" => {
+            if let Some(query) = args.and_then(|a| a.get("query")).and_then(Value::as_str)
+                && !query.trim().is_empty()
+            {
+                return format!("Model select: {}", compact_text(query, 44));
+            }
+            name.to_string()
+        }
+        "model.locate" | "model/locate" => {
+            if let Some(query) = args.and_then(|a| a.get("query")).and_then(Value::as_str)
+                && !query.trim().is_empty()
+            {
+                return format!("Model locate: {}", compact_text(query, 44));
+            }
+            name.to_string()
+        }
+        "model.judge" | "model/judge" => {
+            if let Some(rubric) = args.and_then(|a| a.get("rubric")).and_then(Value::as_str)
+                && !rubric.trim().is_empty()
+            {
+                return format!("Model check: {}", compact_text(rubric, 44));
+            }
+            name.to_string()
+        }
+        _ => compact_text(name, 64),
+    }
+}
+
+fn render_replay_stage(html: &mut String, main_steps: &[Value], finally_steps: &[Value]) {
+    let first = main_steps.first().or_else(|| finally_steps.first());
+    let first_summary = first.map(summarize_step).unwrap_or_default();
+    let first_tag = if !main_steps.is_empty() { "#1" } else { "F1" };
+    let first_dur = first
+        .and_then(|s| s.get("duration_ms"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    html.push_str("<div class=\"replay-stage\" data-role=\"stage\">\n");
+    html.push_str("<div class=\"stage-viewport\" data-role=\"stage-viewport\">\n");
+    html.push_str(
+        "<button type=\"button\" class=\"stage-live-badge\" data-action=\"play\" data-role=\"live-badge\" title=\"Play or pause replay (Space)\"><svg class=\"live-ring-icon\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><circle cx=\"8\" cy=\"8\" r=\"6.2\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-dasharray=\"2.1 1.6\"/><circle cx=\"8\" cy=\"8\" r=\"3.4\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.4\"/><circle cx=\"8\" cy=\"8\" r=\"1.4\" fill=\"currentColor\"/></svg><span data-role=\"live-label\">LIVE</span></button>\n",
+    );
+    html.push_str(
+        "<span class=\"stage-fallback-tag\" data-role=\"fallback-tag\" hidden>Previous frame</span>\n",
+    );
+    html.push_str("<div class=\"stage-zoom\" data-role=\"stage-zoom\">\n");
+    html.push_str("<img class=\"stage-img\" data-role=\"stage-img\" alt=\"Active step frame\">\n");
+    html.push_str("<div class=\"stage-overlay-host\" data-role=\"stage-overlay\"></div>\n");
+    html.push_str(
+        "<div class=\"stage-ripple\" data-role=\"stage-ripple\" aria-hidden=\"true\"></div>\n",
+    );
+    html.push_str(
+        "<svg class=\"stage-cursor\" data-role=\"stage-cursor\" viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M5.5 3.2L18.4 12.1L12.6 13.3L15.3 19.3L12.9 20.4L10.2 14.4L5.5 18.2Z\"/></svg>\n",
+    );
+    html.push_str("</div>\n");
+    html.push_str(
+        "<div class=\"stage-placeholder\" data-role=\"stage-placeholder\" hidden>No screenshot recorded for this step</div>\n",
+    );
+    let _ = writeln!(
+        html,
+        "<div class=\"stage-caption\" data-role=\"stage-caption\"><span class=\"stage-step-tag\" data-role=\"stage-step-tag\">{first_tag}</span><span class=\"stage-summary\" data-role=\"stage-summary\">{}</span><span class=\"stage-meta\" data-role=\"stage-meta\">{} ms</span></div>",
+        escape_text(&first_summary),
+        thousands(first_dur)
+    );
+    html.push_str("</div>\n</div>\n");
 }
 
 fn render_timeline_bar(html: &mut String, main_steps: &[Value], finally_steps: &[Value]) {
@@ -1410,24 +1828,80 @@ fn render_timeline_bar(html: &mut String, main_steps: &[Value], finally_steps: &
     );
     html.push_str("<div class=\"timeline-controls\">");
     html.push_str("<button type=\"button\" class=\"tl-btn\" data-action=\"prev\" title=\"Previous step (Left Arrow)\">&larr; Prev</button>");
-    html.push_str("<button type=\"button\" class=\"tl-btn\" data-action=\"play\" aria-pressed=\"false\" title=\"Play or pause timeline (Space)\">Play</button>");
+    html.push_str("<button type=\"button\" class=\"tl-btn tl-btn-primary\" data-action=\"play\" aria-pressed=\"false\" title=\"Play or pause replay (Space)\">Play</button>");
     html.push_str("<button type=\"button\" class=\"tl-btn\" data-action=\"next\" title=\"Next step (Right Arrow)\">Next &rarr;</button>");
     let _ = write!(
         html,
         "<span class=\"tl-counter\" data-role=\"counter\">Step 1 / {total}</span>"
     );
+    html.push_str("<button type=\"button\" class=\"tl-btn\" data-action=\"cycle-speed\" title=\"Playback speed\">1x</button>");
+    html.push_str("<button type=\"button\" class=\"tl-btn active\" data-action=\"toggle-zoom\" aria-pressed=\"true\" title=\"Toggle auto-zoom on target (z)\">Zoom: ON (z)</button>");
+    html.push_str("<button type=\"button\" class=\"tl-btn active\" data-action=\"toggle-overlays\" aria-pressed=\"true\" title=\"Toggle target overlays (o)\">Overlays: ON (o)</button>");
     html.push_str("<button type=\"button\" class=\"tl-btn\" data-action=\"filter-failed\" aria-pressed=\"false\" title=\"Show only failed, errored, or warned steps (f)\">Failures only (f)</button>");
-    html.push_str("<button type=\"button\" class=\"tl-btn active\" data-action=\"toggle-overlays\" aria-pressed=\"true\" title=\"Toggle SVG target overlays (o)\">Overlays: ON (o)</button>");
-    html.push_str("<button type=\"button\" class=\"tl-btn\" data-action=\"toggle-focus\" aria-pressed=\"false\" title=\"Toggle focused single-step playback vs all steps\">Timeline focus</button>");
-    html.push_str("</div>\n<div class=\"timeline-strip\" role=\"tablist\" aria-label=\"Steps\">");
+    html.push_str("<button type=\"button\" class=\"tl-btn\" data-action=\"toggle-focus\" aria-pressed=\"false\" title=\"Switch between replay view and all steps\">All steps</button>");
+    html.push_str("</div>\n");
 
+    html.push_str(
+        "<div class=\"duration-track\" data-role=\"duration-track\" aria-label=\"Step durations\">",
+    );
+    for (idx, step) in main_steps.iter().enumerate() {
+        render_duration_segment(html, idx, false, idx, step);
+    }
+    for (idx, step) in finally_steps.iter().enumerate() {
+        render_duration_segment(html, main_steps.len() + idx, true, idx, step);
+    }
+    html.push_str("</div>\n");
+    html.push_str("<div class=\"filmstrip\" data-role=\"filmstrip\" aria-label=\"Frames (hover to scrub)\" hidden></div>\n");
+    html.push_str("<p class=\"note tl-empty\" data-role=\"empty-filter\" hidden>No failed, errored, or warned steps in this case.</p>\n</div>\n");
+}
+
+fn render_duration_segment(
+    html: &mut String,
+    global_idx: usize,
+    is_finally: bool,
+    local_idx: usize,
+    step: &Value,
+) {
+    let status = step
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let duration = step.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
+    let weight = duration_track_weight(duration);
+    let failed = is_step_attention_worthy(step, status);
+    let summary = summarize_step(step);
+    let prefix = if is_finally {
+        format!("F{}", local_idx + 1)
+    } else {
+        format!("#{}", local_idx + 1)
+    };
+    let active = if global_idx == 0 { " active" } else { "" };
+    let title = format!("{prefix} {summary} ({} ms)", thousands(duration));
+    let _ = write!(
+        html,
+        "<button type=\"button\" class=\"track-seg {}{active}\" data-step-idx=\"{global_idx}\" data-status=\"{}\" data-failed=\"{failed}\" style=\"flex:{weight} 1 0\" title=\"{}\" aria-label=\"{}\"></button>",
+        status_class(status),
+        status_class(status),
+        escape_text(&title),
+        escape_text(&title),
+    );
+}
+
+fn render_step_list_panel(html: &mut String, main_steps: &[Value], finally_steps: &[Value]) {
+    let total = main_steps.len() + finally_steps.len();
+    html.push_str("<div class=\"step-list-panel\">\n");
+    let _ = writeln!(
+        html,
+        "<div class=\"step-list-head\"><span>Steps ({total})</span><span class=\"step-list-hint\">Hover frames or click a step</span></div>"
+    );
+    html.push_str("<div class=\"timeline-strip\" role=\"tablist\" aria-label=\"Steps\">");
     for (idx, step) in main_steps.iter().enumerate() {
         render_timeline_pill(html, idx, false, idx, step);
     }
     for (idx, step) in finally_steps.iter().enumerate() {
         render_timeline_pill(html, main_steps.len() + idx, true, idx, step);
     }
-    html.push_str("</div>\n<p class=\"note tl-empty\" data-role=\"empty-filter\" hidden>No failed, errored, or warned steps in this case.</p>\n</div>\n");
+    html.push_str("</div>\n</div>\n");
 }
 
 fn render_timeline_pill(
@@ -1442,6 +1916,8 @@ fn render_timeline_pill(
         .and_then(Value::as_str)
         .unwrap_or("unknown");
     let name = step.get("name").and_then(Value::as_str).unwrap_or("step");
+    let duration = step.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
+    let summary = summarize_step(step);
     let failed = is_step_attention_worthy(step, status);
     let prefix = if is_finally {
         format!("F{}", local_idx + 1)
@@ -1449,12 +1925,15 @@ fn render_timeline_pill(
         format!("#{}", local_idx + 1)
     };
     let active = if global_idx == 0 { " active" } else { "" };
+    let title = format!("{prefix} {summary} [{name}] · {} ms", thousands(duration));
     let _ = write!(
         html,
-        "<button type=\"button\" class=\"tl-pill {}{active}\" data-step-idx=\"{global_idx}\" data-status=\"{}\" data-failed=\"{failed}\"><span class=\"tl-num\">{prefix}</span> <span class=\"tl-name\">{}</span></button>",
+        "<button type=\"button\" class=\"tl-pill {}{active}\" data-step-idx=\"{global_idx}\" data-status=\"{}\" data-failed=\"{failed}\" title=\"{}\"><span class=\"tl-dot\" aria-hidden=\"true\"></span><span class=\"tl-num\">{prefix}</span><span class=\"tl-name\">{}</span><span class=\"tl-dur\">{} ms</span></button>",
         status_class(status),
         status_class(status),
-        escape_text(name),
+        escape_text(&title),
+        escape_text(&summary),
+        thousands(duration),
     );
 }
 
@@ -1490,18 +1969,45 @@ fn render_step(
         .unwrap_or("unknown");
     let name = step.get("name").and_then(Value::as_str).unwrap_or("step");
     let duration = step.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
+    let summary = summarize_step(step);
+    let action_kind = step_action_kind(name);
     let failed = is_step_attention_worthy(step, status);
     let active_cls = if global_idx == 0 { " active" } else { "" };
+    let step_tag = if is_finally {
+        format!("F{}", position + 1)
+    } else {
+        format!("#{}", position + 1)
+    };
+    let target_bounds = step.get("target_bounds").filter(|v| v.is_object());
+    let focus_attrs = target_bounds
+        .and_then(extract_target_focus)
+        .map_or_else(String::new, |f| {
+            format!(
+                " data-focus-x=\"{:.2}\" data-focus-y=\"{:.2}\" data-zoomable=\"{}\"",
+                f.x_pct, f.y_pct, f.zoomable
+            )
+        });
     let _ = write!(
         html,
-        "<article class=\"step {}{active_cls}\" data-step-idx=\"{global_idx}\" data-status=\"{}\" data-failed=\"{failed}\">\n<header class=\"step-head\">\n<span class=\"step-index\">#{}</span><h3>{}</h3><span class=\"status {}\">{}</span><span class=\"duration\">{} ms</span>",
+        "<article class=\"step {}{active_cls}\" data-step-idx=\"{global_idx}\" data-step-tag=\"{step_tag}\" data-status=\"{}\" data-failed=\"{failed}\" data-duration=\"{duration}\" data-action-kind=\"{action_kind}\" data-summary=\"{}\"{focus_attrs}>\n<header class=\"step-head\">\n<span class=\"step-index\">{step_tag}</span><h3>{}</h3>",
         status_class(status),
         status_class(status),
-        position + 1,
-        escape_text(name),
+        escape_text(&summary),
+        escape_text(&summary),
+    );
+    if summary != name {
+        let _ = write!(
+            html,
+            "<code class=\"step-action\">{}</code>",
+            escape_text(name)
+        );
+    }
+    let _ = write!(
+        html,
+        "<span class=\"status {}\">{}</span><span class=\"duration\">{} ms</span>",
         status_class(status),
         escape_text(&status.to_uppercase()),
-        duration
+        thousands(duration)
     );
     if step
         .get("fragile")
@@ -1525,7 +2031,6 @@ fn render_step(
         html.push_str("</p>\n");
     }
 
-    let target_bounds = step.get("target_bounds").filter(|v| v.is_object());
     if let Some(bounds) = target_bounds {
         render_target_bounds_summary(html, bounds);
     }
@@ -2235,11 +2740,23 @@ fn render_case_evidence(
     shareable: bool,
     budget: &mut ImageBudget,
 ) {
+    if case.evidence.is_empty() {
+        return;
+    }
+    let fold = !case.step_traces.is_empty();
     let overlay_bounds = if case.step_traces.is_empty() {
         case.fallback_case_target_bounds()
     } else {
         None
     };
+    if fold {
+        let count = case.evidence.len();
+        let _ = writeln!(
+            html,
+            "<details class=\"case-evidence-fold\"><summary>Final case artifacts ({count} file{})</summary>",
+            if count == 1 { "" } else { "s" }
+        );
+    }
     render_evidence_files(
         html,
         &case.evidence,
@@ -2255,6 +2772,9 @@ fn render_case_evidence(
             wrapper_class: "case-evidence",
         },
     );
+    if fold {
+        html.push_str("</details>\n");
+    }
 }
 
 fn render_evidence_files(
@@ -2274,7 +2794,7 @@ fn render_evidence_files(
     if !images.is_empty() {
         let _ = write!(
             html,
-            "<div class=\"{class}\"><h3>{}</h3><div class=\"screenshots\">",
+            "<div class=\"{class} evidence-shots\"><h3>{}</h3><div class=\"screenshots\">",
             headings.images
         );
         for image in images {
@@ -2550,78 +3070,292 @@ pub fn base64_encode(bytes: &[u8]) -> String {
     encoded
 }
 
-const STYLE: &str = r#":root{color-scheme:light;--paper:#faf7f0;--panel:#fff;--soft:#f7f3ea;--ink:#302c27;--muted:#756d62;--line:#ddd4c7;--accent:#b0713c;--pass:#356346;--fail:#9a3f3f;--error:#8a542c;--blue:#3f6485}*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.55 system-ui,-apple-system,Segoe UI,sans-serif}main{max-width:none;margin:0 auto;padding:0 clamp(16px,2.4vw,32px) 64px}code{font-size:.92em;background:#efe9dd;padding:.04rem .25rem;border-radius:3px}pre{overflow:auto;background:var(--soft);border:1px solid var(--line);padding:.8rem;white-space:pre-wrap;word-break:word;font:12.5px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}h1,h2,h3,h4,h5{margin:0;line-height:1.2}.hero{padding:2.4rem 0 1.4rem;border-bottom:1px solid var(--line)}.eyebrow{text-transform:uppercase;letter-spacing:.16em;font-size:.75rem;color:var(--accent);font-weight:700;margin:0}.hero h1{font:700 clamp(2.2rem,4vw,4.2rem)/1.02 Georgia,serif;margin:.3rem 0}.lede{max-width:85ch;color:var(--muted);margin:.4rem 0 1.2rem}.metrics{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px}.metric{background:var(--panel);border:1px solid var(--line);padding:.7rem .8rem}.metric strong{display:block;font:700 1.8rem/1 Georgia,serif;color:var(--blue)}.metric span{font-size:.82rem;color:var(--muted)}.case{padding:2rem 0;border-bottom:1px solid var(--line)}.case-head{display:flex;gap:1rem;align-items:flex-start}.case-title{min-width:0}.case-title h2{font:700 1.6rem/1.2 Georgia,serif;overflow-wrap:anywhere}.status{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:.2rem .55rem;font-size:.76rem;font-weight:700;letter-spacing:.04em;background:var(--soft);white-space:nowrap}.status.passed{color:var(--pass);border-color:#8fb59b;background:#e5f0e7}.status.failed{color:var(--fail);border-color:#c58d8d;background:#f3e2e2}.status.error{color:var(--error);border-color:#d0a478;background:#f3e3d5}.status.skipped{color:var(--muted);border-color:var(--line);background:var(--soft)}.chips{display:flex;flex-wrap:wrap;gap:6px;margin:.45rem 0 0}.chips span{font-size:.78rem;color:var(--muted);background:var(--soft);border:1px solid var(--line);border-radius:4px;padding:.1rem .45rem}.problem{background:#f7e8e6;border:1px solid #d4a6a2;color:#6e2626;padding:.65rem .8rem;margin:.8rem 0}.steps{display:grid;gap:12px;margin-top:1rem}.step{background:var(--panel);border:1px solid var(--line);padding:.9rem 1rem}.step.failed{border-left:4px solid var(--fail)}.step.error{border-left:4px solid var(--error)}.step.passed{border-left:4px solid var(--pass)}.step.skipped{border-left:4px solid var(--line)}.step-head{display:flex;flex-wrap:wrap;gap:.55rem;align-items:center}.step-index{font:700 .85rem/1 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--muted)}.step-head h3{font-size:1rem;margin-right:auto}.duration{font-size:.82rem;color:var(--muted);font-variant-numeric:tabular-nums}.layers{display:grid;gap:10px;margin-top:.75rem}.card{background:var(--soft);border:1px solid var(--line);padding:.7rem .8rem;margin-top:.7rem}.card h4{font-size:.9rem;margin-bottom:.4rem}.card h5{font-size:.82rem;color:var(--muted);margin:.6rem 0 .25rem}.table-wrap{overflow:auto}table{width:100%;border-collapse:collapse;font-size:.86rem}th,td{text-align:left;padding:.35rem .5rem;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--muted);font-weight:600}.assert{display:inline-block;padding:.05rem .35rem;border-radius:3px;font-size:.75rem;font-weight:700}.assert.pass{background:#e5f0e7;color:var(--pass)}.assert.fail{background:#f3e2e2;color:var(--fail)}.raw{margin-top:.65rem}.raw summary,details summary{cursor:pointer;font-weight:600;color:var(--blue)}.case-evidence{margin-top:1.25rem}.case-evidence h3{font-size:1.1rem;margin-bottom:.6rem}.screenshots{display:grid;gap:14px}.screenshots figure{margin:0;background:var(--panel);border:1px solid var(--line);padding:.6rem}.screenshots img{display:block;max-width:100%;height:auto}.screenshots figcaption{margin-top:.45rem;font-size:.82rem;color:var(--muted)}.omission{background:var(--soft);border:1px dashed var(--line);padding:.6rem .8rem;margin:.5rem 0;font-size:.9rem}.note{color:var(--muted);font-size:.88rem;margin:.4rem 0}.binary-list{margin:.4rem 0;padding-left:1.2rem}.footer{margin-top:2rem;color:var(--muted);font-size:.85rem}@media (max-width:720px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}"#;
+const STYLE: &str = r#":root{color-scheme:light;--paper:#f6f5f2;--panel:#fff;--soft:#f2f1ed;--ink:#1d1d1f;--muted:#6e6e73;--line:#e4e2dc;--accent:#9a5d2a;--pass:#237a47;--fail:#c9342b;--error:#b25c16;--blue:#0071e3}*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:14.5px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;-webkit-font-smoothing:antialiased}main{max-width:1560px;margin:0 auto;padding:0 clamp(14px,2.2vw,28px) 48px}code{font-size:.88em;background:#eceae4;padding:.05rem .3rem;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}pre{overflow:auto;background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:.75rem;white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}h1,h2,h3,h4,h5{margin:0;line-height:1.25}.hero{padding:.95rem 0 .8rem;border-bottom:1px solid var(--line)}.eyebrow{text-transform:uppercase;letter-spacing:.12em;font-size:.7rem;color:var(--muted);font-weight:700;margin:0}.hero h1{font:700 clamp(1.35rem,2vw,1.75rem)/1.12 inherit;letter-spacing:-.02em;margin:.18rem 0}.lede{max-width:96ch;color:var(--muted);font-size:.84rem;margin:.2rem 0 .65rem}.metrics{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px}.metric{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:.4rem .65rem;display:flex;align-items:baseline;gap:.45rem}.metric strong{font:700 1.1rem/1 inherit;font-variant-numeric:tabular-nums;color:var(--ink)}.metric span{font-size:.76rem;color:var(--muted)}.case{padding:1.1rem 0 1.5rem;border-bottom:1px solid var(--line)}.case-head{display:flex;gap:.75rem;align-items:flex-start}.case-title{min-width:0}.case-title h2{font:700 1.2rem/1.22 inherit;letter-spacing:-.015em;overflow-wrap:anywhere}.status{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:.16rem .55rem;font-size:.7rem;font-weight:700;letter-spacing:.04em;background:var(--soft);white-space:nowrap}.status.passed{color:var(--pass);border-color:#98cba9;background:#eaf6ee}.status.failed{color:var(--fail);border-color:#e2a29e;background:#fceceb}.status.error{color:var(--error);border-color:#dfb58a;background:#fbf1e6}.status.skipped{color:var(--muted);border-color:var(--line);background:var(--soft)}.chips{display:flex;flex-wrap:wrap;gap:5px;margin:.3rem 0 0}.chips span{font-size:.73rem;color:var(--muted);background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:.06rem .42rem}.problem{background:#fceceb;border:1px solid #e2a29e;border-radius:8px;color:#7c1f1a;padding:.6rem .8rem;margin:.7rem 0;font-size:.86rem}.steps{display:grid;gap:12px;min-width:0}.step{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:.8rem .9rem;min-width:0;overflow:hidden}.step.failed{border-left:4px solid var(--fail)}.step.error{border-left:4px solid var(--error)}.step.passed{border-left:4px solid var(--pass)}.step.skipped{border-left:4px solid var(--line)}.step-head{display:flex;flex-wrap:wrap;gap:.45rem;align-items:center}.step-index{font:700 .78rem/1 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--muted)}.step-head h3{font-size:.94rem;font-weight:650;margin-right:auto;overflow-wrap:anywhere}.step-action{font-size:.72rem;color:var(--muted)}.duration{font-size:.76rem;color:var(--muted);font-variant-numeric:tabular-nums}.layers{display:grid;gap:10px;margin-top:.6rem;min-width:0}.card{background:var(--soft);border:1px solid var(--line);border-radius:9px;padding:.6rem .75rem;margin-top:.6rem;min-width:0;overflow:hidden}.card h4{font-size:.84rem;margin-bottom:.35rem}.card h5{font-size:.76rem;color:var(--muted);margin:.5rem 0 .25rem}.table-wrap{overflow-x:auto;max-width:100%}table{width:100%;border-collapse:collapse;font-size:.8rem}.assertions table{min-width:440px}th,td{text-align:left;padding:.3rem .42rem;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--muted);font-weight:600;white-space:nowrap}td code{word-break:break-word}.assert{display:inline-block;padding:.06rem .35rem;border-radius:4px;font-size:.7rem;font-weight:700}.assert.pass{background:#eaf6ee;color:var(--pass)}.assert.fail{background:#fceceb;color:var(--fail)}.raw{margin-top:.5rem}.raw summary,details summary{cursor:pointer;font-weight:600;color:var(--blue);font-size:.83rem}.case-evidence{margin-top:1rem}.case-evidence h3{font-size:.96rem;margin-bottom:.5rem}.case-evidence-fold{margin-top:1rem;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:.65rem .85rem}.screenshots{display:grid;gap:12px}.screenshots figure{margin:0;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:.5rem}.screenshots img{display:block;max-width:100%;height:auto;border-radius:6px}.screenshots figcaption{margin-top:.4rem;font-size:.78rem;color:var(--muted)}.omission{background:var(--soft);border:1px dashed var(--line);border-radius:8px;padding:.55rem .75rem;margin:.45rem 0;font-size:.84rem}.note{color:var(--muted);font-size:.84rem;margin:.35rem 0}.binary-list{margin:.4rem 0;padding-left:1.2rem}.footer{margin-top:1.5rem;color:var(--muted);font-size:.8rem}@media (max-width:720px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}"#;
 
-const TRACE_STYLE: &str = ".step-evidence{margin-top:.8rem}.step-evidence h3{font-size:1rem;margin:.6rem 0 .4rem}.saved table td:first-child{font-weight:600}";
+const TRACE_STYLE: &str = ".step-evidence{margin-top:.75rem}.step-evidence h3{font-size:.92rem;margin:.5rem 0 .35rem}.saved table td:first-child{font-weight:600}";
 
 const INTERACTIVE_STYLE: &str = r#"
-kbd{display:inline-block;padding:.05rem .32rem;font:600 .78em ui-monospace,SFMono-Regular,Consolas,monospace;background:var(--panel);border:1px solid var(--line);border-radius:3px;color:var(--ink)}
+kbd{display:inline-block;padding:.06rem .34rem;font:600 .76em ui-monospace,SFMono-Regular,Consolas,monospace;background:var(--panel);border:1px solid var(--line);border-radius:4px;color:var(--ink)}
 .hero-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.6rem}
-.mode-badge{display:inline-block;padding:.2rem .65rem;border-radius:999px;font-size:.78rem;font-weight:700;letter-spacing:.03em;border:1px solid var(--line)}
-.mode-badge.deterministic{background:#e5f0e7;border-color:#8fb59b;color:var(--pass)}
-.mode-badge.exploration{background:#e8eef6;border-color:#9cb3cc;color:var(--blue)}
-.telemetry-panel{margin-top:1rem;background:var(--panel);border:1px solid var(--line);padding:.85rem 1rem}
-.telemetry-head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:.5rem;margin-bottom:.6rem}
-.telemetry-head h3{font-size:.98rem;color:var(--blue)}
+.mode-badge{display:inline-block;padding:.18rem .65rem;border-radius:999px;font-size:.75rem;font-weight:700;letter-spacing:.02em;border:1px solid var(--line)}
+.mode-badge.deterministic{background:#eaf6ee;border-color:#98cba9;color:var(--pass)}
+.mode-badge.exploration{background:#eaf2fb;border-color:#a5c7ec;color:var(--blue)}
+.telemetry-panel{margin-top:.85rem;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:.75rem .9rem}
+.telemetry-head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:.5rem;margin-bottom:.55rem}
+.telemetry-head h3{font-size:.92rem;color:var(--blue)}
 .telemetry-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px}
-.telemetry-grid .metric strong{font-size:1.3rem}
-.telemetry-chips{margin-top:.55rem}
-.timeline-bar{margin-top:1rem;background:var(--panel);border:1px solid var(--line);padding:.75rem .85rem;position:sticky;top:0;z-index:5}
-.timeline-controls{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:.55rem}
-.tl-btn{appearance:none;background:var(--soft);border:1px solid var(--line);color:var(--ink);padding:.28rem .6rem;border-radius:4px;font:600 .8rem/1.2 system-ui,-apple-system,sans-serif;cursor:pointer}
-.tl-btn:hover{border-color:var(--accent)}
+.telemetry-grid .metric strong{font-size:1.15rem}
+.telemetry-chips{margin-top:.5rem}
+
+.replay-workspace{display:grid;grid-template-columns:minmax(0,1.72fr) minmax(330px,430px);gap:14px;align-items:start;margin-top:.85rem}
+.replay-main{position:sticky;top:10px;min-width:0}
+.replay-sidebar{display:flex;flex-direction:column;gap:10px;min-width:0}
+
+.replay-stage{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:8px;box-shadow:0 8px 24px rgba(29,29,31,.06)}
+.stage-viewport{position:relative;overflow:hidden;border-radius:10px;background:#eeede8;display:flex;align-items:center;justify-content:center;cursor:pointer;user-select:none;min-height:220px}
+.stage-zoom{position:relative;width:min(100%,calc(52vh * var(--stage-ratio-num,1.7778)));aspect-ratio:var(--stage-ratio,16 / 9);margin:0 auto;transform-origin:0 0;transition:transform .48s cubic-bezier(.22,1,.36,1);will-change:transform}
+.stage-img{display:block;width:100%;height:100%;object-fit:contain}
+.stage-overlay-host{position:absolute;inset:0;pointer-events:none}
+.stage-overlay-host .shot-overlay{position:absolute;inset:0;width:100%;height:100%}
+.stage-cursor{position:absolute;width:22px;height:22px;left:50%;top:50%;pointer-events:none;z-index:3;opacity:0;transform:translate(-5px,-3px) scale(calc(1 / var(--stage-scale,1)));transform-origin:5px 3px;transition:left .42s cubic-bezier(.22,1,.36,1),top .42s cubic-bezier(.22,1,.36,1),opacity .2s ease;filter:drop-shadow(0 2px 5px rgba(0,0,0,.4))}
+.stage-cursor path{fill:#1d1d1f;stroke:#fff;stroke-width:1.6;stroke-linejoin:round}
+.stage-ripple{position:absolute;width:36px;height:36px;margin:-18px 0 0 -18px;border-radius:999px;border:2.5px solid var(--blue);background:rgba(0,113,227,.18);pointer-events:none;z-index:2;opacity:0;transform:scale(.25)}
+.stage-ripple.pulse{animation:da-ripple .62s cubic-bezier(.22,1,.36,1) forwards}
+@keyframes da-ripple{0%{opacity:.95;transform:scale(.25)}100%{opacity:0;transform:scale(1.85)}}
+
+.stage-live-badge{appearance:none;position:absolute;top:11px;left:11px;z-index:4;display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border-radius:999px;border:1px solid rgba(255,255,255,.22);background:rgba(24,24,27,.68);backdrop-filter:blur(10px);color:#fff;font:700 11px/1 inherit;letter-spacing:.06em;cursor:pointer;transition:background-color .18s ease,border-color .18s ease}
+.stage-live-badge:hover{background:rgba(24,24,27,.86)}
+.stage-live-badge.playing{background:rgba(0,113,227,.86);border-color:rgba(255,255,255,.45)}
+.live-ring-icon{width:13px;height:13px;display:block}
+.stage-live-badge.playing .live-ring-icon{animation:da-spin 3s linear infinite}
+@keyframes da-spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
+.stage-fallback-tag{position:absolute;top:11px;right:11px;z-index:4;padding:4px 9px;border-radius:999px;background:rgba(24,24,27,.68);backdrop-filter:blur(10px);color:#e5e5ea;font:600 11px/1 inherit;pointer-events:none}
+.stage-fallback-tag[hidden]{display:none}
+.stage-placeholder{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:.88rem;pointer-events:none}
+.stage-placeholder[hidden]{display:none}
+.stage-caption{position:absolute;left:11px;right:11px;bottom:11px;z-index:4;display:flex;align-items:center;gap:8px;padding:7px 11px;border-radius:10px;background:rgba(24,24,27,.74);backdrop-filter:blur(10px);color:#fff;font-size:.83rem;pointer-events:none}
+.stage-step-tag{font:700 .75rem/1 ui-monospace,SFMono-Regular,Consolas,monospace;padding:3px 6px;border-radius:6px;background:rgba(255,255,255,.16);flex:0 0 auto}
+.stage-summary{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
+.stage-meta{font:600 .75rem/1 ui-monospace,SFMono-Regular,Consolas,monospace;color:#d1d1d6;flex:0 0 auto}
+
+.timeline-bar{margin-top:10px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 12px;box-shadow:0 2px 10px rgba(29,29,31,.04)}
+.timeline-controls{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.tl-btn{appearance:none;background:var(--soft);border:1px solid var(--line);color:var(--ink);padding:.3rem .62rem;border-radius:7px;font:600 .78rem/1.2 inherit;cursor:pointer;transition:border-color .15s ease,background-color .15s ease,color .15s ease}
+.tl-btn:hover{border-color:#b8b4aa;background:#eae8e1}
+.tl-btn-primary{background:var(--ink);border-color:var(--ink);color:#fff}
+.tl-btn-primary:hover{background:#323236;border-color:#323236}
 .tl-btn.active{background:var(--blue);border-color:var(--blue);color:#fff}
-.tl-counter{font:600 .82rem/1 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--muted);padding:0 .35rem;margin-right:auto}
-.timeline-strip{display:flex;flex-wrap:nowrap;gap:6px;overflow-x:auto;padding-bottom:.2rem}
-.tl-pill{appearance:none;display:inline-flex;align-items:center;gap:4px;background:var(--soft);border:1px solid var(--line);border-radius:4px;padding:.24rem .5rem;font:500 .78rem/1.2 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--ink);cursor:pointer;white-space:nowrap}
-.tl-pill.passed{border-bottom:3px solid var(--pass)}
-.tl-pill.failed{border-bottom:3px solid var(--fail)}
-.tl-pill.error{border-bottom:3px solid var(--error)}
-.tl-pill.skipped{border-bottom:3px solid var(--line);color:var(--muted)}
-.tl-pill.active{outline:2px solid var(--blue);outline-offset:1px;background:#eef3f9}
+.tl-btn.active:hover{background:#0062c4;border-color:#0062c4}
+.tl-counter{font:600 .78rem/1 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--muted);padding:0 .3rem;margin-right:auto}
+
+.duration-track{display:flex;align-items:center;gap:3px;margin-top:9px;padding:2px 0}
+.track-seg{appearance:none;border:0;height:8px;min-width:8px;border-radius:999px;padding:0;cursor:pointer;background:#d6d4cd;transition:height .14s ease,background-color .14s ease,opacity .14s ease}
+.track-seg.passed{background:#a5d4b5}
+.track-seg.failed{background:#e29a95}
+.track-seg.error{background:#e4b484}
+.track-seg.skipped{background:#d8d6cf}
+.track-seg:hover{opacity:.85;height:10px}
+.track-seg.active{background:var(--blue);height:11px}
+.track-seg.failed.active{background:var(--fail)}
+.track-seg.error.active{background:var(--error)}
+.track-seg[hidden]{display:none}
+
+.filmstrip{display:flex;gap:7px;overflow-x:auto;padding:9px 2px 3px;margin-top:4px;border-top:1px solid var(--line)}
+.filmstrip[hidden]{display:none}
+.film-frame{appearance:none;flex:0 0 auto;width:98px;background:var(--soft);border:2px solid transparent;border-radius:8px;padding:3px;cursor:pointer;text-align:left;transition:transform .14s ease,border-color .14s ease,box-shadow .14s ease}
+.film-frame:hover{transform:translateY(-2px);border-color:#9bc0e8}
+.film-frame.active{border-color:var(--blue);background:#edf5fd;box-shadow:0 4px 12px rgba(0,113,227,.16)}
+.film-frame[hidden]{display:none}
+.film-thumb{position:relative;aspect-ratio:16 / 10;border-radius:5px;overflow:hidden;background:#1c1d21}
+.film-thumb img{display:block;width:100%;height:100%;object-fit:cover}
+.film-thumb.empty{display:flex;align-items:center;justify-content:center;color:#98989d;font-size:.68rem}
+.film-meta{display:flex;align-items:center;justify-content:space-between;padding:3px 2px 1px;font:600 .7rem/1 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--muted)}
+.film-dot{width:6px;height:6px;border-radius:999px;background:#b5b5ba}
+.film-frame.passed .film-dot{background:var(--pass)}
+.film-frame.failed .film-dot{background:var(--fail)}
+.film-frame.error .film-dot{background:var(--error)}
+
+.step-list-panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.step-list-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;background:var(--soft);border-bottom:1px solid var(--line);font-size:.78rem;font-weight:650;color:var(--ink)}
+.step-list-hint{font-weight:500;color:var(--muted);font-size:.74rem}
+.timeline-strip{display:flex;flex-direction:column;gap:3px;max-height:270px;overflow-y:auto;padding:6px}
+.tl-pill{appearance:none;display:flex;align-items:center;gap:7px;width:100%;text-align:left;background:transparent;border:1px solid transparent;border-radius:8px;padding:6px 8px;font:500 .81rem/1.3 inherit;color:var(--ink);cursor:pointer;transition:background-color .12s ease,border-color .12s ease}
+.tl-pill:hover{background:var(--soft)}
+.tl-pill.active{background:#edf4fc;border-color:#b7d3f2;color:#0b3c72}
 .tl-pill[hidden]{display:none}
-.step.active{box-shadow:0 0 0 2px rgba(63,100,133,.28)}
+.tl-dot{width:7px;height:7px;border-radius:999px;flex:0 0 auto;background:#b5b5ba}
+.tl-pill.passed .tl-dot{background:var(--pass)}
+.tl-pill.failed .tl-dot{background:var(--fail)}
+.tl-pill.error .tl-dot{background:var(--error)}
+.tl-pill.skipped .tl-dot{background:#c7c5be}
+.tl-num{font:700 .74rem/1 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--muted);flex:0 0 auto}
+.tl-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tl-dur{font:500 .72rem/1 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--muted);flex:0 0 auto;font-variant-numeric:tabular-nums}
+
+.steps-wrap{min-width:0}
+.steps.finally h3{font-size:.9rem;color:var(--muted);margin:.2rem 0 .45rem}
+.step.active{border-color:#b7d3f2;box-shadow:0 2px 12px rgba(0,113,227,.08)}
 .case.focus-mode .step:not(.active){display:none}
+.case.focus-mode:not(.no-visual) .step:not([data-active-tab="trace"]) .step-evidence.evidence-shots .shot-stage{display:none}
+.case.focus-mode:not(.no-visual) .step:not([data-active-tab="trace"]) .step-evidence.evidence-shots.shots-only{display:none}
 .step[hidden]{display:none}
-.chip-warn{font-size:.74rem;font-weight:700;padding:.08rem .4rem;border-radius:4px;background:#f7ead8;border:1px solid #d0a478;color:var(--error)}
-.chip-meta{font-size:.74rem;padding:.08rem .4rem;border-radius:4px;background:var(--soft);border:1px solid var(--line);color:var(--muted)}
-.target-meta{font-size:.82rem;color:var(--blue);background:#eef3f9;border:1px solid #c3d2e2;padding:.35rem .6rem;border-radius:4px;margin:.55rem 0 0}
+.steps.finally[hidden]{display:none}
+
+.case.no-visual .replay-stage,.case.no-visual .filmstrip,.case.no-visual [data-action="toggle-zoom"]{display:none}
+.case.focus-mode.no-visual .replay-workspace{grid-template-columns:1fr}
+.case.focus-mode.no-visual .replay-main{position:static}
+.case.focus-mode.no-visual .replay-sidebar{display:grid;grid-template-columns:minmax(260px,340px) minmax(0,1fr);gap:14px;align-items:start}
+.case.focus-mode.no-visual .timeline-strip{max-height:60vh}
+
+.case:not(.focus-mode) .replay-workspace{grid-template-columns:1fr}
+.case:not(.focus-mode) .replay-main{position:sticky;top:0;z-index:8}
+.case:not(.focus-mode) .replay-stage,.case:not(.focus-mode) .filmstrip,.case:not(.focus-mode) [data-action="toggle-zoom"]{display:none}
+.case:not(.focus-mode) .timeline-strip{flex-direction:row;flex-wrap:nowrap;overflow-x:auto;max-height:none}
+.case:not(.focus-mode) .tl-pill{width:auto;max-width:260px;flex:0 0 auto;background:var(--soft);border-color:var(--line)}
+.case:not(.focus-mode) .tl-pill.active{background:#edf4fc;border-color:#b7d3f2}
+
+.chip-warn{font-size:.72rem;font-weight:700;padding:.08rem .42rem;border-radius:5px;background:#fbf1e6;border:1px solid #dfb58a;color:var(--error)}
+.chip-meta{font-size:.72rem;padding:.08rem .42rem;border-radius:5px;background:var(--soft);border:1px solid var(--line);color:var(--muted)}
+.target-meta{font-size:.79rem;color:#2c527a;background:#edf4fc;border:1px solid #c5daf1;padding:.35rem .6rem;border-radius:7px;margin:.55rem 0 0}
 .step-tabs{display:flex;flex-wrap:wrap;gap:4px;margin-top:.65rem;border-bottom:1px solid var(--line);padding-bottom:.4rem}
-.tab-btn{appearance:none;background:transparent;border:1px solid transparent;border-radius:4px;padding:.2rem .55rem;font:600 .8rem/1.2 system-ui,-apple-system,sans-serif;color:var(--muted);cursor:pointer}
+.tab-btn{appearance:none;background:transparent;border:1px solid transparent;border-radius:6px;padding:.2rem .55rem;font:600 .78rem/1.2 inherit;color:var(--muted);cursor:pointer}
 .tab-btn:hover{color:var(--ink);background:var(--soft)}
 .tab-btn.active{background:var(--soft);border-color:var(--line);color:var(--blue)}
 .tab-panel[hidden]{display:none}
 .shot-frame{position:relative;display:inline-block;max-width:100%;line-height:0}
 .shot-frame img{display:block;max-width:100%;height:auto}
 .shot-overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
-.hide-overlays .shot-overlay{display:none}
+.hide-overlays .shot-overlay,.hide-overlays .stage-cursor,.hide-overlays .stage-ripple{display:none}
 .tb-box{fill:rgba(217,56,41,.14);stroke:#d93829;stroke-width:2.5;vector-effect:non-scaling-stroke}
-.tb-drag-from{fill:rgba(63,100,133,.14);stroke:#3f6485}
-.tb-drag-to{fill:rgba(53,99,70,.14);stroke:#356346}
+.tb-drag-from{fill:rgba(0,113,227,.14);stroke:#0071e3}
+.tb-drag-to{fill:rgba(35,122,71,.14);stroke:#237a47}
 .tb-ring{fill:rgba(217,56,41,.18);stroke:#d93829;stroke-width:2.5;vector-effect:non-scaling-stroke}
 .tb-dot{fill:#d93829;stroke:#fff;stroke-width:1.5;vector-effect:non-scaling-stroke}
 .tb-cross{stroke:#d93829;stroke-width:1.6;vector-effect:non-scaling-stroke}
 .tb-drag-line{stroke:#d93829;stroke-width:2.5;stroke-dasharray:6 4;vector-effect:non-scaling-stroke}
 .tb-drag-arrow{fill:#d93829}
-.tb-drag-start{fill:#3f6485;stroke:#fff;stroke-width:1.5;vector-effect:non-scaling-stroke}
-.model-card{background:#eef3f9;border-color:#c3d2e2}
+.tb-drag-start{fill:#0071e3;stroke:#fff;stroke-width:1.5;vector-effect:non-scaling-stroke}
+.model-card{background:#edf4fc;border-color:#c5daf1}
+
+@media (max-width:1020px){
+  .replay-workspace,.case.focus-mode.no-visual .replay-sidebar{grid-template-columns:1fr}
+  .replay-main{position:static}
+}
+@media (prefers-reduced-motion:reduce){
+  .stage-zoom,.stage-cursor,.track-seg,.film-frame{transition:none!important}
+  .stage-ripple.pulse,.stage-live-badge.playing .live-ring-icon{animation:none!important}
+}
 "#;
 
 const VIEWER_SCRIPT: &str = r#"(function(){
 var cases=Array.prototype.slice.call(document.querySelectorAll('.case'));
 if(!cases.length)return;
+var speeds=[1,1.5,2,0.5];
 var activeCase=cases[0];
 var stateMap=new WeakMap();
+
 cases.forEach(function(sec){
   var steps=Array.prototype.slice.call(sec.querySelectorAll('.step'));
+  if(!steps.length)return;
   var pills=Array.prototype.slice.call(sec.querySelectorAll('.tl-pill'));
+  var segs=Array.prototype.slice.call(sec.querySelectorAll('.track-seg'));
+  var finallyWrap=sec.querySelector('.steps.finally');
   var counter=sec.querySelector('[data-role="counter"]');
   var emptyNote=sec.querySelector('[data-role="empty-filter"]');
-  var playBtn=sec.querySelector('[data-action="play"]');
+  var playBtn=sec.querySelector('.timeline-bar [data-action="play"]');
+  var liveBadge=sec.querySelector('[data-role="live-badge"]');
+  var liveLabel=sec.querySelector('[data-role="live-label"]');
+  var speedBtn=sec.querySelector('[data-action="cycle-speed"]');
+  var zoomBtn=sec.querySelector('[data-action="toggle-zoom"]');
   var filterBtn=sec.querySelector('[data-action="filter-failed"]');
   var overlayBtn=sec.querySelector('[data-action="toggle-overlays"]');
   var focusBtn=sec.querySelector('[data-action="toggle-focus"]');
-  var st={sec:sec,steps:steps,pills:pills,counter:counter,emptyNote:emptyNote,playBtn:playBtn,filterBtn:filterBtn,overlayBtn:overlayBtn,focusBtn:focusBtn,index:0,failedOnly:false,focusMode:false,overlays:true,timer:null};
+  var stageViewport=sec.querySelector('[data-role="stage-viewport"]');
+  var stageZoom=sec.querySelector('[data-role="stage-zoom"]');
+  var stageImg=sec.querySelector('[data-role="stage-img"]');
+  var stageOverlay=sec.querySelector('[data-role="stage-overlay"]');
+  var stageCursor=sec.querySelector('[data-role="stage-cursor"]');
+  var stageRipple=sec.querySelector('[data-role="stage-ripple"]');
+  var stagePlaceholder=sec.querySelector('[data-role="stage-placeholder"]');
+  var fallbackTag=sec.querySelector('[data-role="fallback-tag"]');
+  var stageTag=sec.querySelector('[data-role="stage-step-tag"]');
+  var stageSummary=sec.querySelector('[data-role="stage-summary"]');
+  var stageMeta=sec.querySelector('[data-role="stage-meta"]');
+  var filmstrip=sec.querySelector('[data-role="filmstrip"]');
+
+  // Mark screenshot-only step evidence wrappers so replay mode hides duplicate inline frames cleanly.
+  steps.forEach(function(stepEl){
+    var shotWrap=stepEl.querySelector('.step-evidence.evidence-shots');
+    if(shotWrap&&shotWrap.querySelector('.shot-stage')&&!shotWrap.querySelector('.omission')){
+      shotWrap.classList.add('shots-only');
+    }
+  });
+
+  // Extract single-copy embedded image references without duplicating base64 payloads.
+  var caseImg=sec.querySelector('.case-evidence .shot-frame img');
+  var caseOverlay=sec.querySelector('.case-evidence .shot-frame .shot-overlay');
+  var caseFallbackSrc=caseImg?caseImg.getAttribute('src'):null;
+  var frames=[];
+  var ownFrameCount=0;
+  var lastSrc=null;
+  for(var i=0;i<steps.length;i++){
+    var img=steps[i].querySelector('.step-evidence .shot-frame img');
+    var ov=steps[i].querySelector('.step-evidence .shot-frame .shot-overlay');
+    var src=img?img.getAttribute('src'):null;
+    if(src){
+      ownFrameCount++;
+      lastSrc=src;
+      frames.push({src:src,overlay:ov,fallback:false});
+    }else if(lastSrc){
+      frames.push({src:lastSrc,overlay:null,fallback:true});
+    }else if(caseFallbackSrc){
+      frames.push({src:caseFallbackSrc,overlay:ownFrameCount===0?caseOverlay:null,fallback:true});
+    }else{
+      frames.push({src:null,overlay:null,fallback:false});
+    }
+  }
+  var hasVisual=ownFrameCount>0||!!caseFallbackSrc;
+  if(!hasVisual){
+    sec.classList.add('no-visual');
+  }
+
+  // Hydrate hover-scrub filmstrip using existing embedded data URIs.
+  var filmFrames=[];
+  if(hasVisual&&filmstrip&&steps.length>=2){
+    var frag=document.createDocumentFragment();
+    for(var f=0;f<steps.length;f++){
+      var btn=document.createElement('button');
+      btn.type='button';
+      var stCls=steps[f].getAttribute('data-status')||'unknown';
+      var tag=steps[f].getAttribute('data-step-tag')||('#'+(f+1));
+      var sum=steps[f].getAttribute('data-summary')||'';
+      btn.className='film-frame '+stCls+(f===0?' active':'');
+      btn.setAttribute('data-step-idx',String(f));
+      btn.setAttribute('data-failed',steps[f].getAttribute('data-failed')||'false');
+      btn.title=tag+' '+sum;
+      var thumb=document.createElement('div');
+      thumb.className='film-thumb'+(frames[f].src?'':' empty');
+      if(frames[f].src){
+        var timg=document.createElement('img');
+        timg.src=frames[f].src;
+        timg.alt=tag;
+        thumb.appendChild(timg);
+      }else{
+        thumb.textContent=tag;
+      }
+      var meta=document.createElement('div');
+      meta.className='film-meta';
+      var num=document.createElement('span');
+      num.textContent=tag;
+      var dot=document.createElement('span');
+      dot.className='film-dot';
+      meta.appendChild(num);
+      meta.appendChild(dot);
+      btn.appendChild(thumb);
+      btn.appendChild(meta);
+      frag.appendChild(btn);
+      filmFrames.push(btn);
+    }
+    filmstrip.appendChild(frag);
+    filmstrip.hidden=false;
+  }
+
+  function applyStageRatio(){
+    if(stageImg&&stageViewport&&stageImg.naturalWidth>0&&stageImg.naturalHeight>0){
+      var ratio=Math.max(0.4,Math.min(3.0,stageImg.naturalWidth/stageImg.naturalHeight));
+      stageViewport.style.setProperty('--stage-ratio',stageImg.naturalWidth+' / '+stageImg.naturalHeight);
+      stageViewport.style.setProperty('--stage-ratio-num',ratio.toFixed(4));
+    }
+  }
+  if(stageImg&&stageViewport){
+    stageImg.addEventListener('load',applyStageRatio);
+  }
+
+  var st={
+    sec:sec,steps:steps,pills:pills,segs:segs,filmFrames:filmFrames,frames:frames,
+    hasVisual:hasVisual,index:0,failedOnly:false,focusMode:true,overlays:true,
+    zoom:true,speedIdx:0,playing:false,timer:null
+  };
   stateMap.set(sec,st);
 
   function visibleIndices(){
@@ -2631,37 +3365,157 @@ cases.forEach(function(sec){
     }
     return out;
   }
-  function stopPlay(){
-    if(st.timer){clearInterval(st.timer);st.timer=null;}
-    if(st.playBtn){st.playBtn.classList.remove('active');st.playBtn.setAttribute('aria-pressed','false');st.playBtn.textContent='Play';}
+  function setPlayingUI(on){
+    st.playing=on;
+    if(playBtn){
+      playBtn.classList.toggle('active',on);
+      playBtn.setAttribute('aria-pressed',on?'true':'false');
+      playBtn.textContent=on?'Pause':'Play';
+    }
+    if(liveBadge){
+      liveBadge.classList.toggle('playing',on);
+      liveBadge.setAttribute('aria-pressed',on?'true':'false');
+    }
+    if(liveLabel){
+      liveLabel.textContent=on?'PLAYING':'LIVE';
+    }
   }
-  function render(scroll){
+  function stopPlay(){
+    if(st.timer){clearTimeout(st.timer);st.timer=null;}
+    setPlayingUI(false);
+  }
+  function updateStage(idx,fromScrub){
+    if(!st.hasVisual||!stageViewport)return;
+    var stepEl=st.steps[idx];
+    var frame=st.frames[idx];
+    var tag=stepEl.getAttribute('data-step-tag')||('#'+(idx+1));
+    var summary=stepEl.getAttribute('data-summary')||'';
+    var dur=parseInt(stepEl.getAttribute('data-duration'),10)||0;
+    if(stageTag)stageTag.textContent=tag;
+    if(stageSummary)stageSummary.textContent=summary;
+    if(stageMeta)stageMeta.textContent=dur.toLocaleString()+' ms';
+    if(fallbackTag)fallbackTag.hidden=!(frame&&frame.src&&frame.fallback);
+
+    if(frame&&frame.src){
+      if(stageImg){
+        if(stageImg.getAttribute('src')!==frame.src)stageImg.setAttribute('src',frame.src);
+        stageImg.hidden=false;
+        if(stageImg.complete)applyStageRatio();
+      }
+      if(stagePlaceholder)stagePlaceholder.hidden=true;
+    }else{
+      if(stageImg)stageImg.hidden=true;
+      if(stagePlaceholder){
+        stagePlaceholder.textContent='No screenshot recorded for this step';
+        stagePlaceholder.hidden=false;
+      }
+    }
+
+    if(stageOverlay){
+      stageOverlay.textContent='';
+      if(frame&&!frame.fallback&&frame.overlay){
+        stageOverlay.appendChild(frame.overlay.cloneNode(true));
+      }
+    }
+
+    var fx=parseFloat(stepEl.getAttribute('data-focus-x'));
+    var fy=parseFloat(stepEl.getAttribute('data-focus-y'));
+    var zoomable=stepEl.getAttribute('data-zoomable')==='true';
+    var kind=stepEl.getAttribute('data-action-kind')||'step';
+    var hasPoint=!!(frame&&frame.src&&!frame.fallback&&!isNaN(fx)&&!isNaN(fy));
+
+    if(stageZoom){
+      if(st.zoom&&zoomable&&hasPoint){
+        var z=1.38;
+        var tx=Math.max(100-100*z,Math.min(0,50-fx*z));
+        var ty=Math.max(100-100*z,Math.min(0,50-fy*z));
+        stageZoom.style.transform='translate('+tx.toFixed(2)+'%,'+ty.toFixed(2)+'%) scale('+z+')';
+        stageZoom.style.setProperty('--stage-scale',String(z));
+      }else{
+        stageZoom.style.transform='translate(0%,0%) scale(1)';
+        stageZoom.style.setProperty('--stage-scale','1');
+      }
+    }
+
+    if(stageCursor){
+      if(hasPoint){
+        stageCursor.style.left=fx.toFixed(2)+'%';
+        stageCursor.style.top=fy.toFixed(2)+'%';
+        stageCursor.style.opacity='1';
+      }else{
+        stageCursor.style.opacity='0';
+      }
+    }
+
+    if(stageRipple){
+      stageRipple.classList.remove('pulse');
+      if(hasPoint&&!fromScrub&&(kind==='click'||kind==='type'||kind==='select')){
+        stageRipple.style.left=fx.toFixed(2)+'%';
+        stageRipple.style.top=fy.toFixed(2)+'%';
+        void stageRipple.offsetWidth;
+        stageRipple.classList.add('pulse');
+      }
+    }
+  }
+
+  function render(scroll,fromScrub){
     var vis=visibleIndices();
     for(var i=0;i<st.steps.length;i++){
       var show=!st.failedOnly||st.steps[i].getAttribute('data-failed')==='true';
       st.steps[i].hidden=!show;
       if(st.pills[i])st.pills[i].hidden=!show;
+      if(st.segs[i])st.segs[i].hidden=!show;
+      if(st.filmFrames[i])st.filmFrames[i].hidden=!show;
       st.steps[i].classList.remove('active');
       if(st.pills[i])st.pills[i].classList.remove('active');
+      if(st.segs[i])st.segs[i].classList.remove('active');
+      if(st.filmFrames[i])st.filmFrames[i].classList.remove('active');
     }
-    if(st.emptyNote)st.emptyNote.hidden=vis.length>0;
+    if(emptyNote)emptyNote.hidden=vis.length>0;
     if(!vis.length){
-      if(st.counter)st.counter.textContent='0 / '+st.steps.length;
+      if(counter)counter.textContent='0 / '+st.steps.length;
+      if(finallyWrap)finallyWrap.hidden=st.focusMode;
+      if(stageImg)stageImg.hidden=true;
+      if(stageOverlay)stageOverlay.textContent='';
+      if(stageCursor)stageCursor.style.opacity='0';
+      if(fallbackTag)fallbackTag.hidden=true;
+      if(stageTag)stageTag.textContent='0';
+      if(stageSummary)stageSummary.textContent='No matching steps';
+      if(stageMeta)stageMeta.textContent='';
+      if(stagePlaceholder){
+        stagePlaceholder.textContent='No matching steps for the current filter';
+        stagePlaceholder.hidden=false;
+      }
       stopPlay();
       return;
     }
     if(vis.indexOf(st.index)===-1)st.index=vis[0];
     var pos=vis.indexOf(st.index)+1;
-    st.steps[st.index].classList.add('active');
+    var activeStep=st.steps[st.index];
+    activeStep.classList.add('active');
     if(st.pills[st.index]){
       st.pills[st.index].classList.add('active');
-      if(scroll&&st.pills[st.index].scrollIntoView)st.pills[st.index].scrollIntoView({block:'nearest',inline:'nearest'});
+      if(scroll&&!fromScrub&&st.pills[st.index].scrollIntoView){
+        st.pills[st.index].scrollIntoView({block:'nearest',inline:'nearest'});
+      }
     }
-    if(scroll&&!st.focusMode&&st.steps[st.index].scrollIntoView){
-      st.steps[st.index].scrollIntoView({block:'nearest',behavior:'smooth'});
+    if(st.segs[st.index])st.segs[st.index].classList.add('active');
+    if(st.filmFrames[st.index]){
+      st.filmFrames[st.index].classList.add('active');
+      if(scroll&&!fromScrub&&st.filmFrames[st.index].scrollIntoView){
+        st.filmFrames[st.index].scrollIntoView({block:'nearest',inline:'nearest'});
+      }
     }
-    if(st.counter)st.counter.textContent='Step '+pos+' / '+vis.length;
+    if(finallyWrap){
+      finallyWrap.hidden=st.focusMode&&!finallyWrap.contains(activeStep);
+    }
+    if(scroll&&!st.focusMode&&activeStep.scrollIntoView){
+      activeStep.scrollIntoView({block:'nearest',behavior:'smooth'});
+    }
+    if(counter)counter.textContent='Step '+pos+' / '+vis.length;
+    updateStage(st.index,!!fromScrub);
   }
+
   function move(delta){
     var vis=visibleIndices();
     if(!vis.length)return;
@@ -2669,43 +3523,103 @@ cases.forEach(function(sec){
     if(cur<0)cur=0;
     var next=(cur+delta+vis.length)%vis.length;
     st.index=vis[next];
-    render(true);
+    render(true,false);
+  }
+  function scheduleNext(){
+    if(!st.playing)return;
+    var stepEl=st.steps[st.index];
+    var dur=parseInt(stepEl.getAttribute('data-duration'),10)||0;
+    var baseMs=Math.max(850,Math.min(2200,750+Math.round(dur*0.25)));
+    var delay=Math.max(250,Math.round(baseMs/speeds[st.speedIdx]));
+    st.timer=setTimeout(function(){
+      if(!st.playing)return;
+      var vis=visibleIndices();
+      var cur=vis.indexOf(st.index);
+      if(cur<0||cur>=vis.length-1){
+        stopPlay();
+        return;
+      }
+      st.index=vis[cur+1];
+      render(true,false);
+      scheduleNext();
+    },delay);
   }
   function togglePlay(){
-    if(st.timer){stopPlay();return;}
+    if(st.playing){stopPlay();return;}
     var vis=visibleIndices();
     if(vis.length<2)return;
-    if(st.playBtn){st.playBtn.classList.add('active');st.playBtn.setAttribute('aria-pressed','true');st.playBtn.textContent='Pause';}
-    st.timer=setInterval(function(){move(1);},1200);
+    if(vis.indexOf(st.index)>=vis.length-1){
+      st.index=vis[0];
+      render(true,false);
+    }
+    setPlayingUI(true);
+    scheduleNext();
+  }
+  function cycleSpeed(){
+    st.speedIdx=(st.speedIdx+1)%speeds.length;
+    if(speedBtn)speedBtn.textContent=speeds[st.speedIdx]+'x';
+  }
+  function toggleZoom(){
+    st.zoom=!st.zoom;
+    if(zoomBtn){
+      zoomBtn.classList.toggle('active',st.zoom);
+      zoomBtn.setAttribute('aria-pressed',st.zoom?'true':'false');
+      zoomBtn.textContent=st.zoom?'Zoom: ON (z)':'Zoom: OFF (z)';
+    }
+    updateStage(st.index,true);
   }
   function toggleFilter(){
     st.failedOnly=!st.failedOnly;
-    if(st.filterBtn){
-      st.filterBtn.classList.toggle('active',st.failedOnly);
-      st.filterBtn.setAttribute('aria-pressed',st.failedOnly?'true':'false');
+    if(filterBtn){
+      filterBtn.classList.toggle('active',st.failedOnly);
+      filterBtn.setAttribute('aria-pressed',st.failedOnly?'true':'false');
     }
-    render(false);
+    render(false,false);
   }
   function toggleOverlays(){
     st.overlays=!st.overlays;
     sec.classList.toggle('hide-overlays',!st.overlays);
-    if(st.overlayBtn){
-      st.overlayBtn.classList.toggle('active',st.overlays);
-      st.overlayBtn.setAttribute('aria-pressed',st.overlays?'true':'false');
-      st.overlayBtn.textContent=st.overlays?'Overlays: ON (o)':'Overlays: OFF (o)';
+    if(overlayBtn){
+      overlayBtn.classList.toggle('active',st.overlays);
+      overlayBtn.setAttribute('aria-pressed',st.overlays?'true':'false');
+      overlayBtn.textContent=st.overlays?'Overlays: ON (o)':'Overlays: OFF (o)';
     }
   }
   function toggleFocus(){
     st.focusMode=!st.focusMode;
     sec.classList.toggle('focus-mode',st.focusMode);
-    if(st.focusBtn){
-      st.focusBtn.classList.toggle('active',st.focusMode);
-      st.focusBtn.setAttribute('aria-pressed',st.focusMode?'true':'false');
-      st.focusBtn.textContent=st.focusMode?'Show all steps':'Timeline focus';
+    if(focusBtn){
+      focusBtn.classList.toggle('active',!st.focusMode);
+      focusBtn.setAttribute('aria-pressed',st.focusMode?'false':'true');
+      focusBtn.textContent=st.focusMode?'All steps':'Replay view';
     }
-    render(false);
+    render(false,false);
   }
-  st.move=move;st.togglePlay=togglePlay;st.toggleFilter=toggleFilter;st.toggleOverlays=toggleOverlays;
+
+  st.move=move;st.togglePlay=togglePlay;st.toggleFilter=toggleFilter;
+  st.toggleOverlays=toggleOverlays;st.toggleZoom=toggleZoom;
+
+  if(filmstrip){
+    filmstrip.addEventListener('mouseover',function(ev){
+      var frameBtn=ev.target.closest('.film-frame');
+      if(!frameBtn)return;
+      activeCase=sec;
+      var idx=parseInt(frameBtn.getAttribute('data-step-idx'),10);
+      if(isNaN(idx)||idx===st.index)return;
+      stopPlay();
+      st.index=idx;
+      render(false,true);
+    });
+  }
+
+  if(stageViewport){
+    stageViewport.addEventListener('click',function(ev){
+      if(ev.target.closest('button'))return;
+      activeCase=sec;
+      togglePlay();
+    });
+  }
+
   sec.addEventListener('click',function(ev){
     activeCase=sec;
     var btn=ev.target.closest('button');
@@ -2714,19 +3628,22 @@ cases.forEach(function(sec){
     if(act==='prev'){stopPlay();move(-1);return;}
     if(act==='next'){stopPlay();move(1);return;}
     if(act==='play'){togglePlay();return;}
+    if(act==='cycle-speed'){cycleSpeed();return;}
+    if(act==='toggle-zoom'){toggleZoom();return;}
     if(act==='filter-failed'){toggleFilter();return;}
     if(act==='toggle-overlays'){toggleOverlays();return;}
     if(act==='toggle-focus'){toggleFocus();return;}
-    if(btn.classList.contains('tl-pill')){
+    if(btn.classList.contains('tl-pill')||btn.classList.contains('track-seg')||btn.classList.contains('film-frame')){
       stopPlay();
       st.index=parseInt(btn.getAttribute('data-step-idx'),10)||0;
-      render(true);
+      render(true,false);
       return;
     }
     if(btn.classList.contains('tab-btn')){
       var stepEl=btn.closest('.step');
       if(!stepEl)return;
       var tab=btn.getAttribute('data-tab');
+      stepEl.setAttribute('data-active-tab',tab);
       Array.prototype.forEach.call(stepEl.querySelectorAll('.tab-btn'),function(b){
         b.classList.toggle('active',b===btn);
       });
@@ -2735,8 +3652,9 @@ cases.forEach(function(sec){
       });
     }
   });
-  render(false);
+  render(false,true);
 });
+
 document.addEventListener('keydown',function(ev){
   var tag=(ev.target&&ev.target.tagName)||'';
   if(tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT'||(ev.target&&ev.target.isContentEditable))return;
@@ -2747,6 +3665,7 @@ document.addEventListener('keydown',function(ev){
   else if(ev.key===' '||ev.code==='Space'){ev.preventDefault();st.togglePlay();}
   else if(ev.key==='f'||ev.key==='F'){ev.preventDefault();st.toggleFilter();}
   else if(ev.key==='o'||ev.key==='O'){ev.preventDefault();st.toggleOverlays();}
+  else if(ev.key==='z'||ev.key==='Z'){ev.preventDefault();st.toggleZoom();}
 });
 })();"#;
 
@@ -2861,5 +3780,105 @@ mod tests {
         assert_eq!(t.total_tokens, 1430);
         assert_eq!(t.cached_tokens, 500);
         assert_eq!(t.reasoning_tokens, 40);
+    }
+
+    #[test]
+    fn summarize_step_produces_plain_readable_labels_without_cleartext_schemes() {
+        let open = json!({
+            "name": "browser.open",
+            "args": { "url": "https://datatables.net/examples/zero_configuration.html" }
+        });
+        let open_summary = summarize_step(&open);
+        assert!(open_summary.starts_with("Open "), "{open_summary}");
+        assert!(
+            open_summary.contains("datatables.net/examples/zero_configuration.html"),
+            "{open_summary}"
+        );
+        assert!(!escape_text(&open_summary).contains("https://"));
+
+        let click = json!({
+            "name": "browser.click",
+            "args": { "role": "button", "name": "Age: Activate to sort" }
+        });
+        assert_eq!(summarize_step(&click), "Click \"Age: Activate to sort\"");
+
+        let typed = json!({
+            "name": "browser.type",
+            "args": { "role": "searchbox", "name": "Search:", "text": "Tokyo" }
+        });
+        assert_eq!(summarize_step(&typed), "Type \"Tokyo\" into \"Search:\"");
+
+        let read_assert = json!({
+            "name": "browser.read",
+            "args": { "css": "#example tbody tr:first-child" },
+            "assertions": [{ "path": "$.text", "comparison": "contains", "expected": "Shou Itou", "passed": true }]
+        });
+        assert!(
+            summarize_step(&read_assert).contains("Shou Itou"),
+            "{}",
+            summarize_step(&read_assert)
+        );
+
+        let http_step = json!({
+            "name": "http.request",
+            "args": { "method": "post", "url": "https://api.example.test/v1/orders" }
+        });
+        assert_eq!(
+            summarize_step(&http_step),
+            "POST api.example.test/v1/orders"
+        );
+
+        let drag_step = json!({
+            "name": "browser.drag",
+            "args": { "from": { "name": "Card A" }, "to": { "name": "Done" } }
+        });
+        assert_eq!(summarize_step(&drag_step), "Drag \"Card A\" -> \"Done\"");
+
+        let cli_step = json!({
+            "name": "cli.run",
+            "args": { "command": "/usr/local/bin/da" }
+        });
+        assert_eq!(summarize_step(&cli_step), "Run da");
+
+        let model_step = json!({
+            "name": "model.act",
+            "args": { "goal": "Sort table by age" }
+        });
+        assert_eq!(summarize_step(&model_step), "Model: Sort table by age");
+
+        assert_eq!(step_action_kind("browser.click"), "click");
+        assert_eq!(step_action_kind("browser.type"), "type");
+        assert_eq!(step_action_kind("browser.drag"), "drag");
+        assert_eq!(step_action_kind("http.request"), "step");
+    }
+
+    #[test]
+    fn extract_target_focus_normalizes_points_and_disables_zoom_for_drags() {
+        let click_bounds = json!({
+            "x": 300,
+            "y": 140,
+            "width": 100,
+            "height": 40,
+            "point": { "x": 350, "y": 160 },
+            "viewport": { "width": 1000, "height": 800 }
+        });
+        let click_focus = extract_target_focus(&click_bounds).expect("focus for click");
+        assert!((click_focus.x_pct - 35.0).abs() < 0.01);
+        assert!((click_focus.y_pct - 20.0).abs() < 0.01);
+        assert!(click_focus.zoomable);
+
+        let drag_bounds = json!({
+            "from": { "x": 100, "y": 100 },
+            "to": { "x": 500, "y": 300 },
+            "viewport": { "width": 1000, "height": 800 }
+        });
+        let drag_focus = extract_target_focus(&drag_bounds).expect("focus for drag");
+        assert!((drag_focus.x_pct - 50.0).abs() < 0.01);
+        assert!((drag_focus.y_pct - 37.5).abs() < 0.01);
+        assert!(!drag_focus.zoomable);
+
+        assert!(duration_track_weight(10_000) > duration_track_weight(100));
+        assert!(duration_track_weight(100) > duration_track_weight(1));
+        assert!(duration_track_weight(0) >= 12);
     }
 }

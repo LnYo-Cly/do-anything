@@ -1263,9 +1263,23 @@ fn interactive_report_renders_svg_overlays_timeline_controls_and_cross_layer_tab
     assert!(html.contains("data-action=\"prev\""));
     assert!(html.contains("data-action=\"play\""));
     assert!(html.contains("data-action=\"next\""));
+    assert!(html.contains("data-action=\"cycle-speed\""));
+    assert!(html.contains("data-action=\"toggle-zoom\""));
     assert!(html.contains("data-action=\"filter-failed\""));
     assert!(html.contains("data-action=\"toggle-overlays\""));
     assert!(html.contains("ArrowLeft") && html.contains("ArrowRight"));
+
+    // Live replay stage, proportional duration track, filmstrip, and single-copy base64 images
+    assert!(html.contains("class=\"replay-stage\""));
+    assert!(html.contains("class=\"duration-track\""));
+    assert!(html.contains("class=\"filmstrip\""));
+    assert!(html.contains("class=\"stage-cursor\""));
+    assert!(html.contains("class=\"stage-ripple\""));
+    assert_eq!(
+        html.matches("data:image/png;base64,").count(),
+        2,
+        "screenshots must be embedded once per step without duplicating base64 for stage or filmstrip"
+    );
 
     // SVG overlays: click box + reticle AND drag arrow + endpoints
     assert!(html.contains("<svg class=\"shot-overlay\" viewBox=\"0 0 1280 720\""));
