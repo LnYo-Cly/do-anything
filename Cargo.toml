@@ -72,6 +72,16 @@ name = "da-plugin-fixture"
 path = "tests/fixtures/fixture_plugin.rs"
 required-features = ["plugin"]
 
+[[bin]]
+name = "da-plugin-ios"
+path = "examples/plugins/ios_wda.rs"
+required-features = ["plugin"]
+
+[[bin]]
+name = "da-plugin-harmony"
+path = "examples/plugins/harmony_hdc.rs"
+required-features = ["plugin"]
+
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
 jsonpath-rust = "1.0"

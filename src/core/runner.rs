@@ -3894,6 +3894,7 @@ mod tests {
             description: "Timeout during validation.".to_string(),
             args_schema: json!({"type": "object"}),
             validate: std::sync::Arc::new(|_| Err(StepError::Timeout("timed out".to_string()))),
+            validate_session: None,
             check_retry: std::sync::Arc::new(disallow_retry),
             lint_warnings: std::sync::Arc::new(no_lint_warnings),
             run: std::sync::Arc::new(|_, _| Ok(json!({}))),
@@ -3906,6 +3907,7 @@ mod tests {
             validate: std::sync::Arc::new(|_| {
                 Err(StepError::Environment("broken pipe".to_string()))
             }),
+            validate_session: None,
             check_retry: std::sync::Arc::new(disallow_retry),
             lint_warnings: std::sync::Arc::new(no_lint_warnings),
             run: std::sync::Arc::new(|_, _| Ok(json!({}))),

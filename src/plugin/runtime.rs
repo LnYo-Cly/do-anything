@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::core::observer::{Observer, ObserverError};
 use crate::core::registry::StepError;
-use crate::core::session::{Evidence, Session, Sessions};
+use crate::core::session::{Evidence, MaskedViewportCapture, Session, Sessions, SynthesizedTarget};
 
 use super::PluginHost;
 use super::client::CallError;
@@ -50,9 +50,13 @@ pub(crate) fn run_step(
             "plugin step `{step}` returned no `result`; the protocol requires one"
         ))
     })?;
-    if let Some((kind, _)) = bound
-        && let Some(handle) = response.get("session").filter(|value| !value.is_null())
+    if let Some(bounds) = response
+        .get("target_bounds")
+        .filter(|value| value.is_object())
     {
+        sessions.record_target_bounds(bounds.clone());
+    }
+    if let Some((kind, _)) = bound {
         let session = sessions
             .get::<PluginSession>(&kind)
             .map_err(StepError::Environment)?
@@ -61,7 +65,15 @@ pub(crate) fn run_step(
                     "session `{kind}` disappeared while step `{step}` ran"
                 ))
             })?;
-        session.set_handle(handle.clone());
+        if let Some(handle) = response.get("session").filter(|value| !value.is_null()) {
+            session.set_handle(handle.clone());
+        }
+        if let Some(meta) = response
+            .get("step_metadata")
+            .filter(|value| value.is_object())
+        {
+            session.set_step_metadata(meta.clone());
+        }
     }
     Ok(result)
 }
@@ -96,6 +108,7 @@ pub(crate) struct PluginSession {
     detachable: bool,
     detached: bool,
     participated: bool,
+    last_step_metadata: Option<Value>,
 }
 
 impl PluginSession {
@@ -107,6 +120,7 @@ impl PluginSession {
             detachable,
             detached: false,
             participated: false,
+            last_step_metadata: None,
         }
     }
 
@@ -124,6 +138,7 @@ impl PluginSession {
             detachable,
             detached: false,
             participated: false,
+            last_step_metadata: None,
         })
     }
 
@@ -134,6 +149,10 @@ impl PluginSession {
     fn set_handle(&mut self, handle: Value) {
         self.handle = handle;
         self.participated = true;
+    }
+
+    fn set_step_metadata(&mut self, meta: Value) {
+        self.last_step_metadata = Some(meta);
     }
 }
 
@@ -189,6 +208,31 @@ impl Session for PluginSession {
         }
         self.participated = false;
         self.snapshot(None, None, None)
+    }
+
+    fn take_step_metadata(&mut self) -> Option<Value> {
+        self.last_step_metadata.take()
+    }
+
+    fn masked_viewport_capture(&mut self) -> Result<Option<MaskedViewportCapture>, String> {
+        if self.detached {
+            return Ok(None);
+        }
+        self.host.capture_session(&self.kind, &self.handle)
+    }
+
+    fn synthesize_ref(&mut self, ref_id: &str) -> Result<Option<SynthesizedTarget>, String> {
+        if self.detached {
+            return Ok(None);
+        }
+        self.host.synthesize_ref(&self.kind, &self.handle, ref_id)
+    }
+
+    fn synthesize_at_point(&mut self, x: f64, y: f64) -> Result<Option<SynthesizedTarget>, String> {
+        if self.detached {
+            return Ok(None);
+        }
+        self.host.synthesize_point(&self.kind, &self.handle, x, y)
     }
 }
 

@@ -23,7 +23,7 @@ use crate::core::registry::{
     DynamicObserverDefinition, DynamicSessionDefinition, DynamicStepDefinition, Registry,
     StepError, allow_retry, disallow_retry, no_lint_warnings,
 };
-use crate::core::session::Evidence;
+use crate::core::session::{Evidence, MaskedViewportCapture, SynthesizedTarget};
 use crate::exit::ExitCode;
 
 use self::client::{CallError, PluginClient};
@@ -95,6 +95,9 @@ pub struct PluginStep {
     /// Session kind this step binds to, when it keeps state across steps.
     #[serde(default)]
     pub session_kind: Option<String>,
+    /// Whether this step accepts session-only `ref` arguments inside `da session`.
+    #[serde(default)]
+    pub session_ref: bool,
 }
 
 /// An observer declared by a plugin.
@@ -251,8 +254,14 @@ fn register_resolved(
                 validate: {
                     let host = Arc::clone(&host);
                     let name = name.clone();
-                    Arc::new(move |args| host.validate_step(&name, args))
+                    Arc::new(move |args| host.validate_step(&name, args, false))
                 },
+                validate_session: step.session_ref.then(|| {
+                    let host = Arc::clone(&host);
+                    let name = name.clone();
+                    Arc::new(move |args: &Value| host.validate_step(&name, args, true))
+                        as Arc<dyn Fn(&Value) -> Result<(), StepError> + Send + Sync>
+                }),
                 check_retry,
                 lint_warnings: Arc::new(no_lint_warnings),
                 run: {
@@ -467,8 +476,12 @@ impl PluginHost {
         })
     }
 
-    fn validate_step(&self, step: &str, args: &Value) -> Result<(), StepError> {
-        self.call("step/validate", json!({"step": step, "args": args}))
+    fn validate_step(&self, step: &str, args: &Value, in_session: bool) -> Result<(), StepError> {
+        let mut params = json!({"step": step, "args": args});
+        if in_session {
+            params["in_session"] = json!(true);
+        }
+        self.call("step/validate", params)
             .map(|_| ())
             .map_err(|error| match error {
                 CallError::Timeout(message) => StepError::Timeout(message),
@@ -584,6 +597,145 @@ impl PluginHost {
             .map(|_| ())
             .map_err(|error| error.message().to_string())
     }
+
+    pub(crate) fn capture_session(
+        &self,
+        kind: &str,
+        handle: &Value,
+    ) -> Result<Option<MaskedViewportCapture>, String> {
+        let response = match self.call("session/capture", json!({"kind": kind, "handle": handle})) {
+            Ok(resp) => resp,
+            Err(CallError::Remote { code: -32601, .. }) => return Ok(None),
+            Err(error) => return Err(error.message().to_string()),
+        };
+        if response.is_null() {
+            return Ok(None);
+        }
+        let Some(png_b64) = response.get("png_base64").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let png = decode_base64(png_b64)
+            .map_err(|err| format!("session/capture returned invalid `png_base64`: {err}"))?;
+        let (ihdr_w, ihdr_h) = png_dimensions(&png).unwrap_or((0, 0));
+        let width = response
+            .get("width")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(ihdr_w);
+        let height = response
+            .get("height")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(ihdr_h);
+        if width == 0 || height == 0 {
+            return Err(
+                "session/capture returned a screenshot without valid PNG dimensions".to_string(),
+            );
+        }
+        Ok(Some(MaskedViewportCapture { png, width, height }))
+    }
+
+    pub(crate) fn synthesize_ref(
+        &self,
+        kind: &str,
+        handle: &Value,
+        ref_id: &str,
+    ) -> Result<Option<SynthesizedTarget>, String> {
+        let response = match self.call(
+            "session/synthesize_ref",
+            json!({"kind": kind, "handle": handle, "ref": ref_id}),
+        ) {
+            Ok(resp) => resp,
+            Err(CallError::Remote { code: -32601, .. }) => return Ok(None),
+            Err(error) => return Err(error.message().to_string()),
+        };
+        Ok(parse_synthesized_target(&response))
+    }
+
+    pub(crate) fn synthesize_point(
+        &self,
+        kind: &str,
+        handle: &Value,
+        x: f64,
+        y: f64,
+    ) -> Result<Option<SynthesizedTarget>, String> {
+        let response = match self.call(
+            "session/synthesize_point",
+            json!({"kind": kind, "handle": handle, "x": x, "y": y}),
+        ) {
+            Ok(resp) => resp,
+            Err(CallError::Remote { code: -32601, .. }) => return Ok(None),
+            Err(error) => return Err(error.message().to_string()),
+        };
+        Ok(parse_synthesized_target(&response))
+    }
+}
+
+fn parse_synthesized_target(response: &Value) -> Option<SynthesizedTarget> {
+    let locator = response.get("locator")?;
+    if locator.is_null() {
+        return None;
+    }
+    let fragile = response
+        .get("fragile")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(SynthesizedTarget {
+        locator: locator.clone(),
+        fragile,
+    })
+}
+
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut cleaned = Vec::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        cleaned.push(byte);
+    }
+    if !cleaned.len().is_multiple_of(4) {
+        return Err("base64 length must be a multiple of 4".to_string());
+    }
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    for chunk in cleaned.as_chunks::<4>().0 {
+        let a = b64_val(chunk[0])?;
+        let b = b64_val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = b64_val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = b64_val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        } else if chunk[3] != b'=' {
+            return Err("invalid base64 padding".to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn b64_val(byte: u8) -> Result<u8, String> {
+    match byte {
+        b'A'..=b'Z' => Ok(byte - b'A'),
+        b'a'..=b'z' => Ok(byte - b'a' + 26),
+        b'0'..=b'9' => Ok(byte - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(format!("invalid base64 byte `0x{byte:02x}`")),
+    }
 }
 
 fn validate_manifest(manifest: &PluginManifest, label: &str) -> Result<(), String> {
@@ -622,6 +774,13 @@ fn evidence_from_response(response: &Value) -> Result<Vec<Evidence>, String> {
             .ok_or_else(|| format!("evidence file {} has no `name` string", index + 1))?;
         if let Some(text) = file.get("text").and_then(Value::as_str) {
             evidence.push(Evidence::text(name, text)?);
+            continue;
+        }
+        if let Some(b64) = file.get("bytes_base64").and_then(Value::as_str) {
+            let data = decode_base64(b64).map_err(|err| {
+                format!("evidence file `{name}` has invalid `bytes_base64`: {err}")
+            })?;
+            evidence.push(Evidence::bytes(name, data)?);
             continue;
         }
         if let Some(bytes) = file.get("bytes").and_then(Value::as_array) {
@@ -727,5 +886,24 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_base64_and_bytes_base64_evidence_round_trip() {
+        assert_eq!(decode_base64("SGVsbG8=").expect("valid"), b"Hello");
+        assert_eq!(
+            decode_base64("SGVs\nbG8=\r\n").expect("whitespace"),
+            b"Hello"
+        );
+        assert!(decode_base64("abc").is_err(), "bad length");
+        assert!(decode_base64("ab=c").is_err(), "bad padding");
+        assert!(decode_base64("ab$c").is_err(), "bad byte");
+
+        let ev = evidence_from_response(&json!({
+            "files": [{ "name": "screen.png", "bytes_base64": "iVBORw0KGgo=" }]
+        }))
+        .expect("bytes_base64 evidence must decode");
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].name(), "screen.png");
     }
 }
