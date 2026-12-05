@@ -136,6 +136,27 @@ impl Adb {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
+    /// Runs one device command and returns both standard output and standard
+    /// error as text.
+    ///
+    /// Under newer adb shell protocols (`shell,v2`), commands such as
+    /// `uiautomator dump` or `am start` may exit `0` while printing `ERROR:` on
+    /// standard error; inspecting both streams prevents silent false passes.
+    pub(crate) fn shell_combined(&self, argv: &[&str], action: &str) -> Result<String, StepError> {
+        let mut full = vec!["shell"];
+        full.extend_from_slice(argv);
+        let output = self.run(&full, action)?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.trim().is_empty() {
+            Ok(stdout.into_owned())
+        } else if stdout.trim().is_empty() {
+            Ok(stderr.into_owned())
+        } else {
+            Ok(format!("{stdout}\n{stderr}"))
+        }
+    }
+
     /// Runs `adb exec-out`, which hands back the device's bytes unchanged.
     pub(crate) fn exec_out(&self, argv: &[&str], action: &str) -> Result<Vec<u8>, StepError> {
         let mut full = vec!["exec-out"];

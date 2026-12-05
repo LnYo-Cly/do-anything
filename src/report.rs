@@ -1412,10 +1412,18 @@ struct TargetFocus {
     zoomable: bool,
 }
 
-fn extract_target_focus(bounds: &Value) -> Option<TargetFocus> {
-    let vp = bounds.get("viewport")?;
-    let vw = vp.get("width").and_then(Value::as_f64)?;
-    let vh = vp.get("height").and_then(Value::as_f64)?;
+fn extract_target_focus_with_fallback(
+    bounds: &Value,
+    fallback_dims: Option<(u32, u32)>,
+) -> Option<TargetFocus> {
+    let (vw, vh) = bounds
+        .get("viewport")
+        .and_then(|vp| {
+            let w = vp.get("width").and_then(Value::as_f64)?;
+            let h = vp.get("height").and_then(Value::as_f64)?;
+            (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h))
+        })
+        .or_else(|| fallback_dims.map(|(w, h)| (f64::from(w), f64::from(h))))?;
     if !vw.is_finite() || !vh.is_finite() || vw <= 0.0 || vh <= 0.0 {
         return None;
     }
@@ -1473,15 +1481,20 @@ fn duration_track_weight(duration_ms: u64) -> u64 {
 
 fn step_action_kind(name: &str) -> &'static str {
     let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".click") || lower.ends_with("/click") {
+    if lower.ends_with(".click")
+        || lower.ends_with("/click")
+        || lower.ends_with(".tap")
+        || lower.ends_with(".tap_on")
+    {
         "click"
     } else if lower.ends_with(".type")
         || lower.ends_with(".fill")
+        || lower.ends_with(".input_text")
         || lower.ends_with("/type")
         || lower.ends_with("/fill")
     {
         "type"
-    } else if lower.ends_with(".drag") || lower.ends_with("/drag") {
+    } else if lower.ends_with(".drag") || lower.ends_with("/drag") || lower.ends_with(".swipe") {
         "drag"
     } else if lower.ends_with(".hover") || lower.ends_with("/hover") {
         "hover"
@@ -1491,11 +1504,11 @@ fn step_action_kind(name: &str) -> &'static str {
         "press"
     } else if lower.ends_with(".scroll") || lower.ends_with("/scroll") {
         "scroll"
-    } else if lower.ends_with(".open") || lower.ends_with(".goto") {
+    } else if lower.ends_with(".open") || lower.ends_with(".goto") || lower.ends_with(".launch") {
         "open"
     } else if lower.ends_with(".wait") {
         "wait"
-    } else if lower.ends_with(".read") || lower.ends_with(".snapshot") {
+    } else if lower.ends_with(".read") || lower.ends_with(".snapshot") || lower.ends_with(".dump") {
         "read"
     } else {
         "step"
@@ -1571,6 +1584,33 @@ fn locator_label(args: &Map<String, Value>, include_text: bool) -> Option<(Strin
         return Some((compact_text(s, 24), false));
     }
     None
+}
+
+fn android_locator_label(args: Option<&Map<String, Value>>) -> Option<(String, bool)> {
+    let args = args?;
+    for key in ["text", "content_desc"] {
+        if let Some(s) = args.get(key).and_then(Value::as_str)
+            && !s.trim().is_empty()
+        {
+            return Some((compact_text(s, 44), true));
+        }
+    }
+    if let Some(s) = args.get("resource_id").and_then(Value::as_str)
+        && !s.trim().is_empty()
+    {
+        return Some((compact_text(s, 44), false));
+    }
+    None
+}
+
+fn first_png_header_dims(files: &[EvidenceFile]) -> Option<(u32, u32)> {
+    let file = files
+        .iter()
+        .find(|f| matches!(f.kind, EvidenceKind::Image("image/png")))?;
+    let mut f = File::open(&file.path).ok()?;
+    let mut header = [0_u8; 24];
+    f.read_exact(&mut header).ok()?;
+    png_dimensions(&header)
 }
 
 fn format_target(target: (String, bool)) -> String {
@@ -1710,7 +1750,101 @@ fn summarize_step(step: &Value) -> String {
             }
         }
         "browser.snapshot" => "Capture page snapshot".to_string(),
-        "browser.screenshot" => "Capture screenshot".to_string(),
+        "browser.screenshot" | "android.screenshot" | "desktop.screenshot" => {
+            "Capture screenshot".to_string()
+        }
+        "android.launch" => {
+            if let Some(pkg) = args
+                .and_then(|a| a.get("package").or_else(|| a.get("activity")))
+                .and_then(Value::as_str)
+                && !pkg.trim().is_empty()
+            {
+                return format!("Launch {}", compact_text(pkg.trim(), 48));
+            }
+            "Launch app".to_string()
+        }
+        "android.tap" => {
+            if let Some(a) = args
+                && let (Some(x), Some(y)) = (
+                    a.get("x").and_then(Value::as_f64),
+                    a.get("y").and_then(Value::as_f64),
+                )
+            {
+                return format!("Tap ({}, {})", format_svg_num(x), format_svg_num(y));
+            }
+            "Tap screen".to_string()
+        }
+        "android.tap_on" => {
+            if let Some(target) = android_locator_label(args) {
+                format!("Tap {}", format_target(target))
+            } else {
+                "Tap element".to_string()
+            }
+        }
+        "android.swipe" => {
+            if let Some(a) = args
+                && let (Some(fx), Some(fy), Some(tx), Some(ty)) = (
+                    a.get("from_x").and_then(Value::as_f64),
+                    a.get("from_y").and_then(Value::as_f64),
+                    a.get("to_x").and_then(Value::as_f64),
+                    a.get("to_y").and_then(Value::as_f64),
+                )
+            {
+                return format!(
+                    "Swipe ({}, {}) -> ({}, {})",
+                    format_svg_num(fx),
+                    format_svg_num(fy),
+                    format_svg_num(tx),
+                    format_svg_num(ty)
+                );
+            }
+            "Swipe".to_string()
+        }
+        "android.input_text" => {
+            if let Some(val) = args
+                .and_then(|a| a.get("text"))
+                .and_then(Value::as_str)
+                .map(|s| compact_text(s, 32))
+                .filter(|s| !s.is_empty())
+            {
+                return format!("Type \"{val}\"");
+            }
+            "Type text".to_string()
+        }
+        "android.press" => {
+            if let Some(key) = args.and_then(|a| a.get("key")).and_then(Value::as_str)
+                && !key.trim().is_empty()
+            {
+                return format!("Press {}", compact_text(key, 24));
+            }
+            "Press key".to_string()
+        }
+        "android.wait" => {
+            if let Some(target) = android_locator_label(args) {
+                return format!("Wait for {}", format_target(target));
+            }
+            if let Some(ms) = args.and_then(|a| a.get("ms")).and_then(Value::as_u64) {
+                return format!("Wait {ms} ms");
+            }
+            "Wait".to_string()
+        }
+        "android.read" => {
+            if let Some(check) = first_assertion_summary(step) {
+                return check;
+            }
+            if let Some(target) = android_locator_label(args) {
+                format!("Read {}", format_target(target))
+            } else {
+                "Read element".to_string()
+            }
+        }
+        "android.dump" => {
+            if let Some(target) = android_locator_label(args) {
+                format!("Dump {}", format_target(target))
+            } else {
+                "Dump UI tree".to_string()
+            }
+        }
         "http.request" => {
             let method = args
                 .and_then(|a| a.get("method"))
@@ -1979,8 +2113,15 @@ fn render_step(
         format!("#{}", position + 1)
     };
     let target_bounds = step.get("target_bounds").filter(|v| v.is_object());
+    let fallback_dims = target_bounds
+        .filter(|b| b.get("viewport").is_none())
+        .and_then(|_| {
+            case.step_traces
+                .get(&(is_finally, position))
+                .and_then(|files| first_png_header_dims(files))
+        });
     let focus_attrs = target_bounds
-        .and_then(extract_target_focus)
+        .and_then(|b| extract_target_focus_with_fallback(b, fallback_dims))
         .map_or_else(String::new, |f| {
             format!(
                 " data-focus-x=\"{:.2}\" data-focus-y=\"{:.2}\" data-zoomable=\"{}\"",
@@ -3849,7 +3990,46 @@ mod tests {
         assert_eq!(step_action_kind("browser.click"), "click");
         assert_eq!(step_action_kind("browser.type"), "type");
         assert_eq!(step_action_kind("browser.drag"), "drag");
+        assert_eq!(step_action_kind("android.tap_on"), "click");
+        assert_eq!(step_action_kind("android.swipe"), "drag");
+        assert_eq!(step_action_kind("android.input_text"), "type");
         assert_eq!(step_action_kind("http.request"), "step");
+
+        assert_eq!(
+            summarize_step(&json!({
+                "name": "android.launch",
+                "args": { "package": "com.miui.calculator" }
+            })),
+            "Launch com.miui.calculator"
+        );
+        assert_eq!(
+            summarize_step(&json!({
+                "name": "android.tap_on",
+                "args": { "content_desc": "plus" }
+            })),
+            "Tap \"plus\""
+        );
+        assert_eq!(
+            summarize_step(&json!({
+                "name": "android.swipe",
+                "args": { "from_x": 600, "from_y": 1800, "to_x": 600, "to_y": 1100 }
+            })),
+            "Swipe (600, 1800) -> (600, 1100)"
+        );
+        assert_eq!(
+            summarize_step(&json!({
+                "name": "android.press",
+                "args": { "key": "back" }
+            })),
+            "Press back"
+        );
+        assert_eq!(
+            summarize_step(&json!({
+                "name": "android.read",
+                "args": { "resource_id": "com.miui.calculator:id/result" }
+            })),
+            "Read com.miui.calculator:id/result"
+        );
     }
 
     #[test]
@@ -3862,17 +4042,29 @@ mod tests {
             "point": { "x": 350, "y": 160 },
             "viewport": { "width": 1000, "height": 800 }
         });
-        let click_focus = extract_target_focus(&click_bounds).expect("focus for click");
+        let click_focus =
+            extract_target_focus_with_fallback(&click_bounds, None).expect("focus for click");
         assert!((click_focus.x_pct - 35.0).abs() < 0.01);
         assert!((click_focus.y_pct - 20.0).abs() < 0.01);
         assert!(click_focus.zoomable);
+
+        let fallback_bounds = json!({
+            "point": { "x": 360, "y": 640 }
+        });
+        let fallback_focus =
+            extract_target_focus_with_fallback(&fallback_bounds, Some((720, 1280)))
+                .expect("focus via fallback dimensions");
+        assert!((fallback_focus.x_pct - 50.0).abs() < 0.01);
+        assert!((fallback_focus.y_pct - 50.0).abs() < 0.01);
+        assert!(fallback_focus.zoomable);
 
         let drag_bounds = json!({
             "from": { "x": 100, "y": 100 },
             "to": { "x": 500, "y": 300 },
             "viewport": { "width": 1000, "height": 800 }
         });
-        let drag_focus = extract_target_focus(&drag_bounds).expect("focus for drag");
+        let drag_focus =
+            extract_target_focus_with_fallback(&drag_bounds, None).expect("focus for drag");
         assert!((drag_focus.x_pct - 50.0).abs() < 0.01);
         assert!((drag_focus.y_pct - 37.5).abs() < 0.01);
         assert!(!drag_focus.zoomable);

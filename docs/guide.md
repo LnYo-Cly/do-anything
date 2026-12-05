@@ -3538,17 +3538,20 @@ which exposes only window rectangles and no element text.
 A driver that dumped before every action would therefore cost two seconds per
 step. This one never does:
 
-- `android.tap`, `android.input_text` and `android.screenshot` are one adb call
-  each and read no UI tree.
-- `android.dump` pays the two seconds once and is the only step that returns
-  text, resource ids, content descriptions and bounds.
-- `android.tap_on` pays them knowingly: one dump, one resolution, one tap.
+- `android.tap`, `android.swipe`, `android.press`, `android.input_text` and
+  `android.screenshot` are one adb call each and read no UI tree.
+- `android.dump` pays the two seconds once and returns text, resource ids,
+  content descriptions and bounds.
+- `android.tap_on`, `android.read` and `android.wait` pay for a dump knowingly
+  to resolve a single node by `text`, `resource_id` or `content_desc`.
 
-A case that already knows the pixels from an earlier dump taps the pixels. A
-case that needs semantics — "tap the button whose text is Save" — pays for one
-dump, and `android.dump` is the only Android step that is read-only enough for
-[`retry`](#retrying-read-only-steps), so polling for a screen that is still
-loading is a `retry` on the dump.
+A case that already knows the pixels from an earlier dump taps or swipes pixels.
+A case that needs semantics — "tap the button whose `content_desc` is Clear" or
+"wait until the screen finishes animating and the label appears" — uses
+`android.tap_on`, `android.read` or `android.wait`. `android.dump`,
+`android.read` and `android.wait` are read-only and allow
+[`retry`](#retrying-read-only-steps); `android.wait` also retries across
+transient `ERROR: could not get idle state.` failures while an animation settles.
 
 #### Steps
 
@@ -3556,10 +3559,14 @@ loading is a `retry` on the dump.
 | --- | --- | --- |
 | `android.launch` | `package` and/or `activity`; optional `serial`, `timeout_ms` | `package`, `component` |
 | `android.tap` | `x`, `y` in pixels; optional `serial`, `timeout_ms` | `x`, `y` |
+| `android.swipe` | `from_x`, `from_y`, `to_x`, `to_y`, optional `duration_ms` (default 300), `serial`, `timeout_ms` | `from`, `to`, `duration_ms` |
+| `android.press` | `key` (`back`, `home`, `enter`, `recent`, `delete`, `KEYCODE_*`, or `0`-`1000`); optional `serial`, `timeout_ms` | `key`, `keycode` |
 | `android.input_text` | `text`; optional `serial`, `timeout_ms` | `characters` |
 | `android.screenshot` | `path`; optional `serial`, `timeout_ms` | `path`, `bytes` |
-| `android.dump` | optional `text` or `resource_id`; optional `serial`, `timeout_ms` | `count`, `nodes`, and `target` when a filter is given |
-| `android.tap_on` | `text` or `resource_id`; optional `serial`, `timeout_ms` | `target`, `center` |
+| `android.dump` | optional `text`, `resource_id` or `content_desc`; optional `serial`, `timeout_ms` | `count`, `nodes`, and `target` when a filter is given |
+| `android.tap_on` | `text`, `resource_id` or `content_desc`; optional `serial`, `timeout_ms` | `target`, `center` |
+| `android.read` | `text`, `resource_id` or `content_desc`; optional `serial`, `timeout_ms` | `text`, `resource_id`, `content_desc`, `class`, `bounds`, `center`, `target` |
+| `android.wait` | (`text`, `resource_id` or `content_desc`, optional `state`: `present`/`gone`, `poll_ms`) or `ms`; optional `serial`, `timeout_ms` | `waited_ms` (and `attempts`, `state`, `target` for locators) |
 
 `android.launch` starts `package` with `am start -W -n package/activity` when
 an activity is named. `-W` waits until the launch finishes, so the step after
@@ -3591,16 +3598,30 @@ written.
 `/data/local/tmp` and removes it again, and returns the parsed nodes in document
 order. Each node carries `text`, `resource_id`, `content_desc`, `class`,
 `bounds` (`left`, `top`, `right`, `bottom` in pixels) and `center` (`x`, `y`);
-an attribute the device left empty is `null`. With `text` or `resource_id` the
-step also resolves exactly one node and returns it as `target`, centre included,
-so a case can assert on it or tap it. A filter that names no node, or more than
-one, fails the step: the message gives the node count, or up to five candidates
-with their centres, because tapping the first of two `OK` buttons is how a case
-passes while testing the wrong screen.
+an attribute the device left empty is `null`. With `text`, `resource_id` or
+`content_desc` the step also resolves exactly one node and returns it as
+`target`, centre included, so a case can assert on it or tap it. A filter that
+names no node, or more than one, fails the step: the message gives the node
+count, or up to five candidates with their centres, because tapping the first of
+two `OK` buttons is how a case passes while testing the wrong screen.
 
 `android.tap_on` does what a case would otherwise do in three steps: dump,
-resolve the one `text` or `resource_id`, tap the centre of `bounds`, and return
-the `target` and the `center` it tapped.
+resolve the one `text`, `resource_id` or `content_desc`, tap the centre of
+`bounds`, and return the `target` and the `center` it tapped.
+
+`android.swipe` sends `input swipe` between two pixel coordinates over
+`duration_ms` (default `300`) in one adb call. `android.press` sends `input
+keyevent` with a friendly key name (`back`, `home`, `enter`, `recent`,
+`delete`, etc.), a `KEYCODE_*` constant, or a numeric keycode (`0`-`1000`).
+`android.read` dumps and resolves exactly one node, returning its `text`,
+`resource_id`, `content_desc`, `class`, `bounds`, `center` and `target` for
+direct JSONPath assertions. `android.wait` either sleeps for `ms` milliseconds
+or polls `uiautomator dump` until a locator becomes `present` (default) or
+`gone`, retrying across transient `ERROR: could not get idle state.` failures
+until `timeout_ms`. When a run enables `--record` or `--trace-steps`, the
+Android driver also records per-step screenshots into the trace bundle so
+`da report` renders the same live replay stage and click/swipe focus markers as
+browser runs.
 
 ```yaml
 name: Search the Settings app
