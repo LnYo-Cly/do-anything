@@ -3621,7 +3621,11 @@ or polls `uiautomator dump` until a locator becomes `present` (default) or
 until `timeout_ms`. When a run enables `--record` or `--trace-steps`, the
 Android driver also records per-step screenshots into the trace bundle so
 `da report` renders the same live replay stage and click/swipe focus markers as
-browser runs.
+browser runs. Inside `da session`, Android steps also maintain a persistent
+session supporting `snapshot` (with element `ref`s and password redaction),
+visual `locate` / `act` / `extract` with automatic semantic locator synthesis
+(and pixel fallback on opaque WebView/canvas surfaces), and `da session export`
+into zero-token replayable YAML.
 
 ```yaml
 name: Search the Settings app

@@ -1144,11 +1144,9 @@ impl PreviewOutcome {
 /// Maps a mutating UI step name to the persistent session kind that owns its
 /// masked visual surface.
 ///
-/// Read-only actions (`browser.read`, `desktop.read`, `*.screenshot`,
-/// `*.save_state`, clipboard steps) and teardown actions (`*.close`) do not
-/// rewrite `preview.png`/`preview.json`. `android.*` steps currently have no
-/// persistent session and are intentionally excluded so they never silently
-/// capture another open driver's viewport.
+/// Read-only actions (`browser.read`, `desktop.read`, `android.read`,
+/// `android.dump`, `*.screenshot`, `*.save_state`, clipboard steps) and
+/// teardown actions (`*.close`) do not rewrite `preview.png`/`preview.json`.
 fn preview_driver_kind(action: &str) -> Option<&'static str> {
     match action {
         "browser.open"
@@ -1166,6 +1164,8 @@ fn preview_driver_kind(action: &str) -> Option<&'static str> {
         "desktop.launch" | "desktop.attach" | "desktop.click" | "desktop.type"
         | "desktop.press" | "desktop.wait" | "desktop.scroll" | "desktop.hover"
         | "desktop.drag" => Some("desktop"),
+        "android.launch" | "android.tap" | "android.tap_on" | "android.swipe" | "android.press"
+        | "android.input_text" | "android.wait" => Some("android"),
         _ => None,
     }
 }
@@ -2454,7 +2454,7 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
                     return error_response(
                         ExitCode::Environment,
                         "environment",
-                        "no active visual session; run `browser.open` or `desktop.launch` before `da session locate`",
+                        "no active visual session; run `browser.open`, `desktop.launch`, or `android.launch` before `da session locate`",
                     );
                 }
                 Err(message) => {
@@ -2484,7 +2484,7 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
                 return error_response(
                     ExitCode::Environment,
                     "environment",
-                    "no active visual session; run `browser.open` or `desktop.launch` before `da session locate`",
+                    "no active visual session; run `browser.open`, `desktop.launch`, or `android.launch` before `da session locate`",
                 );
             }
             Err(message) => {
@@ -2739,16 +2739,26 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
     let mut click_outcome_opt: Option<(StepReport, Option<Value>, StepRecord)> = None;
     let mut click_preview = PreviewOutcome::default();
     if req.click {
-        let click_action = if session_kind == "desktop" {
-            "desktop.click"
+        let (step_json, fallback_synth) = if session_kind == "android" {
+            (
+                android_visual_tap_step_json(outcome.x, outcome.y, synth_target.as_ref()),
+                None,
+            )
         } else {
-            "browser.click"
+            let click_action = if session_kind == "desktop" {
+                "desktop.click"
+            } else {
+                "browser.click"
+            };
+            (
+                json!({
+                    click_action: {
+                        "at": at_value,
+                    }
+                }),
+                synth_target.as_ref(),
+            )
         };
-        let step_json = json!({
-            click_action: {
-                "at": at_value,
-            }
-        });
         let step_text = step_json.to_string();
         let step = match case::parse_single_step(&step_text) {
             Ok(step) => step,
@@ -2765,7 +2775,7 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
             &step,
             existing_steps.len() + 2,
             Some(&viewport),
-            synth_target.as_ref(),
+            fallback_synth,
             Some(&outcome.audit),
             effective_registry.as_ref(),
             &mut state,
@@ -3010,7 +3020,7 @@ fn capture_snapshot_and_screenshot(
             ExitCode::Environment,
             "environment",
             format!(
-                "no active visual session; run `browser.open` or `desktop.launch` before calling `{op_name}` with `--screenshot`"
+                "no active visual session; run `browser.open`, `desktop.launch`, or `android.launch` before calling `{op_name}` with `--screenshot`"
             ),
         )));
     }
@@ -3589,14 +3599,35 @@ fn handle_extract(req: ExtractRequest, registry: &Registry) -> SessionResponse {
     }
 }
 
+fn android_visual_tap_step_json(x: f64, y: f64, synth: Option<&SynthesizedTarget>) -> Value {
+    if let Some(target) = synth
+        && target.locator.is_object()
+    {
+        return json!({ "android.tap_on": target.locator });
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    // Coordinates are validated non-negative and within screen bounds before rounding.
+    let px = x.round().max(0.0) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    // Coordinates are validated non-negative and within screen bounds before rounding.
+    let py = y.round().max(0.0) as u32;
+    json!({
+        "android.tap": {
+            "x": px,
+            "y": py,
+        }
+    })
+}
+
 fn act_available_actions(registry: &Registry, session_kind: &str) -> Vec<String> {
     registry
         .names()
         .into_iter()
         .filter(|name| !name.starts_with("model."))
         .filter(|name| match session_kind {
-            "browser" => !name.starts_with("desktop."),
-            "desktop" => !name.starts_with("browser."),
+            "browser" => !name.starts_with("desktop.") && !name.starts_with("android."),
+            "desktop" => !name.starts_with("browser.") && !name.starts_with("android."),
+            "android" => !name.starts_with("browser.") && !name.starts_with("desktop."),
             _ => true,
         })
         .map(str::to_string)
@@ -3611,10 +3642,10 @@ fn act_probe_visual_point_step(
     session_kind: &str,
     cached_capture: Option<&MaskedViewportCapture>,
     sessions: &mut Sessions,
-) -> Result<(Step, Value, Option<SynthesizedTarget>), HookError> {
-    if !matches!(session_kind, "browser" | "desktop") {
+) -> Result<(Step, Option<Step>, Value, Option<SynthesizedTarget>), HookError> {
+    if !matches!(session_kind, "browser" | "desktop" | "android") {
         return Err(HookError::Environment(format!(
-            "visual coordinate action `{kind}` requires an active browser or desktop session"
+            "visual coordinate action `{kind}` requires an active browser, desktop, or android session"
         )));
     }
     let (width, height) = if let Some(cap) = cached_capture {
@@ -3637,6 +3668,23 @@ fn act_probe_visual_point_step(
         .map(|(_, target)| target);
     let (viewport, at_value, _, _) = build_at_value(session_kind, x, y, width, height);
 
+    if session_kind == "android" {
+        let tap_json = android_visual_tap_step_json(x, y, synth_target.as_ref());
+        let tap_step =
+            case::parse_single_step(&tap_json.to_string()).map_err(HookError::Environment)?;
+        let followup = match text {
+            Some(txt) => {
+                let type_json = json!({ "android.input_text": { "text": txt } });
+                Some(
+                    case::parse_single_step(&type_json.to_string())
+                        .map_err(HookError::Environment)?,
+                )
+            }
+            None => None,
+        };
+        return Ok((tap_step, followup, viewport, None));
+    }
+
     let step_name = match (session_kind, text.is_some()) {
         ("desktop", false) => "desktop.click",
         ("desktop", true) => "desktop.type",
@@ -3652,7 +3700,7 @@ fn act_probe_visual_point_step(
     outer.insert(step_name.to_string(), Value::Object(step_args));
     let step = case::parse_single_step(&Value::Object(outer).to_string())
         .map_err(HookError::Environment)?;
-    Ok((step, viewport, synth_target))
+    Ok((step, None, viewport, synth_target))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -3717,7 +3765,7 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
         return error_response(
             ExitCode::Environment,
             "environment",
-            "no active visual session; run `browser.open` or `desktop.launch` before calling `act` with `--screenshot` or `--som`",
+            "no active visual session; run `browser.open`, `desktop.launch`, or `android.launch` before calling `act` with `--screenshot` or `--som`",
         );
     }
 
@@ -3963,6 +4011,7 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
 
                 struct ActStepSetup {
                     step: Step,
+                    followup_step: Option<Step>,
                     viewport: Option<Value>,
                     synth: Option<SynthesizedTarget>,
                     kind_label: &'static str,
@@ -3983,6 +4032,7 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
                             case::parse_single_step(&step_json.to_string())
                                 .map(|step| ActStepSetup {
                                     step,
+                                    followup_step: None,
                                     viewport: None,
                                     synth: None,
                                     kind_label: "step",
@@ -3999,8 +4049,9 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
                         masked_capture.as_ref(),
                         &mut sessions,
                     )
-                    .map(|(step, vp, synth)| ActStepSetup {
+                    .map(|(step, followup_step, vp, synth)| ActStepSetup {
                         step,
+                        followup_step,
                         viewport: Some(vp),
                         synth,
                         kind_label: "locate_click",
@@ -4019,17 +4070,21 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
                             masked_capture.as_ref(),
                             &mut sessions,
                         )
-                        .map(|(step, vp, synth)| ActStepSetup {
-                            step,
-                            viewport: Some(vp),
-                            synth,
-                            kind_label: "locate_type",
+                        .map(|(step, followup_step, vp, synth)| {
+                            ActStepSetup {
+                                step,
+                                followup_step,
+                                viewport: Some(vp),
+                                synth,
+                                kind_label: "locate_type",
+                            }
                         })
                     }
                 };
 
                 let ActStepSetup {
                     step,
+                    followup_step,
                     viewport: step_vp,
                     synth: synth_target,
                     kind_label: action_kind_label,
@@ -4090,8 +4145,13 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
                 }
                 next_step_index += 1;
 
-                let step_ok = report.status == StepStatus::Passed;
-                let step_err = report.error.as_ref().map(|p| secrets.redact(&p.message));
+                let mut step_ok = report.status == StepStatus::Passed;
+                let mut step_err = report.error.as_ref().map(|p| secrets.redact(&p.message));
+                let mut last_step_action = step.action.clone();
+                let mut last_step_env_err = matches!(
+                    report.error.as_ref().map(|p| p.kind),
+                    Some(ProblemKind::Environment)
+                );
                 let exec_entry = json!({
                     "iteration": step_num,
                     "step_index": step_rec.index,
@@ -4105,19 +4165,77 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
                     "error": step_err,
                 });
                 executed_steps.push(exec_entry);
+
+                if step_ok && let Some(next_step) = followup_step {
+                    let (f_report, f_snap_kind, f_snap, f_rec) = execute_synthesized_step(
+                        &next_step,
+                        next_step_index,
+                        step_vp.as_ref(),
+                        None,
+                        None,
+                        effective_registry.as_ref(),
+                        &mut state,
+                        &mut secrets,
+                        &mut sessions,
+                    );
+                    let f_preview = maybe_write_preview_frame(
+                        &session_dir,
+                        &state,
+                        &f_rec,
+                        &f_report,
+                        f_snap_kind.as_deref(),
+                        f_snap.as_ref(),
+                        &mut sessions,
+                        &secrets,
+                    );
+                    if f_preview.preview_path.is_some() || f_preview.preview_error.is_some() {
+                        last_preview = f_preview;
+                    }
+                    if let Err(err) = store::append_step(&session_dir, &f_rec, &secrets) {
+                        let _ = detach_and_persist_handles(
+                            &session_dir,
+                            &mut state,
+                            sessions,
+                            &secrets,
+                        );
+                        return error_response(
+                            ExitCode::Environment,
+                            "environment",
+                            secrets.redact(&err),
+                        );
+                    }
+                    next_step_index += 1;
+                    step_ok = f_report.status == StepStatus::Passed;
+                    step_err = f_report.error.as_ref().map(|p| secrets.redact(&p.message));
+                    last_step_env_err = matches!(
+                        f_report.error.as_ref().map(|p| p.kind),
+                        Some(ProblemKind::Environment)
+                    );
+                    last_step_action = format!("{} + {}", step.action, next_step.action);
+                    executed_steps.push(json!({
+                        "iteration": step_num,
+                        "step_index": f_rec.index,
+                        "action_kind": action_kind_label,
+                        "use": next_step.action,
+                        "status": f_rec.status,
+                        "used_ref": f_rec.used_ref,
+                        "synthesized_locator": f_rec.synthesized_locator,
+                        "fragile": f_rec.fragile,
+                        "summary": outcome.summary,
+                        "error": step_err,
+                    }));
+                }
+
                 history.push(json!({
                     "iteration": step_num,
                     "action_kind": action_kind_label,
-                    "use": step.action,
+                    "use": last_step_action,
                     "status": if step_ok { "passed" } else { "failed" },
                     "summary": outcome.summary,
                     "error": step_err,
                 }));
 
-                if matches!(
-                    report.error.as_ref().map(|p| p.kind),
-                    Some(ProblemKind::Environment)
-                ) {
+                if last_step_env_err {
                     let _ =
                         detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
                     return error_response(
@@ -4488,7 +4606,7 @@ fn handle_wait_for(req: WaitForRequest, registry: &Registry) -> SessionResponse 
         return error_response(
             ExitCode::Environment,
             "environment",
-            "no active visual session; run `browser.open` or `desktop.launch` before calling `wait-for` with `--screenshot`",
+            "no active visual session; run `browser.open`, `desktop.launch`, or `android.launch` before calling `wait-for` with `--screenshot`",
         );
     }
 
@@ -5829,11 +5947,14 @@ mod tests {
         assert_eq!(br_meta["url"], json!("https://browser.example"));
         assert_eq!(br_meta["title"], json!("Browser Tab"));
 
-        // 3. Read-only steps (`browser.read`, `desktop.read`) and non-session `android.*` steps
-        //    must NOT capture or overwrite preview files.
+        // 3. Read-only steps (`browser.read`, `desktop.read`, `android.read`, `android.dump`)
+        //    and actions targeting a driver with no open session (`android.tap`) must NOT
+        //    capture or overwrite another driver's preview files.
         for skipped_action in [
             "browser.read",
             "desktop.read",
+            "android.read",
+            "android.dump",
             "browser.close",
             "android.tap",
         ] {

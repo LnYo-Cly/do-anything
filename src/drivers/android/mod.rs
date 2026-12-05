@@ -44,12 +44,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use self::adb::{Adb, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS};
-use self::dump::{Filter, Node, PrimaryFilter, ResolveError};
+use self::dump::{Filter, Node, PrimaryFilter, ResolveError, SnapshotRefEntry};
 use crate::core::paths;
 use crate::core::registry::{
-    Registry, StepDefinition, StepError, allow_retry, disallow_retry, no_lint_warnings,
+    Registry, SessionDefinition, StepDefinition, StepError, allow_retry, disallow_retry,
+    no_lint_warnings,
 };
-use crate::core::session::{Evidence, Session, Sessions};
+use crate::core::session::{Evidence, MaskedViewportCapture, Session, Sessions, SynthesizedTarget};
 
 /// Registered session kind for Android `adb` trace evidence and cached screen geometry.
 pub const SESSION_KIND: &str = "android";
@@ -92,17 +93,47 @@ const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 /// a failure that already took one.
 const EVIDENCE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Lightweight per-case state for Android steps: caches screen `(width, height)`
-/// from parsed UI dumps or screenshots and captures per-step screenshots when
-/// `--trace-steps` or `--record` is enabled.
+/// Serializable handle persisted across `da session` invocations.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AndroidSessionHandle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    serial: Option<String>,
+    #[serde(default = "default_timeout_ms")]
+    timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    viewport: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    refs: Vec<SnapshotRefEntry>,
+}
+
+/// Per-case / persistent interactive session state for Android `adb` steps.
+///
+/// Caches screen `(width, height)`, the most recent parsed UI hierarchy and
+/// interactive `ref` table for `da session`, and captures per-step screenshots
+/// when `--trace-steps` or `--record` is enabled.
 struct AndroidSession {
     adb: Adb,
     viewport: Option<(u32, u32)>,
     dirty: bool,
     last_step_ok: bool,
+    last_nodes: Vec<Node>,
+    refs: Vec<SnapshotRefEntry>,
+    last_step_metadata: Option<Value>,
 }
 
 impl AndroidSession {
+    fn new(adb: Adb) -> Self {
+        Self {
+            adb,
+            viewport: None,
+            dirty: false,
+            last_step_ok: false,
+            last_nodes: Vec::new(),
+            refs: Vec::new(),
+            last_step_metadata: None,
+        }
+    }
+
     fn capture_png(&mut self) -> Result<Vec<Evidence>, String> {
         let evidence = self.adb.bounded_by(EVIDENCE_TIMEOUT);
         let Ok(png) = evidence.exec_out(&["screencap", "-p"], "capture the Android screen") else {
@@ -117,6 +148,24 @@ impl AndroidSession {
             self.viewport = Some(dims);
         }
         Ok(vec![Evidence::bytes("screenshot.png", png)?])
+    }
+
+    fn lookup_ref(&self, ref_id: &str) -> Option<&SnapshotRefEntry> {
+        let needle = ref_id.trim();
+        self.refs.iter().find(|entry| entry.ref_id == needle)
+    }
+
+    /// Reads the live UI hierarchy, retrying once after a short settle delay if
+    /// Android 15 reports a transient animation `could not get idle state`.
+    fn read_hierarchy_settled(&self) -> Result<Vec<Node>, StepError> {
+        match read_hierarchy(&self.adb) {
+            Ok(nodes) => Ok(nodes),
+            Err(StepError::Execution(msg)) if is_transient_idle_error(&msg) => {
+                thread::sleep(Duration::from_millis(450));
+                read_hierarchy(&self.adb)
+            }
+            Err(other) => Err(other),
+        }
     }
 }
 
@@ -139,10 +188,109 @@ impl Session for AndroidSession {
         self.dirty = false;
         self.capture_png()
     }
+
+    fn detach(&mut self) -> Result<Option<Value>, String> {
+        let handle = AndroidSessionHandle {
+            serial: self.adb.explicit_serial().map(str::to_string),
+            timeout_ms: self.adb.timeout_ms(),
+            viewport: self.viewport,
+            refs: self.refs.clone(),
+        };
+        serde_json::to_value(handle)
+            .map(Some)
+            .map_err(|err| format!("failed to serialize Android session handle: {err}"))
+    }
+
+    fn snapshot(
+        &mut self,
+        _scope_ref: Option<&str>,
+        _max_depth: Option<usize>,
+        max_nodes: Option<usize>,
+    ) -> Result<Option<Value>, String> {
+        let nodes = self
+            .read_hierarchy_settled()
+            .map_err(|err| err.message().to_string())?;
+        if let Some(dims) = dump::viewport_bounds(&nodes) {
+            self.viewport = Some(dims);
+        }
+        let (snap, refs) = dump::build_snapshot(&nodes, self.viewport, max_nodes);
+        self.last_nodes = nodes;
+        self.refs = refs;
+        Ok(Some(snap))
+    }
+
+    fn take_step_metadata(&mut self) -> Option<Value> {
+        self.last_step_metadata.take()
+    }
+
+    fn masked_viewport_capture(&mut self) -> Result<Option<MaskedViewportCapture>, String> {
+        let bounded = self.adb.bounded_by(EVIDENCE_TIMEOUT);
+        let png = bounded
+            .exec_out(&["screencap", "-p"], "capture the Android screen")
+            .map_err(|err| err.message().to_string())?;
+        if !png.starts_with(PNG_SIGNATURE) {
+            return Err(format!(
+                "could not capture the Android screen: device returned {} non-PNG bytes; check that the screen is on",
+                png.len()
+            ));
+        }
+        let (width, height) = png_dimensions(&png).ok_or_else(|| {
+            "could not read Android screenshot dimensions from PNG header".to_string()
+        })?;
+        self.viewport = Some((width, height));
+        Ok(Some(MaskedViewportCapture { png, width, height }))
+    }
+
+    fn synthesize_ref(&mut self, ref_id: &str) -> Result<Option<SynthesizedTarget>, String> {
+        Ok(self.lookup_ref(ref_id).map(|entry| SynthesizedTarget {
+            locator: entry.locator.clone(),
+            fragile: entry.fragile,
+        }))
+    }
+
+    fn synthesize_at_point(&mut self, x: f64, y: f64) -> Result<Option<SynthesizedTarget>, String> {
+        if self.last_nodes.is_empty()
+            && let Ok(nodes) = self.read_hierarchy_settled()
+        {
+            if let Some(dims) = dump::viewport_bounds(&nodes) {
+                self.viewport = Some(dims);
+            }
+            self.last_nodes = nodes;
+        }
+        let Some(idx) = dump::node_at_point(&self.last_nodes, x, y, self.viewport) else {
+            return Ok(None);
+        };
+        Ok(dump::synthesize_locator(&self.last_nodes, idx)
+            .map(|(locator, fragile)| SynthesizedTarget { locator, fragile }))
+    }
 }
 
-/// Registers every Android step.
+fn reattach_session(handle: &Value) -> Result<Box<dyn Session>, String> {
+    let parsed: AndroidSessionHandle = serde_json::from_value(handle.clone())
+        .map_err(|err| format!("invalid Android session handle: {err}"))?;
+    let adb = Adb::from_arguments(
+        "android.session",
+        parsed.serial.as_deref(),
+        parsed.timeout_ms.clamp(1, MAX_TIMEOUT_MS),
+    );
+    let mut session = AndroidSession::new(adb);
+    session.viewport = parsed.viewport;
+    session.refs = parsed.refs;
+    Ok(Box::new(session))
+}
+
+fn dispose_session_handle(_handle: &Value) -> Result<(), String> {
+    Ok(())
+}
+
+/// Registers every Android step, persistent session lifecycle handler, and
+/// interactive session validators.
 pub fn register(registry: &mut Registry) -> Result<(), String> {
+    registry.register_session(SessionDefinition {
+        kind: SESSION_KIND,
+        reattach: reattach_session,
+        dispose_handle: dispose_session_handle,
+    })?;
     for definition in [
         launch_step()?,
         tap_step()?,
@@ -157,6 +305,9 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
     ] {
         registry.register(definition)?;
     }
+    registry.register_session_validator("android.tap_on", validate_tap_on_session)?;
+    registry.register_session_validator("android.read", validate_read_session)?;
+    registry.register_session_validator("android.wait", validate_wait_session)?;
     Ok(())
 }
 
@@ -727,6 +878,57 @@ struct WaitArgs {
     timeout_ms: u64,
 }
 
+/// Session-only arguments of `android.tap_on` targeting a snapshot `ref`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefTapOnArgs {
+    #[serde(rename = "ref")]
+    ref_id: String,
+    #[serde(default)]
+    serial: Option<String>,
+    #[serde(default = "default_timeout_ms")]
+    timeout_ms: u64,
+}
+
+/// Session-only arguments of `android.read` targeting a snapshot `ref`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefReadArgs {
+    #[serde(rename = "ref")]
+    ref_id: String,
+    #[serde(default)]
+    serial: Option<String>,
+    #[serde(default = "default_timeout_ms")]
+    timeout_ms: u64,
+}
+
+/// Session-only arguments of `android.wait` targeting a snapshot `ref`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefWaitArgs {
+    #[serde(rename = "ref")]
+    ref_id: String,
+    #[serde(default)]
+    state: Option<WaitState>,
+    #[serde(default = "default_wait_poll_ms")]
+    poll_ms: u64,
+    #[serde(default)]
+    serial: Option<String>,
+    #[serde(default = "default_timeout_ms")]
+    timeout_ms: u64,
+}
+
+fn has_ref_field(args: &Value) -> bool {
+    args.as_object().is_some_and(|map| map.contains_key("ref"))
+}
+
+fn check_ref_id(raw: &str) -> Result<(), String> {
+    if raw.trim().is_empty() {
+        return Err("invalid arguments: `ref` must not be blank".to_string());
+    }
+    Ok(())
+}
+
 fn validate_launch(args: &Value) -> Result<(), String> {
     check_launch(&parse_for_validate(args)?)
 }
@@ -751,6 +953,16 @@ fn validate_tap_on(args: &Value) -> Result<(), String> {
     check_tap_on(&parse_for_validate(args)?)
 }
 
+fn validate_tap_on_session(args: &Value) -> Result<(), String> {
+    if has_ref_field(args) {
+        let parsed: RefTapOnArgs = parse_for_validate(args)?;
+        check_ref_id(&parsed.ref_id)?;
+        check_serial(parsed.serial.as_deref())?;
+        return check_timeout(parsed.timeout_ms);
+    }
+    validate_tap_on(args)
+}
+
 fn validate_swipe(args: &Value) -> Result<(), String> {
     check_swipe(&parse_for_validate(args)?)
 }
@@ -763,8 +975,34 @@ fn validate_read(args: &Value) -> Result<(), String> {
     check_read(&parse_for_validate(args)?)
 }
 
+fn validate_read_session(args: &Value) -> Result<(), String> {
+    if has_ref_field(args) {
+        let parsed: RefReadArgs = parse_for_validate(args)?;
+        check_ref_id(&parsed.ref_id)?;
+        check_serial(parsed.serial.as_deref())?;
+        return check_timeout(parsed.timeout_ms);
+    }
+    validate_read(args)
+}
+
 fn validate_wait(args: &Value) -> Result<(), String> {
     check_wait(&parse_for_validate(args)?)
+}
+
+fn validate_wait_session(args: &Value) -> Result<(), String> {
+    if has_ref_field(args) {
+        let parsed: RefWaitArgs = parse_for_validate(args)?;
+        check_ref_id(&parsed.ref_id)?;
+        check_serial(parsed.serial.as_deref())?;
+        check_timeout(parsed.timeout_ms)?;
+        if parsed.poll_ms < MIN_WAIT_POLL_MS || parsed.poll_ms > MAX_WAIT_POLL_MS {
+            return Err(format!(
+                "invalid arguments: `poll_ms` must be between {MIN_WAIT_POLL_MS} and {MAX_WAIT_POLL_MS} ms"
+            ));
+        }
+        return Ok(());
+    }
+    validate_wait(args)
 }
 
 /// Checks the arguments of `android.launch`.
@@ -1454,7 +1692,88 @@ fn run_dump(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
     })
 }
 
+fn resolve_session_ref(
+    sessions: &mut Sessions,
+    ref_id: &str,
+) -> Result<SnapshotRefEntry, StepError> {
+    let needle = ref_id.trim();
+    let found = sessions
+        .get::<AndroidSession>(SESSION_KIND)
+        .map_err(StepError::Execution)?
+        .and_then(|session| session.lookup_ref(needle).cloned());
+    found.ok_or_else(|| {
+        StepError::Execution(format!(
+            "unknown Android snapshot ref `{needle}`; run `da session snapshot` first to refresh element refs"
+        ))
+    })
+}
+
+fn record_ref_metadata(sessions: &mut Sessions, adb: &Adb, entry: &SnapshotRefEntry) {
+    if let Ok(session) = sessions
+        .get_or_create::<AndroidSession>(SESSION_KIND, || Ok(AndroidSession::new(adb.clone())))
+    {
+        session.last_step_metadata = Some(json!({
+            "used_ref": entry.ref_id,
+            "synthesized_locator": entry.locator,
+            "fragile": entry.fragile,
+        }));
+    }
+}
+
+fn filter_from_locator(locator: &Value) -> Result<Filter, StepError> {
+    let obj = locator.as_object().ok_or_else(|| {
+        StepError::Execution("synthesized Android locator is not a JSON object".to_string())
+    })?;
+    let input = LocatorInput {
+        text: obj.get("text").and_then(Value::as_str),
+        contains: obj.get("contains").and_then(Value::as_str),
+        resource_id: obj.get("resource_id").and_then(Value::as_str),
+        content_desc: obj.get("content_desc").and_then(Value::as_str),
+        class: obj.get("class").and_then(Value::as_str),
+        nth: obj
+            .get("nth")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok()),
+    };
+    filter_of(input).ok_or_else(|| {
+        StepError::Execution(format!(
+            "synthesized Android locator `{locator}` has no matching criterion"
+        ))
+    })
+}
+
 fn run_tap_on(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    if has_ref_field(args) {
+        let parsed: RefTapOnArgs = parse(args)?;
+        check_ref_id(&parsed.ref_id).map_err(StepError::InvalidArguments)?;
+        check_serial(parsed.serial.as_deref()).map_err(StepError::InvalidArguments)?;
+        check_timeout(parsed.timeout_ms).map_err(StepError::InvalidArguments)?;
+        let adb = Adb::from_arguments(STEP_NAMES[5], parsed.serial.as_deref(), parsed.timeout_ms);
+        return with_evidence(&adb, STEP_NAMES[5], sessions, |sessions| {
+            let entry = resolve_session_ref(sessions, &parsed.ref_id)?;
+            let viewport = cached_viewport(sessions);
+            let (x, y) = entry.bounds.center();
+            adb.shell(
+                &["input", "tap", &x.to_string(), &y.to_string()],
+                &format!("tap Android ref `{}`", entry.ref_id),
+            )?;
+            let mut tb = json!({
+                "x": entry.bounds.left,
+                "y": entry.bounds.top,
+                "width": entry.bounds.width(),
+                "height": entry.bounds.height(),
+                "point": { "x": x, "y": y },
+            });
+            attach_viewport(&mut tb, viewport);
+            sessions.record_target_bounds(tb);
+            record_ref_metadata(sessions, &adb, &entry);
+            Ok(json!({
+                "ref": entry.ref_id,
+                "locator": entry.locator,
+                "center": { "x": x, "y": y },
+            }))
+        });
+    }
     let args: TapOnArgs = parse(args)?;
     check_tap_on(&args).map_err(StepError::InvalidArguments)?;
     let Some(filter) = filter_of(LocatorInput {
@@ -1558,22 +1877,34 @@ fn run_press(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> 
 }
 
 fn run_read(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
-    let args: ReadArgs = parse(args)?;
-    check_read(&args).map_err(StepError::InvalidArguments)?;
-    let Some(filter) = filter_of(LocatorInput {
-        text: args.text.as_deref(),
-        contains: args.contains.as_deref(),
-        resource_id: args.resource_id.as_deref(),
-        content_desc: args.content_desc.as_deref(),
-        class: args.class.as_deref(),
-        nth: args.nth,
-    }) else {
-        return Err(StepError::InvalidArguments(
-            "invalid arguments: `android.read` needs `text`, `contains`, `resource_id`, `content_desc` or `class` to name the node to read"
-                .to_string(),
-        ));
+    let (filter, adb, ref_entry) = if has_ref_field(args) {
+        let parsed: RefReadArgs = parse(args)?;
+        check_ref_id(&parsed.ref_id).map_err(StepError::InvalidArguments)?;
+        check_serial(parsed.serial.as_deref()).map_err(StepError::InvalidArguments)?;
+        check_timeout(parsed.timeout_ms).map_err(StepError::InvalidArguments)?;
+        let entry = resolve_session_ref(sessions, &parsed.ref_id)?;
+        let filter = filter_from_locator(&entry.locator)?;
+        let adb = Adb::from_arguments(STEP_NAMES[8], parsed.serial.as_deref(), parsed.timeout_ms);
+        (filter, adb, Some(entry))
+    } else {
+        let args: ReadArgs = parse(args)?;
+        check_read(&args).map_err(StepError::InvalidArguments)?;
+        let Some(filter) = filter_of(LocatorInput {
+            text: args.text.as_deref(),
+            contains: args.contains.as_deref(),
+            resource_id: args.resource_id.as_deref(),
+            content_desc: args.content_desc.as_deref(),
+            class: args.class.as_deref(),
+            nth: args.nth,
+        }) else {
+            return Err(StepError::InvalidArguments(
+                "invalid arguments: `android.read` needs `text`, `contains`, `resource_id`, `content_desc` or `class` to name the node to read"
+                    .to_string(),
+            ));
+        };
+        let adb = Adb::from_arguments(STEP_NAMES[8], args.serial.as_deref(), args.timeout_ms);
+        (filter, adb, None)
     };
-    let adb = Adb::from_arguments(STEP_NAMES[8], args.serial.as_deref(), args.timeout_ms);
     with_evidence(&adb, STEP_NAMES[8], sessions, |sessions| {
         let nodes = read_hierarchy(&adb)?;
         if let Some(dims) = dump::viewport_bounds(&nodes) {
@@ -1581,6 +1912,9 @@ fn run_read(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
         }
         let target = resolve_one(&nodes, &filter)?;
         let node = node_value(target);
+        if let Some(entry) = &ref_entry {
+            record_ref_metadata(sessions, &adb, entry);
+        }
         Ok(json!({
             "text": node["text"],
             "resource_id": node["resource_id"],
@@ -1594,38 +1928,68 @@ fn run_read(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
 }
 
 fn run_wait(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
-    let args: WaitArgs = parse(args)?;
-    check_wait(&args).map_err(StepError::InvalidArguments)?;
-    if let Some(ms) = args.ms {
-        let started = Instant::now();
-        thread::sleep(Duration::from_millis(ms));
-        if let Ok(Some(session)) = sessions.get::<AndroidSession>(SESSION_KIND) {
-            session.dirty = true;
-            session.last_step_ok = true;
+    let (filter, state, timeout_ms, poll_ms, adb, ref_entry) = if has_ref_field(args) {
+        let parsed: RefWaitArgs = parse(args)?;
+        check_ref_id(&parsed.ref_id).map_err(StepError::InvalidArguments)?;
+        check_serial(parsed.serial.as_deref()).map_err(StepError::InvalidArguments)?;
+        check_timeout(parsed.timeout_ms).map_err(StepError::InvalidArguments)?;
+        if parsed.poll_ms < MIN_WAIT_POLL_MS || parsed.poll_ms > MAX_WAIT_POLL_MS {
+            return Err(StepError::InvalidArguments(format!(
+                "invalid arguments: `poll_ms` must be between {MIN_WAIT_POLL_MS} and {MAX_WAIT_POLL_MS} ms"
+            )));
         }
-        return Ok(json!({
-            "waited_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        }));
-    }
+        let entry = resolve_session_ref(sessions, &parsed.ref_id)?;
+        let filter = filter_from_locator(&entry.locator)?;
+        let adb = Adb::from_arguments(STEP_NAMES[9], parsed.serial.as_deref(), parsed.timeout_ms);
+        (
+            filter,
+            parsed.state.unwrap_or(WaitState::Present),
+            parsed.timeout_ms,
+            parsed.poll_ms,
+            adb,
+            Some(entry),
+        )
+    } else {
+        let args: WaitArgs = parse(args)?;
+        check_wait(&args).map_err(StepError::InvalidArguments)?;
+        if let Some(ms) = args.ms {
+            let started = Instant::now();
+            thread::sleep(Duration::from_millis(ms));
+            if let Ok(Some(session)) = sessions.get::<AndroidSession>(SESSION_KIND) {
+                session.dirty = true;
+                session.last_step_ok = true;
+            }
+            return Ok(json!({
+                "waited_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            }));
+        }
 
-    let Some(filter) = filter_of(LocatorInput {
-        text: args.text.as_deref(),
-        contains: args.contains.as_deref(),
-        resource_id: args.resource_id.as_deref(),
-        content_desc: args.content_desc.as_deref(),
-        class: args.class.as_deref(),
-        nth: args.nth,
-    }) else {
-        return Err(StepError::InvalidArguments(
-            "invalid arguments: `android.wait` needs a locator (`text`, `contains`, `resource_id`, `content_desc` or `class`) or `ms`"
-                .to_string(),
-        ));
+        let Some(filter) = filter_of(LocatorInput {
+            text: args.text.as_deref(),
+            contains: args.contains.as_deref(),
+            resource_id: args.resource_id.as_deref(),
+            content_desc: args.content_desc.as_deref(),
+            class: args.class.as_deref(),
+            nth: args.nth,
+        }) else {
+            return Err(StepError::InvalidArguments(
+                "invalid arguments: `android.wait` needs a locator (`text`, `contains`, `resource_id`, `content_desc` or `class`) or `ms`"
+                    .to_string(),
+            ));
+        };
+        let adb = Adb::from_arguments(STEP_NAMES[9], args.serial.as_deref(), args.timeout_ms);
+        (
+            filter,
+            args.state.unwrap_or(WaitState::Present),
+            args.timeout_ms,
+            args.poll_ms,
+            adb,
+            None,
+        )
     };
-    let state = args.state.unwrap_or(WaitState::Present);
-    let adb = Adb::from_arguments(STEP_NAMES[9], args.serial.as_deref(), args.timeout_ms);
     let started = Instant::now();
-    let deadline = started + Duration::from_millis(args.timeout_ms);
-    let poll = Duration::from_millis(args.poll_ms);
+    let deadline = started + Duration::from_millis(timeout_ms);
+    let poll = Duration::from_millis(poll_ms);
     let mut attempts: u64 = 0;
     let mut last_reason = String::new();
 
@@ -1639,8 +2003,7 @@ fn run_wait(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
                     format!(" ({last_reason})")
                 };
                 return Err(StepError::Timeout(format!(
-                    "`android.wait` timed out after {} ms ({attempts} poll attempt{}) waiting for node {} to become `{}`{detail}",
-                    args.timeout_ms,
+                    "`android.wait` timed out after {timeout_ms} ms ({attempts} poll attempt{}) waiting for node {} to become `{}`{detail}",
                     if attempts == 1 { "" } else { "s" },
                     filter.describe(),
                     state.as_str()
@@ -1655,6 +2018,9 @@ fn run_wait(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
                     }
                     match (state, dump::resolve(&nodes, &filter)) {
                         (WaitState::Present, Ok(node)) => {
+                            if let Some(entry) = &ref_entry {
+                                record_ref_metadata(sessions, &adb, entry);
+                            }
                             return Ok(json!({
                                 "waited_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                                 "attempts": attempts,
@@ -1684,6 +2050,9 @@ fn run_wait(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
                             WaitState::Gone,
                             Err(ResolveError::NotFound | ResolveError::OutOfRange { .. }),
                         ) => {
+                            if let Some(entry) = &ref_entry {
+                                record_ref_metadata(sessions, &adb, entry);
+                            }
                             return Ok(json!({
                                 "waited_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                                 "attempts": attempts,
@@ -1739,14 +2108,9 @@ fn cached_viewport(sessions: &mut Sessions) -> Option<(u32, u32)> {
 }
 
 fn cache_viewport(sessions: &mut Sessions, adb: &Adb, dims: (u32, u32)) {
-    if let Ok(session) = sessions.get_or_create::<AndroidSession>(SESSION_KIND, || {
-        Ok(AndroidSession {
-            adb: adb.clone(),
-            viewport: Some(dims),
-            dirty: false,
-            last_step_ok: false,
-        })
-    }) {
+    if let Ok(session) = sessions
+        .get_or_create::<AndroidSession>(SESSION_KIND, || Ok(AndroidSession::new(adb.clone())))
+    {
         session.adb = adb.clone();
         session.viewport = Some(dims);
     }
@@ -1754,14 +2118,9 @@ fn cache_viewport(sessions: &mut Sessions, adb: &Adb, dims: (u32, u32)) {
 
 fn mark_session(sessions: &mut Sessions, adb: &Adb, ok: bool) {
     if ok {
-        if let Ok(session) = sessions.get_or_create::<AndroidSession>(SESSION_KIND, || {
-            Ok(AndroidSession {
-                adb: adb.clone(),
-                viewport: None,
-                dirty: true,
-                last_step_ok: true,
-            })
-        }) {
+        if let Ok(session) = sessions
+            .get_or_create::<AndroidSession>(SESSION_KIND, || Ok(AndroidSession::new(adb.clone())))
+        {
             session.adb = adb.clone();
             session.dirty = true;
             session.last_step_ok = true;
@@ -2531,6 +2890,48 @@ mod tests {
                 .validate_for_session("android.tap", &json!({"x": -1, "y": 2}))
                 .is_err()
         );
+        for step in ["android.tap_on", "android.read", "android.wait"] {
+            assert!(
+                registry
+                    .validate_for_session(step, &json!({"ref": "e1"}))
+                    .is_ok(),
+                "`{step}` must accept `ref` inside an interactive session"
+            );
+            let def = registry.get(step).expect("step must be registered");
+            assert!(
+                def.validate(&json!({"ref": "e1"})).is_err(),
+                "`{step}` must refuse `ref` in static case validation"
+            );
+        }
+    }
+
+    #[test]
+    fn android_session_detach_and_reattach_preserves_refs_and_viewport() {
+        let adb = Adb::from_arguments("android.launch", None, DEFAULT_TIMEOUT_MS);
+        let mut session = AndroidSession::new(adb);
+        session.viewport = Some((1220, 2712));
+        session.refs = vec![SnapshotRefEntry {
+            ref_id: "e1".to_string(),
+            locator: json!({ "content_desc": "Clear" }),
+            fragile: false,
+            bounds: dump::Bounds {
+                left: 87,
+                top: 1488,
+                right: 324,
+                bottom: 1679,
+            },
+        }];
+        let handle = session
+            .detach()
+            .expect("detach must succeed")
+            .expect("android session must be detachable");
+        let mut reattached = reattach_session(&handle).expect("reattach must succeed");
+        let synth = reattached
+            .synthesize_ref("e1")
+            .expect("synthesize_ref must succeed")
+            .expect("e1 must survive detach/reattach");
+        assert_eq!(synth.locator, json!({ "content_desc": "Clear" }));
+        assert!(!synth.fragile);
     }
 
     #[test]

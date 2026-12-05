@@ -11,8 +11,11 @@
 //! Nothing here asks the device for anything: the two seconds a dump costs are
 //! spent by the step that decides it needs the tree.
 
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
 /// The screen rectangle one node occupies, in pixels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Bounds {
     pub(crate) left: i64,
     pub(crate) top: i64,
@@ -24,6 +27,25 @@ impl Bounds {
     /// The point a tap must hit to land on this node.
     pub(crate) fn center(self) -> (i64, i64) {
         ((self.left + self.right) / 2, (self.top + self.bottom) / 2)
+    }
+
+    pub(crate) fn width(self) -> i64 {
+        self.right.saturating_sub(self.left).max(0)
+    }
+
+    pub(crate) fn height(self) -> i64 {
+        self.bottom.saturating_sub(self.top).max(0)
+    }
+
+    pub(crate) fn area(self) -> i64 {
+        self.width().saturating_mul(self.height())
+    }
+
+    pub(crate) fn contains_point(self, x: f64, y: f64) -> bool {
+        x >= self.left as f64
+            && x <= self.right as f64
+            && y >= self.top as f64
+            && y <= self.bottom as f64
     }
 }
 
@@ -39,6 +61,18 @@ pub(crate) struct Node {
     pub(crate) content_desc: Option<String>,
     pub(crate) class: Option<String>,
     pub(crate) bounds: Option<Bounds>,
+    pub(crate) clickable: bool,
+    pub(crate) password: bool,
+}
+
+/// One interactive snapshot entry persisted across `da session` commands so
+/// `ref: "eN"` resolves fast and exports cleanly to a deterministic locator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SnapshotRefEntry {
+    pub(crate) ref_id: String,
+    pub(crate) locator: Value,
+    pub(crate) fragile: bool,
+    pub(crate) bounds: Bounds,
 }
 
 /// Primary text/id/description matcher on a UI hierarchy node.
@@ -281,6 +315,8 @@ pub(crate) fn parse(xml: &str) -> Result<Vec<Node>, String> {
                 "content-desc" => node.content_desc = non_empty(value),
                 "class" => node.class = non_empty(value),
                 "bounds" => node.bounds = parse_bounds(&value),
+                "clickable" => node.clickable = value == "true",
+                "password" => node.password = value == "true",
                 _ => {}
             }
         }
@@ -288,6 +324,432 @@ pub(crate) fn parse(xml: &str) -> Result<Vec<Node>, String> {
         rest = &after[used..];
     }
     Ok(nodes)
+}
+
+const DEFAULT_SNAPSHOT_MAX_NODES: usize = 160;
+
+fn short_class_name(raw: &str) -> &str {
+    raw.trim().rsplit('.').next().unwrap_or(raw.trim())
+}
+
+fn is_interactive_widget_class(class: Option<&str>) -> bool {
+    let Some(short) = class.map(short_class_name) else {
+        return false;
+    };
+    matches!(
+        short,
+        "EditText"
+            | "AutoCompleteTextView"
+            | "MultiAutoCompleteTextView"
+            | "Button"
+            | "ImageButton"
+            | "CheckBox"
+            | "Switch"
+            | "RadioButton"
+            | "ToggleButton"
+            | "SeekBar"
+            | "Spinner"
+    )
+}
+
+fn is_generic_container_class(class: Option<&str>) -> bool {
+    let Some(short) = class.map(short_class_name) else {
+        return true;
+    };
+    matches!(
+        short,
+        "FrameLayout"
+            | "LinearLayout"
+            | "RelativeLayout"
+            | "ConstraintLayout"
+            | "CoordinatorLayout"
+            | "ViewGroup"
+            | "ScrollView"
+            | "HorizontalScrollView"
+            | "NestedScrollView"
+            | "RecyclerView"
+            | "ListView"
+            | "GridView"
+            | "ViewPager"
+            | "ViewPager2"
+            | "WebView"
+            | "View"
+            | "DrawerLayout"
+            | "CardView"
+    )
+}
+
+fn role_for_node(node: &Node) -> &'static str {
+    match node.class.as_deref().map(short_class_name) {
+        Some("EditText" | "AutoCompleteTextView" | "MultiAutoCompleteTextView") => "textbox",
+        Some("Button" | "ImageButton") => "button",
+        Some("CheckBox") => "checkbox",
+        Some("Switch" | "ToggleButton") => "switch",
+        Some("RadioButton") => "radio",
+        Some("ImageView") if node.clickable => "button",
+        Some("ImageView") => "img",
+        Some("TextView") => "text",
+        _ if node.clickable => "button",
+        _ => "element",
+    }
+}
+
+fn matches_positions(nodes: &[Node], filter: &Filter) -> Vec<usize> {
+    nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| filter.matches(node))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Synthesizes the strongest deterministic `android.*` locator for `nodes[target_index]`.
+///
+/// Returns `(locator_json, fragile)` where `fragile` is `true` only when the
+/// locator falls back to a class-only positional index (`class` + `nth`).
+pub(crate) fn synthesize_locator(nodes: &[Node], target_index: usize) -> Option<(Value, bool)> {
+    let target = nodes.get(target_index)?;
+    let short_cls = target
+        .class
+        .as_deref()
+        .map(short_class_name)
+        .filter(|c| !c.is_empty());
+
+    // 1. Unique resource_id
+    if let Some(id) = target
+        .resource_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let f = Filter {
+            primary: Some(PrimaryFilter::ResourceId(id.to_string())),
+            class: None,
+            nth: None,
+        };
+        if matches_positions(nodes, &f) == [target_index] {
+            return Some((json!({ "resource_id": id }), false));
+        }
+    }
+
+    // 2. Unique content_desc
+    if let Some(desc) = target
+        .content_desc
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let f = Filter {
+            primary: Some(PrimaryFilter::ContentDesc(desc.to_string())),
+            class: None,
+            nth: None,
+        };
+        if matches_positions(nodes, &f) == [target_index] {
+            return Some((json!({ "content_desc": desc }), false));
+        }
+    }
+
+    // 3. Unique text
+    if let Some(text) = target
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let f = Filter {
+            primary: Some(PrimaryFilter::Text(text.to_string())),
+            class: None,
+            nth: None,
+        };
+        if matches_positions(nodes, &f) == [target_index] {
+            return Some((json!({ "text": text }), false));
+        }
+    }
+
+    // 4. Primary narrowed by short class name (unique)
+    if let Some(cls) = short_cls {
+        if let Some(text) = target
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let f = Filter {
+                primary: Some(PrimaryFilter::Text(text.to_string())),
+                class: Some(cls.to_string()),
+                nth: None,
+            };
+            if matches_positions(nodes, &f) == [target_index] {
+                return Some((json!({ "text": text, "class": cls }), false));
+            }
+        }
+        if let Some(desc) = target
+            .content_desc
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let f = Filter {
+                primary: Some(PrimaryFilter::ContentDesc(desc.to_string())),
+                class: Some(cls.to_string()),
+                nth: None,
+            };
+            if matches_positions(nodes, &f) == [target_index] {
+                return Some((json!({ "content_desc": desc, "class": cls }), false));
+            }
+        }
+        if let Some(id) = target
+            .resource_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let f = Filter {
+                primary: Some(PrimaryFilter::ResourceId(id.to_string())),
+                class: Some(cls.to_string()),
+                nth: None,
+            };
+            if matches_positions(nodes, &f) == [target_index] {
+                return Some((json!({ "resource_id": id, "class": cls }), false));
+            }
+        }
+    }
+
+    // 5. Indexed semantic locator (`nth` over text / content_desc / resource_id)
+    if let Some(text) = target
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let f = Filter {
+            primary: Some(PrimaryFilter::Text(text.to_string())),
+            class: None,
+            nth: None,
+        };
+        if let Some(nth) = matches_positions(nodes, &f)
+            .iter()
+            .position(|&i| i == target_index)
+        {
+            return Some((json!({ "text": text, "nth": nth }), false));
+        }
+    }
+    if let Some(desc) = target
+        .content_desc
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let f = Filter {
+            primary: Some(PrimaryFilter::ContentDesc(desc.to_string())),
+            class: None,
+            nth: None,
+        };
+        if let Some(nth) = matches_positions(nodes, &f)
+            .iter()
+            .position(|&i| i == target_index)
+        {
+            return Some((json!({ "content_desc": desc, "nth": nth }), false));
+        }
+    }
+    if let Some(id) = target
+        .resource_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let f = Filter {
+            primary: Some(PrimaryFilter::ResourceId(id.to_string())),
+            class: None,
+            nth: None,
+        };
+        if let Some(nth) = matches_positions(nodes, &f)
+            .iter()
+            .position(|&i| i == target_index)
+        {
+            return Some((json!({ "resource_id": id, "nth": nth }), false));
+        }
+    }
+
+    // 6. Positional widget class fallback (for unlabeled inputs like `EditText` or clickable widgets)
+    if let Some(cls) = short_cls
+        && (is_interactive_widget_class(target.class.as_deref())
+            || (target.clickable && !is_generic_container_class(target.class.as_deref())))
+    {
+        let f = Filter {
+            primary: None,
+            class: Some(cls.to_string()),
+            nth: None,
+        };
+        let positions = matches_positions(nodes, &f);
+        if positions == [target_index] {
+            return Some((json!({ "class": cls }), true));
+        }
+        if let Some(nth) = positions.iter().position(|&i| i == target_index) {
+            return Some((json!({ "class": cls, "nth": nth }), true));
+        }
+    }
+
+    None
+}
+
+/// Finds the smallest-area meaningful widget containing `(x, y)` in screen pixels.
+///
+/// Rejects near-fullscreen unlabeled containers (such as a `WebView` or root
+/// `FrameLayout`) so visual coordinate actions on opaque surfaces fall back to
+/// exact pixel taps instead of mis-targeting the container centre.
+pub(crate) fn node_at_point(
+    nodes: &[Node],
+    x: f64,
+    y: f64,
+    viewport: Option<(u32, u32)>,
+) -> Option<usize> {
+    let vp_area = viewport
+        .map(|(w, h)| i64::from(w).saturating_mul(i64::from(h)))
+        .filter(|&a| a > 0);
+    let mut best: Option<(usize, i64, bool)> = None;
+
+    for (idx, node) in nodes.iter().enumerate() {
+        let Some(bounds) = node.bounds else {
+            continue;
+        };
+        let area = bounds.area();
+        if area <= 0 || !bounds.contains_point(x, y) {
+            continue;
+        }
+        let has_label =
+            node.text.is_some() || node.content_desc.is_some() || node.resource_id.is_some();
+        if !has_label
+            && !is_interactive_widget_class(node.class.as_deref())
+            && !(node.clickable && !is_generic_container_class(node.class.as_deref()))
+        {
+            continue;
+        }
+        // Reject near-fullscreen containers when they have no specific label.
+        if let Some(total) = vp_area
+            && area * 100 >= total * 70
+            && !is_interactive_widget_class(node.class.as_deref())
+            && !has_label
+        {
+            continue;
+        }
+        // Also reject generic container wrappers covering >70% of the screen even if
+        // they carry a page title (for example `<WebView text="Mobile Shop">`).
+        if let Some(total) = vp_area
+            && area * 100 >= total * 70
+            && is_generic_container_class(node.class.as_deref())
+        {
+            continue;
+        }
+        if synthesize_locator(nodes, idx).is_none() {
+            continue;
+        }
+        let interactive = node.clickable || is_interactive_widget_class(node.class.as_deref());
+        let replace = match best {
+            None => true,
+            Some((_, best_area, best_interactive)) => {
+                area < best_area || (area == best_area && (interactive || !best_interactive))
+            }
+        };
+        if replace {
+            best = Some((idx, area, interactive));
+        }
+    }
+
+    best.map(|(idx, _, _)| idx)
+}
+
+/// Builds a compact interactive session snapshot JSON and ref table from a UI dump.
+pub(crate) fn build_snapshot(
+    nodes: &[Node],
+    viewport: Option<(u32, u32)>,
+    max_nodes: Option<usize>,
+) -> (Value, Vec<SnapshotRefEntry>) {
+    let limit = max_nodes.unwrap_or(DEFAULT_SNAPSHOT_MAX_NODES).max(1);
+    let vp_area = viewport
+        .map(|(w, h)| i64::from(w).saturating_mul(i64::from(h)))
+        .filter(|&a| a > 0);
+    let mut elements = Vec::new();
+    let mut refs = Vec::new();
+
+    for (idx, node) in nodes.iter().enumerate() {
+        if elements.len() >= limit {
+            break;
+        }
+        let Some(bounds) = node.bounds else {
+            continue;
+        };
+        let area = bounds.area();
+        if area <= 0 {
+            continue;
+        }
+        let has_label = node.text.is_some() || node.content_desc.is_some();
+        let interactive = node.clickable || is_interactive_widget_class(node.class.as_deref());
+        if !has_label && !interactive {
+            continue;
+        }
+        if let Some(total) = vp_area
+            && area * 100 >= total * 75
+            && is_generic_container_class(node.class.as_deref())
+        {
+            continue;
+        }
+        let Some((locator, fragile)) = synthesize_locator(nodes, idx) else {
+            continue;
+        };
+        let ref_id = format!("e{}", refs.len() + 1);
+        let (cx, cy) = bounds.center();
+        let mut elem = Map::new();
+        elem.insert("ref".to_string(), json!(ref_id));
+        elem.insert("role".to_string(), json!(role_for_node(node)));
+        if let Some(cls) = node.class.as_deref().map(short_class_name) {
+            elem.insert("class".to_string(), json!(cls));
+        }
+        if !node.password
+            && let Some(text) = &node.text
+        {
+            elem.insert("text".to_string(), json!(text));
+        }
+        if let Some(desc) = &node.content_desc {
+            elem.insert("content_desc".to_string(), json!(desc));
+        }
+        if let Some(id) = &node.resource_id {
+            elem.insert("resource_id".to_string(), json!(id));
+        }
+        if node.clickable {
+            elem.insert("clickable".to_string(), json!(true));
+        }
+        if node.password {
+            elem.insert("password".to_string(), json!(true));
+        }
+        elem.insert(
+            "bounds".to_string(),
+            json!({
+                "x": bounds.left,
+                "y": bounds.top,
+                "width": bounds.width(),
+                "height": bounds.height(),
+            }),
+        );
+        elem.insert("center".to_string(), json!({ "x": cx, "y": cy }));
+
+        elements.push(Value::Object(elem));
+        refs.push(SnapshotRefEntry {
+            ref_id,
+            locator,
+            fragile,
+            bounds,
+        });
+    }
+
+    let mut snap = Map::new();
+    snap.insert("kind".to_string(), json!("android"));
+    if let Some((w, h)) = viewport {
+        snap.insert("viewport".to_string(), json!({ "width": w, "height": h }));
+    }
+    snap.insert("node_count".to_string(), json!(nodes.len()));
+    snap.insert("elements".to_string(), Value::Array(elements));
+    (Value::Object(snap), refs)
 }
 
 /// Reads the attributes of one tag and how many bytes the tag occupies.
@@ -697,5 +1159,56 @@ mod tests {
             ),
             Err(ResolveError::OutOfRange { index: 2, count: 2 })
         );
+    }
+
+    #[test]
+    fn snapshot_synthesis_and_point_lookup_handle_widgets_and_reject_fullscreen_wrappers() {
+        let xml = r#"<hierarchy rotation="0">
+            <node index="0" text="" class="android.widget.FrameLayout" bounds="[0,0][1220,2712]">
+                <node index="0" text="Mobile Shop" class="android.webkit.WebView" bounds="[0,280][1220,2520]">
+                    <node index="0" text="" class="android.widget.EditText" clickable="true" bounds="[48,469][885,619]" />
+                    <node index="1" text="Search" class="android.widget.TextView" bounds="[0,100][120,160]" />
+                    <node index="2" text="Search" class="android.widget.Button" clickable="true" bounds="[906,469][1173,619]" />
+                    <node index="3" text="Add to Cart" class="android.widget.Button" clickable="true" bounds="[93,889][1128,1015]" />
+                    <node index="4" text="Add to Cart" class="android.widget.Button" clickable="true" bounds="[93,1318][1128,1444]" />
+                    <node index="5" text="secret123" class="android.widget.EditText" password="true" bounds="[48,2000][885,2100]" />
+                </node>
+            </node>
+        </hierarchy>"#;
+        let nodes = parse(xml).expect("must parse");
+        let vp = viewport_bounds(&nodes);
+        assert_eq!(vp, Some((1220, 2712)));
+
+        let (snap, refs) = build_snapshot(&nodes, vp, None);
+        assert_eq!(snap["kind"], json!("android"));
+        let elems = snap["elements"].as_array().expect("elements array");
+        // Fullscreen FrameLayout and WebView wrappers are excluded; 6 concrete widgets remain.
+        assert_eq!(elems.len(), 6);
+        assert_eq!(refs.len(), 6);
+        // Password text must not be exposed in snapshot.
+        assert!(elems[5].get("text").is_none());
+        assert_eq!(elems[5]["password"], json!(true));
+        // Unlabeled EditText gets class+nth (fragile=true).
+        assert_eq!(refs[0].locator, json!({ "class": "EditText", "nth": 0 }));
+        assert!(refs[0].fragile);
+        // Search Button is disambiguated from Search TextView by class (fragile=false).
+        assert_eq!(
+            refs[2].locator,
+            json!({ "text": "Search", "class": "Button" })
+        );
+        assert!(!refs[2].fragile);
+        // Repeated Add to Cart buttons get 0-based nth (fragile=false).
+        assert_eq!(refs[3].locator, json!({ "text": "Add to Cart", "nth": 0 }));
+        assert_eq!(refs[4].locator, json!({ "text": "Add to Cart", "nth": 1 }));
+
+        // Point inside second Add to Cart resolves to it.
+        let hit = node_at_point(&nodes, 500.0, 1380.0, vp).expect("must hit Add to Cart #1");
+        assert_eq!(
+            synthesize_locator(&nodes, hit),
+            Some((json!({ "text": "Add to Cart", "nth": 1 }), false))
+        );
+
+        // Point inside empty WebView area rejects fullscreen WebView/FrameLayout wrappers.
+        assert_eq!(node_at_point(&nodes, 600.0, 1700.0, vp), None);
     }
 }
