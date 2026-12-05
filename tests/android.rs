@@ -381,6 +381,11 @@ fn the_schema_describes_every_android_step() {
         "android.press",
         "android.read",
         "android.wait",
+        "android.devices",
+        "android.stop",
+        "android.clear",
+        "android.forward",
+        "android.long_press",
     ] {
         let definition = &schema["$defs"][name];
         assert_eq!(
@@ -1328,21 +1333,13 @@ steps:
 
 #[test]
 fn android_session_snapshot_ref_locate_act_extract_and_deterministic_export() {
-    // Valid 1220x2712 PNG header + minimal 1x1 IDAT payload is enough for `png_dimensions`
-    // and base64 screenshot transport in fake-adb offline tests.
-    fn fake_png(width: u32, height: u32) -> Vec<u8> {
-        let mut bytes = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
-        bytes.extend_from_slice(&13u32.to_be_bytes());
-        bytes.extend_from_slice(b"IHDR");
-        bytes.extend_from_slice(&width.to_be_bytes());
-        bytes.extend_from_slice(&height.to_be_bytes());
-        bytes.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
-        bytes
-    }
-
     let work = TempDir::new("android-session-e2e");
     let png_source = work.path().join("screen.png");
-    std::fs::write(&png_source, fake_png(1220, 2712)).expect("PNG fixture must be writable");
+    std::fs::write(
+        &png_source,
+        encode_solid_rgba_png(1220, 2712, [240, 240, 240, 255]),
+    )
+    .expect("PNG fixture must be writable");
     let xml_source = work.write(
         "shop.xml",
         r#"<hierarchy rotation="0"><node text="" class="android.widget.FrameLayout" bounds="[0,0][1220,2712]"><node text="Mobile Shop" class="android.webkit.WebView" bounds="[0,280][1220,2520]"><node text="" class="android.widget.EditText" clickable="true" bounds="[48,469][885,619]" /><node text="Search" class="android.widget.Button" clickable="true" bounds="[906,469][1173,619]" /><node text="Studio Pro ANC" class="android.widget.TextView" bounds="[93,712][498,784]" /><node text="Add to Cart" class="android.widget.Button" clickable="true" bounds="[93,889][1128,1015]" /><node text="Add to Cart" class="android.widget.Button" clickable="true" bounds="[93,1318][1128,1444]" /><node text="top-secret-pw" class="android.widget.EditText" password="true" bounds="[48,2000][885,2100]" /></node></node></hierarchy>"#,
@@ -1674,6 +1671,501 @@ fn android_session_snapshot_ref_locate_act_extract_and_deterministic_export() {
         &env,
     );
     assert_eq!(exit_code(&stopped), Some(0), "stop: {}", stdout(&stopped));
+}
+
+fn encode_solid_rgba_png(width: u32, height: u32, rgba_pixel: [u8; 4]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity((width * height * 4) as usize);
+    for _ in 0..(width * height) {
+        raw.extend_from_slice(&rgba_pixel);
+    }
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(&mut out), width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("PNG header must write");
+        writer.write_image_data(&raw).expect("PNG data must write");
+    }
+    out
+}
+
+fn decode_rgba_pixel(png_bytes: &[u8], x: u32, y: u32) -> [u8; 4] {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::ALPHA | png::Transformations::STRIP_16,
+    );
+    let mut reader = decoder.read_info().expect("PNG header must decode");
+    let mut buf = vec![0u8; reader.output_buffer_size().expect("PNG size")];
+    let info = reader.next_frame(&mut buf).expect("PNG frame must decode");
+    let offset = ((y * info.width + x) * 4) as usize;
+    [
+        buf[offset],
+        buf[offset + 1],
+        buf[offset + 2],
+        buf[offset + 3],
+    ]
+}
+
+#[test]
+fn devices_stop_clear_forward_cleanup_and_long_press_work_end_to_end() {
+    let work = TempDir::new("android-lifecycle-e2e");
+    let xml_source = work.write(
+        "tree.xml",
+        r#"<hierarchy rotation="0"><node text="" resource-id="" content-desc="" class="android.widget.FrameLayout" bounds="[0,0][720,1280]"><node text="Archive" resource-id="com.example.mail:id/archive" content-desc="" class="android.widget.Button" clickable="true" bounds="[100,400][300,500]" /></node></hierarchy>"#,
+    );
+    let cmd_log = work.path().join("adb-cmds.log");
+    let xml_text = path_str(&xml_source).to_string();
+    let log_text = path_str(&cmd_log).to_string();
+
+    let adb = fake_adb(
+        &work,
+        "lifecycle-adb",
+        &format!(
+            r#"printf '%s\n' "$*" >> '{log_text}'
+case "$*" in
+  *"devices -l"*)
+    printf 'List of devices attached\n'
+    printf 'dev-alpha\tdevice product:p1 model:PhoneA device:a1 transport_id:1\n'
+    printf 'dev-beta\toffline transport_id:2\n'
+    exit 0 ;;
+  *"shell pm clear"*)
+    printf 'Success\n'
+    exit 0 ;;
+  *"shell am force-stop"*|*"forward "*|*"reverse "*|*"shell input swipe"*|*"shell rm -f"*)
+    exit 0 ;;
+  *"shell uiautomator dump"*)
+    printf 'UI hierarchy dumped to: /data/local/tmp/da.xml\n'
+    exit 0 ;;
+  *"exec-out cat"*)
+    cat '{xml_text}'
+    exit 0 ;;
+  *) echo "unexpected adb args: $*" >&2; exit 2 ;;
+esac
+"#
+        ),
+        &format!(
+            r#"@echo off
+setlocal
+set "ALL=%*"
+echo %ALL%>> "{log_text}"
+if not "%ALL%"=="%ALL:devices -l=%" goto devs
+if not "%ALL%"=="%ALL:shell pm clear=%" goto pmclear
+if not "%ALL%"=="%ALL:shell am force-stop=%" exit /b 0
+if not "%ALL%"=="%ALL:forward =%" exit /b 0
+if not "%ALL%"=="%ALL:reverse =%" exit /b 0
+if not "%ALL%"=="%ALL:shell input swipe=%" exit /b 0
+if not "%ALL%"=="%ALL:shell rm -f=%" exit /b 0
+if not "%ALL%"=="%ALL:shell uiautomator dump=%" goto dump
+if not "%ALL%"=="%ALL:exec-out cat=%" goto tree
+echo unexpected adb args: %ALL% 1>&2
+exit /b 2
+
+:devs
+echo List of devices attached
+echo dev-alpha	device product:p1 model:PhoneA device:a1 transport_id:1
+echo dev-beta	offline transport_id:2
+exit /b 0
+
+:pmclear
+echo Success
+exit /b 0
+
+:dump
+echo UI hierarchy dumped to: /data/local/tmp/da.xml
+exit /b 0
+
+:tree
+type "{xml_text}"
+exit /b 0
+"#
+        ),
+    );
+
+    // 1. `android.clear` without `confirm: true` must fail lint before spawning adb.
+    let bad_clear = work.write(
+        "bad-clear.yaml",
+        "name: Unconfirmed clear\nsteps:\n  - android.clear:\n      package: com.example.mail\n",
+    );
+    let bad_lint = run_da_in(work.path(), &["lint", path_str(&bad_clear)]);
+    assert_ne!(
+        exit_code(&bad_lint),
+        Some(0),
+        "`android.clear` without `confirm: true` must fail lint"
+    );
+
+    // 2. Full lifecycle case: devices -> forward -> reverse -> long_press -> stop -> clear.
+    let case = work.write(
+        "lifecycle.yaml",
+        r#"name: Android lifecycle and forwarding
+steps:
+  - android.devices:
+      state: device
+    expect:
+      - path: $.count
+        equals: 1
+      - path: $.devices[0].serial
+        equals: dev-alpha
+      - path: $.devices[0].model
+        equals: PhoneA
+  - android.forward:
+      local: tcp:18080
+      remote: tcp:8080
+    expect:
+      - path: $.direction
+        equals: forward
+      - path: $.active
+        equals: true
+  - android.forward:
+      local: tcp:19090
+      remote: tcp:9090
+      reverse: true
+    expect:
+      - path: $.direction
+        equals: reverse
+      - path: $.active
+        equals: true
+  - android.long_press:
+      text: Archive
+      duration_ms: 900
+    expect:
+      - path: $.center.x
+        equals: 200
+      - path: $.center.y
+        equals: 450
+      - path: $.duration_ms
+        equals: 900
+  - android.long_press:
+      x: 50
+      "y": 60
+      duration_ms: 600
+    expect:
+      - path: $.x
+        equals: 50
+      - path: $.y
+        equals: 60
+  - android.stop:
+      package: com.example.mail
+    expect:
+      - path: $.stopped
+        equals: true
+  - android.clear:
+      package: com.example.mail
+      confirm: true
+    expect:
+      - path: $.cleared
+        equals: true
+"#,
+    );
+    let output = run_da_with_env(
+        work.path(),
+        &["--output", "json", "run", "--no-bundle", path_str(&case)],
+        &[("DA_ADB", adb.clone())],
+    );
+    assert_eq!(
+        exit_code(&output),
+        Some(0),
+        "lifecycle case must pass:\nstdout: {}\nstderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+
+    let log = std::fs::read_to_string(&cmd_log).expect("adb log must exist");
+    assert!(
+        log.contains("forward tcp:18080 tcp:8080"),
+        "forward must run: {log}"
+    );
+    assert!(
+        log.contains("reverse tcp:9090 tcp:19090"),
+        "reverse must run: {log}"
+    );
+    assert!(
+        log.contains("shell input swipe 200 450 200 450 900"),
+        "long_press by locator must run swipe-in-place: {log}"
+    );
+    assert!(
+        log.contains("shell input swipe 50 60 50 60 600"),
+        "long_press by coords must run swipe-in-place: {log}"
+    );
+    assert!(
+        log.contains("shell am force-stop com.example.mail"),
+        "stop must run am force-stop: {log}"
+    );
+    assert!(
+        log.contains("shell pm clear com.example.mail"),
+        "clear must run pm clear: {log}"
+    );
+    assert!(
+        log.contains("reverse --remove tcp:9090"),
+        "closing the session must remove active reverse forwards: {log}"
+    );
+    assert!(
+        log.contains("forward --remove tcp:18080"),
+        "closing the session must remove active forwards: {log}"
+    );
+}
+
+#[test]
+fn screenshot_and_failure_evidence_mask_password_regions_and_xml() {
+    let work = TempDir::new("android-password-mask");
+    let png_source = work.path().join("white20.png");
+    std::fs::write(
+        &png_source,
+        encode_solid_rgba_png(20, 20, [255, 255, 255, 255]),
+    )
+    .expect("test PNG must be writable");
+    let xml_source = work.write(
+        "tree.xml",
+        r#"<hierarchy rotation="0"><node text="Sign in" resource-id="app:id/title" content-desc="" class="android.widget.TextView" password="false" bounds="[0,0][8,8]" /><node text="SuperSecretPass123" resource-id="app:id/password" content-desc="" class="android.widget.EditText" password="true" bounds="[10,10][16,16]" /></hierarchy>"#,
+    );
+    let png_text = path_str(&png_source).to_string();
+    let xml_text = path_str(&xml_source).to_string();
+
+    let adb = fake_adb(
+        &work,
+        "mask-adb",
+        &format!(
+            r#"case "$*" in
+  "devices") printf 'List of devices attached\nemulator-5554\tdevice\n'; exit 0 ;;
+  *"exec-out screencap -p"*) cat '{png_text}'; exit 0 ;;
+  *"shell uiautomator dump"*) printf 'UI hierarchy dumped to: /data/local/tmp/da.xml\n'; exit 0 ;;
+  *"exec-out cat"*) cat '{xml_text}'; exit 0 ;;
+  *"shell rm -f"*) exit 0 ;;
+  *"shell input tap"*) echo 'Error: simulated failure' >&2; exit 1 ;;
+  *) exit 0 ;;
+esac
+"#
+        ),
+        &format!(
+            r#"@echo off
+setlocal
+set "ALL=%*"
+if "%ALL%"=="devices" goto devs
+if not "%ALL%"=="%ALL:exec-out screencap -p=%" goto shot
+if not "%ALL%"=="%ALL:shell uiautomator dump=%" goto dump
+if not "%ALL%"=="%ALL:exec-out cat=%" goto tree
+if not "%ALL%"=="%ALL:shell rm -f=%" exit /b 0
+if not "%ALL%"=="%ALL:shell input tap=%" (
+  echo Error: simulated failure 1>&2
+  exit /b 1
+)
+exit /b 0
+
+:devs
+echo List of devices attached
+echo emulator-5554	device
+exit /b 0
+
+:shot
+type "{png_text}"
+exit /b 0
+
+:dump
+echo UI hierarchy dumped to: /data/local/tmp/da.xml
+exit /b 0
+
+:tree
+type "{xml_text}"
+exit /b 0
+"#
+        ),
+    );
+
+    // 1. `android.screenshot` defaults to `mask_passwords: true` and paints [10,10][16,16] solid black.
+    let shot_case = work.write(
+        "shot.yaml",
+        "name: Masked screenshot\nsteps:\n  - android.screenshot:\n      path: masked.png\n    expect:\n      - path: $.masked_regions\n        equals: 1\n      - path: $.masked_from_tree\n        equals: true\n",
+    );
+    let shot_out = run_da_with_env(
+        work.path(),
+        &[
+            "--output",
+            "json",
+            "run",
+            "--no-bundle",
+            path_str(&shot_case),
+        ],
+        &[("DA_ADB", adb.clone())],
+    );
+    assert_eq!(
+        exit_code(&shot_out),
+        Some(0),
+        "masked screenshot must pass:\n{}\n{}",
+        stdout(&shot_out),
+        stderr(&shot_out)
+    );
+    let shot_bytes = std::fs::read(work.path().join("masked.png")).expect("masked.png must exist");
+    assert_eq!(
+        decode_rgba_pixel(&shot_bytes, 12, 12),
+        [0, 0, 0, 255],
+        "password node pixels must be painted solid #000000"
+    );
+    assert_eq!(
+        decode_rgba_pixel(&shot_bytes, 2, 2),
+        [255, 255, 255, 255],
+        "non-password pixels must stay untouched"
+    );
+
+    // 2. Failing step evidence must ALSO mask the PNG and redact password text in the XML dump.
+    let fail_case = work.write(
+        "fail.yaml",
+        "name: Failing tap masks password evidence\nsteps:\n  - android.tap:\n      x: 5\n      \"y\": 5\n",
+    );
+    let fail_out = run_da_with_env(
+        work.path(),
+        &[
+            "--output",
+            "json",
+            "run",
+            "--no-bundle",
+            path_str(&fail_case),
+        ],
+        &[("DA_ADB", adb)],
+    );
+    assert_eq!(exit_code(&fail_out), Some(1));
+    let report = json_stdout(&fail_out);
+    let msg = report["cases"][0]["error"]["message"]
+        .as_str()
+        .expect("failure message");
+    let ev_png = named_path(msg, "screenshot `").expect("failure screenshot path");
+    let ev_xml = named_path(msg, "UI tree `").expect("failure xml path");
+    let ev_png_bytes = std::fs::read(&ev_png).expect("read failure png");
+    assert_eq!(
+        decode_rgba_pixel(&ev_png_bytes, 12, 12),
+        [0, 0, 0, 255],
+        "failure screenshot must mask password region"
+    );
+    let ev_xml_text = std::fs::read_to_string(&ev_xml).expect("read failure xml");
+    assert!(
+        !ev_xml_text.contains("SuperSecretPass123"),
+        "failure UI XML must strip password text: {ev_xml_text}"
+    );
+    assert!(
+        ev_xml_text.contains("Sign in"),
+        "failure UI XML must preserve non-password text: {ev_xml_text}"
+    );
+}
+
+#[test]
+fn parallel_jobs_serialize_same_serial_and_overlap_distinct_serials() {
+    let work = TempDir::new("android-device-lease");
+    let log_file = work.path().join("events.log");
+    let log_text = path_str(&log_file).to_string();
+
+    // Fake adb records START and END around a short sleep for `input tap`, so
+    // two overlapping cases on the same serial would interleave START/START.
+    let adb = fake_adb(
+        &work,
+        "lease-adb",
+        &format!(
+            r#"serial="default"
+if [ "$1" = "-s" ]; then
+  serial="$2"
+fi
+printf 'START %s\n' "$serial" >> '{log_text}'
+sleep 0.25
+printf 'END %s\n' "$serial" >> '{log_text}'
+exit 0
+"#
+        ),
+        &format!(
+            r#"@echo off
+setlocal
+set "SER=default"
+if "%~1"=="-s" set "SER=%~2"
+echo START %SER%>> "{log_text}"
+ping -n 2 127.0.0.1 >nul
+echo END %SER%>> "{log_text}"
+exit /b 0
+"#
+        ),
+    );
+
+    let same_dir = work.path().join("same");
+    std::fs::create_dir_all(&same_dir).expect("create same dir");
+    std::fs::write(
+        same_dir.join("a.yaml"),
+        "name: Case A same serial\nsteps:\n  - android.tap:\n      serial: dev-shared\n      x: 10\n      \"y\": 10\n  - android.tap:\n      serial: dev-shared\n      x: 11\n      \"y\": 11\n",
+    )
+    .expect("write a.yaml");
+    std::fs::write(
+        same_dir.join("b.yaml"),
+        "name: Case B same serial\nsteps:\n  - android.tap:\n      serial: dev-shared\n      x: 20\n      \"y\": 20\n  - android.tap:\n      serial: dev-shared\n      x: 21\n      \"y\": 21\n",
+    )
+    .expect("write b.yaml");
+
+    let out = run_da_with_env(
+        work.path(),
+        &[
+            "--output",
+            "json",
+            "run",
+            "--jobs",
+            "2",
+            "--no-bundle",
+            path_str(&same_dir),
+        ],
+        &[("DA_ADB", adb.clone())],
+    );
+    assert_eq!(
+        exit_code(&out),
+        Some(0),
+        "same-serial --jobs 2 must serialize cleanly:\n{}\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let lines: Vec<String> = std::fs::read_to_string(&log_file)
+        .expect("events log")
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(lines.len(), 8, "4 taps x (START+END) = 8 lines: {lines:?}");
+    let mut active = 0i32;
+    for line in &lines {
+        if line.starts_with("START ") {
+            active += 1;
+            assert_eq!(
+                active, 1,
+                "same-serial cases must never overlap under --jobs 2: {lines:?}"
+            );
+        } else if line.starts_with("END ") {
+            active -= 1;
+        }
+    }
+
+    // Distinct serials must NOT serialize against each other.
+    let diff_dir = work.path().join("diff");
+    std::fs::create_dir_all(&diff_dir).expect("create diff dir");
+    std::fs::write(
+        diff_dir.join("c.yaml"),
+        "name: Case C dev1\nsteps:\n  - android.tap:\n      serial: dev-one\n      x: 10\n      \"y\": 10\n",
+    )
+    .expect("write c.yaml");
+    std::fs::write(
+        diff_dir.join("d.yaml"),
+        "name: Case D dev2\nsteps:\n  - android.tap:\n      serial: dev-two\n      x: 20\n      \"y\": 20\n",
+    )
+    .expect("write d.yaml");
+    let diff_out = run_da_with_env(
+        work.path(),
+        &[
+            "--output",
+            "json",
+            "run",
+            "--jobs",
+            "2",
+            "--no-bundle",
+            path_str(&diff_dir),
+        ],
+        &[("DA_ADB", adb)],
+    );
+    assert_eq!(
+        exit_code(&diff_out),
+        Some(0),
+        "distinct-serial --jobs 2 must pass:\n{}\n{}",
+        stdout(&diff_out),
+        stderr(&diff_out)
+    );
 }
 
 #[test]

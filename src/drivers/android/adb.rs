@@ -140,6 +140,55 @@ impl Adb {
             .clamp(1, MAX_TIMEOUT_MS)
     }
 
+    /// Returns the per-command timeout duration.
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Returns a stable key identifying the target device for cross-process
+    /// mutual exclusion (`ResourceLease`).
+    pub(crate) fn lease_key(&self) -> String {
+        format!(
+            "{}\0{}",
+            self.program.to_string_lossy(),
+            self.serial.as_deref().unwrap_or("default")
+        )
+    }
+
+    /// Runs a host-level `adb` command (without `-s <serial>`), such as `devices -l`.
+    pub(crate) fn host(&self, argv: &[&str], action: &str) -> Result<String, StepError> {
+        let mut host_adb = self.clone();
+        host_adb.serial = None;
+        let output = host_adb.invoke(argv)?;
+        if output.status.success() {
+            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+        }
+        let detail = excerpt(&output.stdout, &output.stderr);
+        if detail.is_empty() {
+            Err(StepError::Execution(format!(
+                "could not {action}: adb exited with {} and printed nothing",
+                output.status
+            )))
+        } else {
+            Err(StepError::Execution(format!(
+                "could not {action}: {detail}"
+            )))
+        }
+    }
+
+    /// Runs one device-targeted `adb` command (for example `forward` or `reverse`)
+    /// without prepending `shell`.
+    pub(crate) fn run_device(&self, argv: &[&str], action: &str) -> Result<String, StepError> {
+        let output = self.run(argv, action)?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// Lists attached Android devices via `adb devices -l`.
+    pub(crate) fn devices(&self) -> Result<Vec<DeviceEntry>, StepError> {
+        let out = self.host(&["devices", "-l"], "list attached Android devices")?;
+        Ok(parse_devices(&out))
+    }
+
     /// Runs one device command and returns its standard output as text.
     ///
     /// `action` names the work in the error message, for example "tap (10, 20)".
@@ -571,11 +620,15 @@ impl PipeReader {
     }
 }
 
-/// One device `adb devices` listed.
+/// One device `adb devices` (or `adb devices -l`) listed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct DeviceEntry {
-    serial: String,
-    state: String,
+pub(crate) struct DeviceEntry {
+    pub(crate) serial: String,
+    pub(crate) state: String,
+    pub(crate) product: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) device: Option<String>,
+    pub(crate) transport_id: Option<String>,
 }
 
 /// What the device list means for the device this command line names.
@@ -593,12 +646,12 @@ enum Selection {
     Many(usize),
 }
 
-/// Reads the lines of `adb devices`.
+/// Reads the lines of `adb devices` or `adb devices -l`.
 ///
 /// The header, the daemon start-up notes adb prints on the same stream and
 /// anything that is not a `serial state` pair are left out, so a device list
 /// from an older or newer adb classifies the same way.
-fn parse_devices(text: &str) -> Vec<DeviceEntry> {
+pub(crate) fn parse_devices(text: &str) -> Vec<DeviceEntry> {
     let mut entries = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -613,9 +666,30 @@ fn parse_devices(text: &str) -> Vec<DeviceEntry> {
         let (Some(serial), Some(state)) = (parts.next(), parts.next()) else {
             continue;
         };
+        let mut product = None;
+        let mut model = None;
+        let mut device = None;
+        let mut transport_id = None;
+        for token in parts {
+            if let Some((key, value)) = token.split_once(':')
+                && !value.is_empty()
+            {
+                match key {
+                    "product" => product = Some(value.to_string()),
+                    "model" => model = Some(value.to_string()),
+                    "device" => device = Some(value.to_string()),
+                    "transport_id" => transport_id = Some(value.to_string()),
+                    _ => {}
+                }
+            }
+        }
         entries.push(DeviceEntry {
             serial: serial.to_string(),
             state: state.to_string(),
+            product,
+            model,
+            device,
+            transport_id,
         });
     }
     entries
@@ -716,13 +790,38 @@ mod tests {
                 DeviceEntry {
                     serial: "emulator-5554".to_string(),
                     state: "device".to_string(),
+                    product: None,
+                    model: None,
+                    device: None,
+                    transport_id: None,
                 },
                 DeviceEntry {
                     serial: "abc123".to_string(),
                     state: "offline".to_string(),
+                    product: None,
+                    model: None,
+                    device: None,
+                    transport_id: None,
                 },
             ]
         );
+    }
+
+    #[test]
+    fn parse_devices_reads_verbose_adb_devices_l_metadata() {
+        let entries = parse_devices(
+            "List of devices attached\nemulator-5554          device product:sdk_gphone64_arm64 model:Pixel_8 device:emu64a transport_id:3\nserial-2               unauthorized usb:1-1 transport_id:4\n",
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].serial, "emulator-5554");
+        assert_eq!(entries[0].state, "device");
+        assert_eq!(entries[0].product.as_deref(), Some("sdk_gphone64_arm64"));
+        assert_eq!(entries[0].model.as_deref(), Some("Pixel_8"));
+        assert_eq!(entries[0].device.as_deref(), Some("emu64a"));
+        assert_eq!(entries[0].transport_id.as_deref(), Some("3"));
+        assert_eq!(entries[1].state, "unauthorized");
+        assert_eq!(entries[1].model, None);
+        assert_eq!(entries[1].transport_id.as_deref(), Some("4"));
     }
 
     #[test]
