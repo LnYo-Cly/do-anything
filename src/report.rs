@@ -1588,17 +1588,31 @@ fn locator_label(args: &Map<String, Value>, include_text: bool) -> Option<(Strin
 
 fn android_locator_label(args: Option<&Map<String, Value>>) -> Option<(String, bool)> {
     let args = args?;
-    for key in ["text", "content_desc"] {
+    let nth_suffix = args
+        .get("nth")
+        .and_then(Value::as_u64)
+        .map_or_else(String::new, |idx| format!(" [{idx}]"));
+    for key in ["text", "contains", "content_desc"] {
         if let Some(s) = args.get(key).and_then(Value::as_str)
             && !s.trim().is_empty()
         {
-            return Some((compact_text(s, 44), true));
+            if nth_suffix.is_empty() {
+                return Some((compact_text(s, 44), true));
+            }
+            return Some((format!("\"{}\"{nth_suffix}", compact_text(s, 40)), false));
         }
     }
-    if let Some(s) = args.get("resource_id").and_then(Value::as_str)
-        && !s.trim().is_empty()
-    {
-        return Some((compact_text(s, 44), false));
+    for key in ["resource_id", "class"] {
+        if let Some(s) = args.get(key).and_then(Value::as_str)
+            && !s.trim().is_empty()
+        {
+            let short = if key == "class" {
+                s.trim().rsplit('.').next().unwrap_or(s.trim())
+            } else {
+                s.trim()
+            };
+            return Some((format!("{}{nth_suffix}", compact_text(short, 40)), false));
+        }
     }
     None
 }
@@ -4008,6 +4022,27 @@ mod tests {
                 "args": { "content_desc": "plus" }
             })),
             "Tap \"plus\""
+        );
+        assert_eq!(
+            summarize_step(&json!({
+                "name": "android.tap_on",
+                "args": { "text": "Add to Cart", "nth": 1 }
+            })),
+            "Tap \"Add to Cart\" [1]"
+        );
+        assert_eq!(
+            summarize_step(&json!({
+                "name": "android.tap_on",
+                "args": { "class": "android.widget.EditText", "nth": 0 }
+            })),
+            "Tap EditText [0]"
+        );
+        assert_eq!(
+            summarize_step(&json!({
+                "name": "android.read",
+                "args": { "contains": "Studio Pro" }
+            })),
+            "Read \"Studio Pro\""
         );
         assert_eq!(
             summarize_step(&json!({
