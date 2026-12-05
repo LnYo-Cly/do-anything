@@ -4,18 +4,17 @@
 Features:
 - Path-scoped commit detection so pure docs, tests, examples, skills, or CI-only
   changes never trigger an empty binary release.
-- Pragmatic SemVer classification:
-  - Routine releases (including ordinary `feat:` commits and incremental slices)
-    default to `patch`.
+- Pragmatic SemVer classification (strictly deterministic):
+  - Routine releases (including ordinary `feat:` commits, new subsystems, and
+    incremental slices) stay on `patch`.
   - Localized breaking changes (`!:` or `BREAKING CHANGE:`) route to `minor` and
     are surfaced prominently under `### Breaking Changes` / `### 破坏性变更`.
   - Explicit `[minor]` / `[milestone]` markers route to `minor`.
-  - Optional OpenAI-compatible LLM classifier (`RELEASE_AI_API_KEY`) generates
-    bilingual EN + ZH release notes and may promote to `minor` only when
-    certifying `is_milestone=true` + `bump="minor"` (never auto-`major`).
   - Explicit `[major]` / `[release major]` maps to `major`, clamped to `minor`
     while on `0.x` (only an explicit manual version override can promote `0.x`
     to `1.0.0`).
+  - Optional OpenAI-compatible LLM (`RELEASE_AI_API_KEY`) generates bilingual
+    EN + ZH release notes only and never alters the deterministic version bump.
 - `[skip release]` / `[release skip]` opt-out support.
 - Dedicated `notes` command for tagged/explicit releases and `is-newest` helper
   to prevent out-of-order Latest release overwrites.
@@ -222,14 +221,14 @@ def parse_git_log_with_files(raw: str) -> List[CommitInfo]:
 def classify_commits_deterministic(commits: Sequence[CommitInfo]) -> Tuple[str, bool, bool, str]:
     """Return `(bump, has_explicit_major, has_explicit_minor, reason)`.
 
-    Pragmatic SemVer policy:
+    Pragmatic SemVer policy (strictly deterministic):
     - `major` is strictly reserved for explicit `[major]` / `[release major]` markers
       (or manual workflow_dispatch version overrides), never triggered automatically.
     - Localized breaking changes (`!:` or `BREAKING CHANGE:`) route to `minor` and are
       surfaced prominently under `### Breaking Changes` at the top of Release Notes.
     - Explicit `[minor]` / `[milestone]` markers also promote to `minor`.
-    - All other routine releases (including ordinary `feat:` commits and incremental
-      slices) default to `patch`, unless the AI classifier certifies `is_milestone=true`.
+    - All other routine releases (including ordinary `feat:` commits, new subsystems,
+      and incremental slices) stay on `patch`; AI only writes release notes.
     """
     has_explicit_major = False
     has_breaking = False
@@ -370,13 +369,15 @@ def maybe_classify_with_ai(
     diff_stat: str,
     has_explicit_minor: bool = False,
 ) -> Optional[Tuple[str, str, Optional[str]]]:
-    """Optional OpenAI-compatible LLM milestone classifier + bilingual notes generator.
+    """Optional OpenAI-compatible LLM bilingual release-notes generator.
 
-    Activated only when RELEASE_AI_API_KEY is present. Defaults to `patch` unless an
-    explicit marker is present or the model certifies `is_milestone=true` for a major
-    user-facing milestone. Returns `(bump, reason, optional_notes_markdown)` or None.
+    Activated only when RELEASE_AI_API_KEY is present. Version bumps remain
+    strictly deterministic (`deterministic_bump` is always preserved); AI only
+    summarizes commits into bilingual EN + ZH release notes and never promotes
+    or downgrades the SemVer bump. Returns `(deterministic_bump, reason, notes)`
+    or None on fallback.
     """
-    del deterministic_bump  # Guardrails derive directly from explicit flags and AI output.
+    del has_explicit_major, has_explicit_minor
     api_key = (os.environ.get("RELEASE_AI_API_KEY") or "").strip()
     if not api_key:
         return None
@@ -391,29 +392,18 @@ def maybe_classify_with_ai(
         for c in commits[:80]
     ]
     prompt = (
-        "You are a conservative release manager for the do-anything (`da`) Rust CLI project.\n"
+        "You are a technical release-notes editor for the do-anything (`da`) Rust CLI project.\n"
         f"Current version: {current_version}\n"
         f"Commits since last release ({len(commits)} total, showing up to 80):\n"
         f"{chr(10).join(commit_lines)}\n\n"
         f"Diff stat:\n{diff_stat[:2500]}\n\n"
         "Respond with strict JSON only (no markdown fences) containing:\n"
         '{\n'
-        '  "bump": "patch" | "minor",\n'
-        '  "is_milestone": true | false,\n'
-        '  "reason": "one-line explanation",\n'
         '  "en": {"breaking": ["..."], "features": ["..."], "improvements": ["..."], "fixes": ["..."]},\n'
         '  "zh": {"breaking": ["..."], "features": ["..."], "improvements": ["..."], "fixes": ["..."]}\n'
         '}\n'
-        "Version bump rules (STRICT — Pragmatic SemVer, default to 'patch'):\n"
-        "- NEVER propose 'major' (major bumps are strictly manual via explicit [major] markers).\n"
-        "- Default to 'patch' with is_milestone=false for 90%+ of releases: bug fixes, refactors, "
-        "performance tweaks, dependency bumps, single new flags/commands, helper APIs, incremental "
-        "slices, and ordinary feat(...) commits.\n"
-        "- Set is_milestone=true and bump='minor' ONLY when this release ships a truly major, "
-        "complete user-facing milestone (e.g. launching a major new automation driver, protocol, "
-        "interactive playground, or flagship end-to-end capability — NOT a routine feature PR) "
-        "OR contains a localized breaking CLI/YAML change (`!:` / `BREAKING CHANGE:`).\n"
-        "- Put any breaking CLI/YAML/API changes into the 'breaking' array (empty list if none).\n"
+        "Rules:\n"
+        "- Put any breaking CLI/YAML/API changes (`!:` / `BREAKING CHANGE:`) into 'breaking' (empty list if none).\n"
         "- Group related commits cleanly into concise, accurate bullets grounded strictly in the "
         "listed commits. Wrap any `@tokens` or scoped package names in backticks."
     )
@@ -454,36 +444,21 @@ def maybe_classify_with_ai(
         else:
             detail = type(exc).__name__
         print(
-            f"::warning::RELEASE_AI classification failed ({detail}); falling back to Conventional Commits",
+            f"::warning::RELEASE_AI notes generation failed ({detail}); falling back to Conventional Commits",
             file=sys.stderr,
         )
         return None
 
-    ai_bump = str(parsed.get("bump", "")).strip().lower()
-    if ai_bump not in ("patch", "minor", "major"):
-        print(f"::warning::RELEASE_AI returned invalid bump '{ai_bump}'; falling back", file=sys.stderr)
+    notes = _render_bilingual_ai_notes(parsed)
+    if not notes:
+        print(
+            "::warning::RELEASE_AI returned empty notes; falling back to Conventional Commits",
+            file=sys.stderr,
+        )
         return None
 
-    is_milestone = parsed.get("is_milestone") is True
-
-    # Safety guardrails:
-    # 1. Never downgrade an explicit [major] marker.
-    # 2. Never allow AI to invent a major bump without an explicit [major] marker.
-    # 3. Never downgrade an explicit [minor]/[milestone]/breaking marker.
-    # 4. Require explicit is_milestone=true for AI-driven minor promotion (otherwise clamp to patch).
-    if has_explicit_major:
-        ai_bump = "major"
-    else:
-        if ai_bump == "major":
-            ai_bump = "minor" if (has_explicit_minor or is_milestone) else "patch"
-        if has_explicit_minor and ai_bump == "patch":
-            ai_bump = "minor"
-        elif ai_bump == "minor" and not (has_explicit_minor or is_milestone):
-            ai_bump = "patch"
-
-    reason = f"ai: {str(parsed.get('reason', 'classified')).strip()}"
-    notes = _render_bilingual_ai_notes(parsed)
-    return (ai_bump, reason, notes)
+    # Version bump is strictly deterministic; AI never overrides patch/minor/major.
+    return (deterministic_bump, f"{deterministic_bump} (notes: ai)", notes)
 
 
 def _collect_qualifying_commits(
@@ -661,7 +636,9 @@ def plan_release(
         has_explicit_minor=has_explicit_minor,
     )
     if ai_result is not None:
-        bump, bump_source, ai_notes = ai_result
+        bump = det_bump
+        bump_source = f"{det_reason} (notes: ai)"
+        ai_notes = ai_result[2]
     else:
         bump, bump_source, ai_notes = det_bump, det_reason, None
 
