@@ -3562,11 +3562,16 @@ transient `ERROR: could not get idle state.` failures while an animation settles
 | `android.swipe` | `from_x`, `from_y`, `to_x`, `to_y`, optional `duration_ms` (default 300), `serial`, `timeout_ms` | `from`, `to`, `duration_ms` |
 | `android.press` | `key` (`back`, `home`, `enter`, `recent`, `delete`, `KEYCODE_*`, or `0`-`1000`); optional `serial`, `timeout_ms` | `key`, `keycode` |
 | `android.input_text` | `text`; optional `serial`, `timeout_ms` | `characters` |
-| `android.screenshot` | `path`; optional `serial`, `timeout_ms` | `path`, `bytes` |
+| `android.screenshot` | `path`, optional `mask_passwords` (default `true`), `serial`, `timeout_ms` | `path`, `bytes`, `masked_regions`, `masked_from_tree` |
 | `android.dump` | optional `text`, `contains`, `resource_id`, `content_desc`, `class`, `nth`; optional `serial`, `timeout_ms` | `count`, `nodes`, and `target` when a filter is given |
 | `android.tap_on` | `text`, `contains`, `resource_id`, `content_desc` or `class` (with optional `nth`); optional `serial`, `timeout_ms` | `target`, `center` |
+| `android.long_press` | (`x`, `y`) or (`text`, `contains`, `resource_id`, `content_desc`, `class`, optional `nth`); optional `duration_ms` (default 800), `serial`, `timeout_ms` | `x`/`y` or `target`/`center`, plus `duration_ms` |
 | `android.read` | `text`, `contains`, `resource_id`, `content_desc` or `class` (with optional `nth`); optional `serial`, `timeout_ms` | `text`, `resource_id`, `content_desc`, `class`, `bounds`, `center`, `target` |
 | `android.wait` | (`text`, `contains`, `resource_id`, `content_desc` or `class`, optional `nth`, `state`: `present`/`gone`, `poll_ms`) or `ms`; optional `serial`, `timeout_ms` | `waited_ms` (and `attempts`, `state`, `target` for locators) |
+| `android.devices` | optional `state` filter (`device`, `offline`, `unauthorized`), `timeout_ms` | `count`, `devices` (`serial`, `state`, `product`, `model`, `device`, `transport_id`) |
+| `android.stop` | `package`; optional `serial`, `timeout_ms` | `package`, `stopped` |
+| `android.clear` | `package`, `confirm: true` (required destructive opt-in); optional `serial`, `timeout_ms` | `package`, `cleared` |
+| `android.forward` | `local`, `remote`, optional `reverse` (default `false`), `remove` (default `false`), `serial`, `timeout_ms` | `direction`, `local`, `remote`, `active` |
 
 `android.launch` starts `package` with `am start -W -n package/activity` when
 an activity is named. `-W` waits until the launch finishes, so the step after
@@ -3589,10 +3594,22 @@ or in an error message, including a timeout: that error names the command as
 `adb shell input text <redacted>`. The result is the number of `characters` sent,
 so a password stays out of the report.
 
-`android.screenshot` writes the PNG of the screen. A relative `path` resolves
+`android.screenshot` writes a PNG of the screen. A relative `path` resolves
 against the directory of the case file, the way every other output path in the
 case does, and the device answer is checked for the PNG signature before it is
-written.
+written. By default (`mask_passwords: true`), every `password="true"` rectangle
+present in the UI hierarchy is painted solid `#000000` (and failure-evidence
+PNGs and XML dumps follow the same redaction rule); pass `mask_passwords: false`
+to skip the UI dump on non-sensitive screens.
+
+Device-driving Android steps automatically hold an exclusive cross-process lease
+(`ResourceLease`) per device serial for the duration of a case, so `da run
+--jobs` serializes cases targeting the same physical device while allowing
+distinct serials to run in parallel. `android.forward` tracks every active
+`adb forward` and `adb reverse` mapping opened during a case or `da session`
+and removes them automatically when the case or session closes. `android.clear`
+is explicitly opt-in (`confirm: true`) because `pm clear` destroys stored app
+data.
 
 `android.dump` runs `uiautomator dump` once, reads the file it wrote in
 `/data/local/tmp` and removes it again, and returns the parsed nodes in document

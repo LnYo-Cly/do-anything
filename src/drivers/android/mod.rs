@@ -32,6 +32,7 @@
 
 mod adb;
 mod dump;
+mod mask;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,6 +46,7 @@ use serde_json::{Value, json};
 
 use self::adb::{Adb, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS};
 use self::dump::{Filter, Node, PrimaryFilter, ResolveError, SnapshotRefEntry};
+use crate::core::lock::{LockError, ResourceLease};
 use crate::core::paths;
 use crate::core::registry::{
     Registry, SessionDefinition, StepDefinition, StepError, allow_retry, disallow_retry,
@@ -56,7 +58,7 @@ use crate::core::session::{Evidence, MaskedViewportCapture, Session, Sessions, S
 pub const SESSION_KIND: &str = "android";
 
 /// Step names, in the order they are registered.
-pub const STEP_NAMES: [&str; 10] = [
+pub const STEP_NAMES: [&str; 15] = [
     "android.launch",
     "android.tap",
     "android.input_text",
@@ -67,12 +69,23 @@ pub const STEP_NAMES: [&str; 10] = [
     "android.press",
     "android.read",
     "android.wait",
+    "android.devices",
+    "android.stop",
+    "android.clear",
+    "android.forward",
+    "android.long_press",
 ];
 
 /// Default swipe gesture duration in milliseconds.
 const DEFAULT_SWIPE_DURATION_MS: u64 = 300;
 /// Maximum swipe gesture duration in milliseconds.
 const MAX_SWIPE_DURATION_MS: u64 = 60_000;
+/// Default long-press duration in milliseconds.
+const DEFAULT_LONG_PRESS_DURATION_MS: u64 = 800;
+/// Minimum long-press duration in milliseconds.
+const MIN_LONG_PRESS_DURATION_MS: u64 = 200;
+/// Maximum long-press duration in milliseconds.
+const MAX_LONG_PRESS_DURATION_MS: u64 = 10_000;
 /// Default poll interval for `android.wait`, in milliseconds.
 const DEFAULT_WAIT_POLL_MS: u64 = 500;
 /// Minimum poll interval for `android.wait`, in milliseconds.
@@ -81,6 +94,8 @@ const MIN_WAIT_POLL_MS: u64 = 50;
 const MAX_WAIT_POLL_MS: u64 = 10_000;
 /// Maximum fixed sleep duration for `android.wait` (`ms`), in milliseconds.
 const MAX_WAIT_SLEEP_MS: u64 = 60_000;
+/// Resource lease namespace for per-device exclusive execution locks.
+const DEVICE_LEASE_NAMESPACE: &str = "android-device";
 
 /// The eight bytes every PNG starts with.
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -93,6 +108,14 @@ const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 /// a failure that already took one.
 const EVIDENCE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// One active `adb forward` or `adb reverse` mapping owned by a session and
+/// removed automatically when the session closes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ActiveForward {
+    reverse: bool,
+    target: String,
+}
+
 /// Serializable handle persisted across `da session` invocations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AndroidSessionHandle {
@@ -104,13 +127,17 @@ struct AndroidSessionHandle {
     viewport: Option<(u32, u32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     refs: Vec<SnapshotRefEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    forwards: Vec<ActiveForward>,
 }
 
 /// Per-case / persistent interactive session state for Android `adb` steps.
 ///
-/// Caches screen `(width, height)`, the most recent parsed UI hierarchy and
-/// interactive `ref` table for `da session`, and captures per-step screenshots
-/// when `--trace-steps` or `--record` is enabled.
+/// Holds an exclusive cross-process [`ResourceLease`] for the target device
+/// while active, tracks `adb forward`/`adb reverse` tunnels for cleanup on
+/// close, caches screen `(width, height)`, the most recent parsed UI hierarchy
+/// and interactive `ref` table for `da session`, and captures password-masked
+/// screenshots when `--trace-steps`, `--record`, or visual `da session` is used.
 struct AndroidSession {
     adb: Adb,
     viewport: Option<(u32, u32)>,
@@ -119,6 +146,9 @@ struct AndroidSession {
     last_nodes: Vec<Node>,
     refs: Vec<SnapshotRefEntry>,
     last_step_metadata: Option<Value>,
+    forwards: Vec<ActiveForward>,
+    lease: Option<ResourceLease>,
+    lease_key: Option<String>,
 }
 
 impl AndroidSession {
@@ -131,22 +161,64 @@ impl AndroidSession {
             last_nodes: Vec::new(),
             refs: Vec::new(),
             last_step_metadata: None,
+            forwards: Vec::new(),
+            lease: None,
+            lease_key: None,
         }
+    }
+
+    fn ensure_lease(&mut self, adb: &Adb) -> Result<(), StepError> {
+        let key = adb.lease_key();
+        if self.lease.is_some() && self.lease_key.as_deref() == Some(key.as_str()) {
+            return Ok(());
+        }
+        self.lease = None;
+        self.lease_key = None;
+        let lease =
+            ResourceLease::acquire(DEVICE_LEASE_NAMESPACE, &key, adb.timeout()).map_err(|err| {
+                match err {
+                    LockError::Timeout { .. } => StepError::Timeout(err.to_string()),
+                    LockError::InvalidKey(msg) => StepError::InvalidArguments(msg),
+                    LockError::Io(msg) => StepError::Environment(msg),
+                }
+            })?;
+        self.lease = Some(lease);
+        self.lease_key = Some(key);
+        Ok(())
+    }
+
+    fn record_forward(&mut self, entry: ActiveForward) {
+        if !self.forwards.contains(&entry) {
+            self.forwards.push(entry);
+        }
+    }
+
+    fn remove_forward(&mut self, entry: &ActiveForward) {
+        self.forwards.retain(|existing| existing != entry);
+    }
+
+    fn cleanup_forwards(&mut self) -> Result<(), String> {
+        let forwards = std::mem::take(&mut self.forwards);
+        cleanup_forward_list(&self.adb, &forwards)
     }
 
     fn capture_png(&mut self) -> Result<Vec<Evidence>, String> {
         let evidence = self.adb.bounded_by(EVIDENCE_TIMEOUT);
-        let Ok(png) = evidence.exec_out(&["screencap", "-p"], "capture the Android screen") else {
+        let Ok(raw_png) = evidence.exec_out(&["screencap", "-p"], "capture the Android screen")
+        else {
             return Ok(Vec::new());
         };
-        if !png.starts_with(PNG_SIGNATURE) {
+        if !raw_png.starts_with(PNG_SIGNATURE) {
             return Ok(Vec::new());
         }
         if self.viewport.is_none()
-            && let Some(dims) = png_dimensions(&png)
+            && let Some(dims) = png_dimensions(&raw_png)
         {
             self.viewport = Some(dims);
         }
+        let png = mask::mask_password_rects(&raw_png, &self.last_nodes)
+            .map(|(masked, _)| masked)
+            .unwrap_or(raw_png);
         Ok(vec![Evidence::bytes("screenshot.png", png)?])
     }
 
@@ -158,20 +230,39 @@ impl AndroidSession {
     /// Reads the live UI hierarchy, retrying once after a short settle delay if
     /// Android 15 reports a transient animation `could not get idle state`.
     fn read_hierarchy_settled(&self) -> Result<Vec<Node>, StepError> {
-        match read_hierarchy(&self.adb) {
-            Ok(nodes) => Ok(nodes),
-            Err(StepError::Execution(msg)) if is_transient_idle_error(&msg) => {
-                thread::sleep(Duration::from_millis(450));
-                read_hierarchy(&self.adb)
-            }
-            Err(other) => Err(other),
+        read_hierarchy_settled_with(&self.adb)
+    }
+}
+
+fn cleanup_forward_list(adb: &Adb, forwards: &[ActiveForward]) -> Result<(), String> {
+    if forwards.is_empty() {
+        return Ok(());
+    }
+    let bounded = adb.bounded_by(EVIDENCE_TIMEOUT);
+    let mut errors = Vec::new();
+    for entry in forwards.iter().rev() {
+        let (subcmd, label) = if entry.reverse {
+            ("reverse", "remove reverse port forward")
+        } else {
+            ("forward", "remove port forward")
+        };
+        if let Err(err) = bounded.run_device(&[subcmd, "--remove", &entry.target], label) {
+            errors.push(err.message().to_string());
         }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
     }
 }
 
 impl Session for AndroidSession {
     fn close(&mut self) -> Result<(), String> {
-        Ok(())
+        let forward_res = self.cleanup_forwards();
+        self.lease = None;
+        self.lease_key = None;
+        forward_res
     }
 
     fn evidence(&mut self) -> Result<Vec<Evidence>, String> {
@@ -190,11 +281,17 @@ impl Session for AndroidSession {
     }
 
     fn detach(&mut self) -> Result<Option<Value>, String> {
+        // Release the exclusive OS file lease on detach so the next `da session`
+        // command can reattach without deadlocking itself. Tracked port forwards
+        // stay serialized in the handle and are cleaned up on `da session stop`.
+        self.lease = None;
+        self.lease_key = None;
         let handle = AndroidSessionHandle {
             serial: self.adb.explicit_serial().map(str::to_string),
             timeout_ms: self.adb.timeout_ms(),
             viewport: self.viewport,
             refs: self.refs.clone(),
+            forwards: self.forwards.clone(),
         };
         serde_json::to_value(handle)
             .map(Some)
@@ -224,16 +321,25 @@ impl Session for AndroidSession {
     }
 
     fn masked_viewport_capture(&mut self) -> Result<Option<MaskedViewportCapture>, String> {
+        if self.last_nodes.is_empty()
+            && let Ok(nodes) = self.read_hierarchy_settled()
+        {
+            if let Some(dims) = dump::viewport_bounds(&nodes) {
+                self.viewport = Some(dims);
+            }
+            self.last_nodes = nodes;
+        }
         let bounded = self.adb.bounded_by(EVIDENCE_TIMEOUT);
-        let png = bounded
+        let raw_png = bounded
             .exec_out(&["screencap", "-p"], "capture the Android screen")
             .map_err(|err| err.message().to_string())?;
-        if !png.starts_with(PNG_SIGNATURE) {
+        if !raw_png.starts_with(PNG_SIGNATURE) {
             return Err(format!(
                 "could not capture the Android screen: device returned {} non-PNG bytes; check that the screen is on",
-                png.len()
+                raw_png.len()
             ));
         }
+        let (png, _) = mask::mask_password_rects(&raw_png, &self.last_nodes)?;
         let (width, height) = png_dimensions(&png).ok_or_else(|| {
             "could not read Android screenshot dimensions from PNG header".to_string()
         })?;
@@ -276,11 +382,22 @@ fn reattach_session(handle: &Value) -> Result<Box<dyn Session>, String> {
     let mut session = AndroidSession::new(adb);
     session.viewport = parsed.viewport;
     session.refs = parsed.refs;
+    session.forwards = parsed.forwards;
     Ok(Box::new(session))
 }
 
-fn dispose_session_handle(_handle: &Value) -> Result<(), String> {
-    Ok(())
+fn dispose_session_handle(handle: &Value) -> Result<(), String> {
+    let parsed: AndroidSessionHandle = serde_json::from_value(handle.clone())
+        .map_err(|err| format!("invalid Android session handle: {err}"))?;
+    if parsed.forwards.is_empty() {
+        return Ok(());
+    }
+    let adb = Adb::from_arguments(
+        "android.session",
+        parsed.serial.as_deref(),
+        parsed.timeout_ms.clamp(1, MAX_TIMEOUT_MS),
+    );
+    cleanup_forward_list(&adb, &parsed.forwards)
 }
 
 /// Registers every Android step, persistent session lifecycle handler, and
@@ -302,12 +419,18 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
         press_step()?,
         read_step()?,
         wait_step()?,
+        devices_step()?,
+        stop_step()?,
+        clear_step()?,
+        forward_step()?,
+        long_press_step()?,
     ] {
         registry.register(definition)?;
     }
     registry.register_session_validator("android.tap_on", validate_tap_on_session)?;
     registry.register_session_validator("android.read", validate_read_session)?;
     registry.register_session_validator("android.wait", validate_wait_session)?;
+    registry.register_session_validator("android.long_press", validate_long_press_session)?;
     Ok(())
 }
 
@@ -490,6 +613,125 @@ fn wait_step() -> Result<StepDefinition, String> {
     Ok(definition)
 }
 
+/// Builds `android.devices`, which lists connected Android devices via `adb devices -l`.
+fn devices_step() -> Result<StepDefinition, String> {
+    let mut definition = step::<DevicesArgs>(
+        STEP_NAMES[10],
+        "Lists Android devices reported by `adb devices -l` (with `serial`, `state`, `product`, `model`, `device` and `transport_id`), optionally filtered by `state`.",
+        validate_devices,
+        run_devices,
+    )?;
+    strings(&mut definition.args_schema, &["state"]);
+    definition.check_retry = allow_retry;
+    Ok(definition)
+}
+
+/// Builds `android.stop`, which force-stops an application package.
+fn stop_step() -> Result<StepDefinition, String> {
+    let mut definition = step::<StopArgs>(
+        STEP_NAMES[11],
+        "Force-stops `package` on the device with `am force-stop` and returns `package` and `stopped`.",
+        validate_stop,
+        run_stop,
+    )?;
+    strings(&mut definition.args_schema, &["serial"]);
+    Ok(definition)
+}
+
+/// Builds `android.clear`, which clears an application's data only with explicit opt-in.
+fn clear_step() -> Result<StepDefinition, String> {
+    let mut definition = step::<ClearArgs>(
+        STEP_NAMES[12],
+        "Clears all stored data of `package` with `pm clear`; because clearing app data is destructive, `confirm: true` is required.",
+        validate_clear,
+        run_clear,
+    )?;
+    strings(&mut definition.args_schema, &["serial"]);
+    Ok(definition)
+}
+
+/// Builds `android.forward`, which creates or removes `adb forward` / `adb reverse` tunnels.
+fn forward_step() -> Result<StepDefinition, String> {
+    let mut definition = step::<ForwardArgs>(
+        STEP_NAMES[13],
+        "Creates or removes an `adb forward` (or `adb reverse` when `reverse: true`) port mapping; active mappings created in a session are removed automatically when the case or session closes.",
+        validate_forward,
+        run_forward,
+    )?;
+    strings(&mut definition.args_schema, &["local", "remote", "serial"]);
+    Ok(definition)
+}
+
+/// Builds `android.long_press`, which long-presses pixel coordinates or a located UI node.
+fn long_press_step() -> Result<StepDefinition, String> {
+    let mut definition = step::<LongPressArgs>(
+        STEP_NAMES[14],
+        "Long-presses at pixel coordinates (`x`, `y`) or on the node matching `text`, `contains`, `resource_id`, `content_desc` or `class` (with optional `nth`) for `duration_ms` milliseconds using `input swipe`.",
+        validate_long_press,
+        run_long_press,
+    )?;
+    strings(
+        &mut definition.args_schema,
+        &[
+            "text",
+            "contains",
+            "resource_id",
+            "content_desc",
+            "class",
+            "serial",
+        ],
+    );
+    integers(&mut definition.args_schema, &["x", "y", "nth"]);
+    if let Value::Object(entries) = &mut definition.args_schema {
+        entries.insert("oneOf".to_string(), long_press_one_of());
+    }
+    Ok(definition)
+}
+
+/// Builds the JSON Schema `oneOf` branches for `android.long_press`:
+/// either `(x, y)` coordinates or a UI node locator.
+fn long_press_one_of() -> Value {
+    let no_coords = json!({
+        "anyOf": [
+            { "required": ["x"] },
+            { "required": ["y"] }
+        ]
+    });
+    let branches = vec![
+        json!({
+            "required": ["x", "y"],
+            "not": {
+                "anyOf": [
+                    { "required": ["text"] },
+                    { "required": ["contains"] },
+                    { "required": ["resource_id"] },
+                    { "required": ["content_desc"] },
+                    { "required": ["class"] },
+                    { "required": ["nth"] }
+                ]
+            }
+        }),
+        json!({ "required": ["text"], "not": no_coords }),
+        json!({ "required": ["contains"], "not": no_coords }),
+        json!({ "required": ["resource_id"], "not": no_coords }),
+        json!({ "required": ["content_desc"], "not": no_coords }),
+        json!({
+            "required": ["class"],
+            "not": {
+                "anyOf": [
+                    { "required": ["x"] },
+                    { "required": ["y"] },
+                    { "required": ["text"] },
+                    { "required": ["contains"] },
+                    { "required": ["resource_id"] },
+                    { "required": ["content_desc"] }
+                ]
+            }
+        }),
+    ];
+    Value::Array(branches)
+}
+
 /// Builds the JSON Schema `oneOf` branches for Android node locators.
 ///
 /// Primary locators (`text`, `contains`, `resource_id`, `content_desc`) are
@@ -633,6 +875,14 @@ struct InputTextArgs {
     timeout_ms: u64,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_long_press_duration_ms() -> u64 {
+    DEFAULT_LONG_PRESS_DURATION_MS
+}
+
 /// Arguments of `android.screenshot`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -640,6 +890,11 @@ struct ScreenshotArgs {
     /// PNG file to write; a relative path resolves against the case file's directory.
     #[schemars(extend("minLength" = 1))]
     path: String,
+    /// Mask `password="true"` UI nodes with solid `#000000` when an element tree
+    /// is available. Defaults to `true`; pass `false` to skip the UI dump for
+    /// raw captures on non-sensitive screens.
+    #[serde(default = "default_true")]
+    mask_passwords: bool,
     /// Device serial for this step; overrides `DA_ANDROID_SERIAL`.
     #[schemars(extend("minLength" = 1))]
     #[serde(default)]
@@ -918,6 +1173,142 @@ struct RefWaitArgs {
     timeout_ms: u64,
 }
 
+/// Arguments of `android.devices`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DevicesArgs {
+    /// Optional device state filter (for example `device`, `offline` or `unauthorized`).
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    state: Option<String>,
+    /// Deadline for `adb devices -l`, in milliseconds. Defaults to 30000.
+    #[schemars(extend("minimum" = 1, "maximum" = MAX_TIMEOUT_MS))]
+    #[serde(default = "default_timeout_ms")]
+    timeout_ms: u64,
+}
+
+/// Arguments of `android.stop`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct StopArgs {
+    /// Package name to force-stop, for example `com.android.settings`.
+    #[schemars(extend("minLength" = 1))]
+    package: String,
+    /// Device serial for this step; overrides `DA_ANDROID_SERIAL`.
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    serial: Option<String>,
+    /// Deadline for one adb command, in milliseconds. Defaults to 30000.
+    #[schemars(extend("minimum" = 1, "maximum" = MAX_TIMEOUT_MS))]
+    #[serde(default = "default_timeout_ms")]
+    timeout_ms: u64,
+}
+
+/// Arguments of `android.clear`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ClearArgs {
+    /// Package name whose stored data should be wiped with `pm clear`.
+    #[schemars(extend("minLength" = 1))]
+    package: String,
+    /// Explicit opt-in required because `pm clear` destroys all application data.
+    #[serde(default)]
+    confirm: bool,
+    /// Device serial for this step; overrides `DA_ANDROID_SERIAL`.
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    serial: Option<String>,
+    /// Deadline for one adb command, in milliseconds. Defaults to 30000.
+    #[schemars(extend("minimum" = 1, "maximum" = MAX_TIMEOUT_MS))]
+    #[serde(default = "default_timeout_ms")]
+    timeout_ms: u64,
+}
+
+/// Arguments of `android.forward`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ForwardArgs {
+    /// Host-side socket spec (for example `tcp:8080`).
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    local: Option<String>,
+    /// Device-side socket spec (for example `tcp:8080`).
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    remote: Option<String>,
+    /// When `true`, uses `adb reverse` (device-to-host) instead of `adb forward` (host-to-device).
+    #[serde(default)]
+    reverse: bool,
+    /// When `true`, removes an existing forward/reverse mapping instead of creating one.
+    #[serde(default)]
+    remove: bool,
+    /// Device serial for this step; overrides `DA_ANDROID_SERIAL`.
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    serial: Option<String>,
+    /// Deadline for one adb command, in milliseconds. Defaults to 30000.
+    #[schemars(extend("minimum" = 1, "maximum" = MAX_TIMEOUT_MS))]
+    #[serde(default = "default_timeout_ms")]
+    timeout_ms: u64,
+}
+
+/// Arguments of `android.long_press`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct LongPressArgs {
+    /// Horizontal pixel, from the left edge of the screen.
+    #[serde(default)]
+    x: Option<u32>,
+    /// Vertical pixel, from the top edge of the screen.
+    #[serde(default)]
+    y: Option<u32>,
+    /// Exact trimmed text of the node to long-press.
+    #[serde(default)]
+    text: Option<String>,
+    /// Substring matched against a node's `text` or `content_desc`.
+    #[serde(default)]
+    contains: Option<String>,
+    /// Exact resource id of the node to long-press.
+    #[serde(default)]
+    resource_id: Option<String>,
+    /// Exact trimmed content description (`content-desc`) of the node to long-press.
+    #[serde(default)]
+    content_desc: Option<String>,
+    /// Android widget class name (`android.widget.TextView`) or short suffix (`TextView`).
+    #[serde(default)]
+    class: Option<String>,
+    /// Optional 0-based match index when multiple nodes match the locator.
+    #[schemars(extend("minimum" = 0))]
+    #[serde(default)]
+    nth: Option<usize>,
+    /// Press-and-hold duration in milliseconds. Defaults to 800.
+    #[schemars(extend("minimum" = MIN_LONG_PRESS_DURATION_MS, "maximum" = MAX_LONG_PRESS_DURATION_MS))]
+    #[serde(default = "default_long_press_duration_ms")]
+    duration_ms: u64,
+    /// Device serial for this step; overrides `DA_ANDROID_SERIAL`.
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    serial: Option<String>,
+    /// Deadline for one adb command, in milliseconds. Defaults to 30000.
+    #[schemars(extend("minimum" = 1, "maximum" = MAX_TIMEOUT_MS))]
+    #[serde(default = "default_timeout_ms")]
+    timeout_ms: u64,
+}
+
+/// Session-only arguments of `android.long_press` targeting a snapshot `ref`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefLongPressArgs {
+    #[serde(rename = "ref")]
+    ref_id: String,
+    #[serde(default = "default_long_press_duration_ms")]
+    duration_ms: u64,
+    #[serde(default)]
+    serial: Option<String>,
+    #[serde(default = "default_timeout_ms")]
+    timeout_ms: u64,
+}
+
 fn has_ref_field(args: &Value) -> bool {
     args.as_object().is_some_and(|map| map.contains_key("ref"))
 }
@@ -1003,6 +1394,169 @@ fn validate_wait_session(args: &Value) -> Result<(), String> {
         return Ok(());
     }
     validate_wait(args)
+}
+
+fn validate_devices(args: &Value) -> Result<(), String> {
+    check_devices(&parse_for_validate(args)?)
+}
+
+fn validate_stop(args: &Value) -> Result<(), String> {
+    check_stop(&parse_for_validate(args)?)
+}
+
+fn validate_clear(args: &Value) -> Result<(), String> {
+    check_clear(&parse_for_validate(args)?)
+}
+
+fn validate_forward(args: &Value) -> Result<(), String> {
+    check_forward(&parse_for_validate(args)?)
+}
+
+fn validate_long_press(args: &Value) -> Result<(), String> {
+    check_long_press(&parse_for_validate(args)?)
+}
+
+fn validate_long_press_session(args: &Value) -> Result<(), String> {
+    if has_ref_field(args) {
+        let parsed: RefLongPressArgs = parse_for_validate(args)?;
+        check_ref_id(&parsed.ref_id)?;
+        check_long_press_duration(parsed.duration_ms)?;
+        check_serial(parsed.serial.as_deref())?;
+        return check_timeout(parsed.timeout_ms);
+    }
+    validate_long_press(args)
+}
+
+fn check_devices(args: &DevicesArgs) -> Result<(), String> {
+    check_timeout(args.timeout_ms)?;
+    text_argument(
+        args.state.as_deref(),
+        "state",
+        "a device state such as `device`, `offline` or `unauthorized`",
+    )?;
+    Ok(())
+}
+
+fn check_package_name(raw: &str, step: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "invalid arguments: `{step}` needs a non-empty `package`"
+        ));
+    }
+    if trimmed.starts_with('-') || trimmed.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "invalid arguments: `package` `{trimmed}` must be a single Android package name without whitespace or a leading `-`"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn check_stop(args: &StopArgs) -> Result<(), String> {
+    check_timeout(args.timeout_ms)?;
+    check_serial(args.serial.as_deref())?;
+    check_package_name(&args.package, "android.stop")?;
+    Ok(())
+}
+
+fn check_clear(args: &ClearArgs) -> Result<(), String> {
+    check_timeout(args.timeout_ms)?;
+    check_serial(args.serial.as_deref())?;
+    check_package_name(&args.package, "android.clear")?;
+    if !args.confirm {
+        return Err(
+            "invalid arguments: `android.clear` wipes all stored app data with `pm clear` and requires explicit `confirm: true`"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn check_socket_spec(raw: Option<&str>, field: &str) -> Result<Option<String>, String> {
+    let Some(value) = text_argument(raw, field, "an adb socket spec such as `tcp:8080`")? else {
+        return Ok(None);
+    };
+    if value.starts_with('-') || value.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "invalid arguments: `{field}` `{value}` must be a valid adb socket spec (for example `tcp:8080`) without whitespace or a leading `-`"
+        ));
+    }
+    Ok(Some(value.to_string()))
+}
+
+fn check_forward(args: &ForwardArgs) -> Result<(), String> {
+    check_timeout(args.timeout_ms)?;
+    check_serial(args.serial.as_deref())?;
+    let local = check_socket_spec(args.local.as_deref(), "local")?;
+    let remote = check_socket_spec(args.remote.as_deref(), "remote")?;
+    if args.remove {
+        if args.reverse {
+            if remote.is_none() {
+                return Err(
+                    "invalid arguments: removing a reverse mapping requires `remote` (for example `tcp:8080`)"
+                        .to_string(),
+                );
+            }
+        } else if local.is_none() {
+            return Err(
+                "invalid arguments: removing a forward mapping requires `local` (for example `tcp:8080`)"
+                    .to_string(),
+            );
+        }
+    } else if local.is_none() || remote.is_none() {
+        return Err(
+            "invalid arguments: creating a port mapping requires both `local` and `remote` (for example `tcp:8080`)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn check_long_press_duration(duration_ms: u64) -> Result<(), String> {
+    if !(MIN_LONG_PRESS_DURATION_MS..=MAX_LONG_PRESS_DURATION_MS).contains(&duration_ms) {
+        return Err(format!(
+            "invalid arguments: `duration_ms` must be between {MIN_LONG_PRESS_DURATION_MS} and {MAX_LONG_PRESS_DURATION_MS} ms"
+        ));
+    }
+    Ok(())
+}
+
+fn check_long_press(args: &LongPressArgs) -> Result<(), String> {
+    check_timeout(args.timeout_ms)?;
+    check_serial(args.serial.as_deref())?;
+    check_long_press_duration(args.duration_ms)?;
+    let has_x = args.x.is_some();
+    let has_y = args.y.is_some();
+    if has_x != has_y {
+        return Err(
+            "invalid arguments: `android.long_press` needs both `x` and `y` when targeting pixels"
+                .to_string(),
+        );
+    }
+    let locator = check_optional_locator(
+        &LocatorInput {
+            text: args.text.as_deref(),
+            contains: args.contains.as_deref(),
+            resource_id: args.resource_id.as_deref(),
+            content_desc: args.content_desc.as_deref(),
+            class: args.class.as_deref(),
+            nth: args.nth,
+        },
+        "`android.long_press` resolves one node from the UI tree",
+    )?;
+    if has_x && (locator.is_some() || args.nth.is_some()) {
+        return Err(
+            "invalid arguments: pass either (`x`, `y`) coordinates or a UI locator (`text`, `contains`, `resource_id`, `content_desc`, `class`), not both"
+                .to_string(),
+        );
+    }
+    if !has_x && locator.is_none() {
+        return Err(
+            "invalid arguments: `android.long_press` needs either (`x`, `y`) pixels or a node locator (`text`, `contains`, `resource_id`, `content_desc`, or `class`)"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// Checks the arguments of `android.launch`.
@@ -1646,13 +2200,34 @@ fn run_screenshot(args: &Value, sessions: &mut Sessions) -> Result<Value, StepEr
     check_screenshot(&args).map_err(StepError::InvalidArguments)?;
     let adb = Adb::from_arguments(STEP_NAMES[3], args.serial.as_deref(), args.timeout_ms);
     with_evidence(&adb, STEP_NAMES[3], sessions, |sessions| {
-        let png = adb.exec_out(&["screencap", "-p"], "capture the screen")?;
-        if !png.starts_with(PNG_SIGNATURE) {
+        let raw_png = adb.exec_out(&["screencap", "-p"], "capture the screen")?;
+        if !raw_png.starts_with(PNG_SIGNATURE) {
             return Err(StepError::Execution(format!(
                 "could not capture the screen: the device returned {} bytes that are not a PNG file; check that the screen is on",
-                png.len()
+                raw_png.len()
             )));
         }
+        let (png, masked_regions, masked_from_tree) = if args.mask_passwords {
+            let tree_nodes = match read_hierarchy_settled_with(&adb) {
+                Ok(nodes) => {
+                    if let Some(dims) = dump::viewport_bounds(&nodes) {
+                        cache_viewport(sessions, &adb, dims);
+                    }
+                    cache_nodes(sessions, &adb, nodes.clone());
+                    Some(nodes)
+                }
+                Err(_) => cached_nodes(sessions),
+            };
+            if let Some(nodes) = tree_nodes {
+                let (masked, count) =
+                    mask::mask_password_rects(&raw_png, &nodes).map_err(StepError::Execution)?;
+                (masked, count, true)
+            } else {
+                (raw_png, 0, false)
+            }
+        } else {
+            (raw_png, 0, false)
+        };
         let path = resolve_path(args.path.trim(), sessions);
         write_bytes(&path, &png)?;
         if let Some(dims) = png_dimensions(&png) {
@@ -1661,6 +2236,8 @@ fn run_screenshot(args: &Value, sessions: &mut Sessions) -> Result<Value, StepEr
         Ok(json!({
             "path": paths::display(&path),
             "bytes": png.len(),
+            "masked_regions": masked_regions,
+            "masked_from_tree": masked_from_tree,
         }))
     })
 }
@@ -1674,6 +2251,7 @@ fn run_dump(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
         if let Some(dims) = dump::viewport_bounds(&nodes) {
             cache_viewport(sessions, &adb, dims);
         }
+        cache_nodes(sessions, &adb, nodes.clone());
         let mut result = json!({
             "count": nodes.len(),
             "nodes": nodes_value(&nodes),
@@ -1796,6 +2374,7 @@ fn run_tap_on(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError>
         if let Some(dims) = viewport {
             cache_viewport(sessions, &adb, dims);
         }
+        cache_nodes(sessions, &adb, nodes.clone());
         let target = resolve_one(&nodes, &filter)?;
         let Some(bounds) = target.bounds else {
             return Err(StepError::Execution(format!(
@@ -1910,6 +2489,7 @@ fn run_read(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
         if let Some(dims) = dump::viewport_bounds(&nodes) {
             cache_viewport(sessions, &adb, dims);
         }
+        cache_nodes(sessions, &adb, nodes.clone());
         let target = resolve_one(&nodes, &filter)?;
         let node = node_value(target);
         if let Some(entry) = &ref_entry {
@@ -2016,6 +2596,7 @@ fn run_wait(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
                     if let Some(dims) = dump::viewport_bounds(&nodes) {
                         cache_viewport(sessions, &adb, dims);
                     }
+                    cache_nodes(sessions, &adb, nodes.clone());
                     match (state, dump::resolve(&nodes, &filter)) {
                         (WaitState::Present, Ok(node)) => {
                             if let Some(entry) = &ref_entry {
@@ -2083,6 +2664,259 @@ fn run_wait(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
     })
 }
 
+fn run_devices(args: &Value, _sessions: &mut Sessions) -> Result<Value, StepError> {
+    let args: DevicesArgs = parse(args)?;
+    check_devices(&args).map_err(StepError::InvalidArguments)?;
+    let adb = Adb::from_arguments(STEP_NAMES[10], None, args.timeout_ms);
+    let state_filter = args.state.as_deref().map(str::trim);
+    let devices: Vec<Value> = adb
+        .devices()?
+        .into_iter()
+        .filter(|entry| state_filter.is_none_or(|wanted| entry.state == wanted))
+        .map(|entry| {
+            json!({
+                "serial": entry.serial,
+                "state": entry.state,
+                "product": entry.product,
+                "model": entry.model,
+                "device": entry.device,
+                "transport_id": entry.transport_id,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "count": devices.len(),
+        "devices": devices,
+    }))
+}
+
+fn run_stop(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    let args: StopArgs = parse(args)?;
+    check_stop(&args).map_err(StepError::InvalidArguments)?;
+    let package = args.package.trim().to_string();
+    let adb = Adb::from_arguments(STEP_NAMES[11], args.serial.as_deref(), args.timeout_ms);
+    with_evidence(&adb, STEP_NAMES[11], sessions, |_sessions| {
+        let output = adb.shell_combined(
+            &["am", "force-stop", &package],
+            &format!("force-stop package `{package}`"),
+        )?;
+        check_device_refusal(&output, &format!("force-stop package `{package}`"))?;
+        Ok(json!({
+            "package": package,
+            "stopped": true,
+        }))
+    })
+}
+
+fn run_clear(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    let args: ClearArgs = parse(args)?;
+    check_clear(&args).map_err(StepError::InvalidArguments)?;
+    let package = args.package.trim().to_string();
+    let adb = Adb::from_arguments(STEP_NAMES[12], args.serial.as_deref(), args.timeout_ms);
+    with_evidence(&adb, STEP_NAMES[12], sessions, |_sessions| {
+        let action = format!("clear data for package `{package}`");
+        let output = adb.shell_combined(&["pm", "clear", &package], &action)?;
+        check_device_refusal(&output, &action)?;
+        if output
+            .lines()
+            .map(str::trim)
+            .any(|line| line.eq_ignore_ascii_case("Failed"))
+        {
+            return Err(StepError::Execution(format!(
+                "could not {action}: device reported `Failed`; check that `{package}` is installed and clearable"
+            )));
+        }
+        Ok(json!({
+            "package": package,
+            "cleared": true,
+        }))
+    })
+}
+
+fn run_forward(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    let args: ForwardArgs = parse(args)?;
+    check_forward(&args).map_err(StepError::InvalidArguments)?;
+    let local = args.local.as_deref().map(str::trim).map(str::to_string);
+    let remote = args.remote.as_deref().map(str::trim).map(str::to_string);
+    let adb = Adb::from_arguments(STEP_NAMES[13], args.serial.as_deref(), args.timeout_ms);
+    with_evidence(&adb, STEP_NAMES[13], sessions, |sessions| {
+        let (subcmd, direction, target) = if args.reverse {
+            let remote_spec = remote.as_deref().unwrap_or_default();
+            if args.remove {
+                adb.run_device(
+                    &["reverse", "--remove", remote_spec],
+                    &format!("remove reverse forward `{remote_spec}`"),
+                )?;
+            } else {
+                let local_spec = local.as_deref().unwrap_or_default();
+                adb.run_device(
+                    &["reverse", remote_spec, local_spec],
+                    &format!("create reverse forward `{remote_spec}` -> `{local_spec}`"),
+                )?;
+            }
+            ("reverse", "reverse", remote_spec.to_string())
+        } else {
+            let local_spec = local.as_deref().unwrap_or_default();
+            if args.remove {
+                adb.run_device(
+                    &["forward", "--remove", local_spec],
+                    &format!("remove port forward `{local_spec}`"),
+                )?;
+            } else {
+                let remote_spec = remote.as_deref().unwrap_or_default();
+                adb.run_device(
+                    &["forward", local_spec, remote_spec],
+                    &format!("create port forward `{local_spec}` -> `{remote_spec}`"),
+                )?;
+            }
+            ("forward", "forward", local_spec.to_string())
+        };
+        let entry = ActiveForward {
+            reverse: args.reverse,
+            target,
+        };
+        if let Ok(session) = sessions
+            .get_or_create::<AndroidSession>(SESSION_KIND, || Ok(AndroidSession::new(adb.clone())))
+        {
+            if args.remove {
+                session.remove_forward(&entry);
+            } else {
+                session.record_forward(entry);
+            }
+        }
+        let _ = subcmd;
+        Ok(json!({
+            "direction": direction,
+            "local": local,
+            "remote": remote,
+            "active": !args.remove,
+        }))
+    })
+}
+
+fn run_long_press(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    if has_ref_field(args) {
+        let parsed: RefLongPressArgs = parse(args)?;
+        check_ref_id(&parsed.ref_id).map_err(StepError::InvalidArguments)?;
+        check_long_press_duration(parsed.duration_ms).map_err(StepError::InvalidArguments)?;
+        check_serial(parsed.serial.as_deref()).map_err(StepError::InvalidArguments)?;
+        check_timeout(parsed.timeout_ms).map_err(StepError::InvalidArguments)?;
+        let entry = resolve_session_ref(sessions, &parsed.ref_id)?;
+        let adb = Adb::from_arguments(STEP_NAMES[14], parsed.serial.as_deref(), parsed.timeout_ms);
+        return with_evidence(&adb, STEP_NAMES[14], sessions, |sessions| {
+            let (x, y) = entry.bounds.center();
+            let xs = x.to_string();
+            let ys = y.to_string();
+            let dur = parsed.duration_ms.to_string();
+            adb.shell(
+                &["input", "swipe", &xs, &ys, &xs, &ys, &dur],
+                &format!("long-press ref `{}` at ({x}, {y})", entry.ref_id),
+            )?;
+            let mut target_bounds = json!({
+                "x": entry.bounds.left,
+                "y": entry.bounds.top,
+                "width": entry.bounds.width(),
+                "height": entry.bounds.height(),
+                "point": { "x": x, "y": y },
+            });
+            attach_viewport(&mut target_bounds, cached_viewport(sessions));
+            sessions.record_target_bounds(target_bounds);
+            record_ref_metadata(sessions, &adb, &entry);
+            Ok(json!({
+                "ref": entry.ref_id,
+                "duration_ms": parsed.duration_ms,
+                "center": { "x": x, "y": y },
+                "bounds": {
+                    "left": entry.bounds.left,
+                    "top": entry.bounds.top,
+                    "right": entry.bounds.right,
+                    "bottom": entry.bounds.bottom,
+                },
+            }))
+        });
+    }
+
+    let args: LongPressArgs = parse(args)?;
+    check_long_press(&args).map_err(StepError::InvalidArguments)?;
+    let adb = Adb::from_arguments(STEP_NAMES[14], args.serial.as_deref(), args.timeout_ms);
+    let dur = args.duration_ms.to_string();
+
+    if let (Some(x), Some(y)) = (args.x, args.y) {
+        return with_evidence(&adb, STEP_NAMES[14], sessions, |sessions| {
+            let xs = x.to_string();
+            let ys = y.to_string();
+            adb.shell(
+                &["input", "swipe", &xs, &ys, &xs, &ys, &dur],
+                &format!("long-press ({x}, {y}) for {} ms", args.duration_ms),
+            )?;
+            let mut bounds = json!({
+                "x": x,
+                "y": y,
+                "width": 0,
+                "height": 0,
+                "point": { "x": x, "y": y },
+            });
+            attach_viewport(&mut bounds, cached_viewport(sessions));
+            sessions.record_target_bounds(bounds);
+            Ok(json!({
+                "x": x,
+                "y": y,
+                "duration_ms": args.duration_ms,
+            }))
+        });
+    }
+
+    let filter = filter_of(LocatorInput {
+        text: args.text.as_deref(),
+        contains: args.contains.as_deref(),
+        resource_id: args.resource_id.as_deref(),
+        content_desc: args.content_desc.as_deref(),
+        class: args.class.as_deref(),
+        nth: args.nth,
+    })
+    .ok_or_else(|| {
+        StepError::InvalidArguments(
+            "invalid arguments: `android.long_press` needs pixels or a locator".to_string(),
+        )
+    })?;
+
+    with_evidence(&adb, STEP_NAMES[14], sessions, |sessions| {
+        let nodes = read_hierarchy(&adb)?;
+        if let Some(dims) = dump::viewport_bounds(&nodes) {
+            cache_viewport(sessions, &adb, dims);
+        }
+        cache_nodes(sessions, &adb, nodes.clone());
+        let target = resolve_one(&nodes, &filter)?;
+        let Some(bounds) = target.bounds else {
+            return Err(StepError::Execution(format!(
+                "the node {} has no screen bounds in the UI dump, so it cannot be long-pressed",
+                filter.describe()
+            )));
+        };
+        let (x, y) = bounds.center();
+        let xs = x.to_string();
+        let ys = y.to_string();
+        adb.shell(
+            &["input", "swipe", &xs, &ys, &xs, &ys, &dur],
+            &format!("long-press ({x}, {y}) for {} ms", args.duration_ms),
+        )?;
+        let mut target_bounds = json!({
+            "x": bounds.left,
+            "y": bounds.top,
+            "width": bounds.width(),
+            "height": bounds.height(),
+            "point": { "x": x, "y": y },
+        });
+        attach_viewport(&mut target_bounds, cached_viewport(sessions));
+        sessions.record_target_bounds(target_bounds);
+        Ok(json!({
+            "target": node_value(target),
+            "center": { "x": x, "y": y },
+            "duration_ms": args.duration_ms,
+        }))
+    })
+}
+
 fn is_transient_idle_error(message: &str) -> bool {
     message
         .to_ascii_lowercase()
@@ -2116,6 +2950,31 @@ fn cache_viewport(sessions: &mut Sessions, adb: &Adb, dims: (u32, u32)) {
     }
 }
 
+fn cache_nodes(sessions: &mut Sessions, adb: &Adb, nodes: Vec<Node>) {
+    if let Ok(session) = sessions
+        .get_or_create::<AndroidSession>(SESSION_KIND, || Ok(AndroidSession::new(adb.clone())))
+    {
+        session.adb = adb.clone();
+        session.last_nodes = nodes;
+    }
+}
+
+fn cached_nodes(sessions: &mut Sessions) -> Option<Vec<Node>> {
+    sessions
+        .get::<AndroidSession>(SESSION_KIND)
+        .ok()
+        .flatten()
+        .and_then(|session| (!session.last_nodes.is_empty()).then(|| session.last_nodes.clone()))
+}
+
+fn ensure_session_lease(sessions: &mut Sessions, adb: &Adb) -> Result<(), StepError> {
+    let session = sessions
+        .get_or_create::<AndroidSession>(SESSION_KIND, || Ok(AndroidSession::new(adb.clone())))
+        .map_err(StepError::Environment)?;
+    session.adb = adb.clone();
+    session.ensure_lease(adb)
+}
+
 fn mark_session(sessions: &mut Sessions, adb: &Adb, ok: bool) {
     if ok {
         if let Ok(session) = sessions
@@ -2140,17 +2999,19 @@ fn attach_viewport(bounds: &mut Value, viewport: Option<(u32, u32)>) {
     }
 }
 
-/// Runs one step's device work, recording evidence for an execution failure.
+/// Runs one step's device work under an exclusive per-device [`ResourceLease`],
+/// recording masked evidence on an execution failure.
 ///
-/// This wrapper is the one place every step reports through. A timeout has
-/// already spent its deadline against an unresponsive transport, so it is
-/// returned directly instead of asking adb for evidence.
+/// This wrapper is the one place every device-driving step runs through. A
+/// timeout has already spent its deadline against an unresponsive transport, so
+/// it is returned directly instead of asking adb for evidence.
 fn with_evidence<T>(
     adb: &Adb,
     step: &'static str,
     sessions: &mut Sessions,
     body: impl FnOnce(&mut Sessions) -> Result<T, StepError>,
 ) -> Result<T, StepError> {
+    ensure_session_lease(sessions, adb)?;
     match body(sessions) {
         Ok(result) => {
             mark_session(sessions, adb, true);
@@ -2160,6 +3021,17 @@ fn with_evidence<T>(
             mark_session(sessions, adb, false);
             Err(record_evidence(adb, step, sessions, error))
         }
+    }
+}
+
+fn read_hierarchy_settled_with(adb: &Adb) -> Result<Vec<Node>, StepError> {
+    match read_hierarchy(adb) {
+        Ok(nodes) => Ok(nodes),
+        Err(StepError::Execution(msg)) if is_transient_idle_error(&msg) => {
+            thread::sleep(Duration::from_millis(450));
+            read_hierarchy(adb)
+        }
+        Err(other) => Err(other),
     }
 }
 
@@ -2396,13 +3268,26 @@ fn record_evidence(
     };
     let (screenshot, tree) = evidence_paths(step, sessions);
     let mut recorded: Vec<(&str, PathBuf, usize)> = Vec::new();
-    if let Some((path, bytes)) = record(&screenshot, &png) {
+    // Dump the UI tree before writing the screenshot when possible so password
+    // fields in both the PNG and the persisted XML are redacted in one pass.
+    let xml_opt = dump_xml(&evidence).ok();
+    let (final_png, redacted_xml) = match xml_opt {
+        Some(raw_xml) => {
+            let xml_str = String::from_utf8_lossy(&raw_xml).into_owned();
+            let nodes = dump::parse(&xml_str).unwrap_or_default();
+            let masked_png = mask::mask_password_rects(&png, &nodes)
+                .map(|(masked, _)| masked)
+                .unwrap_or(png);
+            let safe_xml = mask::redact_password_xml(&xml_str).into_bytes();
+            (masked_png, Some(safe_xml))
+        }
+        None => (png, None),
+    };
+    if let Some((path, bytes)) = record(&screenshot, &final_png) {
         recorded.push(("screenshot", path, bytes));
     }
-    // The tree is dumped after the screenshot, so a device that disappears
-    // between the two still leaves the image it showed.
-    if let Ok(xml) = dump_xml(&evidence)
-        && let Some((path, bytes)) = record(&tree, &xml)
+    if let Some(xml_bytes) = redacted_xml
+        && let Some((path, bytes)) = record(&tree, &xml_bytes)
     {
         recorded.push(("UI tree", path, bytes));
     }
@@ -3102,5 +3987,89 @@ mod tests {
             json!({"from_x": 10, "from_y": 20, "to_x": 30, "to_y": 40, "duration_ms": 0}),
         );
         assert!(bad_swipe.contains("`duration_ms`"), "got: {bad_swipe}");
+    }
+
+    #[test]
+    fn lifecycle_devices_forward_and_long_press_validation() {
+        accepts("android.devices", json!({}));
+        accepts("android.devices", json!({"state": "device"}));
+        accepts("android.stop", json!({"package": "com.android.settings"}));
+        accepts(
+            "android.clear",
+            json!({"package": "com.example.app", "confirm": true}),
+        );
+        accepts(
+            "android.forward",
+            json!({"local": "tcp:8080", "remote": "tcp:8080"}),
+        );
+        accepts(
+            "android.forward",
+            json!({"local": "tcp:8080", "remote": "tcp:8080", "reverse": true}),
+        );
+        accepts(
+            "android.forward",
+            json!({"local": "tcp:8080", "remove": true}),
+        );
+        accepts(
+            "android.forward",
+            json!({"remote": "tcp:8080", "reverse": true, "remove": true}),
+        );
+        accepts(
+            "android.long_press",
+            json!({"x": 100, "y": 200, "duration_ms": 900}),
+        );
+        accepts(
+            "android.long_press",
+            json!({"text": "Delete", "duration_ms": 1200}),
+        );
+        accepts("android.long_press", json!({"class": "TextView", "nth": 0}));
+        accepts(
+            "android.screenshot",
+            json!({"path": "shot.png", "mask_passwords": false}),
+        );
+
+        let clear_no_confirm = rejects("android.clear", json!({"package": "com.example.app"}));
+        assert!(
+            clear_no_confirm.contains("confirm: true"),
+            "got: {clear_no_confirm}"
+        );
+        let clear_false = rejects(
+            "android.clear",
+            json!({"package": "com.example.app", "confirm": false}),
+        );
+        assert!(clear_false.contains("confirm: true"), "got: {clear_false}");
+
+        let bad_pkg = rejects("android.stop", json!({"package": "--flag"}));
+        assert!(bad_pkg.contains("package"), "got: {bad_pkg}");
+
+        let bad_fwd_flag = rejects(
+            "android.forward",
+            json!({"local": "--remove-all", "remote": "tcp:80"}),
+        );
+        assert!(bad_fwd_flag.contains("socket spec"), "got: {bad_fwd_flag}");
+
+        let bad_fwd_missing = rejects("android.forward", json!({"local": "tcp:8080"}));
+        assert!(
+            bad_fwd_missing.contains("both `local` and `remote`"),
+            "got: {bad_fwd_missing}"
+        );
+
+        let bad_lp_mixed = rejects("android.long_press", json!({"x": 10, "y": 20, "text": "A"}));
+        assert!(bad_lp_mixed.contains("not both"), "got: {bad_lp_mixed}");
+
+        let bad_lp_half = rejects("android.long_press", json!({"x": 10}));
+        assert!(
+            bad_lp_half.contains("both `x` and `y`"),
+            "got: {bad_lp_half}"
+        );
+
+        let bad_lp_dur = rejects(
+            "android.long_press",
+            json!({"x": 10, "y": 20, "duration_ms": 50}),
+        );
+        assert!(bad_lp_dur.contains("`duration_ms`"), "got: {bad_lp_dur}");
+
+        assert!(validate_long_press_session(&json!({"ref": "e1", "duration_ms": 900})).is_ok());
+        assert!(validate_long_press_session(&json!({"ref": "   "})).is_err());
     }
 }

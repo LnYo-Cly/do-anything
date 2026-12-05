@@ -46,7 +46,7 @@ browser = ["dep:schemars", "dep:tungstenite", "dep:sysinfo"]
 live-preview = ["browser"]
 # The `android.*` steps, which drive a device by spawning `adb`. It is off by
 # default because it is only useful on a machine with an Android device.
-android = ["dep:schemars"]
+android = ["dep:schemars", "dep:png"]
 # The `desktop.*` steps for native desktop UI automation (Windows UIA, Linux
 # AT-SPI2 + X11, macOS AXUIElement). Off by default because it drives a local
 # graphical session.

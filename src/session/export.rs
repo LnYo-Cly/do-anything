@@ -75,7 +75,11 @@ pub fn export_session(
         if !options.include_reads
             && matches!(
                 record.action.as_str(),
-                "browser.read" | "desktop.read" | "android.read" | "android.dump"
+                "browser.read"
+                    | "desktop.read"
+                    | "android.read"
+                    | "android.dump"
+                    | "android.devices"
             )
             && record.expect.is_empty()
             && record.save.is_empty()

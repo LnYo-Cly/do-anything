@@ -1485,6 +1485,7 @@ fn step_action_kind(name: &str) -> &'static str {
         || lower.ends_with("/click")
         || lower.ends_with(".tap")
         || lower.ends_with(".tap_on")
+        || lower.ends_with(".long_press")
     {
         "click"
     } else if lower.ends_with(".type")
@@ -1857,6 +1858,56 @@ fn summarize_step(step: &Value) -> String {
                 format!("Dump {}", format_target(target))
             } else {
                 "Dump UI tree".to_string()
+            }
+        }
+        "android.devices" => "List Android devices".to_string(),
+        "android.stop" => {
+            if let Some(pkg) = args.and_then(|a| a.get("package")).and_then(Value::as_str)
+                && !pkg.trim().is_empty()
+            {
+                return format!("Stop {}", compact_text(pkg.trim(), 48));
+            }
+            "Stop app".to_string()
+        }
+        "android.clear" => {
+            if let Some(pkg) = args.and_then(|a| a.get("package")).and_then(Value::as_str)
+                && !pkg.trim().is_empty()
+            {
+                return format!("Clear data {}", compact_text(pkg.trim(), 44));
+            }
+            "Clear app data".to_string()
+        }
+        "android.forward" => {
+            let reverse = args
+                .and_then(|a| a.get("reverse"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let remove = args
+                .and_then(|a| a.get("remove"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let local = args.and_then(|a| a.get("local")).and_then(Value::as_str);
+            let remote = args.and_then(|a| a.get("remote")).and_then(Value::as_str);
+            match (reverse, remove, local, remote) {
+                (true, true, _, Some(r)) => format!("Remove reverse {r}"),
+                (false, true, Some(l), _) => format!("Remove forward {l}"),
+                (true, false, Some(l), Some(r)) => format!("Reverse {r} -> {l}"),
+                (false, false, Some(l), Some(r)) => format!("Forward {l} -> {r}"),
+                _ => "Port forward".to_string(),
+            }
+        }
+        "android.long_press" => {
+            if let Some(target) = android_locator_label(args) {
+                format!("Long press {}", format_target(target))
+            } else if let Some(a) = args
+                && let (Some(x), Some(y)) = (
+                    a.get("x").and_then(Value::as_f64),
+                    a.get("y").and_then(Value::as_f64),
+                )
+            {
+                format!("Long press ({}, {})", format_svg_num(x), format_svg_num(y))
+            } else {
+                "Long press".to_string()
             }
         }
         "http.request" => {
@@ -4005,6 +4056,7 @@ mod tests {
         assert_eq!(step_action_kind("browser.type"), "type");
         assert_eq!(step_action_kind("browser.drag"), "drag");
         assert_eq!(step_action_kind("android.tap_on"), "click");
+        assert_eq!(step_action_kind("android.long_press"), "click");
         assert_eq!(step_action_kind("android.swipe"), "drag");
         assert_eq!(step_action_kind("android.input_text"), "type");
         assert_eq!(step_action_kind("http.request"), "step");
@@ -4064,6 +4116,38 @@ mod tests {
                 "args": { "resource_id": "com.miui.calculator:id/result" }
             })),
             "Read com.miui.calculator:id/result"
+        );
+        assert_eq!(
+            summarize_step(&json!({ "name": "android.devices", "args": {} })),
+            "List Android devices"
+        );
+        assert_eq!(
+            summarize_step(&json!({
+                "name": "android.stop",
+                "args": { "package": "com.android.settings" }
+            })),
+            "Stop com.android.settings"
+        );
+        assert_eq!(
+            summarize_step(&json!({
+                "name": "android.clear",
+                "args": { "package": "com.example.app", "confirm": true }
+            })),
+            "Clear data com.example.app"
+        );
+        assert_eq!(
+            summarize_step(&json!({
+                "name": "android.forward",
+                "args": { "local": "tcp:8080", "remote": "tcp:8080", "reverse": true }
+            })),
+            "Reverse tcp:8080 -> tcp:8080"
+        );
+        assert_eq!(
+            summarize_step(&json!({
+                "name": "android.long_press",
+                "args": { "text": "Delete" }
+            })),
+            "Long press \"Delete\""
         );
     }
 
