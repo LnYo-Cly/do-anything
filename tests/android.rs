@@ -356,6 +356,10 @@ fn the_schema_describes_every_android_step() {
         "android.screenshot",
         "android.dump",
         "android.tap_on",
+        "android.swipe",
+        "android.press",
+        "android.read",
+        "android.wait",
     ] {
         let definition = &schema["$defs"][name];
         assert_eq!(
@@ -384,9 +388,34 @@ fn the_schema_describes_every_android_step() {
     );
     assert_eq!(
         schema["$defs"]["android.tap_on"]["oneOf"],
-        json!([{ "required": ["text"] }, { "required": ["resource_id"] }]),
+        json!([
+            { "required": ["text"] },
+            { "required": ["resource_id"] },
+            { "required": ["content_desc"] }
+        ]),
         "a tap has exactly one target: {}",
         schema["$defs"]["android.tap_on"]
+    );
+    assert_eq!(
+        schema["$defs"]["android.read"]["oneOf"],
+        json!([
+            { "required": ["text"] },
+            { "required": ["resource_id"] },
+            { "required": ["content_desc"] }
+        ]),
+        "a read has exactly one target: {}",
+        schema["$defs"]["android.read"]
+    );
+    assert_eq!(
+        schema["$defs"]["android.wait"]["oneOf"],
+        json!([
+            { "required": ["text"] },
+            { "required": ["resource_id"] },
+            { "required": ["content_desc"] },
+            { "required": ["ms"] }
+        ]),
+        "a wait has either one target or fixed ms: {}",
+        schema["$defs"]["android.wait"]
     );
 }
 
@@ -402,14 +431,28 @@ steps:
   - android.tap:
       x: 360
       "y": 640
+  - android.swipe:
+      from_x: 360
+      from_y: 900
+      to_x: 360
+      to_y: 300
+      duration_ms: 250
+  - android.press:
+      key: back
   - android.input_text:
       text: hello world
   - android.screenshot:
       path: screens/device.png
   - android.dump:
-      text: Search settings
+      content_desc: Search settings
   - android.tap_on:
       resource_id: com.android.settings:id/search_bar
+  - android.wait:
+      content_desc: Result
+      state: present
+      poll_ms: 200
+  - android.read:
+      content_desc: Result
 "#,
     );
     let output = run_da_in(work.path(), &["lint", path_str(&case)]);
@@ -964,6 +1007,187 @@ fn a_device_that_never_answers_records_no_evidence() {
         written.is_empty(),
         "a device that never answered must not make the step write evidence: {written:?}"
     );
+}
+
+#[test]
+fn swipe_press_read_wait_and_stderr_idle_retry_work_end_to_end_with_trace_report() {
+    // Valid 1x1 PNG so `da report` parses IHDR dimensions and embeds step frames.
+    const PNG_1X1: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, b'I', b'D', b'A', b'T', 0x78, 0x9c, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, b'I',
+        b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+    ];
+    let work = TempDir::new("android-tier1-e2e");
+    let png_source = work.path().join("screen.png");
+    std::fs::write(&png_source, PNG_1X1).expect("PNG fixture must be writable");
+    let xml_source = work.write(
+        "tree.xml",
+        r#"<hierarchy rotation="0"><node text="" resource-id="" content-desc="" class="android.widget.FrameLayout" bounds="[0,0][720,1280]"><node text="42" resource-id="calc:id/result" content-desc="Result 42" class="android.widget.TextView" bounds="[40,120][680,220]" /></node></hierarchy>"#,
+    );
+    let dump_marker = work.path().join("dump-first-seen.txt");
+    let cmd_log = work.path().join("adb-cmds.log");
+    let png_text = path_str(&png_source).to_string();
+    let xml_text = path_str(&xml_source).to_string();
+    let marker_text = path_str(&dump_marker).to_string();
+    let log_text = path_str(&cmd_log).to_string();
+
+    // First `uiautomator dump` simulates Android 15 stderr idle error with exit code 0;
+    // subsequent dumps succeed so `android.wait` proves retry-past-idle-error behavior.
+    let adb = fake_adb(
+        &work,
+        "tier1-adb",
+        &format!(
+            r#"printf '%s\n' "$*" >> '{log_text}'
+case "$*" in
+  *"shell input swipe"*) exit 0 ;;
+  *"shell input keyevent"*) exit 0 ;;
+  *"shell input tap"*) exit 0 ;;
+  *"exec-out screencap -p"*) cat '{png_text}'; exit 0 ;;
+  *"shell uiautomator dump"*)
+    if [ ! -f '{marker_text}' ]; then
+      touch '{marker_text}'
+      echo "ERROR: could not get idle state." >&2
+      exit 0
+    fi
+    printf 'UI hierarchy dumped to: /data/local/tmp/da.xml\n'
+    exit 0 ;;
+  *"exec-out cat"*) cat '{xml_text}'; exit 0 ;;
+  *"shell rm -f"*) exit 0 ;;
+  *) echo "unexpected adb arguments: $*" >&2; exit 2 ;;
+esac
+"#
+        ),
+        &format!(
+            r#"@echo off
+setlocal
+set "ALL=%*"
+echo %ALL%>> "{log_text}"
+if not "%ALL%"=="%ALL:shell input swipe=%" exit /b 0
+if not "%ALL%"=="%ALL:shell input keyevent=%" exit /b 0
+if not "%ALL%"=="%ALL:shell input tap=%" exit /b 0
+if not "%ALL%"=="%ALL:exec-out screencap -p=%" goto shot
+if not "%ALL%"=="%ALL:shell uiautomator dump=%" goto dump
+if not "%ALL%"=="%ALL:exec-out cat=%" goto tree
+if not "%ALL%"=="%ALL:shell rm -f=%" exit /b 0
+echo unexpected adb arguments: %ALL% 1>&2
+exit /b 2
+
+:shot
+type "{png_text}"
+exit /b 0
+
+:dump
+if not exist "{marker_text}" (
+  echo seen> "{marker_text}"
+  echo ERROR: could not get idle state. 1>&2
+  exit /b 0
+)
+echo UI hierarchy dumped to: /data/local/tmp/da.xml
+exit /b 0
+
+:tree
+type "{xml_text}"
+exit /b 0
+"#
+        ),
+    );
+
+    let case = work.write(
+        "tier1.yaml",
+        r#"name: Android Tier 1 workflow
+steps:
+  - android.wait:
+      content_desc: Result 42
+      poll_ms: 50
+      timeout_ms: 5000
+    expect:
+      - path: $.attempts
+        equals: 2
+      - path: $.target.text
+        equals: "42"
+  - android.read:
+      content_desc: Result 42
+    expect:
+      - path: $.text
+        equals: "42"
+  - android.swipe:
+      from_x: 100
+      from_y: 800
+      to_x: 100
+      to_y: 200
+      duration_ms: 250
+  - android.press:
+      key: back
+  - android.wait:
+      ms: 20
+"#,
+    );
+
+    let record_dir = work.path().join("record");
+    let output = run_da_with_env(
+        work.path(),
+        &[
+            "--output",
+            "json",
+            "run",
+            path_str(&case),
+            "--record",
+            path_str(&record_dir),
+            "--trace-steps",
+        ],
+        &[("DA_ADB", adb)],
+    );
+    assert_eq!(
+        exit_code(&output),
+        Some(0),
+        "tier1 android case must pass\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let report = json_stdout(&output);
+    let run_steps = steps(&report);
+    assert_eq!(run_steps.len(), 5);
+    assert_eq!(run_steps[0]["result"]["attempts"], json!(2));
+    assert_eq!(run_steps[1]["result"]["text"], json!("42"));
+    assert_eq!(run_steps[2]["result"]["duration_ms"], json!(250));
+    assert_eq!(
+        run_steps[2]["target_bounds"]["viewport"],
+        json!({ "width": 720, "height": 1280 })
+    );
+    assert_eq!(run_steps[3]["result"]["keycode"], json!("KEYCODE_BACK"));
+
+    let cmds = std::fs::read_to_string(&cmd_log).expect("cmd log must be readable");
+    assert!(cmds.contains("input swipe 100 800 100 200 250"), "{cmds}");
+    assert!(cmds.contains("input keyevent KEYCODE_BACK"), "{cmds}");
+
+    // Render live replay HTML report from the recorded Android trace bundle.
+    let report_html = work.path().join("android-report.html");
+    let rep_out = run_da_in(
+        work.path(),
+        &[
+            "report",
+            path_str(&record_dir),
+            "-o",
+            path_str(&report_html),
+        ],
+    );
+    assert_eq!(
+        exit_code(&rep_out),
+        Some(0),
+        "da report must succeed: {}",
+        stderr(&rep_out)
+    );
+    let html = std::fs::read_to_string(&report_html).expect("report.html must be readable");
+    assert!(!html.contains("http://") && !html.contains("https://"));
+    assert!(html.contains("class=\"replay-stage\""));
+    assert!(html.contains("class=\"filmstrip\""));
+    assert!(html.contains("class=\"tb-drag-line\""));
+    assert!(html.contains("class=\"tb-drag-arrow\""));
+    assert!(html.contains("Swipe (100, 800) -&gt; (100, 200)"));
+    assert!(html.contains("Press back"));
+    assert!(html.contains("data:image/png;base64,"));
 }
 
 #[test]

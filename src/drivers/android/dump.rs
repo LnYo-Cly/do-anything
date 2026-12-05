@@ -49,6 +49,9 @@ pub(crate) enum Filter {
     /// The node whose resource id is exactly this value, for example
     /// `com.example.app:id/ok`.
     ResourceId(String),
+    /// The node whose content description is exactly this value, ignoring
+    /// surrounding whitespace.
+    ContentDesc(String),
 }
 
 impl Filter {
@@ -57,6 +60,7 @@ impl Filter {
         match self {
             Self::Text(text) => format!("with text `{}`", text.trim()),
             Self::ResourceId(resource_id) => format!("with resource id `{resource_id}`"),
+            Self::ContentDesc(desc) => format!("with content description `{}`", desc.trim()),
         }
     }
 
@@ -67,7 +71,33 @@ impl Filter {
                 .as_deref()
                 .is_some_and(|value| value.trim() == text.trim()),
             Self::ResourceId(resource_id) => node.resource_id.as_deref() == Some(resource_id),
+            Self::ContentDesc(desc) => node
+                .content_desc
+                .as_deref()
+                .is_some_and(|value| value.trim() == desc.trim()),
         }
+    }
+}
+
+/// Infers the screen `(width, height)` from the maximum positive node bounds in
+/// a parsed UI hierarchy, avoiding any extra `adb` call.
+pub(crate) fn viewport_bounds(nodes: &[Node]) -> Option<(u32, u32)> {
+    let mut max_w: i64 = 0;
+    let mut max_h: i64 = 0;
+    for node in nodes {
+        if let Some(bounds) = node.bounds {
+            if bounds.right > max_w {
+                max_w = bounds.right;
+            }
+            if bounds.bottom > max_h {
+                max_h = bounds.bottom;
+            }
+        }
+    }
+    if max_w > 0 && max_h > 0 {
+        Some((u32::try_from(max_w).ok()?, u32::try_from(max_h).ok()?))
+    } else {
+        None
     }
 }
 
@@ -454,6 +484,25 @@ mod tests {
         assert_eq!(
             Filter::ResourceId("app:id/ok".to_string()).describe(),
             "with resource id `app:id/ok`"
+        );
+        assert_eq!(
+            Filter::ContentDesc(" Clear ".to_string()).describe(),
+            "with content description `Clear`"
+        );
+    }
+
+    #[test]
+    fn a_content_desc_filter_names_exactly_one_node() {
+        let nodes = parse(DUMP).expect("the sample dump must parse");
+        let found = resolve(&nodes, &Filter::ContentDesc("  Search  ".to_string()))
+            .expect("the content description is in the dump");
+        assert_eq!(
+            found.resource_id.as_deref(),
+            Some("com.android.settings:id/search_bar")
+        );
+        assert_eq!(
+            resolve(&nodes, &Filter::ContentDesc("No such desc".to_string())),
+            Err(ResolveError::NotFound)
         );
     }
 }

@@ -35,11 +35,12 @@ mod dump;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use schemars::{JsonSchema, schema_for};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use self::adb::{Adb, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS};
@@ -48,17 +49,37 @@ use crate::core::paths;
 use crate::core::registry::{
     Registry, StepDefinition, StepError, allow_retry, disallow_retry, no_lint_warnings,
 };
-use crate::core::session::Sessions;
+use crate::core::session::{Evidence, Session, Sessions};
+
+/// Registered session kind for Android `adb` trace evidence and cached screen geometry.
+pub const SESSION_KIND: &str = "android";
 
 /// Step names, in the order they are registered.
-pub const STEP_NAMES: [&str; 6] = [
+pub const STEP_NAMES: [&str; 10] = [
     "android.launch",
     "android.tap",
     "android.input_text",
     "android.screenshot",
     "android.dump",
     "android.tap_on",
+    "android.swipe",
+    "android.press",
+    "android.read",
+    "android.wait",
 ];
+
+/// Default swipe gesture duration in milliseconds.
+const DEFAULT_SWIPE_DURATION_MS: u64 = 300;
+/// Maximum swipe gesture duration in milliseconds.
+const MAX_SWIPE_DURATION_MS: u64 = 60_000;
+/// Default poll interval for `android.wait`, in milliseconds.
+const DEFAULT_WAIT_POLL_MS: u64 = 500;
+/// Minimum poll interval for `android.wait`, in milliseconds.
+const MIN_WAIT_POLL_MS: u64 = 50;
+/// Maximum poll interval for `android.wait`, in milliseconds.
+const MAX_WAIT_POLL_MS: u64 = 10_000;
+/// Maximum fixed sleep duration for `android.wait` (`ms`), in milliseconds.
+const MAX_WAIT_SLEEP_MS: u64 = 60_000;
 
 /// The eight bytes every PNG starts with.
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -71,11 +92,56 @@ const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 /// a failure that already took one.
 const EVIDENCE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Lightweight per-case state for Android steps: caches screen `(width, height)`
+/// from parsed UI dumps or screenshots and captures per-step screenshots when
+/// `--trace-steps` or `--record` is enabled.
+struct AndroidSession {
+    adb: Adb,
+    viewport: Option<(u32, u32)>,
+    dirty: bool,
+    last_step_ok: bool,
+}
+
+impl AndroidSession {
+    fn capture_png(&mut self) -> Result<Vec<Evidence>, String> {
+        let evidence = self.adb.bounded_by(EVIDENCE_TIMEOUT);
+        let Ok(png) = evidence.exec_out(&["screencap", "-p"], "capture the Android screen") else {
+            return Ok(Vec::new());
+        };
+        if !png.starts_with(PNG_SIGNATURE) {
+            return Ok(Vec::new());
+        }
+        if self.viewport.is_none()
+            && let Some(dims) = png_dimensions(&png)
+        {
+            self.viewport = Some(dims);
+        }
+        Ok(vec![Evidence::bytes("screenshot.png", png)?])
+    }
+}
+
+impl Session for AndroidSession {
+    fn close(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn evidence(&mut self) -> Result<Vec<Evidence>, String> {
+        if !self.last_step_ok {
+            return Ok(Vec::new());
+        }
+        self.capture_png()
+    }
+
+    fn step_evidence(&mut self) -> Result<Vec<Evidence>, String> {
+        if !self.dirty || !self.last_step_ok {
+            return Ok(Vec::new());
+        }
+        self.dirty = false;
+        self.capture_png()
+    }
+}
+
 /// Registers every Android step.
-///
-/// No step keeps a session: each one runs one or two adb commands and holds no
-/// resource between steps, so there is nothing for `da session` to reattach to
-/// and no session validator to register beyond the step's own.
 pub fn register(registry: &mut Registry) -> Result<(), String> {
     for definition in [
         launch_step()?,
@@ -84,6 +150,10 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
         screenshot_step()?,
         dump_step()?,
         tap_on_step()?,
+        swipe_step()?,
+        press_step()?,
+        read_step()?,
+        wait_step()?,
     ] {
         registry.register(definition)?;
     }
@@ -145,13 +215,13 @@ fn screenshot_step() -> Result<StepDefinition, String> {
 fn dump_step() -> Result<StepDefinition, String> {
     let mut definition = step::<DumpArgs>(
         STEP_NAMES[4],
-        "Dumps the UI hierarchy and returns its `nodes` — each with `text`, `resource_id`, `content_desc`, `class`, `bounds` and `center` — plus, when `text` or `resource_id` is given, the one node it names as `target`; one dump costs about two seconds.",
+        "Dumps the UI hierarchy and returns its `nodes` — each with `text`, `resource_id`, `content_desc`, `class`, `bounds` and `center` — plus, when `text`, `resource_id` or `content_desc` is given, the one node it names as `target`; one dump costs about two seconds.",
         validate_dump,
         run_dump,
     )?;
     strings(
         &mut definition.args_schema,
-        &["text", "resource_id", "serial"],
+        &["text", "resource_id", "content_desc", "serial"],
     );
     definition.check_retry = allow_retry;
     Ok(definition)
@@ -161,23 +231,101 @@ fn dump_step() -> Result<StepDefinition, String> {
 fn tap_on_step() -> Result<StepDefinition, String> {
     let mut definition = step::<TapOnArgs>(
         STEP_NAMES[5],
-        "Dumps the UI hierarchy, resolves the one node `text` or `resource_id` names and taps its centre, returning the `target` and the `center` it tapped; it costs the two seconds of `android.dump`.",
+        "Dumps the UI hierarchy, resolves the one node `text`, `resource_id` or `content_desc` names and taps its centre, returning the `target` and the `center` it tapped; it costs the two seconds of `android.dump`.",
         validate_tap_on,
         run_tap_on,
     )?;
     strings(
         &mut definition.args_schema,
-        &["text", "resource_id", "serial"],
+        &["text", "resource_id", "content_desc", "serial"],
     );
-    // The two targets are exclusive, so one declared minimum length per field
-    // would disagree with the other branch; `validate` refuses a blank value
-    // and the schema's `oneOf` refuses the shape.
     if let Value::Object(entries) = &mut definition.args_schema {
         entries.insert(
             "oneOf".to_string(),
-            json!([{ "required": ["text"] }, { "required": ["resource_id"] }]),
+            json!([
+                { "required": ["text"] },
+                { "required": ["resource_id"] },
+                { "required": ["content_desc"] }
+            ]),
         );
     }
+    Ok(definition)
+}
+
+/// Builds `android.swipe`, which swipes between two screen coordinates in pixels.
+fn swipe_step() -> Result<StepDefinition, String> {
+    let mut definition = step::<SwipeArgs>(
+        STEP_NAMES[6],
+        "Swipes from (`from_x`, `from_y`) to (`to_x`, `to_y`) over `duration_ms` milliseconds with `input swipe`; costs one adb call and reads no UI tree.",
+        validate_swipe,
+        run_swipe,
+    )?;
+    strings(&mut definition.args_schema, &["serial"]);
+    Ok(definition)
+}
+
+/// Builds `android.press`, which sends a key event to the device.
+fn press_step() -> Result<StepDefinition, String> {
+    let mut definition = step::<PressArgs>(
+        STEP_NAMES[7],
+        "Sends an Android key event (for example `back`, `home`, `enter`, `recent`, `delete`, a `KEYCODE_*` name or numeric keycode) with `input keyevent`.",
+        validate_press,
+        run_press,
+    )?;
+    strings(&mut definition.args_schema, &["serial"]);
+    Ok(definition)
+}
+
+/// Builds `android.read`, which dumps and strictly reads one node's text and metadata.
+fn read_step() -> Result<StepDefinition, String> {
+    let mut definition = step::<ReadArgs>(
+        STEP_NAMES[8],
+        "Dumps the UI hierarchy, resolves the one node `text`, `resource_id` or `content_desc` names and returns its `text`, `resource_id`, `content_desc`, `class`, `bounds`, `center` and `target`.",
+        validate_read,
+        run_read,
+    )?;
+    strings(
+        &mut definition.args_schema,
+        &["text", "resource_id", "content_desc", "serial"],
+    );
+    if let Value::Object(entries) = &mut definition.args_schema {
+        entries.insert(
+            "oneOf".to_string(),
+            json!([
+                { "required": ["text"] },
+                { "required": ["resource_id"] },
+                { "required": ["content_desc"] }
+            ]),
+        );
+    }
+    definition.check_retry = allow_retry;
+    Ok(definition)
+}
+
+/// Builds `android.wait`, which polls for a UI node to appear or disappear, or sleeps `ms`.
+fn wait_step() -> Result<StepDefinition, String> {
+    let mut definition = step::<WaitArgs>(
+        STEP_NAMES[9],
+        "Waits until a UI node matching `text`, `resource_id` or `content_desc` reaches `state` (`present` or `gone`), retrying across transient animation idle errors up to `timeout_ms`, or sleeps for a fixed `ms` duration.",
+        validate_wait,
+        run_wait,
+    )?;
+    strings(
+        &mut definition.args_schema,
+        &["text", "resource_id", "content_desc", "serial"],
+    );
+    if let Value::Object(entries) = &mut definition.args_schema {
+        entries.insert(
+            "oneOf".to_string(),
+            json!([
+                { "required": ["text"] },
+                { "required": ["resource_id"] },
+                { "required": ["content_desc"] },
+                { "required": ["ms"] }
+            ]),
+        );
+    }
+    definition.check_retry = allow_retry;
     Ok(definition)
 }
 
@@ -314,6 +462,10 @@ struct DumpArgs {
     #[schemars(extend("minLength" = 1))]
     #[serde(default)]
     resource_id: Option<String>,
+    /// Content description (`content-desc`) that must name exactly one node.
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    content_desc: Option<String>,
     /// Device serial for this step; overrides `DA_ANDROID_SERIAL`.
     #[schemars(extend("minLength" = 1))]
     #[serde(default)]
@@ -335,12 +487,148 @@ struct TapOnArgs {
     /// Resource id that must name exactly one node.
     #[serde(default)]
     resource_id: Option<String>,
+    /// Content description (`content-desc`) that must name exactly one node.
+    #[serde(default)]
+    content_desc: Option<String>,
     /// Device serial for this step; overrides `DA_ANDROID_SERIAL`.
     #[schemars(extend("minLength" = 1))]
     #[serde(default)]
     serial: Option<String>,
     /// Deadline for one adb command, in milliseconds. Defaults to 30000, and
     /// the command is killed when the deadline passes.
+    #[schemars(extend("minimum" = 1, "maximum" = MAX_TIMEOUT_MS))]
+    #[serde(default = "default_timeout_ms")]
+    timeout_ms: u64,
+}
+
+fn default_swipe_duration_ms() -> u64 {
+    DEFAULT_SWIPE_DURATION_MS
+}
+
+/// Arguments of `android.swipe`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SwipeArgs {
+    /// Starting horizontal pixel.
+    from_x: u32,
+    /// Starting vertical pixel.
+    from_y: u32,
+    /// Ending horizontal pixel.
+    to_x: u32,
+    /// Ending vertical pixel.
+    to_y: u32,
+    /// Swipe duration in milliseconds. Defaults to 300.
+    #[schemars(extend("minimum" = 1, "maximum" = MAX_SWIPE_DURATION_MS))]
+    #[serde(default = "default_swipe_duration_ms")]
+    duration_ms: u64,
+    /// Device serial for this step; overrides `DA_ANDROID_SERIAL`.
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    serial: Option<String>,
+    /// Deadline for one adb command, in milliseconds. Defaults to 30000, and
+    /// the command is killed when the deadline passes.
+    #[schemars(extend("minimum" = 1, "maximum" = MAX_TIMEOUT_MS))]
+    #[serde(default = "default_timeout_ms")]
+    timeout_ms: u64,
+}
+
+/// Arguments of `android.press`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PressArgs {
+    /// Android key name (`back`, `home`, `enter`, `recent`, `delete`, ...),
+    /// `KEYCODE_*` constant, or numeric keycode (`0`-`1000`).
+    #[schemars(extend("minLength" = 1))]
+    key: String,
+    /// Device serial for this step; overrides `DA_ANDROID_SERIAL`.
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    serial: Option<String>,
+    /// Deadline for one adb command, in milliseconds. Defaults to 30000, and
+    /// the command is killed when the deadline passes.
+    #[schemars(extend("minimum" = 1, "maximum" = MAX_TIMEOUT_MS))]
+    #[serde(default = "default_timeout_ms")]
+    timeout_ms: u64,
+}
+
+/// Arguments of `android.read`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReadArgs {
+    /// Text that must name exactly one node.
+    #[serde(default)]
+    text: Option<String>,
+    /// Resource id that must name exactly one node.
+    #[serde(default)]
+    resource_id: Option<String>,
+    /// Content description (`content-desc`) that must name exactly one node.
+    #[serde(default)]
+    content_desc: Option<String>,
+    /// Device serial for this step; overrides `DA_ANDROID_SERIAL`.
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    serial: Option<String>,
+    /// Deadline for one adb command, in milliseconds. Defaults to 30000, and
+    /// the command is killed when the deadline passes.
+    #[schemars(extend("minimum" = 1, "maximum" = MAX_TIMEOUT_MS))]
+    #[serde(default = "default_timeout_ms")]
+    timeout_ms: u64,
+}
+
+/// Target state waited on by `android.wait`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[schemars(inline)]
+enum WaitState {
+    /// Wait until a matching node appears in the UI hierarchy.
+    #[default]
+    Present,
+    /// Wait until no matching node remains in the UI hierarchy.
+    Gone,
+}
+
+impl WaitState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Present => "present",
+            Self::Gone => "gone",
+        }
+    }
+}
+
+fn default_wait_poll_ms() -> u64 {
+    DEFAULT_WAIT_POLL_MS
+}
+
+/// Arguments of `android.wait`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WaitArgs {
+    /// Text of the node to wait for.
+    #[serde(default)]
+    text: Option<String>,
+    /// Resource id of the node to wait for.
+    #[serde(default)]
+    resource_id: Option<String>,
+    /// Content description (`content-desc`) of the node to wait for.
+    #[serde(default)]
+    content_desc: Option<String>,
+    /// Whether to wait until the target is `present` (default) or `gone`.
+    #[serde(default)]
+    state: Option<WaitState>,
+    /// Fixed sleep duration in milliseconds when no target locator is given.
+    #[schemars(extend("minimum" = 1, "maximum" = MAX_WAIT_SLEEP_MS))]
+    #[serde(default)]
+    ms: Option<u64>,
+    /// Delay between UI dump polls, in milliseconds. Defaults to 500.
+    #[schemars(extend("minimum" = MIN_WAIT_POLL_MS, "maximum" = MAX_WAIT_POLL_MS))]
+    #[serde(default = "default_wait_poll_ms")]
+    poll_ms: u64,
+    /// Device serial for this step; overrides `DA_ANDROID_SERIAL`.
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    serial: Option<String>,
+    /// Total deadline for the wait, in milliseconds. Defaults to 30000.
     #[schemars(extend("minimum" = 1, "maximum" = MAX_TIMEOUT_MS))]
     #[serde(default = "default_timeout_ms")]
     timeout_ms: u64,
@@ -368,6 +656,22 @@ fn validate_dump(args: &Value) -> Result<(), String> {
 
 fn validate_tap_on(args: &Value) -> Result<(), String> {
     check_tap_on(&parse_for_validate(args)?)
+}
+
+fn validate_swipe(args: &Value) -> Result<(), String> {
+    check_swipe(&parse_for_validate(args)?)
+}
+
+fn validate_press(args: &Value) -> Result<(), String> {
+    check_press(&parse_for_validate(args)?)
+}
+
+fn validate_read(args: &Value) -> Result<(), String> {
+    check_read(&parse_for_validate(args)?)
+}
+
+fn validate_wait(args: &Value) -> Result<(), String> {
+    check_wait(&parse_for_validate(args)?)
 }
 
 /// Checks the arguments of `android.launch`.
@@ -466,22 +770,62 @@ fn check_screenshot(args: &ScreenshotArgs) -> Result<(), String> {
     Ok(())
 }
 
+/// Checks optional exclusive target locators (`text`, `resource_id`, `content_desc`).
+fn check_optional_locator(
+    text: Option<&str>,
+    resource_id: Option<&str>,
+    content_desc: Option<&str>,
+    purpose: &str,
+) -> Result<Option<Filter>, String> {
+    let text = text_argument(text, "text", "the text to resolve")?;
+    let resource_id = text_argument(resource_id, "resource_id", "the resource id to resolve")?;
+    let content_desc = text_argument(
+        content_desc,
+        "content_desc",
+        "the content description to resolve",
+    )?;
+    let count = usize::from(text.is_some())
+        + usize::from(resource_id.is_some())
+        + usize::from(content_desc.is_some());
+    if count > 1 {
+        return Err(format!(
+            "invalid arguments: give at most one of `text`, `resource_id` or `content_desc`, not both; {purpose}"
+        ));
+    }
+    Ok(filter_of(text, resource_id, content_desc))
+}
+
+/// Checks that exactly one of `text`, `resource_id`, or `content_desc` is provided.
+fn check_required_locator(
+    step_name: &str,
+    text: Option<&str>,
+    resource_id: Option<&str>,
+    content_desc: Option<&str>,
+    verb: &str,
+) -> Result<Filter, String> {
+    match check_optional_locator(
+        text,
+        resource_id,
+        content_desc,
+        &format!("a {verb} has one target"),
+    )? {
+        Some(filter) => Ok(filter),
+        None => Err(format!(
+            "invalid arguments: `{step_name}` needs `text`, `resource_id` or `content_desc` to name the node to {verb}"
+        )),
+    }
+}
+
 /// Checks the arguments of `android.dump`.
 fn check_dump(args: &DumpArgs) -> Result<(), String> {
     check_timeout(args.timeout_ms)?;
     check_serial(args.serial.as_deref())?;
-    let text = text_argument(args.text.as_deref(), "text", "the text to resolve")?;
-    let resource_id = text_argument(
+    check_optional_locator(
+        args.text.as_deref(),
         args.resource_id.as_deref(),
-        "resource_id",
-        "the resource id to resolve",
+        args.content_desc.as_deref(),
+        "a dump resolves one target",
     )?;
-    if text.is_some() && resource_id.is_some() {
-        return Err(
-            "invalid arguments: give `text` or `resource_id`, not both; a dump resolves one target"
-                .to_string(),
-        );
-    }
     Ok(())
 }
 
@@ -489,22 +833,146 @@ fn check_dump(args: &DumpArgs) -> Result<(), String> {
 fn check_tap_on(args: &TapOnArgs) -> Result<(), String> {
     check_timeout(args.timeout_ms)?;
     check_serial(args.serial.as_deref())?;
-    let text = text_argument(args.text.as_deref(), "text", "the text to resolve")?;
-    let resource_id = text_argument(
+    check_required_locator(
+        "android.tap_on",
+        args.text.as_deref(),
         args.resource_id.as_deref(),
-        "resource_id",
-        "the resource id to resolve",
+        args.content_desc.as_deref(),
+        "tap",
     )?;
-    match (text, resource_id) {
+    Ok(())
+}
+
+/// Checks the arguments of `android.swipe`.
+fn check_swipe(args: &SwipeArgs) -> Result<(), String> {
+    check_timeout(args.timeout_ms)?;
+    check_serial(args.serial.as_deref())?;
+    if args.duration_ms == 0 || args.duration_ms > MAX_SWIPE_DURATION_MS {
+        return Err(format!(
+            "invalid arguments: `duration_ms` must be between 1 and {MAX_SWIPE_DURATION_MS} ms"
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves a key name, `KEYCODE_*` constant, or integer keycode (`0`-`1000`)
+/// into the canonical token passed to `input keyevent`.
+fn resolve_keycode(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "invalid arguments: `key` must not be blank; pass an Android key name such as `back`, `home` or `enter`"
+                .to_string(),
+        );
+    }
+    let mapped = match trimmed.to_ascii_lowercase().as_str() {
+        "back" => Some("KEYCODE_BACK"),
+        "home" => Some("KEYCODE_HOME"),
+        "enter" | "return" => Some("KEYCODE_ENTER"),
+        "tab" => Some("KEYCODE_TAB"),
+        "space" => Some("KEYCODE_SPACE"),
+        "escape" | "esc" => Some("KEYCODE_ESCAPE"),
+        "backspace" | "del" => Some("KEYCODE_DEL"),
+        "delete" | "forward_del" => Some("KEYCODE_FORWARD_DEL"),
+        "menu" => Some("KEYCODE_MENU"),
+        "recent" | "recents" | "app_switch" => Some("KEYCODE_APP_SWITCH"),
+        "search" => Some("KEYCODE_SEARCH"),
+        "up" | "dpad_up" => Some("KEYCODE_DPAD_UP"),
+        "down" | "dpad_down" => Some("KEYCODE_DPAD_DOWN"),
+        "left" | "dpad_left" => Some("KEYCODE_DPAD_LEFT"),
+        "right" | "dpad_right" => Some("KEYCODE_DPAD_RIGHT"),
+        "center" | "dpad_center" => Some("KEYCODE_DPAD_CENTER"),
+        "volume_up" => Some("KEYCODE_VOLUME_UP"),
+        "volume_down" => Some("KEYCODE_VOLUME_DOWN"),
+        "mute" | "volume_mute" => Some("KEYCODE_VOLUME_MUTE"),
+        "power" => Some("KEYCODE_POWER"),
+        "wakeup" => Some("KEYCODE_WAKEUP"),
+        "sleep" => Some("KEYCODE_SLEEP"),
+        _ => None,
+    };
+    if let Some(code) = mapped {
+        return Ok(code.to_string());
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if let Some(rest) = upper.strip_prefix("KEYCODE_")
+        && !rest.is_empty()
+        && rest
+            .chars()
+            .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
+    {
+        return Ok(upper);
+    }
+    if let Ok(code) = trimmed.parse::<u16>()
+        && code <= 1000
+    {
+        return Ok(code.to_string());
+    }
+    Err(format!(
+        "invalid arguments: unknown Android key `{trimmed}`; pass a key name such as `back`, `home`, `enter`, `recent`, `delete`, a `KEYCODE_*` constant, or a numeric keycode (0-1000)"
+    ))
+}
+
+/// Checks the arguments of `android.press`.
+fn check_press(args: &PressArgs) -> Result<(), String> {
+    check_timeout(args.timeout_ms)?;
+    check_serial(args.serial.as_deref())?;
+    resolve_keycode(&args.key)?;
+    Ok(())
+}
+
+/// Checks the arguments of `android.read`.
+fn check_read(args: &ReadArgs) -> Result<(), String> {
+    check_timeout(args.timeout_ms)?;
+    check_serial(args.serial.as_deref())?;
+    check_required_locator(
+        "android.read",
+        args.text.as_deref(),
+        args.resource_id.as_deref(),
+        args.content_desc.as_deref(),
+        "read",
+    )?;
+    Ok(())
+}
+
+/// Checks the arguments of `android.wait`.
+fn check_wait(args: &WaitArgs) -> Result<(), String> {
+    check_timeout(args.timeout_ms)?;
+    check_serial(args.serial.as_deref())?;
+    if args.poll_ms < MIN_WAIT_POLL_MS || args.poll_ms > MAX_WAIT_POLL_MS {
+        return Err(format!(
+            "invalid arguments: `poll_ms` must be between {MIN_WAIT_POLL_MS} and {MAX_WAIT_POLL_MS} ms"
+        ));
+    }
+    let locator = check_optional_locator(
+        args.text.as_deref(),
+        args.resource_id.as_deref(),
+        args.content_desc.as_deref(),
+        "a wait resolves one target",
+    )?;
+    match (locator, args.ms) {
         (Some(_), Some(_)) => Err(
-            "invalid arguments: give `text` or `resource_id`, not both; a tap has one target"
+            "invalid arguments: `android.wait` accepts a locator (`text`, `resource_id` or `content_desc`) or `ms`, not both"
                 .to_string(),
         ),
         (None, None) => Err(
-            "invalid arguments: `android.tap_on` needs `text` or `resource_id` to name the node to tap"
+            "invalid arguments: `android.wait` needs a locator (`text`, `resource_id` or `content_desc`) or `ms`"
                 .to_string(),
         ),
-        _ => Ok(()),
+        (None, Some(ms)) => {
+            if ms == 0 || ms > MAX_WAIT_SLEEP_MS {
+                return Err(format!(
+                    "invalid arguments: `ms` must be between 1 and {MAX_WAIT_SLEEP_MS} ms"
+                ));
+            }
+            if args.state.is_some() {
+                return Err(
+                    "invalid arguments: `state` applies only when waiting for a locator, not with fixed `ms`"
+                        .to_string(),
+                );
+            }
+            Ok(())
+        }
+        (Some(_), None) => Ok(()),
     }
 }
 
@@ -650,7 +1118,7 @@ fn run_launch(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError>
 /// sees the screen the launch produced instead of the one it replaced.
 fn start_component(adb: &Adb, component: &str, package: Option<&str>) -> Result<Value, StepError> {
     let action = format!("start `{component}`");
-    let output = adb.shell(&["am", "start", "-W", "-n", component], &action)?;
+    let output = adb.shell_combined(&["am", "start", "-W", "-n", component], &action)?;
     check_device_refusal(&output, &action)?;
     Ok(json!({
         "package": package.or_else(|| component.split_once('/').map(|(package, _)| package)),
@@ -707,7 +1175,7 @@ fn launch_package(adb: &Adb, package: &str) -> Result<Value, StepError> {
             }
         )));
     }
-    let output = adb.shell(&["am", "start", "-W", "-n", &component], &action)?;
+    let output = adb.shell_combined(&["am", "start", "-W", "-n", &component], &action)?;
     if let Some(line) = output
         .lines()
         .map(str::trim)
@@ -748,13 +1216,15 @@ fn run_tap(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
             &["input", "tap", &x, &y],
             &format!("tap ({}, {})", args.x, args.y),
         )?;
-        sessions.record_target_bounds(json!({
+        let mut bounds = json!({
             "x": args.x,
             "y": args.y,
             "width": 0,
             "height": 0,
             "point": { "x": args.x, "y": args.y },
-        }));
+        });
+        attach_viewport(&mut bounds, cached_viewport(sessions));
+        sessions.record_target_bounds(bounds);
         Ok(json!({ "x": args.x, "y": args.y }))
     })
 }
@@ -810,6 +1280,9 @@ fn run_screenshot(args: &Value, sessions: &mut Sessions) -> Result<Value, StepEr
         }
         let path = resolve_path(args.path.trim(), sessions);
         write_bytes(&path, &png)?;
+        if let Some(dims) = png_dimensions(&png) {
+            cache_viewport(sessions, &adb, dims);
+        }
         Ok(json!({
             "path": paths::display(&path),
             "bytes": png.len(),
@@ -821,13 +1294,20 @@ fn run_dump(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
     let args: DumpArgs = parse(args)?;
     check_dump(&args).map_err(StepError::InvalidArguments)?;
     let adb = Adb::from_arguments(STEP_NAMES[4], args.serial.as_deref(), args.timeout_ms);
-    with_evidence(&adb, STEP_NAMES[4], sessions, |_sessions| {
+    with_evidence(&adb, STEP_NAMES[4], sessions, |sessions| {
         let nodes = read_hierarchy(&adb)?;
+        if let Some(dims) = dump::viewport_bounds(&nodes) {
+            cache_viewport(sessions, &adb, dims);
+        }
         let mut result = json!({
             "count": nodes.len(),
             "nodes": nodes_value(&nodes),
         });
-        if let Some(filter) = filter_of(args.text.as_deref(), args.resource_id.as_deref()) {
+        if let Some(filter) = filter_of(
+            args.text.as_deref(),
+            args.resource_id.as_deref(),
+            args.content_desc.as_deref(),
+        ) {
             result["target"] = node_value(resolve_one(&nodes, &filter)?);
         }
         Ok(result)
@@ -837,15 +1317,23 @@ fn run_dump(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
 fn run_tap_on(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
     let args: TapOnArgs = parse(args)?;
     check_tap_on(&args).map_err(StepError::InvalidArguments)?;
-    let Some(filter) = filter_of(args.text.as_deref(), args.resource_id.as_deref()) else {
+    let Some(filter) = filter_of(
+        args.text.as_deref(),
+        args.resource_id.as_deref(),
+        args.content_desc.as_deref(),
+    ) else {
         return Err(StepError::InvalidArguments(
-            "invalid arguments: `android.tap_on` needs `text` or `resource_id` to name the node to tap"
+            "invalid arguments: `android.tap_on` needs `text`, `resource_id` or `content_desc` to name the node to tap"
                 .to_string(),
         ));
     };
     let adb = Adb::from_arguments(STEP_NAMES[5], args.serial.as_deref(), args.timeout_ms);
     with_evidence(&adb, STEP_NAMES[5], sessions, |sessions| {
         let nodes = read_hierarchy(&adb)?;
+        let viewport = dump::viewport_bounds(&nodes).or_else(|| cached_viewport(sessions));
+        if let Some(dims) = viewport {
+            cache_viewport(sessions, &adb, dims);
+        }
         let target = resolve_one(&nodes, &filter)?;
         let Some(bounds) = target.bounds else {
             return Err(StepError::Execution(format!(
@@ -858,18 +1346,281 @@ fn run_tap_on(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError>
             &["input", "tap", &x.to_string(), &y.to_string()],
             &format!("tap the node {}", filter.describe()),
         )?;
-        sessions.record_target_bounds(json!({
+        let mut tb = json!({
             "x": bounds.left,
             "y": bounds.top,
             "width": bounds.right.saturating_sub(bounds.left).max(0),
             "height": bounds.bottom.saturating_sub(bounds.top).max(0),
             "point": { "x": x, "y": y },
-        }));
+        });
+        attach_viewport(&mut tb, viewport);
+        sessions.record_target_bounds(tb);
         Ok(json!({
             "target": node_value(target),
             "center": { "x": x, "y": y },
         }))
     })
+}
+
+fn run_swipe(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    let args: SwipeArgs = parse(args)?;
+    check_swipe(&args).map_err(StepError::InvalidArguments)?;
+    let adb = Adb::from_arguments(STEP_NAMES[6], args.serial.as_deref(), args.timeout_ms);
+    with_evidence(&adb, STEP_NAMES[6], sessions, |sessions| {
+        let fx = args.from_x.to_string();
+        let fy = args.from_y.to_string();
+        let tx = args.to_x.to_string();
+        let ty = args.to_y.to_string();
+        let dur = args.duration_ms.to_string();
+        adb.shell(
+            &["input", "swipe", &fx, &fy, &tx, &ty, &dur],
+            &format!(
+                "swipe ({}, {}) -> ({}, {})",
+                args.from_x, args.from_y, args.to_x, args.to_y
+            ),
+        )?;
+        let mut tb = json!({
+            "x": args.from_x.min(args.to_x),
+            "y": args.from_y.min(args.to_y),
+            "width": args.from_x.abs_diff(args.to_x),
+            "height": args.from_y.abs_diff(args.to_y),
+            "from": { "x": args.from_x, "y": args.from_y },
+            "to": { "x": args.to_x, "y": args.to_y },
+        });
+        attach_viewport(&mut tb, cached_viewport(sessions));
+        sessions.record_target_bounds(tb);
+        Ok(json!({
+            "from": { "x": args.from_x, "y": args.from_y },
+            "to": { "x": args.to_x, "y": args.to_y },
+            "duration_ms": args.duration_ms,
+        }))
+    })
+}
+
+fn run_press(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    let args: PressArgs = parse(args)?;
+    check_press(&args).map_err(StepError::InvalidArguments)?;
+    let keycode = resolve_keycode(&args.key).map_err(StepError::InvalidArguments)?;
+    let adb = Adb::from_arguments(STEP_NAMES[7], args.serial.as_deref(), args.timeout_ms);
+    with_evidence(&adb, STEP_NAMES[7], sessions, |_sessions| {
+        adb.shell(
+            &["input", "keyevent", &keycode],
+            &format!("press key `{}`", args.key.trim()),
+        )?;
+        Ok(json!({
+            "key": args.key.trim(),
+            "keycode": keycode,
+        }))
+    })
+}
+
+fn run_read(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    let args: ReadArgs = parse(args)?;
+    check_read(&args).map_err(StepError::InvalidArguments)?;
+    let Some(filter) = filter_of(
+        args.text.as_deref(),
+        args.resource_id.as_deref(),
+        args.content_desc.as_deref(),
+    ) else {
+        return Err(StepError::InvalidArguments(
+            "invalid arguments: `android.read` needs `text`, `resource_id` or `content_desc` to name the node to read"
+                .to_string(),
+        ));
+    };
+    let adb = Adb::from_arguments(STEP_NAMES[8], args.serial.as_deref(), args.timeout_ms);
+    with_evidence(&adb, STEP_NAMES[8], sessions, |sessions| {
+        let nodes = read_hierarchy(&adb)?;
+        if let Some(dims) = dump::viewport_bounds(&nodes) {
+            cache_viewport(sessions, &adb, dims);
+        }
+        let target = resolve_one(&nodes, &filter)?;
+        let node = node_value(target);
+        Ok(json!({
+            "text": node["text"],
+            "resource_id": node["resource_id"],
+            "content_desc": node["content_desc"],
+            "class": node["class"],
+            "bounds": node["bounds"],
+            "center": node["center"],
+            "target": node,
+        }))
+    })
+}
+
+fn run_wait(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    let args: WaitArgs = parse(args)?;
+    check_wait(&args).map_err(StepError::InvalidArguments)?;
+    if let Some(ms) = args.ms {
+        let started = Instant::now();
+        thread::sleep(Duration::from_millis(ms));
+        if let Ok(Some(session)) = sessions.get::<AndroidSession>(SESSION_KIND) {
+            session.dirty = true;
+            session.last_step_ok = true;
+        }
+        return Ok(json!({
+            "waited_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        }));
+    }
+
+    let Some(filter) = filter_of(
+        args.text.as_deref(),
+        args.resource_id.as_deref(),
+        args.content_desc.as_deref(),
+    ) else {
+        return Err(StepError::InvalidArguments(
+            "invalid arguments: `android.wait` needs a locator (`text`, `resource_id` or `content_desc`) or `ms`"
+                .to_string(),
+        ));
+    };
+    let state = args.state.unwrap_or(WaitState::Present);
+    let adb = Adb::from_arguments(STEP_NAMES[9], args.serial.as_deref(), args.timeout_ms);
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(args.timeout_ms);
+    let poll = Duration::from_millis(args.poll_ms);
+    let mut attempts: u64 = 0;
+    let mut last_reason = String::new();
+
+    with_evidence(&adb, STEP_NAMES[9], sessions, |sessions| {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let detail = if last_reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({last_reason})")
+                };
+                return Err(StepError::Timeout(format!(
+                    "`android.wait` timed out after {} ms ({attempts} poll attempt{}) waiting for node {} to become `{}`{detail}",
+                    args.timeout_ms,
+                    if attempts == 1 { "" } else { "s" },
+                    filter.describe(),
+                    state.as_str()
+                )));
+            }
+            attempts += 1;
+            let bounded = adb.bounded_by(remaining);
+            match read_hierarchy(&bounded) {
+                Ok(nodes) => {
+                    if let Some(dims) = dump::viewport_bounds(&nodes) {
+                        cache_viewport(sessions, &adb, dims);
+                    }
+                    match (state, dump::resolve(&nodes, &filter)) {
+                        (WaitState::Present, Ok(node)) => {
+                            return Ok(json!({
+                                "waited_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                                "attempts": attempts,
+                                "state": "present",
+                                "target": node_value(node),
+                            }));
+                        }
+                        (WaitState::Present, Err(ResolveError::NotFound)) => {
+                            last_reason =
+                                format!("no node {} in {} nodes", filter.describe(), nodes.len());
+                        }
+                        (WaitState::Present, Err(ResolveError::Ambiguous(indexes))) => {
+                            return Err(StepError::Execution(format!(
+                                "{} matched {} nodes while waiting: {}",
+                                filter.describe(),
+                                indexes.len(),
+                                candidates(&nodes, &indexes)
+                            )));
+                        }
+                        (WaitState::Gone, Err(ResolveError::NotFound)) => {
+                            return Ok(json!({
+                                "waited_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                                "attempts": attempts,
+                                "state": "gone",
+                                "target": Value::Null,
+                            }));
+                        }
+                        (WaitState::Gone, Ok(_) | Err(ResolveError::Ambiguous(_))) => {
+                            last_reason = format!("node {} is still present", filter.describe());
+                        }
+                    }
+                }
+                Err(StepError::Timeout(_)) => {
+                    last_reason = "dump reached remaining wait deadline".to_string();
+                }
+                Err(StepError::Execution(msg)) if is_transient_idle_error(&msg) => {
+                    last_reason = msg;
+                }
+                Err(other) => return Err(other),
+            }
+
+            let remaining_after = deadline.saturating_duration_since(Instant::now());
+            if remaining_after.is_zero() {
+                continue;
+            }
+            thread::sleep(poll.min(remaining_after));
+        }
+    })
+}
+
+fn is_transient_idle_error(message: &str) -> bool {
+    message
+        .to_ascii_lowercase()
+        .contains("could not get idle state")
+}
+
+/// Parses `(width, height)` from a PNG IHDR chunk without external crates.
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || !bytes.starts_with(PNG_SIGNATURE) || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn cached_viewport(sessions: &mut Sessions) -> Option<(u32, u32)> {
+    sessions
+        .get::<AndroidSession>(SESSION_KIND)
+        .ok()
+        .flatten()
+        .and_then(|session| session.viewport)
+}
+
+fn cache_viewport(sessions: &mut Sessions, adb: &Adb, dims: (u32, u32)) {
+    if let Ok(session) = sessions.get_or_create::<AndroidSession>(SESSION_KIND, || {
+        Ok(AndroidSession {
+            adb: adb.clone(),
+            viewport: Some(dims),
+            dirty: false,
+            last_step_ok: false,
+        })
+    }) {
+        session.adb = adb.clone();
+        session.viewport = Some(dims);
+    }
+}
+
+fn mark_session(sessions: &mut Sessions, adb: &Adb, ok: bool) {
+    if ok {
+        if let Ok(session) = sessions.get_or_create::<AndroidSession>(SESSION_KIND, || {
+            Ok(AndroidSession {
+                adb: adb.clone(),
+                viewport: None,
+                dirty: true,
+                last_step_ok: true,
+            })
+        }) {
+            session.adb = adb.clone();
+            session.dirty = true;
+            session.last_step_ok = true;
+        }
+    } else if let Ok(Some(session)) = sessions.get::<AndroidSession>(SESSION_KIND) {
+        session.adb = adb.clone();
+        session.dirty = false;
+        session.last_step_ok = false;
+    }
+}
+
+fn attach_viewport(bounds: &mut Value, viewport: Option<(u32, u32)>) {
+    if let Some((w, h)) = viewport
+        && let Value::Object(map) = bounds
+    {
+        map.insert("viewport".to_string(), json!({ "width": w, "height": h }));
+    }
 }
 
 /// Runs one step's device work, recording evidence for an execution failure.
@@ -884,38 +1635,41 @@ fn with_evidence<T>(
     body: impl FnOnce(&mut Sessions) -> Result<T, StepError>,
 ) -> Result<T, StepError> {
     match body(sessions) {
-        Ok(result) => Ok(result),
-        Err(error) => Err(record_evidence(adb, step, sessions, error)),
+        Ok(result) => {
+            mark_session(sessions, adb, true);
+            Ok(result)
+        }
+        Err(error) => {
+            mark_session(sessions, adb, false);
+            Err(record_evidence(adb, step, sessions, error))
+        }
     }
 }
 
 /// Dumps the UI hierarchy and returns the XML document the device wrote.
 ///
-/// A dump costs about two seconds on the measured container and the cost is
-/// fixed, which is why nothing calls this except the two steps that say so. The
-/// file goes to `/data/local/tmp`, which an adb shell can always write, and is
-/// removed again: `exec-out uiautomator dump` mixes a status line into the XML
-/// on some builds, while the file holds the document alone.
-///
-/// The document itself is returned rather than parsed nodes, because the failure
-/// evidence is the tree exactly as the device dumped it.
+/// Inspects both `stdout` and `stderr` because newer adb shell protocols
+/// (`shell,v2`, Android 15) can exit `0` while printing `ERROR: could not get
+/// idle state.` to `stderr` without creating a valid XML file. Always cleans up
+/// the temporary `/data/local/tmp` path on both success and failure.
 fn dump_xml(adb: &Adb) -> Result<Vec<u8>, StepError> {
     let path = remote_dump_path();
-    let dumped = adb.shell(&["uiautomator", "dump", &path], "dump the UI hierarchy")?;
+    let dumped = adb.shell_combined(&["uiautomator", "dump", &path], "dump the UI hierarchy")?;
     if let Some(line) = dumped
         .lines()
         .map(str::trim)
         .find(|line| line.starts_with("ERROR") || line.contains("Exception"))
     {
+        let _ = adb.shell(&["rm", "-f", &path], "remove the dumped UI hierarchy");
         return Err(StepError::Execution(format!(
             "could not dump the UI hierarchy: the device said: {line}; turn the screen on and let the animation finish, then run the step again"
         )));
     }
-    let xml = adb.exec_out(&["cat", &path], "read the UI hierarchy the device dumped")?;
+    let xml = adb.exec_out(&["cat", &path], "read the UI hierarchy the device dumped");
     // The file is only an intermediate: a failure to remove it must not hide a
     // dump that was read successfully.
     let _ = adb.shell(&["rm", "-f", &path], "remove the dumped UI hierarchy");
-    Ok(xml)
+    xml
 }
 
 /// Reads the UI hierarchy as nodes.
@@ -942,13 +1696,18 @@ fn remote_dump_path() -> String {
 
 /// The one target a case asked for, or `None` when it asked for none.
 ///
-/// `validate` refuses both fields at once, so the order here is only about
+/// `validate` refuses multiple fields at once, so the order here is only about
 /// reading one value.
-fn filter_of(text: Option<&str>, resource_id: Option<&str>) -> Option<Filter> {
-    match (text, resource_id) {
-        (Some(text), _) => Some(Filter::Text(text.trim().to_string())),
-        (None, Some(resource_id)) => Some(Filter::ResourceId(resource_id.trim().to_string())),
-        (None, None) => None,
+fn filter_of(
+    text: Option<&str>,
+    resource_id: Option<&str>,
+    content_desc: Option<&str>,
+) -> Option<Filter> {
+    match (text, resource_id, content_desc) {
+        (Some(text), _, _) => Some(Filter::Text(text.trim().to_string())),
+        (None, Some(resource_id), _) => Some(Filter::ResourceId(resource_id.trim().to_string())),
+        (None, None, Some(desc)) => Some(Filter::ContentDesc(desc.trim().to_string())),
+        (None, None, None) => None,
     }
 }
 
@@ -1234,7 +1993,7 @@ mod tests {
 
     /// Every step's minimal valid arguments, for the tests that only vary the
     /// deadline.
-    fn every_step() -> [(&'static str, Value); 6] {
+    fn every_step() -> [(&'static str, Value); 10] {
         [
             ("android.launch", json!({"package": "com.android.settings"})),
             ("android.tap", json!({"x": 1, "y": 2})),
@@ -1242,6 +2001,13 @@ mod tests {
             ("android.screenshot", json!({"path": "shot.png"})),
             ("android.dump", json!({})),
             ("android.tap_on", json!({"text": "OK"})),
+            (
+                "android.swipe",
+                json!({"from_x": 100, "from_y": 800, "to_x": 100, "to_y": 200}),
+            ),
+            ("android.press", json!({"key": "back"})),
+            ("android.read", json!({"text": "OK"})),
+            ("android.wait", json!({"text": "OK"})),
         ]
     }
 
@@ -1456,7 +2222,7 @@ mod tests {
 
         let message = rejects("android.tap_on", json!({}));
         assert!(
-            message.contains("needs `text` or `resource_id`"),
+            message.contains("needs `text`, `resource_id` or `content_desc`"),
             "got: {message}"
         );
 
@@ -1500,8 +2266,24 @@ mod tests {
             ("android.tap", vec!["serial"]),
             ("android.input_text", vec!["serial"]),
             ("android.screenshot", vec!["serial"]),
-            ("android.dump", vec!["text", "resource_id", "serial"]),
-            ("android.tap_on", vec!["text", "resource_id", "serial"]),
+            (
+                "android.dump",
+                vec!["text", "resource_id", "content_desc", "serial"],
+            ),
+            (
+                "android.tap_on",
+                vec!["text", "resource_id", "content_desc", "serial"],
+            ),
+            ("android.swipe", vec!["serial"]),
+            ("android.press", vec!["serial"]),
+            (
+                "android.read",
+                vec!["text", "resource_id", "content_desc", "serial"],
+            ),
+            (
+                "android.wait",
+                vec!["text", "resource_id", "content_desc", "serial"],
+            ),
         ] {
             let definition = registry
                 .get(step)
@@ -1544,13 +2326,17 @@ mod tests {
             let definition = registry.get(name).expect("the step must be registered");
             definition.check_retry(&json!({})).is_ok()
         };
-        assert!(allows("android.dump"), "a dump changes nothing");
+        for name in ["android.dump", "android.read", "android.wait"] {
+            assert!(allows(name), "`{name}` is read-only and may retry");
+        }
         for name in [
             "android.launch",
             "android.tap",
             "android.input_text",
             "android.screenshot",
             "android.tap_on",
+            "android.swipe",
+            "android.press",
         ] {
             assert!(!allows(name), "`{name}` changes state and must not retry");
         }
@@ -1641,5 +2427,45 @@ mod tests {
             "the step must be in the file name: {}",
             first_png.display()
         );
+    }
+
+    #[test]
+    fn new_tier1_steps_accept_documented_arguments_and_refuse_bad_ones() {
+        accepts(
+            "android.swipe",
+            json!({"from_x": 600, "from_y": 1800, "to_x": 600, "to_y": 900, "duration_ms": 250}),
+        );
+        accepts("android.press", json!({"key": "back"}));
+        accepts("android.press", json!({"key": "KEYCODE_HOME"}));
+        accepts("android.press", json!({"key": "4"}));
+        accepts("android.read", json!({"content_desc": "Clear"}));
+        accepts("android.wait", json!({"ms": 200}));
+        accepts(
+            "android.wait",
+            json!({"content_desc": "Search", "state": "present", "poll_ms": 250}),
+        );
+        accepts("android.tap_on", json!({"content_desc": "Clear"}));
+        accepts("android.dump", json!({"content_desc": "Clear"}));
+
+        let bad_key = rejects("android.press", json!({"key": "back; rm -rf /"}));
+        assert!(bad_key.contains("unknown Android key"), "got: {bad_key}");
+
+        let bad_wait = rejects("android.wait", json!({"ms": 100, "text": "OK"}));
+        assert!(bad_wait.contains("invalid arguments"), "got: {bad_wait}");
+
+        let bad_wait_state = rejects("android.wait", json!({"ms": 100, "state": "gone"}));
+        assert!(
+            bad_wait_state.contains("invalid arguments"),
+            "got: {bad_wait_state}"
+        );
+
+        let bad_read = rejects("android.read", json!({}));
+        assert!(bad_read.contains("invalid arguments"), "got: {bad_read}");
+
+        let bad_swipe = rejects(
+            "android.swipe",
+            json!({"from_x": 10, "from_y": 20, "to_x": 30, "to_y": 40, "duration_ms": 0}),
+        );
+        assert!(bad_swipe.contains("`duration_ms`"), "got: {bad_swipe}");
     }
 }
