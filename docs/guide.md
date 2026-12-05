@@ -1346,13 +1346,20 @@ JSON value a plugin returns is redacted exactly like a built-in result:
   `report.html`, terminal output and failure bundles;
 - a UTF-8 evidence file returned by `session/evidence` (`text`).
 
-The boundary is the `bytes` form of evidence. It is an opaque binary blob and is
-written unchanged: the host never parses or searches it. A plugin must not place
-a secret in `bytes`; put text in `text` instead. Plugin standard error is
-discarded, and plugin standard output is protocol traffic, so a plugin should
-never print a secret there either. A value read through `${env:NAME}` is replaced
-with `***` wherever the JSON or text path above carries it, including the
-percent-encoded and base64 forms `Secrets` already recognizes.
+The boundary is the `bytes` (or `bytes_base64`) form of evidence. It is an
+opaque binary blob and is written unchanged: the host never parses or searches
+it. A plugin must not place a secret in `bytes` / `bytes_base64`; put text in
+`text` instead. Plugin standard error is discarded, and plugin standard output
+is protocol traffic, so a plugin should never print a secret there either. A
+value read through `${env:NAME}` is replaced with `***` wherever the JSON or
+text path above carries it, including the percent-encoded and base64 forms
+`Secrets` already recognizes.
+
+For external mobile platform drivers (iOS via WebDriverAgent and HarmonyOS via
+`hdc` + `uitest`) and the optional visual/replay plugin RPC hooks
+(`session/capture`, `session/synthesize_ref`, `session/synthesize_point`,
+`target_bounds`, `step_metadata`, `session_ref`), see
+[docs/mobile-plugins.md](mobile-plugins.md).
 
 #### Optional Windows background clicks
 

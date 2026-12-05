@@ -73,14 +73,9 @@ pub fn export_session(
             continue;
         }
         if !options.include_reads
-            && matches!(
-                record.action.as_str(),
-                "browser.read"
-                    | "desktop.read"
-                    | "android.read"
-                    | "android.dump"
-                    | "android.devices"
-            )
+            && (record.action.ends_with(".read")
+                || record.action.ends_with(".dump")
+                || record.action.ends_with(".devices"))
             && record.expect.is_empty()
             && record.save.is_empty()
         {
@@ -160,10 +155,10 @@ pub fn export_session(
             let ref_label = record.used_ref.as_deref().unwrap_or("target");
             let fallback_kind = if record.action.starts_with("desktop.") {
                 "UIA"
-            } else if record.action.starts_with("android.") {
-                "UI hierarchy"
-            } else {
+            } else if record.action.starts_with("browser.") {
                 "CSS"
+            } else {
+                "UI hierarchy"
             };
             yaml.push_str(&format!(
                 "  # fragile: structural {fallback_kind} path fallback for ref `{ref_label}`\n"

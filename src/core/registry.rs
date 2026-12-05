@@ -134,6 +134,9 @@ pub struct DynamicStepDefinition {
     pub args_schema: Value,
     /// Checks arguments against the same contract as [`Self::args_schema`].
     pub validate: DynamicStepValidate,
+    /// Optional interactive-session validator accepting session-only arguments
+    /// such as `ref` while keeping [`Self::validate`] strict for static cases.
+    pub validate_session: Option<DynamicStepValidate>,
     /// Checks whether the step may be retried.
     pub check_retry: DynamicCheckRetry,
     /// Reports fragile but valid arguments for `da lint`.
@@ -643,6 +646,11 @@ impl Registry {
     ) -> Result<(), StepError> {
         if let Some(validate) = self.session_validators.get(step_name) {
             return validate(args).map_err(StepError::InvalidArguments);
+        }
+        if let Some(StepEntry::Dynamic(definition)) = self.steps.get(step_name)
+            && let Some(validate_session) = &definition.validate_session
+        {
+            return validate_session(args);
         }
         let Some(definition) = self.get(step_name) else {
             return Err(StepError::InvalidArguments(format!(

@@ -2739,26 +2739,32 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
     let mut click_outcome_opt: Option<(StepReport, Option<Value>, StepRecord)> = None;
     let mut click_preview = PreviewOutcome::default();
     if req.click {
-        let (step_json, fallback_synth) = if session_kind == "android" {
-            (
-                android_visual_tap_step_json(outcome.x, outcome.y, synth_target.as_ref()),
-                None,
-            )
-        } else {
-            let click_action = if session_kind == "desktop" {
-                "desktop.click"
+        let (step_json, fallback_synth) =
+            if uses_mobile_tap_contract(effective_registry.as_ref(), &session_kind) {
+                (
+                    mobile_visual_tap_step_json(
+                        &session_kind,
+                        outcome.x,
+                        outcome.y,
+                        synth_target.as_ref(),
+                    ),
+                    None,
+                )
             } else {
-                "browser.click"
+                let click_action = if session_kind == "desktop" {
+                    "desktop.click"
+                } else {
+                    "browser.click"
+                };
+                (
+                    json!({
+                        click_action: {
+                            "at": at_value,
+                        }
+                    }),
+                    synth_target.as_ref(),
+                )
             };
-            (
-                json!({
-                    click_action: {
-                        "at": at_value,
-                    }
-                }),
-                synth_target.as_ref(),
-            )
-        };
         let step_text = step_json.to_string();
         let step = match case::parse_single_step(&step_text) {
             Ok(step) => step,
@@ -3599,11 +3605,24 @@ fn handle_extract(req: ExtractRequest, registry: &Registry) -> SessionResponse {
     }
 }
 
-fn android_visual_tap_step_json(x: f64, y: f64, synth: Option<&SynthesizedTarget>) -> Value {
+fn uses_mobile_tap_contract(registry: &Registry, session_kind: &str) -> bool {
+    !matches!(session_kind, "browser" | "desktop" | "session")
+        && registry.get(&format!("{session_kind}.tap_on")).is_some()
+        && registry.get(&format!("{session_kind}.tap")).is_some()
+}
+
+fn mobile_visual_tap_step_json(
+    session_kind: &str,
+    x: f64,
+    y: f64,
+    synth: Option<&SynthesizedTarget>,
+) -> Value {
+    let mut outer = Map::new();
     if let Some(target) = synth
         && target.locator.is_object()
     {
-        return json!({ "android.tap_on": target.locator });
+        outer.insert(format!("{session_kind}.tap_on"), target.locator.clone());
+        return Value::Object(outer);
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     // Coordinates are validated non-negative and within screen bounds before rounding.
@@ -3611,15 +3630,19 @@ fn android_visual_tap_step_json(x: f64, y: f64, synth: Option<&SynthesizedTarget
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     // Coordinates are validated non-negative and within screen bounds before rounding.
     let py = y.round().max(0.0) as u32;
-    json!({
-        "android.tap": {
+    outer.insert(
+        format!("{session_kind}.tap"),
+        json!({
             "x": px,
             "y": py,
-        }
-    })
+        }),
+    );
+    Value::Object(outer)
 }
 
 fn act_available_actions(registry: &Registry, session_kind: &str) -> Vec<String> {
+    let mobile_plugin =
+        uses_mobile_tap_contract(registry, session_kind) && session_kind != "android";
     registry
         .names()
         .into_iter()
@@ -3628,6 +3651,11 @@ fn act_available_actions(registry: &Registry, session_kind: &str) -> Vec<String>
             "browser" => !name.starts_with("desktop.") && !name.starts_with("android."),
             "desktop" => !name.starts_with("browser.") && !name.starts_with("android."),
             "android" => !name.starts_with("browser.") && !name.starts_with("desktop."),
+            _ if mobile_plugin => {
+                !name.starts_with("browser.")
+                    && !name.starts_with("desktop.")
+                    && !name.starts_with("android.")
+            }
             _ => true,
         })
         .map(str::to_string)
@@ -3636,16 +3664,18 @@ fn act_available_actions(registry: &Registry, session_kind: &str) -> Vec<String>
 
 fn act_probe_visual_point_step(
     kind: &str,
-    x: f64,
-    y: f64,
+    point: (f64, f64),
     text: Option<&str>,
     session_kind: &str,
+    registry: &Registry,
     cached_capture: Option<&MaskedViewportCapture>,
     sessions: &mut Sessions,
 ) -> Result<(Step, Option<Step>, Value, Option<SynthesizedTarget>), HookError> {
-    if !matches!(session_kind, "browser" | "desktop" | "android") {
+    let (x, y) = point;
+    let is_mobile = uses_mobile_tap_contract(registry, session_kind);
+    if !matches!(session_kind, "browser" | "desktop") && !is_mobile {
         return Err(HookError::Environment(format!(
-            "visual coordinate action `{kind}` requires an active browser, desktop, or android session"
+            "visual coordinate action `{kind}` requires an active browser, desktop, or mobile session"
         )));
     }
     let (width, height) = if let Some(cap) = cached_capture {
@@ -3668,15 +3698,16 @@ fn act_probe_visual_point_step(
         .map(|(_, target)| target);
     let (viewport, at_value, _, _) = build_at_value(session_kind, x, y, width, height);
 
-    if session_kind == "android" {
-        let tap_json = android_visual_tap_step_json(x, y, synth_target.as_ref());
+    if is_mobile {
+        let tap_json = mobile_visual_tap_step_json(session_kind, x, y, synth_target.as_ref());
         let tap_step =
             case::parse_single_step(&tap_json.to_string()).map_err(HookError::Environment)?;
         let followup = match text {
             Some(txt) => {
-                let type_json = json!({ "android.input_text": { "text": txt } });
+                let mut outer = Map::new();
+                outer.insert(format!("{session_kind}.input_text"), json!({ "text": txt }));
                 Some(
-                    case::parse_single_step(&type_json.to_string())
+                    case::parse_single_step(&Value::Object(outer).to_string())
                         .map_err(HookError::Environment)?,
                 )
             }
@@ -4042,10 +4073,10 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
                     }
                     ActStepAction::LocateClick { x, y } => act_probe_visual_point_step(
                         "locate_click",
-                        x,
-                        y,
+                        (x, y),
                         None,
                         &session_kind,
+                        effective_registry.as_ref(),
                         masked_capture.as_ref(),
                         &mut sessions,
                     )
@@ -4063,10 +4094,10 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
                         secrets = store::secrets_from_env_names(&state.env_names);
                         act_probe_visual_point_step(
                             "locate_type",
-                            x,
-                            y,
+                            (x, y),
                             Some(&text),
                             &session_kind,
+                            effective_registry.as_ref(),
                             masked_capture.as_ref(),
                             &mut sessions,
                         )
