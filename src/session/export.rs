@@ -73,7 +73,10 @@ pub fn export_session(
             continue;
         }
         if !options.include_reads
-            && matches!(record.action.as_str(), "browser.read" | "desktop.read")
+            && matches!(
+                record.action.as_str(),
+                "browser.read" | "desktop.read" | "android.read" | "android.dump"
+            )
             && record.expect.is_empty()
             && record.save.is_empty()
         {
@@ -153,6 +156,8 @@ pub fn export_session(
             let ref_label = record.used_ref.as_deref().unwrap_or("target");
             let fallback_kind = if record.action.starts_with("desktop.") {
                 "UIA"
+            } else if record.action.starts_with("android.") {
+                "UI hierarchy"
             } else {
                 "CSS"
             };

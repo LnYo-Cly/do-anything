@@ -503,10 +503,29 @@ pub(crate) fn call_extract(
 
 /// Requests the next bounded autonomous action or terminal verdict from `genai`.
 fn build_act_step_system_prompt(
+    session_kind: &str,
     has_visual: bool,
     visual_coord_hint: &str,
     som_hint: &str,
 ) -> String {
+    if has_visual && session_kind == "android" {
+        return format!(
+            "You drive one step of a bounded Android automation loop to accomplish `goal` (see `step_index` of `max_steps`, `snapshot`, `history`, `available_actions`, and optional screenshot). Reply ONLY with a JSON object.\n\
+         When another action is needed, set `status` to \"continue\" and return ONE `action`:\n\
+         - {{\"status\":\"continue\",\"summary\":\"<short step note>\",\"action\":{{\"kind\":\"step\",\"use\":\"<action from available_actions>\",\"with\":{{...}}}},\"confidence\":<0..1 or null>}}\n\
+         - {visual_coord_hint}:\n\
+           {{\"status\":\"continue\",\"summary\":\"<short note>\",\"action\":{{\"kind\":\"locate_click\",\"x\":<number>,\"y\":<number>}},\"confidence\":<0..1 or null>}}\n\
+           OR {{\"status\":\"continue\",\"summary\":\"<short note>\",\"action\":{{\"kind\":\"locate_type\",\"x\":<number>,\"y\":<number>,\"text\":\"<text>\"}},\"confidence\":<0..1 or null>}}{som_hint}\n\
+         Android conventions:\n\
+         - Prefer `android.tap_on` with `{{\"ref\":\"eN\"}}` from `snapshot.elements` whenever the target element is listed (fast single adb tap and exports a deterministic semantic locator); otherwise use `{{\"text\":\"...\"}}`, `{{\"content_desc\":\"...\"}}`, `{{\"resource_id\":\"...\"}}`, `{{\"contains\":\"...\"}}`, or `{{\"class\":\"EditText\",\"nth\":0}}`.\n\
+         - To type text into an Android field, either use `locate_type` with the field's visual coordinates (which taps the field and types in one turn) OR tap the `EditText` `ref` first and then call `android.input_text` with `{{\"text\":\"...\"}}`.\n\
+         - To scroll or swipe tabs, use `android.swipe` with integer pixel coordinates `{{\"from_x\":...,\"from_y\":...,\"to_x\":...,\"to_y\":...,\"duration_ms\":300}}` inside `viewport` (e.g. scroll down: swipe from lower y to upper y; swipe to next right tab: swipe from right x to left x).\n\
+         - To navigate back or press enter, use `android.press` with `{{\"key\":\"back\"|\"home\"|\"enter\"}}`; to wait for an animation or element, use `android.wait` (`{{\"ms\":400}}` or a locator).\n\
+         - For opaque WebView/canvas controls missing from `snapshot.elements`, use `locate_click` or `locate_type`.\n\
+         When `goal` is complete and verified from the current screen/snapshot, return {{\"status\":\"done\",\"summary\":\"<what succeeded>\",\"reason\":\"<evidence>\",\"action\":null,\"confidence\":<0..1 or null>}}.\n\
+         If `goal` cannot succeed, return {{\"status\":\"failed\",\"summary\":\"<what blocked progress>\",\"reason\":\"<details>\",\"action\":null,\"confidence\":<0..1 or null>}}."
+        );
+    }
     if has_visual {
         format!(
             "You drive one step of a bounded interactive automation loop to accomplish `goal` (see `step_index` of `max_steps`, `snapshot`, `history`, `available_actions`, and optional masked screenshot). Reply ONLY with a JSON object.\n\
@@ -557,7 +576,8 @@ pub(crate) fn call_act_step(
         map.insert("coord_mode".to_string(), json!(effective_mode.as_str()));
     }
 
-    let has_visual = has_capture || matches!(params.session_kind, "browser" | "desktop");
+    let has_visual =
+        has_capture || matches!(params.session_kind, "browser" | "desktop" | "android");
     let has_som = has_capture && params.som_marks.is_some_and(|m| !m.is_empty());
     let visual_coord_hint = if !has_capture {
         "OR visual pixel grounding (non-negative viewport pixel `x`, `y`; pass `--screenshot` to use normalized or `bbox` coordinates)"
@@ -582,7 +602,8 @@ pub(crate) fn call_act_step(
     } else {
         ""
     };
-    let system_prompt = build_act_step_system_prompt(has_visual, visual_coord_hint, som_hint);
+    let system_prompt =
+        build_act_step_system_prompt(params.session_kind, has_visual, visual_coord_hint, som_hint);
 
     let (obj, audit) = exec_structured_op(
         spec,
@@ -1363,12 +1384,18 @@ mod tests {
 
     #[test]
     fn act_step_system_prompt_documents_browser_wait_and_async_modal_conventions() {
-        let prompt = build_act_step_system_prompt(true, "visual hint", "");
+        let prompt = build_act_step_system_prompt("browser", true, "visual hint", "");
         assert!(prompt.contains("browser.wait"));
         assert!(prompt.contains("\"timeout_ms\":5000"));
         assert!(prompt.contains("never `\"timeout\"`"));
         assert!(prompt.contains("{\"role\":\"option\",\"nth\":0}"));
         assert!(prompt.contains("focused"));
         assert!(prompt.contains("footer"));
+
+        let android_prompt = build_act_step_system_prompt("android", true, "visual hint", "");
+        assert!(android_prompt.contains("android.tap_on"));
+        assert!(android_prompt.contains("android.swipe"));
+        assert!(android_prompt.contains("android.input_text"));
+        assert!(android_prompt.contains("locate_type"));
     }
 }

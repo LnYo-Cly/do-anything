@@ -126,6 +126,20 @@ impl Adb {
         }
     }
 
+    /// Returns the explicit step-level device serial, if one was passed.
+    pub(crate) fn explicit_serial(&self) -> Option<&str> {
+        self.serial_from_step
+            .then_some(self.serial.as_deref())
+            .flatten()
+    }
+
+    /// Returns the per-command timeout in milliseconds.
+    pub(crate) fn timeout_ms(&self) -> u64 {
+        u64::try_from(self.timeout.as_millis())
+            .unwrap_or(DEFAULT_TIMEOUT_MS)
+            .clamp(1, MAX_TIMEOUT_MS)
+    }
+
     /// Runs one device command and returns its standard output as text.
     ///
     /// `action` names the work in the error message, for example "tap (10, 20)".

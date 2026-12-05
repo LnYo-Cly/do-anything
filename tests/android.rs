@@ -1327,6 +1327,356 @@ steps:
 }
 
 #[test]
+fn android_session_snapshot_ref_locate_act_extract_and_deterministic_export() {
+    // Valid 1220x2712 PNG header + minimal 1x1 IDAT payload is enough for `png_dimensions`
+    // and base64 screenshot transport in fake-adb offline tests.
+    fn fake_png(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        bytes
+    }
+
+    let work = TempDir::new("android-session-e2e");
+    let png_source = work.path().join("screen.png");
+    std::fs::write(&png_source, fake_png(1220, 2712)).expect("PNG fixture must be writable");
+    let xml_source = work.write(
+        "shop.xml",
+        r#"<hierarchy rotation="0"><node text="" class="android.widget.FrameLayout" bounds="[0,0][1220,2712]"><node text="Mobile Shop" class="android.webkit.WebView" bounds="[0,280][1220,2520]"><node text="" class="android.widget.EditText" clickable="true" bounds="[48,469][885,619]" /><node text="Search" class="android.widget.Button" clickable="true" bounds="[906,469][1173,619]" /><node text="Studio Pro ANC" class="android.widget.TextView" bounds="[93,712][498,784]" /><node text="Add to Cart" class="android.widget.Button" clickable="true" bounds="[93,889][1128,1015]" /><node text="Add to Cart" class="android.widget.Button" clickable="true" bounds="[93,1318][1128,1444]" /><node text="top-secret-pw" class="android.widget.EditText" password="true" bounds="[48,2000][885,2100]" /></node></node></hierarchy>"#,
+    );
+    let cmd_log = work.path().join("adb-cmds.log");
+    let png_text = path_str(&png_source).to_string();
+    let xml_text = path_str(&xml_source).to_string();
+    let log_text = path_str(&cmd_log).to_string();
+
+    let adb = fake_adb(
+        &work,
+        "session-adb",
+        &format!(
+            "echo \"$*\" >> '{log_text}'\nif [ \"$1\" = \"shell\" ] && [ \"$2\" = \"cmd\" ]; then\n  echo \"com.example.shop/.MainActivity\"\n  exit 0\nfi\nif [ \"$1\" = \"shell\" ] && [ \"$2\" = \"am\" ]; then\n  echo \"Status: ok\"\n  exit 0\nfi\nif [ \"$1\" = \"shell\" ] && [ \"$2\" = \"uiautomator\" ]; then\n  echo \"UI hierchary dumped to: $4\"\n  exit 0\nfi\nif [ \"$1\" = \"exec-out\" ] && [ \"$2\" = \"cat\" ]; then\n  cat '{xml_text}'\n  exit 0\nfi\nif [ \"$1\" = \"exec-out\" ] && [ \"$2\" = \"screencap\" ]; then\n  cat '{png_text}'\n  exit 0\nfi\nexit 0\n"
+        ),
+        &format!(
+            "@echo off\necho %*>>\"{log_text}\"\nif \"%~1\"==\"shell\" if \"%~2\"==\"cmd\" (\n  echo com.example.shop/.MainActivity\n  exit /b 0\n)\nif \"%~1\"==\"shell\" if \"%~2\"==\"am\" (\n  echo Status: ok\n  exit /b 0\n)\nif \"%~1\"==\"shell\" if \"%~2\"==\"uiautomator\" (\n  echo UI hierchary dumped to: %~4\n  exit /b 0\n)\nif \"%~1\"==\"exec-out\" if \"%~2\"==\"cat\" (\n  type \"{xml_text}\"\n  exit /b 0\n)\nif \"%~1\"==\"exec-out\" if \"%~2\"==\"screencap\" (\n  type \"{png_text}\"\n  exit /b 0\n)\nexit /b 0\n"
+        ),
+    );
+
+    // Deterministic mock JSON-RPC 2.0 hook returning scripted responses by call sequence:
+    // 1) locate --click (500, 1380) -> hits second "Add to Cart"
+    // 2) act iter 1 -> locate_type (400, 540) "Headphones" -> hits EditText nth 0 + input_text
+    // 3) act iter 2 -> locate_click (600, 1700) -> empty opaque WebView area -> android.tap
+    // 4) act iter 3 -> done
+    // 5) extract --screenshot -> {"name":"Studio Pro ANC","price":149.99}
+    let resp_dir = work.path().join("hook-resps");
+    std::fs::create_dir_all(&resp_dir).expect("create resp dir");
+    let responses = [
+        json!({"jsonrpc":"2.0","id":1,"result":{"x":500,"y":1380,"model":"mock-vlm"}}),
+        json!({"jsonrpc":"2.0","id":1,"result":{"status":"continue","summary":"type headphones","action":{"kind":"locate_type","x":400,"y":540,"text":"Headphones"},"model":"mock-vlm"}}),
+        json!({"jsonrpc":"2.0","id":1,"result":{"status":"continue","summary":"tap opaque area","action":{"kind":"locate_click","x":600,"y":1700},"model":"mock-vlm"}}),
+        json!({"jsonrpc":"2.0","id":1,"result":{"status":"done","summary":"completed","reason":"verified","action":null,"model":"mock-vlm"}}),
+        json!({"jsonrpc":"2.0","id":1,"result":{"data":{"name":"Studio Pro ANC","price":149.99},"model":"mock-vlm"}}),
+    ];
+    for (idx, body) in responses.iter().enumerate() {
+        let p = resp_dir.join(format!("{}.json", idx + 1));
+        std::fs::write(&p, body.to_string()).expect("write hook response");
+    }
+    let counter_file = work.path().join("hook-counter.txt");
+    let resp_dir_str = path_str(&resp_dir).to_string();
+    let counter_str = path_str(&counter_file).to_string();
+    let hook = fake_adb(
+        &work,
+        "mock-hook",
+        &format!(
+            "cat >/dev/null\nn=0\nif [ -f '{counter_str}' ]; then n=$(cat '{counter_str}'); fi\nn=$((n + 1))\necho $n > '{counter_str}'\ncat '{resp_dir_str}/'\"$n\"'.json'\n"
+        ),
+        &format!(
+            "setlocal\nset n=0\nif exist \"{counter_str}\" set /p n=<\"{counter_str}\"\nset /a n=n+1\necho !n!>\"{counter_str}\"\ntype \"{resp_dir_str}\\!n!.json\"\n"
+        ),
+    );
+    // Note: on Windows batch, delayed expansion is needed for !n!. Rewrite cleanly via `setlocal enabledelayedexpansion`.
+    #[cfg(windows)]
+    {
+        let win_script = format!(
+            "@echo off\r\nsetlocal enabledelayedexpansion\r\nset n=0\r\nif exist \"{counter_str}\" set /p n=<\"{counter_str}\"\r\nset /a n=n+1\r\n>\"{counter_str}\" echo !n!\r\ntype \"{resp_dir_str}\\!n!.json\"\r\n"
+        );
+        std::fs::write(&hook, win_script).expect("rewrite windows mock hook");
+    }
+
+    let sessions_dir = work.path().join("sessions");
+    let env = [("DA_ADB", adb.clone())];
+
+    let started = run_da_with_env(
+        work.path(),
+        &[
+            "--output",
+            "json",
+            "session",
+            "--sessions-dir",
+            path_str(&sessions_dir),
+            "start",
+            "--model-hook",
+            &hook,
+        ],
+        &env,
+    );
+    assert_eq!(exit_code(&started), Some(0), "start: {}", stdout(&started));
+    let sid = json_stdout(&started)["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_string();
+
+    // 1. Launch app inside Android session.
+    let launched = run_da_with_env(
+        work.path(),
+        &[
+            "--output",
+            "json",
+            "session",
+            "--sessions-dir",
+            path_str(&sessions_dir),
+            "step",
+            &sid,
+            "android.launch",
+            "--with",
+            r#"{"package":"com.example.shop"}"#,
+        ],
+        &env,
+    );
+    assert_eq!(
+        exit_code(&launched),
+        Some(0),
+        "launch: {} {}",
+        stdout(&launched),
+        stderr(&launched)
+    );
+
+    // 2. Capture interactive snapshot and verify refs + password redaction.
+    let snap_out = run_da_with_env(
+        work.path(),
+        &[
+            "--output",
+            "json",
+            "session",
+            "--sessions-dir",
+            path_str(&sessions_dir),
+            "snapshot",
+            &sid,
+        ],
+        &env,
+    );
+    assert_eq!(
+        exit_code(&snap_out),
+        Some(0),
+        "snapshot: {} {}",
+        stdout(&snap_out),
+        stderr(&snap_out)
+    );
+    let snap_json = json_stdout(&snap_out);
+    assert_eq!(snap_json["snapshot"]["kind"], json!("android"));
+    assert!(
+        !stdout(&snap_out).contains("top-secret-pw"),
+        "password text must never leak into snapshot"
+    );
+    let elems = snap_json["snapshot"]["elements"]
+        .as_array()
+        .expect("elements array");
+    let first_cart_ref = elems
+        .iter()
+        .find(|e| e["text"] == json!("Add to Cart"))
+        .and_then(|e| e["ref"].as_str())
+        .expect("Add to Cart ref")
+        .to_string();
+
+    // 3. Tap by session ref -> fast single adb tap + synthesized locator metadata.
+    let tap_ref = run_da_with_env(
+        work.path(),
+        &[
+            "--output",
+            "json",
+            "session",
+            "--sessions-dir",
+            path_str(&sessions_dir),
+            "step",
+            &sid,
+            "android.tap_on",
+            "--with",
+            &format!(r#"{{"ref":"{first_cart_ref}"}}"#),
+        ],
+        &env,
+    );
+    assert_eq!(
+        exit_code(&tap_ref),
+        Some(0),
+        "tap_ref: {} {}",
+        stdout(&tap_ref),
+        stderr(&tap_ref)
+    );
+
+    // 4. Visual locate --click -> synthesizes semantic android.tap_on {text: Add to Cart, nth: 1}.
+    let located = run_da_with_env(
+        work.path(),
+        &[
+            "--output",
+            "json",
+            "session",
+            "--sessions-dir",
+            path_str(&sessions_dir),
+            "locate",
+            &sid,
+            "--query",
+            "second Add to Cart",
+            "--click",
+        ],
+        &env,
+    );
+    assert_eq!(
+        exit_code(&located),
+        Some(0),
+        "locate: {} {}",
+        stdout(&located),
+        stderr(&located)
+    );
+
+    // 5. Autonomous act --screenshot -> exercises locate_type (EditText + input_text) & opaque locate_click (android.tap).
+    let acted = run_da_with_env(
+        work.path(),
+        &[
+            "--output",
+            "json",
+            "session",
+            "--sessions-dir",
+            path_str(&sessions_dir),
+            "act",
+            &sid,
+            "--screenshot",
+            "--max-steps",
+            "5",
+            "--goal",
+            "Search headphones and tap canvas",
+        ],
+        &env,
+    );
+    assert_eq!(
+        exit_code(&acted),
+        Some(0),
+        "act: {} {}",
+        stdout(&acted),
+        stderr(&acted)
+    );
+    let act_json = json_stdout(&acted);
+    assert_eq!(act_json["status"], json!("done"), "{act_json}");
+
+    // 6. Visual extract --screenshot -> returns structured product data.
+    let extracted = run_da_with_env(
+        work.path(),
+        &[
+            "--output",
+            "json",
+            "session",
+            "--sessions-dir",
+            path_str(&sessions_dir),
+            "extract",
+            &sid,
+            "--screenshot",
+            "--query",
+            "Extract product name and price",
+        ],
+        &env,
+    );
+    assert_eq!(
+        exit_code(&extracted),
+        Some(0),
+        "extract: {} {}",
+        stdout(&extracted),
+        stderr(&extracted)
+    );
+    assert_eq!(json_stdout(&extracted)["data"]["price"], json!(149.99));
+
+    // 7. Export deterministic YAML -> lint -> zero-token offline replay with `da run`!
+    let exported_yaml = work.path().join("exported-android.yaml");
+    let exp = run_da_with_env(
+        work.path(),
+        &[
+            "--output",
+            "json",
+            "session",
+            "--sessions-dir",
+            path_str(&sessions_dir),
+            "export",
+            &sid,
+            "--out",
+            path_str(&exported_yaml),
+            "--name",
+            "Android Session Export Replay",
+        ],
+        &env,
+    );
+    assert_eq!(
+        exit_code(&exp),
+        Some(0),
+        "export: {} {}",
+        stdout(&exp),
+        stderr(&exp)
+    );
+    let yaml_text = std::fs::read_to_string(&exported_yaml).expect("read exported yaml");
+    assert!(
+        !yaml_text.contains("ref:"),
+        "exported YAML must not contain session refs:\n{yaml_text}"
+    );
+    assert!(yaml_text.contains("android.launch:"), "{yaml_text}");
+    assert!(yaml_text.contains("Add to Cart"), "{yaml_text}");
+    assert!(yaml_text.contains("class: EditText"), "{yaml_text}");
+    assert!(yaml_text.contains("android.input_text:"), "{yaml_text}");
+    assert!(yaml_text.contains("Headphones"), "{yaml_text}");
+    assert!(yaml_text.contains("android.tap:"), "{yaml_text}");
+
+    let lint = run_da_in(work.path(), &["lint", path_str(&exported_yaml)]);
+    assert_eq!(
+        exit_code(&lint),
+        Some(0),
+        "exported Android YAML must pass `da lint`:\n{}\n{}",
+        stdout(&lint),
+        stderr(&lint)
+    );
+
+    let replay = run_da_with_env(
+        work.path(),
+        &[
+            "--output",
+            "json",
+            "run",
+            "--no-bundle",
+            path_str(&exported_yaml),
+        ],
+        &env,
+    );
+    assert_eq!(
+        exit_code(&replay),
+        Some(0),
+        "exported Android YAML must replay deterministically at zero tokens:\n{}\n{}",
+        stdout(&replay),
+        stderr(&replay)
+    );
+
+    let stopped = run_da_with_env(
+        work.path(),
+        &[
+            "--output",
+            "json",
+            "session",
+            "--sessions-dir",
+            path_str(&sessions_dir),
+            "stop",
+            &sid,
+        ],
+        &env,
+    );
+    assert_eq!(exit_code(&stopped), Some(0), "stop: {}", stdout(&stopped));
+}
+
+#[test]
 fn a_device_launches_a_package_and_dumps_its_tree() {
     let Some(_guard) = device_test() else {
         return;
