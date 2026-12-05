@@ -247,7 +247,7 @@ class AiClassifierGuardrailTests(unittest.TestCase):
         self.assertIn("`@helper`", notes)
         self.assertIn("<!-- lang:zh -->", notes)
 
-    def test_ai_milestone_true_allows_minor_promotion_but_never_major(self) -> None:
+    def test_ai_never_overrides_deterministic_bump_even_with_milestone_flag(self) -> None:
         commits = [detect_release.CommitInfo("bbbbbbbb", "feat(desktop): desktop automation", "", ("src/lib.rs",))]
         ai_payload = {
             "bump": "major",
@@ -260,7 +260,24 @@ class AiClassifierGuardrailTests(unittest.TestCase):
             with mock.patch("urllib.request.urlopen", return_value=self._mock_response(ai_payload)):
                 result = detect_release.maybe_classify_with_ai("0.1.0", commits, "patch", False, "", False)
         assert result is not None
-        self.assertEqual(result[0], "minor")
+        self.assertEqual(result[0], "patch")
+        assert result[2] is not None
+        self.assertIn("新增桌面端自动化驱动", result[2])
+
+    def test_ai_notes_only_json_without_bump_field_succeeds(self) -> None:
+        commits = [detect_release.CommitInfo("dddddddd", "feat(cli): add da update", "", ("src/update.rs",))]
+        ai_payload = {
+            "en": {"breaking": [], "features": ["Add `da update`"], "improvements": [], "fixes": []},
+            "zh": {"breaking": [], "features": ["新增 `da update` 自更新命令"], "improvements": [], "fixes": []},
+        }
+        with scoped_ai_env({"RELEASE_AI_API_KEY": "test-key"}):
+            with mock.patch("urllib.request.urlopen", return_value=self._mock_response(ai_payload)):
+                result = detect_release.maybe_classify_with_ai("0.2.0", commits, "patch", False, "", False)
+        assert result is not None
+        self.assertEqual(result[0], "patch")
+        assert result[2] is not None
+        self.assertIn("<!-- lang:zh -->", result[2])
+        self.assertIn("新增 `da update` 自更新命令", result[2])
 
     def test_ai_error_warning_never_leaks_relay_url(self) -> None:
         commits = [detect_release.CommitInfo("cccccccc", "fix(http): retry timeout", "", ("src/drivers/http.rs",))]
