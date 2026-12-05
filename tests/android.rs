@@ -156,6 +156,27 @@ fn run_settled(command: &mut Command) -> std::io::Result<std::process::ExitStatu
     unreachable!("the loop returns on the last attempt")
 }
 
+/// Removes a file, waiting out a transient sharing violation while the child
+/// process that just created it closes its write handle on Windows.
+fn remove_settled(path: &Path) -> std::io::Result<()> {
+    let mut delay = Duration::from_millis(10);
+    for attempt in 0..40 {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if cfg!(windows)
+                    && attempt < 39
+                    && matches!(error.raw_os_error(), Some(5 | 32)) =>
+            {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(200));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("the loop returns on the last attempt")
+}
+
 /// Times one positive-control run of a fake adb, including its descendant.
 fn calibrate_fake_adb(adb: &str, marker: &Path) -> Duration {
     let started = Instant::now();
@@ -174,7 +195,7 @@ fn calibrate_fake_adb(adb: &str, marker: &Path) -> Duration {
         natural > Duration::from_millis(700),
         "the fake adb must outlive the 400 ms deadline: {natural:?}"
     );
-    std::fs::remove_file(marker).expect("the calibration marker must be removable");
+    remove_settled(marker).expect("the calibration marker must be removable");
     // The child has written the marker; give it a moment to leave the pipes.
     std::thread::sleep(Duration::from_millis(100));
     natural
