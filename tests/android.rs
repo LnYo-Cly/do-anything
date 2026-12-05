@@ -407,34 +407,41 @@ fn the_schema_describes_every_android_step() {
         "a pixel is never negative: {}",
         schema["$defs"]["android.tap"]
     );
+    let expected_locator_one_of = json!([
+        { "required": ["text"] },
+        { "required": ["contains"] },
+        { "required": ["resource_id"] },
+        { "required": ["content_desc"] },
+        {
+            "required": ["class"],
+            "not": {
+                "anyOf": [
+                    { "required": ["text"] },
+                    { "required": ["contains"] },
+                    { "required": ["resource_id"] },
+                    { "required": ["content_desc"] }
+                ]
+            }
+        }
+    ]);
     assert_eq!(
-        schema["$defs"]["android.tap_on"]["oneOf"],
-        json!([
-            { "required": ["text"] },
-            { "required": ["resource_id"] },
-            { "required": ["content_desc"] }
-        ]),
-        "a tap has exactly one target: {}",
+        schema["$defs"]["android.tap_on"]["oneOf"], expected_locator_one_of,
+        "a tap has one target locator: {}",
         schema["$defs"]["android.tap_on"]
     );
     assert_eq!(
-        schema["$defs"]["android.read"]["oneOf"],
-        json!([
-            { "required": ["text"] },
-            { "required": ["resource_id"] },
-            { "required": ["content_desc"] }
-        ]),
-        "a read has exactly one target: {}",
+        schema["$defs"]["android.read"]["oneOf"], expected_locator_one_of,
+        "a read has one target locator: {}",
         schema["$defs"]["android.read"]
     );
+    let mut expected_wait_one_of = expected_locator_one_of
+        .as_array()
+        .expect("locator oneOf must be an array")
+        .clone();
+    expected_wait_one_of.push(json!({ "required": ["ms"] }));
     assert_eq!(
         schema["$defs"]["android.wait"]["oneOf"],
-        json!([
-            { "required": ["text"] },
-            { "required": ["resource_id"] },
-            { "required": ["content_desc"] },
-            { "required": ["ms"] }
-        ]),
+        Value::Array(expected_wait_one_of),
         "a wait has either one target or fixed ms: {}",
         schema["$defs"]["android.wait"]
     );
@@ -468,12 +475,20 @@ steps:
       content_desc: Search settings
   - android.tap_on:
       resource_id: com.android.settings:id/search_bar
+  - android.tap_on:
+      class: EditText
+      nth: 0
+  - android.tap_on:
+      text: Add to Cart
+      class: Button
+      nth: 1
   - android.wait:
-      content_desc: Result
+      contains: Result
       state: present
       poll_ms: 200
   - android.read:
-      content_desc: Result
+      contains: Result
+      nth: 0
 "#,
     );
     let output = run_da_in(work.path(), &["lint", path_str(&case)]);
@@ -1209,6 +1224,106 @@ steps:
     assert!(html.contains("Swipe (100, 800) -&gt; (100, 200)"));
     assert!(html.contains("Press back"));
     assert!(html.contains("data:image/png;base64,"));
+}
+
+#[test]
+fn contains_class_and_nth_locators_disambiguate_repeated_targets_end_to_end() {
+    let work = TempDir::new("android-locators-e2e");
+    let xml_source = work.write(
+        "shop.xml",
+        r#"<hierarchy rotation="0"><node text="" class="android.widget.FrameLayout" bounds="[0,0][1220,2712]"><node text="" class="android.widget.EditText" bounds="[48,469][885,619]" /><node text="Search" class="android.widget.TextView" bounds="[0,100][120,160]" /><node text="Search" class="android.widget.Button" bounds="[906,469][1173,619]" /><node text="Studio Pro ANC" class="android.widget.TextView" bounds="[93,712][498,784]" /><node text="Add to Cart" class="android.widget.Button" bounds="[93,889][1128,1015]" /><node text="Add to Cart" class="android.widget.Button" bounds="[93,1318][1128,1444]" /></node></hierarchy>"#,
+    );
+    let cmd_log = work.path().join("cmds.log");
+    let xml_text = path_str(&xml_source).to_string();
+    let log_text = path_str(&cmd_log).to_string();
+
+    let adb = fake_adb(
+        &work,
+        "locators-adb",
+        &format!(
+            "echo \"$*\" >> '{log_text}'\nif [ \"$1\" = \"shell\" ] && [ \"$2\" = \"uiautomator\" ]; then\n  echo \"UI hierchary dumped to: $4\"\n  exit 0\nfi\nif [ \"$1\" = \"exec-out\" ] && [ \"$2\" = \"cat\" ]; then\n  cat '{xml_text}'\n  exit 0\nfi\nexit 0\n"
+        ),
+        &format!(
+            "echo %*>>\"{log_text}\"\nif \"%~1\"==\"shell\" if \"%~2\"==\"uiautomator\" (\n  echo UI hierchary dumped to: %~4\n  exit /b 0\n)\nif \"%~1\"==\"exec-out\" if \"%~2\"==\"cat\" (\n  type \"{xml_text}\"\n  exit /b 0\n)\nexit /b 0\n"
+        ),
+    );
+
+    let pass_case = work.write(
+        "shop-pass.yaml",
+        r#"name: Android locator disambiguation
+steps:
+  - android.tap_on:
+      class: EditText
+      nth: 0
+  - android.tap_on:
+      text: Search
+      class: Button
+  - android.read:
+      contains: Studio Pro
+    expect:
+      - path: $.text
+        equals: Studio Pro ANC
+  - android.tap_on:
+      text: Add to Cart
+      nth: 1
+"#,
+    );
+    let output = run_da_with_env(
+        work.path(),
+        &[
+            "--output",
+            "json",
+            "run",
+            path_str(&pass_case),
+            "--no-bundle",
+        ],
+        &[("DA_ADB", adb.clone())],
+    );
+    assert_eq!(
+        exit_code(&output),
+        Some(0),
+        "disambiguated locator case must pass\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let cmds = std::fs::read_to_string(&cmd_log).expect("cmd log must be readable");
+    // EditText center: (48+885)/2=466, (469+619)/2=544
+    assert!(cmds.contains("input tap 466 544"), "{cmds}");
+    // Search Button center: (906+1173)/2=1039, (469+619)/2=544
+    assert!(cmds.contains("input tap 1039 544"), "{cmds}");
+    // Second Add to Cart center: (93+1128)/2=610, (1318+1444)/2=1381
+    assert!(cmds.contains("input tap 610 1381"), "{cmds}");
+
+    // Out-of-range nth fails with a clear diagnostic naming the valid range.
+    let fail_case = work.write(
+        "shop-oor.yaml",
+        r#"name: Android nth out of range
+steps:
+  - android.tap_on:
+      text: Add to Cart
+      nth: 5
+"#,
+    );
+    let oor = run_da_with_env(
+        work.path(),
+        &[
+            "--output",
+            "json",
+            "run",
+            path_str(&fail_case),
+            "--no-bundle",
+        ],
+        &[("DA_ADB", adb)],
+    );
+    assert_eq!(exit_code(&oor), Some(1), "out-of-range nth must fail");
+    let oor_report = json_stdout(&oor);
+    let err_msg = oor_report["cases"][0]["error"]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        err_msg.contains("out of range") && err_msg.contains("0..2"),
+        "unexpected error: {err_msg}"
+    );
 }
 
 #[test]

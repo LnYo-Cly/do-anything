@@ -3563,10 +3563,10 @@ transient `ERROR: could not get idle state.` failures while an animation settles
 | `android.press` | `key` (`back`, `home`, `enter`, `recent`, `delete`, `KEYCODE_*`, or `0`-`1000`); optional `serial`, `timeout_ms` | `key`, `keycode` |
 | `android.input_text` | `text`; optional `serial`, `timeout_ms` | `characters` |
 | `android.screenshot` | `path`; optional `serial`, `timeout_ms` | `path`, `bytes` |
-| `android.dump` | optional `text`, `resource_id` or `content_desc`; optional `serial`, `timeout_ms` | `count`, `nodes`, and `target` when a filter is given |
-| `android.tap_on` | `text`, `resource_id` or `content_desc`; optional `serial`, `timeout_ms` | `target`, `center` |
-| `android.read` | `text`, `resource_id` or `content_desc`; optional `serial`, `timeout_ms` | `text`, `resource_id`, `content_desc`, `class`, `bounds`, `center`, `target` |
-| `android.wait` | (`text`, `resource_id` or `content_desc`, optional `state`: `present`/`gone`, `poll_ms`) or `ms`; optional `serial`, `timeout_ms` | `waited_ms` (and `attempts`, `state`, `target` for locators) |
+| `android.dump` | optional `text`, `contains`, `resource_id`, `content_desc`, `class`, `nth`; optional `serial`, `timeout_ms` | `count`, `nodes`, and `target` when a filter is given |
+| `android.tap_on` | `text`, `contains`, `resource_id`, `content_desc` or `class` (with optional `nth`); optional `serial`, `timeout_ms` | `target`, `center` |
+| `android.read` | `text`, `contains`, `resource_id`, `content_desc` or `class` (with optional `nth`); optional `serial`, `timeout_ms` | `text`, `resource_id`, `content_desc`, `class`, `bounds`, `center`, `target` |
+| `android.wait` | (`text`, `contains`, `resource_id`, `content_desc` or `class`, optional `nth`, `state`: `present`/`gone`, `poll_ms`) or `ms`; optional `serial`, `timeout_ms` | `waited_ms` (and `attempts`, `state`, `target` for locators) |
 
 `android.launch` starts `package` with `am start -W -n package/activity` when
 an activity is named. `-W` waits until the launch finishes, so the step after

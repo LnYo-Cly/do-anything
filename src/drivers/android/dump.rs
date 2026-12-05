@@ -41,11 +41,13 @@ pub(crate) struct Node {
     pub(crate) bounds: Option<Bounds>,
 }
 
-/// How a case names one node.
+/// Primary text/id/description matcher on a UI hierarchy node.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Filter {
+pub(crate) enum PrimaryFilter {
     /// The node whose text is exactly this value, ignoring surrounding whitespace.
     Text(String),
+    /// The node whose text or content description contains this substring.
+    Contains(String),
     /// The node whose resource id is exactly this value, for example
     /// `com.example.app:id/ok`.
     ResourceId(String),
@@ -54,28 +56,138 @@ pub(crate) enum Filter {
     ContentDesc(String),
 }
 
+/// How a case names one node in the UI hierarchy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Filter {
+    pub(crate) primary: Option<PrimaryFilter>,
+    /// Optional Android class matcher: either the full class name
+    /// (`android.widget.EditText`) or its short suffix (`EditText`).
+    pub(crate) class: Option<String>,
+    /// Optional 0-based index selecting one node when multiple nodes match.
+    pub(crate) nth: Option<usize>,
+}
+
 impl Filter {
-    /// The filter as a sentence fragment, for an error message.
-    pub(crate) fn describe(&self) -> String {
-        match self {
-            Self::Text(text) => format!("with text `{}`", text.trim()),
-            Self::ResourceId(resource_id) => format!("with resource id `{resource_id}`"),
-            Self::ContentDesc(desc) => format!("with content description `{}`", desc.trim()),
+    /// Creates a filter matching exact trimmed text.
+    #[cfg(test)]
+    pub(crate) fn text(value: impl Into<String>) -> Self {
+        Self {
+            primary: Some(PrimaryFilter::Text(value.into())),
+            class: None,
+            nth: None,
         }
     }
 
-    fn matches(&self, node: &Node) -> bool {
-        match self {
-            Self::Text(text) => node
-                .text
-                .as_deref()
-                .is_some_and(|value| value.trim() == text.trim()),
-            Self::ResourceId(resource_id) => node.resource_id.as_deref() == Some(resource_id),
-            Self::ContentDesc(desc) => node
-                .content_desc
-                .as_deref()
-                .is_some_and(|value| value.trim() == desc.trim()),
+    /// Creates a filter matching a substring of text or content description.
+    #[cfg(test)]
+    pub(crate) fn contains(value: impl Into<String>) -> Self {
+        Self {
+            primary: Some(PrimaryFilter::Contains(value.into())),
+            class: None,
+            nth: None,
         }
+    }
+
+    /// Creates a filter matching an exact resource id.
+    #[cfg(test)]
+    pub(crate) fn resource_id(value: impl Into<String>) -> Self {
+        Self {
+            primary: Some(PrimaryFilter::ResourceId(value.into())),
+            class: None,
+            nth: None,
+        }
+    }
+
+    /// Creates a filter matching an exact trimmed content description.
+    #[cfg(test)]
+    pub(crate) fn content_desc(value: impl Into<String>) -> Self {
+        Self {
+            primary: Some(PrimaryFilter::ContentDesc(value.into())),
+            class: None,
+            nth: None,
+        }
+    }
+
+    /// Creates a filter matching an Android widget class name or short suffix.
+    #[cfg(test)]
+    pub(crate) fn class(value: impl Into<String>) -> Self {
+        Self {
+            primary: None,
+            class: Some(value.into()),
+            nth: None,
+        }
+    }
+
+    /// The filter as a sentence fragment, for an error message.
+    pub(crate) fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(primary) = &self.primary {
+            let fragment = match primary {
+                PrimaryFilter::Text(text) => format!("with text `{}`", text.trim()),
+                PrimaryFilter::Contains(sub) => format!("containing `{}`", sub.trim()),
+                PrimaryFilter::ResourceId(resource_id) => {
+                    format!("with resource id `{resource_id}`")
+                }
+                PrimaryFilter::ContentDesc(desc) => {
+                    format!("with content description `{}`", desc.trim())
+                }
+            };
+            parts.push(fragment);
+        }
+        if let Some(class) = &self.class {
+            let prefix = if parts.is_empty() {
+                "with class"
+            } else {
+                "and class"
+            };
+            parts.push(format!("{prefix} `{}`", class.trim()));
+        }
+        let mut description = parts.join(" ");
+        if let Some(index) = self.nth {
+            description.push_str(&format!(" (nth: {index})"));
+        }
+        description
+    }
+
+    fn matches(&self, node: &Node) -> bool {
+        if let Some(primary) = &self.primary {
+            let primary_ok = match primary {
+                PrimaryFilter::Text(text) => node
+                    .text
+                    .as_deref()
+                    .is_some_and(|value| value.trim() == text.trim()),
+                PrimaryFilter::Contains(sub) => {
+                    let needle = sub.trim();
+                    node.text
+                        .as_deref()
+                        .is_some_and(|value| value.contains(needle))
+                        || node
+                            .content_desc
+                            .as_deref()
+                            .is_some_and(|value| value.contains(needle))
+                }
+                PrimaryFilter::ResourceId(resource_id) => {
+                    node.resource_id.as_deref() == Some(resource_id)
+                }
+                PrimaryFilter::ContentDesc(desc) => node
+                    .content_desc
+                    .as_deref()
+                    .is_some_and(|value| value.trim() == desc.trim()),
+            };
+            if !primary_ok {
+                return false;
+            }
+        }
+        if let Some(class) = &self.class {
+            let wanted = class.trim();
+            let class_ok = node.class.as_deref().is_some_and(|actual| {
+                actual == wanted || actual.rsplit('.').next() == Some(wanted)
+            });
+            if !class_ok {
+                return false;
+            }
+        }
+        self.primary.is_some() || self.class.is_some()
     }
 }
 
@@ -106,31 +218,41 @@ pub(crate) fn viewport_bounds(nodes: &[Node]) -> Option<(u32, u32)> {
 pub(crate) enum ResolveError {
     /// No node matched.
     NotFound,
-    /// Several nodes matched; their indexes in document order.
+    /// Several nodes matched without an explicit `nth`; their indexes in document order.
     Ambiguous(Vec<usize>),
+    /// An explicit `nth` index exceeded the number of matched nodes.
+    OutOfRange { index: usize, count: usize },
 }
 
 /// Finds the one node the filter names.
 ///
-/// A filter that matches two nodes is an error rather than the first match:
-/// silently tapping the first of two `OK` buttons is how a case passes while
-/// testing the wrong screen.
+/// Without `nth`, a filter that matches two nodes is an error rather than the
+/// first match: silently tapping the first of two `OK` buttons is how a case
+/// passes while testing the wrong screen. Passing `nth` selects the 0-based
+/// match in document order when repeated siblings are expected.
 pub(crate) fn resolve<'a>(nodes: &'a [Node], filter: &Filter) -> Result<&'a Node, ResolveError> {
-    let mut matches = nodes
+    let matches: Vec<usize> = nodes
         .iter()
         .enumerate()
         .filter(|(_, node)| filter.matches(node))
-        .map(|(index, _)| index);
-    let Some(first) = matches.next() else {
+        .map(|(index, _)| index)
+        .collect();
+    if matches.is_empty() {
         return Err(ResolveError::NotFound);
-    };
-    let rest: Vec<usize> = matches.collect();
-    if rest.is_empty() {
-        return Ok(&nodes[first]);
     }
-    let mut all = vec![first];
-    all.extend(rest);
-    Err(ResolveError::Ambiguous(all))
+    if let Some(index) = filter.nth {
+        return matches
+            .get(index)
+            .map(|&node_index| &nodes[node_index])
+            .ok_or(ResolveError::OutOfRange {
+                index,
+                count: matches.len(),
+            });
+    }
+    if matches.len() == 1 {
+        return Ok(&nodes[matches[0]]);
+    }
+    Err(ResolveError::Ambiguous(matches))
 }
 
 /// Parses every `<node>` of a dump, in document order.
@@ -405,14 +527,14 @@ mod tests {
     fn a_text_filter_names_exactly_one_node() {
         let nodes = parse(DUMP).expect("the sample dump must parse");
 
-        let found = resolve(&nodes, &Filter::Text("Network & internet".to_string()))
-            .expect("the text is in the dump");
+        let found =
+            resolve(&nodes, &Filter::text("Network & internet")).expect("the text is in the dump");
         assert_eq!(
             found.resource_id.as_deref(),
             Some("com.android.settings:id/homepage_title")
         );
 
-        let padded = resolve(&nodes, &Filter::Text("  Search settings  ".to_string()))
+        let padded = resolve(&nodes, &Filter::text("  Search settings  "))
             .expect("surrounding whitespace is ignored");
         assert_eq!(padded.class.as_deref(), Some("android.widget.TextView"));
     }
@@ -422,7 +544,7 @@ mod tests {
         let nodes = parse(DUMP).expect("the sample dump must parse");
         let found = resolve(
             &nodes,
-            &Filter::ResourceId("com.android.settings:id/search_bar".to_string()),
+            &Filter::resource_id("com.android.settings:id/search_bar"),
         )
         .expect("the resource id is in the dump");
         assert_eq!(found.text.as_deref(), Some("Search settings"));
@@ -432,11 +554,11 @@ mod tests {
     fn a_filter_that_names_nothing_reports_that_nothing_matched() {
         let nodes = parse(DUMP).expect("the sample dump must parse");
         assert_eq!(
-            resolve(&nodes, &Filter::Text("No such label".to_string())),
+            resolve(&nodes, &Filter::text("No such label")),
             Err(ResolveError::NotFound)
         );
         assert_eq!(
-            resolve(&nodes, &Filter::ResourceId("app:id/missing".to_string())),
+            resolve(&nodes, &Filter::resource_id("app:id/missing")),
             Err(ResolveError::NotFound)
         );
     }
@@ -449,7 +571,7 @@ mod tests {
         .expect("the dump must parse");
 
         assert_eq!(
-            resolve(&nodes, &Filter::Text("OK".to_string())),
+            resolve(&nodes, &Filter::text("OK")),
             Err(ResolveError::Ambiguous(vec![0, 1]))
         );
     }
@@ -477,32 +599,103 @@ mod tests {
 
     #[test]
     fn the_filter_reads_how_it_names_a_node() {
+        assert_eq!(Filter::text(" OK ").describe(), "with text `OK`");
         assert_eq!(
-            Filter::Text(" OK ".to_string()).describe(),
-            "with text `OK`"
+            Filter::contains(" Studio ").describe(),
+            "containing `Studio`"
         );
         assert_eq!(
-            Filter::ResourceId("app:id/ok".to_string()).describe(),
+            Filter::resource_id("app:id/ok").describe(),
             "with resource id `app:id/ok`"
         );
         assert_eq!(
-            Filter::ContentDesc(" Clear ".to_string()).describe(),
+            Filter::content_desc(" Clear ").describe(),
             "with content description `Clear`"
+        );
+        assert_eq!(
+            Filter::class("EditText").describe(),
+            "with class `EditText`"
+        );
+        let combined = Filter {
+            primary: Some(PrimaryFilter::Text("Add to Cart".to_string())),
+            class: Some("Button".to_string()),
+            nth: Some(1),
+        };
+        assert_eq!(
+            combined.describe(),
+            "with text `Add to Cart` and class `Button` (nth: 1)"
         );
     }
 
     #[test]
     fn a_content_desc_filter_names_exactly_one_node() {
         let nodes = parse(DUMP).expect("the sample dump must parse");
-        let found = resolve(&nodes, &Filter::ContentDesc("  Search  ".to_string()))
+        let found = resolve(&nodes, &Filter::content_desc("  Search  "))
             .expect("the content description is in the dump");
         assert_eq!(
             found.resource_id.as_deref(),
             Some("com.android.settings:id/search_bar")
         );
         assert_eq!(
-            resolve(&nodes, &Filter::ContentDesc("No such desc".to_string())),
+            resolve(&nodes, &Filter::content_desc("No such desc")),
             Err(ResolveError::NotFound)
+        );
+    }
+
+    #[test]
+    fn contains_class_and_nth_disambiguate_repeated_widgets() {
+        let shop = r#"<hierarchy rotation="0">
+            <node index="0" text="" class="android.widget.EditText" bounds="[48,469][885,619]" />
+            <node index="1" text="Search" class="android.widget.TextView" bounds="[0,0][100,40]" />
+            <node index="2" text="Search" class="android.widget.Button" bounds="[906,469][1173,619]" />
+            <node index="3" text="Studio Pro ANC" content-desc="" class="android.widget.TextView" bounds="[93,712][498,784]" />
+            <node index="4" text="Add to Cart" class="android.widget.Button" bounds="[93,889][1128,1015]" />
+            <node index="5" text="Add to Cart" class="android.widget.Button" bounds="[93,1318][1128,1444]" />
+        </hierarchy>"#;
+        let nodes = parse(shop).expect("shop hierarchy must parse");
+
+        // Short class suffix matches EditText.
+        let edit = resolve(&nodes, &Filter::class("EditText")).expect("unique EditText");
+        assert_eq!(edit.bounds.expect("bounds").left, 48);
+
+        // Full class name combined with text disambiguates Button vs TextView.
+        let search_btn = resolve(
+            &nodes,
+            &Filter {
+                primary: Some(PrimaryFilter::Text("Search".to_string())),
+                class: Some("Button".to_string()),
+                nth: None,
+            },
+        )
+        .expect("Search Button must be unique");
+        assert_eq!(search_btn.bounds.expect("bounds").left, 906);
+
+        // Substring contains matches partial text.
+        let studio = resolve(&nodes, &Filter::contains("Studio Pro")).expect("contains match");
+        assert_eq!(studio.text.as_deref(), Some("Studio Pro ANC"));
+
+        // 0-based nth selects repeated sibling cleanly and reports OutOfRange.
+        let second_cart = resolve(
+            &nodes,
+            &Filter {
+                primary: Some(PrimaryFilter::Text("Add to Cart".to_string())),
+                class: None,
+                nth: Some(1),
+            },
+        )
+        .expect("second Add to Cart");
+        assert_eq!(second_cart.bounds.expect("bounds").top, 1318);
+
+        assert_eq!(
+            resolve(
+                &nodes,
+                &Filter {
+                    primary: Some(PrimaryFilter::Text("Add to Cart".to_string())),
+                    class: None,
+                    nth: Some(2),
+                },
+            ),
+            Err(ResolveError::OutOfRange { index: 2, count: 2 })
         );
     }
 }

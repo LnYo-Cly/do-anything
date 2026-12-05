@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use self::adb::{Adb, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS};
-use self::dump::{Filter, Node, ResolveError};
+use self::dump::{Filter, Node, PrimaryFilter, ResolveError};
 use crate::core::paths;
 use crate::core::registry::{
     Registry, StepDefinition, StepError, allow_retry, disallow_retry, no_lint_warnings,
@@ -215,14 +215,22 @@ fn screenshot_step() -> Result<StepDefinition, String> {
 fn dump_step() -> Result<StepDefinition, String> {
     let mut definition = step::<DumpArgs>(
         STEP_NAMES[4],
-        "Dumps the UI hierarchy and returns its `nodes` — each with `text`, `resource_id`, `content_desc`, `class`, `bounds` and `center` — plus, when `text`, `resource_id` or `content_desc` is given, the one node it names as `target`; one dump costs about two seconds.",
+        "Dumps the UI hierarchy and returns its `nodes` — each with `text`, `resource_id`, `content_desc`, `class`, `bounds` and `center` — plus, when a locator (`text`, `contains`, `resource_id`, `content_desc` or `class`, optionally qualified by `nth`) is given, the resolved node as `target`; one dump costs about two seconds.",
         validate_dump,
         run_dump,
     )?;
     strings(
         &mut definition.args_schema,
-        &["text", "resource_id", "content_desc", "serial"],
+        &[
+            "text",
+            "contains",
+            "resource_id",
+            "content_desc",
+            "class",
+            "serial",
+        ],
     );
+    integers(&mut definition.args_schema, &["nth"]);
     definition.check_retry = allow_retry;
     Ok(definition)
 }
@@ -231,23 +239,24 @@ fn dump_step() -> Result<StepDefinition, String> {
 fn tap_on_step() -> Result<StepDefinition, String> {
     let mut definition = step::<TapOnArgs>(
         STEP_NAMES[5],
-        "Dumps the UI hierarchy, resolves the one node `text`, `resource_id` or `content_desc` names and taps its centre, returning the `target` and the `center` it tapped; it costs the two seconds of `android.dump`.",
+        "Dumps the UI hierarchy, resolves the node named by `text`, `contains`, `resource_id`, `content_desc` or `class` (with optional `nth` disambiguation) and taps its centre, returning the `target` and the `center` it tapped; it costs the two seconds of `android.dump`.",
         validate_tap_on,
         run_tap_on,
     )?;
     strings(
         &mut definition.args_schema,
-        &["text", "resource_id", "content_desc", "serial"],
+        &[
+            "text",
+            "contains",
+            "resource_id",
+            "content_desc",
+            "class",
+            "serial",
+        ],
     );
+    integers(&mut definition.args_schema, &["nth"]);
     if let Value::Object(entries) = &mut definition.args_schema {
-        entries.insert(
-            "oneOf".to_string(),
-            json!([
-                { "required": ["text"] },
-                { "required": ["resource_id"] },
-                { "required": ["content_desc"] }
-            ]),
-        );
+        entries.insert("oneOf".to_string(), locator_one_of(false));
     }
     Ok(definition)
 }
@@ -280,23 +289,24 @@ fn press_step() -> Result<StepDefinition, String> {
 fn read_step() -> Result<StepDefinition, String> {
     let mut definition = step::<ReadArgs>(
         STEP_NAMES[8],
-        "Dumps the UI hierarchy, resolves the one node `text`, `resource_id` or `content_desc` names and returns its `text`, `resource_id`, `content_desc`, `class`, `bounds`, `center` and `target`.",
+        "Dumps the UI hierarchy, resolves the node named by `text`, `contains`, `resource_id`, `content_desc` or `class` (with optional `nth`) and returns its `text`, `resource_id`, `content_desc`, `class`, `bounds`, `center` and `target`.",
         validate_read,
         run_read,
     )?;
     strings(
         &mut definition.args_schema,
-        &["text", "resource_id", "content_desc", "serial"],
+        &[
+            "text",
+            "contains",
+            "resource_id",
+            "content_desc",
+            "class",
+            "serial",
+        ],
     );
+    integers(&mut definition.args_schema, &["nth"]);
     if let Value::Object(entries) = &mut definition.args_schema {
-        entries.insert(
-            "oneOf".to_string(),
-            json!([
-                { "required": ["text"] },
-                { "required": ["resource_id"] },
-                { "required": ["content_desc"] }
-            ]),
-        );
+        entries.insert("oneOf".to_string(), locator_one_of(false));
     }
     definition.check_retry = allow_retry;
     Ok(definition)
@@ -306,27 +316,56 @@ fn read_step() -> Result<StepDefinition, String> {
 fn wait_step() -> Result<StepDefinition, String> {
     let mut definition = step::<WaitArgs>(
         STEP_NAMES[9],
-        "Waits until a UI node matching `text`, `resource_id` or `content_desc` reaches `state` (`present` or `gone`), retrying across transient animation idle errors up to `timeout_ms`, or sleeps for a fixed `ms` duration.",
+        "Waits until a UI node matching `text`, `contains`, `resource_id`, `content_desc` or `class` (with optional `nth`) reaches `state` (`present` or `gone`), retrying across transient animation idle errors up to `timeout_ms`, or sleeps for a fixed `ms` duration.",
         validate_wait,
         run_wait,
     )?;
     strings(
         &mut definition.args_schema,
-        &["text", "resource_id", "content_desc", "serial"],
+        &[
+            "text",
+            "contains",
+            "resource_id",
+            "content_desc",
+            "class",
+            "serial",
+        ],
     );
+    integers(&mut definition.args_schema, &["nth", "ms"]);
     if let Value::Object(entries) = &mut definition.args_schema {
-        entries.insert(
-            "oneOf".to_string(),
-            json!([
-                { "required": ["text"] },
-                { "required": ["resource_id"] },
-                { "required": ["content_desc"] },
-                { "required": ["ms"] }
-            ]),
-        );
+        entries.insert("oneOf".to_string(), locator_one_of(true));
     }
     definition.check_retry = allow_retry;
     Ok(definition)
+}
+
+/// Builds the JSON Schema `oneOf` branches for Android node locators.
+///
+/// Primary locators (`text`, `contains`, `resource_id`, `content_desc`) are
+/// mutually exclusive. `class` may be combined with any primary locator to
+/// narrow it, or used on its own (for example `class: EditText, nth: 0`).
+fn locator_one_of(include_ms: bool) -> Value {
+    let mut branches = vec![
+        json!({ "required": ["text"] }),
+        json!({ "required": ["contains"] }),
+        json!({ "required": ["resource_id"] }),
+        json!({ "required": ["content_desc"] }),
+        json!({
+            "required": ["class"],
+            "not": {
+                "anyOf": [
+                    { "required": ["text"] },
+                    { "required": ["contains"] },
+                    { "required": ["resource_id"] },
+                    { "required": ["content_desc"] }
+                ]
+            }
+        }),
+    ];
+    if include_ms {
+        branches.push(json!({ "required": ["ms"] }));
+    }
+    Value::Array(branches)
 }
 
 /// Builds one step from its argument type.
@@ -360,6 +399,18 @@ fn strings(schema: &mut Value, fields: &[&str]) {
     for field in fields {
         if let Some(property) = properties.get_mut(*field).and_then(Value::as_object_mut) {
             property.insert("type".to_string(), json!("string"));
+        }
+    }
+}
+
+/// Makes optional integer properties plain integers in the emitted schema.
+fn integers(schema: &mut Value, fields: &[&str]) {
+    let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for field in fields {
+        if let Some(property) = properties.get_mut(*field).and_then(Value::as_object_mut) {
+            property.insert("type".to_string(), json!("integer"));
         }
     }
 }
@@ -453,19 +504,31 @@ struct ScreenshotArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct DumpArgs {
-    /// Text that must name exactly one node, for example `Search settings`.
+    /// Text that must name one node, for example `Search settings`.
     #[schemars(extend("minLength" = 1))]
     #[serde(default)]
     text: Option<String>,
-    /// Resource id that must name exactly one node, for example
+    /// Substring matched against a node's `text` or `content_desc`.
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    contains: Option<String>,
+    /// Resource id that must name one node, for example
     /// `com.android.settings:id/search_bar`.
     #[schemars(extend("minLength" = 1))]
     #[serde(default)]
     resource_id: Option<String>,
-    /// Content description (`content-desc`) that must name exactly one node.
+    /// Content description (`content-desc`) that must name one node.
     #[schemars(extend("minLength" = 1))]
     #[serde(default)]
     content_desc: Option<String>,
+    /// Android widget class name (`android.widget.EditText`) or short suffix (`EditText`).
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    class: Option<String>,
+    /// Optional 0-based match index when multiple nodes match the locator.
+    #[schemars(extend("minimum" = 0))]
+    #[serde(default)]
+    nth: Option<usize>,
     /// Device serial for this step; overrides `DA_ANDROID_SERIAL`.
     #[schemars(extend("minLength" = 1))]
     #[serde(default)]
@@ -481,15 +544,25 @@ struct DumpArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct TapOnArgs {
-    /// Text that must name exactly one node.
+    /// Exact trimmed text of the node to tap.
     #[serde(default)]
     text: Option<String>,
-    /// Resource id that must name exactly one node.
+    /// Substring matched against a node's `text` or `content_desc`.
+    #[serde(default)]
+    contains: Option<String>,
+    /// Exact resource id of the node to tap.
     #[serde(default)]
     resource_id: Option<String>,
-    /// Content description (`content-desc`) that must name exactly one node.
+    /// Exact trimmed content description (`content-desc`) of the node to tap.
     #[serde(default)]
     content_desc: Option<String>,
+    /// Android widget class name (`android.widget.Button`) or short suffix (`Button`).
+    #[serde(default)]
+    class: Option<String>,
+    /// Optional 0-based match index when multiple nodes match the locator.
+    #[schemars(extend("minimum" = 0))]
+    #[serde(default)]
+    nth: Option<usize>,
     /// Device serial for this step; overrides `DA_ANDROID_SERIAL`.
     #[schemars(extend("minLength" = 1))]
     #[serde(default)]
@@ -555,15 +628,25 @@ struct PressArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ReadArgs {
-    /// Text that must name exactly one node.
+    /// Exact trimmed text of the node to read.
     #[serde(default)]
     text: Option<String>,
-    /// Resource id that must name exactly one node.
+    /// Substring matched against a node's `text` or `content_desc`.
+    #[serde(default)]
+    contains: Option<String>,
+    /// Exact resource id of the node to read.
     #[serde(default)]
     resource_id: Option<String>,
-    /// Content description (`content-desc`) that must name exactly one node.
+    /// Exact trimmed content description (`content-desc`) of the node to read.
     #[serde(default)]
     content_desc: Option<String>,
+    /// Android widget class name (`android.widget.TextView`) or short suffix (`TextView`).
+    #[serde(default)]
+    class: Option<String>,
+    /// Optional 0-based match index when multiple nodes match the locator.
+    #[schemars(extend("minimum" = 0))]
+    #[serde(default)]
+    nth: Option<usize>,
     /// Device serial for this step; overrides `DA_ANDROID_SERIAL`.
     #[schemars(extend("minLength" = 1))]
     #[serde(default)]
@@ -604,15 +687,25 @@ fn default_wait_poll_ms() -> u64 {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct WaitArgs {
-    /// Text of the node to wait for.
+    /// Exact trimmed text of the node to wait for.
     #[serde(default)]
     text: Option<String>,
-    /// Resource id of the node to wait for.
+    /// Substring matched against a node's `text` or `content_desc`.
+    #[serde(default)]
+    contains: Option<String>,
+    /// Exact resource id of the node to wait for.
     #[serde(default)]
     resource_id: Option<String>,
-    /// Content description (`content-desc`) of the node to wait for.
+    /// Exact trimmed content description (`content-desc`) of the node to wait for.
     #[serde(default)]
     content_desc: Option<String>,
+    /// Android widget class name (`android.widget.Button`) or short suffix (`Button`).
+    #[serde(default)]
+    class: Option<String>,
+    /// Optional 0-based match index when multiple nodes match the locator.
+    #[schemars(extend("minimum" = 0))]
+    #[serde(default)]
+    nth: Option<usize>,
     /// Whether to wait until the target is `present` (default) or `gone`.
     #[serde(default)]
     state: Option<WaitState>,
@@ -770,48 +863,72 @@ fn check_screenshot(args: &ScreenshotArgs) -> Result<(), String> {
     Ok(())
 }
 
-/// Checks optional exclusive target locators (`text`, `resource_id`, `content_desc`).
+/// Borrowed locator arguments shared across `android.dump`, `android.tap_on`,
+/// `android.read`, and `android.wait`.
+struct LocatorInput<'a> {
+    text: Option<&'a str>,
+    contains: Option<&'a str>,
+    resource_id: Option<&'a str>,
+    content_desc: Option<&'a str>,
+    class: Option<&'a str>,
+    nth: Option<usize>,
+}
+
+/// Checks optional target locators (`text`, `contains`, `resource_id`,
+/// `content_desc`, `class`, and optional 0-based `nth`).
 fn check_optional_locator(
-    text: Option<&str>,
-    resource_id: Option<&str>,
-    content_desc: Option<&str>,
+    input: &LocatorInput<'_>,
     purpose: &str,
 ) -> Result<Option<Filter>, String> {
-    let text = text_argument(text, "text", "the text to resolve")?;
-    let resource_id = text_argument(resource_id, "resource_id", "the resource id to resolve")?;
+    let text = text_argument(input.text, "text", "the text to resolve")?;
+    let contains = text_argument(input.contains, "contains", "the substring to resolve")?;
+    let resource_id = text_argument(
+        input.resource_id,
+        "resource_id",
+        "the resource id to resolve",
+    )?;
     let content_desc = text_argument(
-        content_desc,
+        input.content_desc,
         "content_desc",
         "the content description to resolve",
     )?;
-    let count = usize::from(text.is_some())
+    let class = text_argument(input.class, "class", "the Android widget class to resolve")?;
+    let primary_count = usize::from(text.is_some())
+        + usize::from(contains.is_some())
         + usize::from(resource_id.is_some())
         + usize::from(content_desc.is_some());
-    if count > 1 {
+    if primary_count > 1 {
         return Err(format!(
-            "invalid arguments: give at most one of `text`, `resource_id` or `content_desc`, not both; {purpose}"
+            "invalid arguments: give at most one of `text`, `contains`, `resource_id` or `content_desc`, not both; {purpose}"
         ));
     }
-    Ok(filter_of(text, resource_id, content_desc))
-}
-
-/// Checks that exactly one of `text`, `resource_id`, or `content_desc` is provided.
-fn check_required_locator(
-    step_name: &str,
-    text: Option<&str>,
-    resource_id: Option<&str>,
-    content_desc: Option<&str>,
-    verb: &str,
-) -> Result<Filter, String> {
-    match check_optional_locator(
+    let filter = filter_of(LocatorInput {
         text,
+        contains,
         resource_id,
         content_desc,
-        &format!("a {verb} has one target"),
-    )? {
+        class,
+        nth: input.nth,
+    });
+    if filter.is_none() && input.nth.is_some() {
+        return Err(
+            "invalid arguments: `nth` requires a locator (`text`, `contains`, `resource_id`, `content_desc` or `class`)"
+                .to_string(),
+        );
+    }
+    Ok(filter)
+}
+
+/// Checks that at least one locator criterion is provided.
+fn check_required_locator(
+    step_name: &str,
+    input: &LocatorInput<'_>,
+    verb: &str,
+) -> Result<Filter, String> {
+    match check_optional_locator(input, &format!("a {verb} has one target"))? {
         Some(filter) => Ok(filter),
         None => Err(format!(
-            "invalid arguments: `{step_name}` needs `text`, `resource_id` or `content_desc` to name the node to {verb}"
+            "invalid arguments: `{step_name}` needs `text`, `contains`, `resource_id`, `content_desc` or `class` to name the node to {verb}"
         )),
     }
 }
@@ -821,9 +938,14 @@ fn check_dump(args: &DumpArgs) -> Result<(), String> {
     check_timeout(args.timeout_ms)?;
     check_serial(args.serial.as_deref())?;
     check_optional_locator(
-        args.text.as_deref(),
-        args.resource_id.as_deref(),
-        args.content_desc.as_deref(),
+        &LocatorInput {
+            text: args.text.as_deref(),
+            contains: args.contains.as_deref(),
+            resource_id: args.resource_id.as_deref(),
+            content_desc: args.content_desc.as_deref(),
+            class: args.class.as_deref(),
+            nth: args.nth,
+        },
         "a dump resolves one target",
     )?;
     Ok(())
@@ -835,9 +957,14 @@ fn check_tap_on(args: &TapOnArgs) -> Result<(), String> {
     check_serial(args.serial.as_deref())?;
     check_required_locator(
         "android.tap_on",
-        args.text.as_deref(),
-        args.resource_id.as_deref(),
-        args.content_desc.as_deref(),
+        &LocatorInput {
+            text: args.text.as_deref(),
+            contains: args.contains.as_deref(),
+            resource_id: args.resource_id.as_deref(),
+            content_desc: args.content_desc.as_deref(),
+            class: args.class.as_deref(),
+            nth: args.nth,
+        },
         "tap",
     )?;
     Ok(())
@@ -926,9 +1053,14 @@ fn check_read(args: &ReadArgs) -> Result<(), String> {
     check_serial(args.serial.as_deref())?;
     check_required_locator(
         "android.read",
-        args.text.as_deref(),
-        args.resource_id.as_deref(),
-        args.content_desc.as_deref(),
+        &LocatorInput {
+            text: args.text.as_deref(),
+            contains: args.contains.as_deref(),
+            resource_id: args.resource_id.as_deref(),
+            content_desc: args.content_desc.as_deref(),
+            class: args.class.as_deref(),
+            nth: args.nth,
+        },
         "read",
     )?;
     Ok(())
@@ -944,18 +1076,23 @@ fn check_wait(args: &WaitArgs) -> Result<(), String> {
         ));
     }
     let locator = check_optional_locator(
-        args.text.as_deref(),
-        args.resource_id.as_deref(),
-        args.content_desc.as_deref(),
+        &LocatorInput {
+            text: args.text.as_deref(),
+            contains: args.contains.as_deref(),
+            resource_id: args.resource_id.as_deref(),
+            content_desc: args.content_desc.as_deref(),
+            class: args.class.as_deref(),
+            nth: args.nth,
+        },
         "a wait resolves one target",
     )?;
     match (locator, args.ms) {
         (Some(_), Some(_)) => Err(
-            "invalid arguments: `android.wait` accepts a locator (`text`, `resource_id` or `content_desc`) or `ms`, not both"
+            "invalid arguments: `android.wait` accepts a locator (`text`, `contains`, `resource_id`, `content_desc` or `class`) or `ms`, not both"
                 .to_string(),
         ),
         (None, None) => Err(
-            "invalid arguments: `android.wait` needs a locator (`text`, `resource_id` or `content_desc`) or `ms`"
+            "invalid arguments: `android.wait` needs a locator (`text`, `contains`, `resource_id`, `content_desc` or `class`) or `ms`"
                 .to_string(),
         ),
         (None, Some(ms)) => {
@@ -1303,11 +1440,14 @@ fn run_dump(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
             "count": nodes.len(),
             "nodes": nodes_value(&nodes),
         });
-        if let Some(filter) = filter_of(
-            args.text.as_deref(),
-            args.resource_id.as_deref(),
-            args.content_desc.as_deref(),
-        ) {
+        if let Some(filter) = filter_of(LocatorInput {
+            text: args.text.as_deref(),
+            contains: args.contains.as_deref(),
+            resource_id: args.resource_id.as_deref(),
+            content_desc: args.content_desc.as_deref(),
+            class: args.class.as_deref(),
+            nth: args.nth,
+        }) {
             result["target"] = node_value(resolve_one(&nodes, &filter)?);
         }
         Ok(result)
@@ -1317,13 +1457,16 @@ fn run_dump(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
 fn run_tap_on(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
     let args: TapOnArgs = parse(args)?;
     check_tap_on(&args).map_err(StepError::InvalidArguments)?;
-    let Some(filter) = filter_of(
-        args.text.as_deref(),
-        args.resource_id.as_deref(),
-        args.content_desc.as_deref(),
-    ) else {
+    let Some(filter) = filter_of(LocatorInput {
+        text: args.text.as_deref(),
+        contains: args.contains.as_deref(),
+        resource_id: args.resource_id.as_deref(),
+        content_desc: args.content_desc.as_deref(),
+        class: args.class.as_deref(),
+        nth: args.nth,
+    }) else {
         return Err(StepError::InvalidArguments(
-            "invalid arguments: `android.tap_on` needs `text`, `resource_id` or `content_desc` to name the node to tap"
+            "invalid arguments: `android.tap_on` needs `text`, `contains`, `resource_id`, `content_desc` or `class` to name the node to tap"
                 .to_string(),
         ));
     };
@@ -1417,13 +1560,16 @@ fn run_press(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> 
 fn run_read(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
     let args: ReadArgs = parse(args)?;
     check_read(&args).map_err(StepError::InvalidArguments)?;
-    let Some(filter) = filter_of(
-        args.text.as_deref(),
-        args.resource_id.as_deref(),
-        args.content_desc.as_deref(),
-    ) else {
+    let Some(filter) = filter_of(LocatorInput {
+        text: args.text.as_deref(),
+        contains: args.contains.as_deref(),
+        resource_id: args.resource_id.as_deref(),
+        content_desc: args.content_desc.as_deref(),
+        class: args.class.as_deref(),
+        nth: args.nth,
+    }) else {
         return Err(StepError::InvalidArguments(
-            "invalid arguments: `android.read` needs `text`, `resource_id` or `content_desc` to name the node to read"
+            "invalid arguments: `android.read` needs `text`, `contains`, `resource_id`, `content_desc` or `class` to name the node to read"
                 .to_string(),
         ));
     };
@@ -1462,13 +1608,16 @@ fn run_wait(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
         }));
     }
 
-    let Some(filter) = filter_of(
-        args.text.as_deref(),
-        args.resource_id.as_deref(),
-        args.content_desc.as_deref(),
-    ) else {
+    let Some(filter) = filter_of(LocatorInput {
+        text: args.text.as_deref(),
+        contains: args.contains.as_deref(),
+        resource_id: args.resource_id.as_deref(),
+        content_desc: args.content_desc.as_deref(),
+        class: args.class.as_deref(),
+        nth: args.nth,
+    }) else {
         return Err(StepError::InvalidArguments(
-            "invalid arguments: `android.wait` needs a locator (`text`, `resource_id` or `content_desc`) or `ms`"
+            "invalid arguments: `android.wait` needs a locator (`text`, `contains`, `resource_id`, `content_desc` or `class`) or `ms`"
                 .to_string(),
         ));
     };
@@ -1517,15 +1666,24 @@ fn run_wait(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
                             last_reason =
                                 format!("no node {} in {} nodes", filter.describe(), nodes.len());
                         }
+                        (WaitState::Present, Err(ResolveError::OutOfRange { index, count })) => {
+                            last_reason = format!(
+                                "only {count} node{} matched while waiting for nth {index}",
+                                if count == 1 { "" } else { "s" }
+                            );
+                        }
                         (WaitState::Present, Err(ResolveError::Ambiguous(indexes))) => {
                             return Err(StepError::Execution(format!(
-                                "{} matched {} nodes while waiting: {}",
+                                "{} matched {} nodes while waiting; pass `nth` (0-based) or `class`: {}",
                                 filter.describe(),
                                 indexes.len(),
                                 candidates(&nodes, &indexes)
                             )));
                         }
-                        (WaitState::Gone, Err(ResolveError::NotFound)) => {
+                        (
+                            WaitState::Gone,
+                            Err(ResolveError::NotFound | ResolveError::OutOfRange { .. }),
+                        ) => {
                             return Ok(json!({
                                 "waited_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                                 "attempts": attempts,
@@ -1694,25 +1852,36 @@ fn remote_dump_path() -> String {
     )
 }
 
-/// The one target a case asked for, or `None` when it asked for none.
-///
-/// `validate` refuses multiple fields at once, so the order here is only about
-/// reading one value.
-fn filter_of(
-    text: Option<&str>,
-    resource_id: Option<&str>,
-    content_desc: Option<&str>,
-) -> Option<Filter> {
-    match (text, resource_id, content_desc) {
-        (Some(text), _, _) => Some(Filter::Text(text.trim().to_string())),
-        (None, Some(resource_id), _) => Some(Filter::ResourceId(resource_id.trim().to_string())),
-        (None, None, Some(desc)) => Some(Filter::ContentDesc(desc.trim().to_string())),
-        (None, None, None) => None,
+/// Builds a [`Filter`] from validated locator inputs, or `None` when no
+/// matching criterion was given.
+fn filter_of(input: LocatorInput<'_>) -> Option<Filter> {
+    let primary = match (
+        input.text,
+        input.contains,
+        input.resource_id,
+        input.content_desc,
+    ) {
+        (Some(text), _, _, _) => Some(PrimaryFilter::Text(text.trim().to_string())),
+        (None, Some(sub), _, _) => Some(PrimaryFilter::Contains(sub.trim().to_string())),
+        (None, None, Some(resource_id), _) => {
+            Some(PrimaryFilter::ResourceId(resource_id.trim().to_string()))
+        }
+        (None, None, None, Some(desc)) => Some(PrimaryFilter::ContentDesc(desc.trim().to_string())),
+        (None, None, None, None) => None,
+    };
+    let class = input.class.map(|c| c.trim().to_string());
+    if primary.is_none() && class.is_none() {
+        return None;
     }
+    Some(Filter {
+        primary,
+        class,
+        nth: input.nth,
+    })
 }
 
 /// Resolves exactly one node, with the message a case author needs when the
-/// filter names none or several.
+/// filter names none, several, or an out-of-range `nth`.
 fn resolve_one<'a>(nodes: &'a [Node], filter: &Filter) -> Result<&'a Node, StepError> {
     match dump::resolve(nodes, filter) {
         Ok(node) => Ok(node),
@@ -1722,10 +1891,18 @@ fn resolve_one<'a>(nodes: &'a [Node], filter: &Filter) -> Result<&'a Node, StepE
             nodes.len()
         ))),
         Err(ResolveError::Ambiguous(indexes)) => Err(StepError::Execution(format!(
-            "{} matched {} nodes; use `android.tap` with the centre of the one to tap: {}",
+            "{} matched {} nodes; pass `nth` (0-based) or `class`, or use `android.tap` with the centre of the one to tap: {}",
             filter.describe(),
             indexes.len(),
             candidates(nodes, &indexes)
+        ))),
+        Err(ResolveError::OutOfRange { index, count }) => Err(StepError::Execution(format!(
+            "{} matched only {} node{}; `nth` index {} is out of range (valid: 0..{})",
+            filter.describe(),
+            count,
+            if count == 1 { "" } else { "s" },
+            index,
+            count
         ))),
     }
 }
@@ -2220,9 +2397,18 @@ mod tests {
         );
         assert!(message.contains("not both"), "got: {message}");
 
+        let message = rejects("android.dump", json!({"text": "OK", "contains": "O"}));
+        assert!(message.contains("not both"), "got: {message}");
+
+        let message = rejects("android.dump", json!({"nth": 0}));
+        assert!(
+            message.contains("`nth` requires a locator"),
+            "got: {message}"
+        );
+
         let message = rejects("android.tap_on", json!({}));
         assert!(
-            message.contains("needs `text`, `resource_id` or `content_desc`"),
+            message.contains("needs `text`, `contains`, `resource_id`, `content_desc` or `class`"),
             "got: {message}"
         );
 
@@ -2268,21 +2454,49 @@ mod tests {
             ("android.screenshot", vec!["serial"]),
             (
                 "android.dump",
-                vec!["text", "resource_id", "content_desc", "serial"],
+                vec![
+                    "text",
+                    "contains",
+                    "resource_id",
+                    "content_desc",
+                    "class",
+                    "serial",
+                ],
             ),
             (
                 "android.tap_on",
-                vec!["text", "resource_id", "content_desc", "serial"],
+                vec![
+                    "text",
+                    "contains",
+                    "resource_id",
+                    "content_desc",
+                    "class",
+                    "serial",
+                ],
             ),
             ("android.swipe", vec!["serial"]),
             ("android.press", vec!["serial"]),
             (
                 "android.read",
-                vec!["text", "resource_id", "content_desc", "serial"],
+                vec![
+                    "text",
+                    "contains",
+                    "resource_id",
+                    "content_desc",
+                    "class",
+                    "serial",
+                ],
             ),
             (
                 "android.wait",
-                vec!["text", "resource_id", "content_desc", "serial"],
+                vec![
+                    "text",
+                    "contains",
+                    "resource_id",
+                    "content_desc",
+                    "class",
+                    "serial",
+                ],
             ),
         ] {
             let definition = registry
@@ -2445,7 +2659,27 @@ mod tests {
             json!({"content_desc": "Search", "state": "present", "poll_ms": 250}),
         );
         accepts("android.tap_on", json!({"content_desc": "Clear"}));
+        accepts("android.tap_on", json!({"contains": "Studio Pro"}));
+        accepts("android.tap_on", json!({"class": "EditText", "nth": 0}));
+        accepts(
+            "android.tap_on",
+            json!({"text": "Add to Cart", "class": "Button", "nth": 1}),
+        );
         accepts("android.dump", json!({"content_desc": "Clear"}));
+        accepts("android.read", json!({"contains": "$149", "nth": 0}));
+        accepts(
+            "android.wait",
+            json!({"class": "Button", "text": "Search", "nth": 0}),
+        );
+
+        let bad_nth = rejects("android.tap_on", json!({"nth": 0}));
+        assert!(bad_nth.contains("invalid arguments"), "got: {bad_nth}");
+
+        let bad_wait_nth = rejects("android.wait", json!({"ms": 100, "nth": 0}));
+        assert!(
+            bad_wait_nth.contains("invalid arguments"),
+            "got: {bad_wait_nth}"
+        );
 
         let bad_key = rejects("android.press", json!({"key": "back; rm -rf /"}));
         assert!(bad_key.contains("unknown Android key"), "got: {bad_key}");
