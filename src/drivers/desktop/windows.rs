@@ -832,13 +832,24 @@ impl DesktopBackend {
                     tree: tree_data,
                     node,
                 } => {
-                    let clicked_via_pattern = invoke_button_via_isolated_helper(
-                        node.native_hwnd,
-                        pid,
-                        &before_hwnds,
-                        timeout_ms,
-                        deadline,
-                    )?;
+                    // For unobstructed on-screen native buttons on the primary
+                    // monitor, prefer asynchronous mouse input first so buttons
+                    // whose click handler opens `ShowDialog` / `MessageBox` never
+                    // lock Windows's UIA server (which can block for minutes on
+                    // Windows Server 2022/2025). On off-screen, occluded,
+                    // multi-monitor, or non-input desktops, fall back cleanly to
+                    // the isolated UIA invoke helper.
+                    let mut clicked_via_pattern =
+                        self.try_onscreen_button_mouse_click(hwnd, pid, &node, timeout_ms)?;
+                    if !clicked_via_pattern {
+                        clicked_via_pattern = invoke_button_via_isolated_helper(
+                            node.native_hwnd,
+                            pid,
+                            &before_hwnds,
+                            timeout_ms,
+                            deadline,
+                        )?;
+                    }
                     return self.finish_click_resolved(
                         hwnd,
                         pid,
@@ -884,6 +895,57 @@ impl DesktopBackend {
             }
             thread::sleep(POLL_INTERVAL);
         }
+    }
+
+    fn try_onscreen_button_mouse_click(
+        &mut self,
+        hwnd: isize,
+        pid: u32,
+        node: &NodeData,
+        timeout_ms: u64,
+    ) -> Result<bool, StepError> {
+        if node.offscreen
+            || node.screen_rect.2 <= node.screen_rect.0
+            || node.screen_rect.3 <= node.screen_rect.1
+        {
+            return Ok(false);
+        }
+        let cx = node.screen_rect.0 + (node.screen_rect.2 - node.screen_rect.0) / 2;
+        let cy = node.screen_rect.1 + (node.screen_rect.3 - node.screen_rect.1) / 2;
+        if !is_point_within_primary_screen(cx, cy) {
+            return Ok(false);
+        }
+        let _lock = acquire_desktop_input_lock(timeout_ms)?;
+        let expected_rid = node.runtime_id.clone();
+        let expected_hwnd = node.native_hwnd;
+        let exit_status = self.try_child_status();
+        self.worker.exec(move |ctx| {
+            let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
+            let pt = Point::new(cx, cy);
+            let hit_matches = |automation: &UIAutomation| -> bool {
+                let Ok(hit) = automation.element_from_point(pt) else {
+                    return false;
+                };
+                if hit.get_process_id().ok() != Some(pid) {
+                    return false;
+                }
+                if !expected_rid.is_empty()
+                    && hit.get_runtime_id().ok() == Some(expected_rid.clone())
+                {
+                    return true;
+                }
+                expected_hwnd != 0
+                    && hit.get_native_window_handle().map(isize::from).ok() == Some(expected_hwnd)
+            };
+            if !hit_matches(&ctx.automation) {
+                let _ = focus_window(&win_el);
+                thread::sleep(Duration::from_millis(30));
+                if !hit_matches(&ctx.automation) {
+                    return Ok(false);
+                }
+            }
+            Ok(send_mouse_click(pt, ClickButton::Left).is_ok())
+        })?
     }
 
     // Finalizes a resolved desktop click, executing mouse fallback only when UIA patterns did not fire.
@@ -2884,6 +2946,12 @@ fn focus_window(win_el: &UIElement) -> Result<(), uiautomation::Error> {
         let _ = wp.set_window_visual_state(WindowVisualState::Normal);
     }
     win_el.set_focus()
+}
+
+fn is_point_within_primary_screen(cx: i32, cy: i32) -> bool {
+    let screen_w = winsafe::GetSystemMetrics(co::SM::CXSCREEN);
+    let screen_h = winsafe::GetSystemMetrics(co::SM::CYSCREEN);
+    cx >= 0 && cy >= 0 && cx < screen_w && cy < screen_h
 }
 
 fn send_mouse_click(pt: Point, button: ClickButton) -> Result<(), String> {

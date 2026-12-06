@@ -1641,6 +1641,7 @@ steps:
       args:
         - --title
         - \"{title}\"
+        - --onscreen
       window_title_contains: \"{title}\"
   - desktop.click:
       automation_id: openModalBtn
