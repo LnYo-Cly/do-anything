@@ -26,14 +26,15 @@ use crate::session::model_hook::{
     validate_reasoning_effort,
 };
 use crate::session::{
-    self, ActRequest, DEFAULT_ACT_MAX_STEPS, DEFAULT_WAIT_FOR_INTERVAL_MS,
-    DEFAULT_WAIT_FOR_TIMEOUT_MS, ExtractRequest, JudgeRequest, LocateRequest, MAX_ACT_MAX_STEPS,
-    MAX_WAIT_FOR_TIMEOUT_MS, MIN_WAIT_FOR_INTERVAL_MS, SelectRefAction, SelectRefRequest,
-    SessionRequest, StepInput, WaitForRequest,
+    self, ActRequest, DEFAULT_ACT_MAX_STEPS, DEFAULT_REPLAY_HEAL_MAX_STEPS,
+    DEFAULT_WAIT_FOR_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS, ExtractRequest, JudgeRequest,
+    LocateRequest, MAX_ACT_MAX_STEPS, MAX_WAIT_FOR_TIMEOUT_MS, MIN_WAIT_FOR_INTERVAL_MS,
+    ReplayOnFailure, ReplayRequest, SelectRefAction, SelectRefRequest, SessionRequest, StepInput,
+    WaitForRequest,
 };
 
 /// Names of the base tools, in the order `tools/list` reports them without server model config.
-pub const NAMES: [&str; 10] = [
+pub const NAMES: [&str; 11] = [
     "session_start",
     "step",
     "snapshot",
@@ -41,13 +42,14 @@ pub const NAMES: [&str; 10] = [
     "unfreeze_context",
     "pause_for_human",
     "resume",
+    "replay",
     "export",
     "run",
     "session_stop",
 ];
 
 /// Names of all tools exposed when `--model-hook`, `--model`, or `DA_MODEL` is configured on `da mcp`.
-pub const ALL_NAMES: [&str; 16] = [
+pub const ALL_NAMES: [&str; 17] = [
     "session_start",
     "step",
     "snapshot",
@@ -61,6 +63,7 @@ pub const ALL_NAMES: [&str; 16] = [
     "extract",
     "act",
     "wait_for",
+    "replay",
     "export",
     "run",
     "session_stop",
@@ -116,6 +119,7 @@ pub fn definitions() -> Vec<Value> {
         unfreeze_context_definition(),
         pause_for_human_definition(),
         resume_definition(),
+        replay_definition(),
         export_definition(),
         run_definition(),
         session_stop_definition(),
@@ -235,6 +239,68 @@ fn snapshot_definition() -> Value {
                     "description": "Maximum nodes included before the tree is truncated.",
                 },
             },
+        },
+    })
+}
+
+fn replay_definition() -> Value {
+    let mut properties = Map::new();
+    properties.insert(
+        "session_id".to_string(),
+        json!({"type": "string", "description": "Identifier returned by `session_start`."}),
+    );
+    properties.insert(
+        "case".to_string(),
+        json!({"type": "string", "description": "Path to a YAML case file to replay inside the live session at 0 tokens."}),
+    );
+    properties.insert(
+        "vars".to_string(),
+        json!({"type": "object", "additionalProperties": {"type": ["string", "number", "boolean"]}, "description": "Optional variable overrides merged on top of the case's `vars:` block."}),
+    );
+    properties.insert(
+        "vars_files".to_string(),
+        json!({"type": "array", "items": {"type": "string"}, "description": "Optional YAML variable files merged before `vars`."}),
+    );
+    properties.insert(
+        "from_step".to_string(),
+        json!({"type": "integer", "minimum": 1, "description": "Optional 1-based first step index to replay (defaults to 1)."}),
+    );
+    properties.insert(
+        "until_step".to_string(),
+        json!({"type": "integer", "minimum": 1, "description": "Optional 1-based inclusive last step index to replay (defaults to last step)."}),
+    );
+    properties.insert(
+        "on_failure".to_string(),
+        json!({"type": "string", "enum": ["stop", "ai-heal"], "description": "Failure mode: `stop` (default, keeps live session open at the failed step) or `ai-heal` (runs bounded local `act` recovery and continues replaying)."}),
+    );
+    properties.insert(
+        "heal_max_steps".to_string(),
+        json!({"type": "integer", "minimum": 1, "maximum": MAX_ACT_MAX_STEPS, "description": "Maximum AI steps spent healing one failed replay step when `on_failure` is `ai-heal` (default 4)."}),
+    );
+    properties.insert(
+        "screenshot".to_string(),
+        json!({"type": "boolean", "description": "Attach an input-masked PNG screenshot when `on_failure: ai-heal` triggers on a visual session."}),
+    );
+    properties.insert(
+        "som".to_string(),
+        json!({"type": "boolean", "description": "Draw Set-of-Mark badges during `ai-heal` (implies `screenshot: true`)."}),
+    );
+    properties.insert(
+        "coord_mode".to_string(),
+        json!({"type": "string", "enum": VALID_COORD_MODES, "description": "Coordinate adapter override during `ai-heal`."}),
+    );
+    insert_model_call_properties(
+        &mut properties,
+        "Maximum model/hook runtime per healing call in milliseconds (default 30000).",
+    );
+    json!({
+        "name": "replay",
+        "description": "Replays a parameterized YAML case (or 1-based step slice) inside an open session at 0 tokens while keeping live resources and saved variables active for follow-up `step`, `act`, or `export`. Pass `on_failure: \"ai-heal\"` to recover from drifted controls or unexpected popups with bounded AI steps.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["session_id", "case"],
+            "properties": properties,
         },
     })
 }
@@ -611,6 +677,7 @@ pub fn call(context: &Context, name: &str, arguments: &Map<String, Value>) -> Op
         "extract" => extract(context, arguments),
         "act" => act(context, arguments),
         "wait_for" => wait_for(context, arguments),
+        "replay" => replay(context, arguments),
         "export" => export(context, arguments),
         "run" => run(context, arguments),
         "session_stop" => session_stop(context, arguments),
@@ -1319,6 +1386,136 @@ fn optional_u64_positive(arguments: &Map<String, Value>, key: &str) -> Result<Op
             _ => Err(format!("`{key}` must be a positive integer")),
         },
     }
+}
+
+/// Replays a parameterized YAML case inside an existing live session.
+fn replay(context: &Context, arguments: &Map<String, Value>) -> ToolOutcome {
+    if let Err(message) = only(
+        arguments,
+        &[
+            "session_id",
+            "case",
+            "vars",
+            "vars_files",
+            "from_step",
+            "until_step",
+            "on_failure",
+            "heal_max_steps",
+            "screenshot",
+            "som",
+            "coord_mode",
+            "hook",
+            "hook_args",
+            "model",
+            "adapter",
+            "endpoint",
+            "api_key_env",
+            "reasoning_effort",
+            "timeout_ms",
+        ],
+    ) {
+        return ToolOutcome::failed(refusal(message));
+    }
+    let session_id = match text_argument(arguments, "session_id") {
+        Ok(value) => value,
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let case_path = match text_argument(arguments, "case") {
+        Ok(value) => PathBuf::from(value),
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let vars = match vars_argument(arguments) {
+        Ok(value) => value,
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let vars_files = match arguments.get("vars_files") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut files = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(text) = item.as_str().filter(|s| !s.trim().is_empty()) else {
+                    return ToolOutcome::failed(refusal(
+                        "`vars_files` must be an array of non-empty file paths".to_string(),
+                    ));
+                };
+                files.push(PathBuf::from(text));
+            }
+            files
+        }
+        Some(_) => {
+            return ToolOutcome::failed(refusal(
+                "`vars_files` must be an array of file paths".to_string(),
+            ));
+        }
+    };
+    let from_step = match optional_count(arguments, "from_step") {
+        Ok(value) => value,
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let until_step = match optional_count(arguments, "until_step") {
+        Ok(value) => value,
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let on_failure = match optional_text(arguments, "on_failure") {
+        Ok(Some(raw)) => match ReplayOnFailure::parse(&raw) {
+            Ok(mode) => mode,
+            Err(message) => return ToolOutcome::failed(refusal(message)),
+        },
+        Ok(None) => ReplayOnFailure::Stop,
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let heal_max_steps = match optional_count(arguments, "heal_max_steps") {
+        Ok(Some(n)) => n,
+        Ok(None) => DEFAULT_REPLAY_HEAL_MAX_STEPS,
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let screenshot = match optional_flag(arguments, "screenshot") {
+        Ok(flag) => flag.unwrap_or(false),
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let som = match optional_flag(arguments, "som") {
+        Ok(flag) => flag.unwrap_or(false),
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let coord_mode = match optional_text(arguments, "coord_mode") {
+        Ok(Some(raw)) => match CoordMode::parse(&raw) {
+            Ok(mode) => Some(mode),
+            Err(message) => return ToolOutcome::failed(refusal(message)),
+        },
+        Ok(None) => None,
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let resolved_models = match resolve_call_models(arguments, &CALL_MODEL_KEYS) {
+        Ok(models) => models,
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let timeout_ms = match optional_timeout_ms(arguments) {
+        Ok(ms) => ms,
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let base_directory = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    from_response(session::handle(
+        SessionRequest::Replay(ReplayRequest {
+            sessions_dir: context.sessions_dir.to_path_buf(),
+            id: session_id,
+            base_directory,
+            case_path,
+            vars,
+            vars_files,
+            from_step,
+            until_step,
+            on_failure,
+            heal_max_steps,
+            screenshot,
+            som,
+            coord_mode,
+            hook_override: resolved_models.hook,
+            model_override: resolved_models.model,
+            reasoning_effort_override: resolved_models.reasoning_effort,
+            timeout_ms,
+        }),
+        context.registry,
+    ))
 }
 
 /// Exports the session's passed steps as a replayable case.

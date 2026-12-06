@@ -1170,6 +1170,32 @@ pub fn run_single_step_with_observations(
     secrets: &mut Secrets,
     sessions: &mut Sessions,
 ) -> StepReport {
+    run_interactive_step_inner(step, observations, registry, vars, secrets, sessions, false)
+}
+
+/// Executes one step from a replayed YAML case inside a live interactive
+/// session, supporting declared `retry:` policies alongside `expect`, `save`,
+/// `optional`, and observations.
+pub fn run_replay_step_with_observations(
+    step: &Step,
+    observations: &[Observation],
+    registry: &Registry,
+    vars: &mut BTreeMap<String, String>,
+    secrets: &mut Secrets,
+    sessions: &mut Sessions,
+) -> StepReport {
+    run_interactive_step_inner(step, observations, registry, vars, secrets, sessions, true)
+}
+
+fn run_interactive_step_inner(
+    step: &Step,
+    observations: &[Observation],
+    registry: &Registry,
+    vars: &mut BTreeMap<String, String>,
+    secrets: &mut Secrets,
+    sessions: &mut Sessions,
+    allow_retry: bool,
+) -> StepReport {
     let started = Instant::now();
     let _ = sessions.take_target_bounds();
     let mut report = StepReport {
@@ -1189,7 +1215,7 @@ pub fn run_single_step_with_observations(
             kind: ProblemKind::InvalidInput,
             message: format!("`{}` is not a registered step", step.action),
         })?;
-        if step.retry.is_some() {
+        if step.retry.is_some() && !allow_retry {
             return Err(Problem {
                 kind: ProblemKind::InvalidInput,
                 message: format!(
@@ -1223,8 +1249,54 @@ pub fn run_single_step_with_observations(
                 case::interpolate(raw, &empty_vars, secrets).map_err(|error| error.message)
             })?
         };
-        let result = run_attempt(&definition, &args, &mut slots, sessions)?;
-        evaluate_and_save(step, result, vars)
+        let Some(policy) = &step.retry else {
+            let result = run_attempt(&definition, &args, &mut slots, sessions)?;
+            return evaluate_and_save(step, result, vars);
+        };
+        if let Err(message) = definition.check_retry(&args) {
+            return Err(Problem {
+                kind: ProblemKind::InvalidInput,
+                message: format!("`{}` {message}", step.action),
+            });
+        }
+        let deadline = Instant::now().checked_add(Duration::from_millis(policy.timeout_ms));
+        let interval = Duration::from_millis(policy.interval_ms);
+        loop {
+            match run_attempt(&definition, &args, &mut slots, sessions) {
+                Ok(result) => {
+                    let until_assertions = evaluate_all(&policy.until, &result);
+                    if until_assertions.iter().all(|item| item.passed) {
+                        let mut assertions = until_assertions;
+                        assertions.extend(evaluate_all(&step.expect, &result));
+                        let saved = if assertions.iter().all(|item| item.passed) {
+                            save_values(&step.save, &result, vars)?
+                        } else {
+                            BTreeMap::new()
+                        };
+                        return Ok(EvaluatedStep {
+                            result,
+                            assertions,
+                            saved,
+                        });
+                    }
+                    if !wait_before_next_attempt(deadline, interval) {
+                        return Ok(EvaluatedStep {
+                            result,
+                            assertions: until_assertions,
+                            saved: BTreeMap::new(),
+                        });
+                    }
+                }
+                Err(problem) => {
+                    if matches!(problem.kind, ProblemKind::Execution | ProblemKind::Timeout)
+                        && wait_before_next_attempt(deadline, interval)
+                    {
+                        continue;
+                    }
+                    return Err(problem);
+                }
+            }
+        }
     })();
 
     match outcome {

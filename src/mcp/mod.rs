@@ -82,7 +82,7 @@ const INSTRUCTIONS: &str = "\
 `da` is a declarative test runner for HTTP APIs, command-line programs, SQL databases and browsers.\n\
 Drive one interactive session: call `session_start` once (pass `preview_frames: true` to atomically write input-masked `preview.png` and `preview.json` after UI steps without adding images to LLM `content`), then `step` for every action \
 (`use` names the step, `with` holds its arguments, `expect` and `save` work as in a case file), \
-`snapshot` to inspect a browser without running a step, `pause_for_human` / `resume` to gate agent steps during human takeover, `export` to turn the passed steps into a \
+`snapshot` to inspect a browser without running a step, `pause_for_human` / `resume` to gate agent steps during human takeover, `replay` to run a parameterized YAML case (or step range) inside the live session at 0 tokens with optional bounded `ai-heal`, `export` to turn the passed steps into a \
 replayable YAML case, and `session_stop` when the session is done. `run` executes existing case \
 files or directories.\n\
 An invalid `step` returns the step's JSON Schema; fix `with` and call `step` again with the same \
