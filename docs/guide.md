@@ -1460,13 +1460,13 @@ the node they belong to and keep the parser's source snippet, including its line
 breaks and caret line, so the reported location can be read directly:
 
 ```text
-cases/login.yaml: line 6 column 9: step 1: assertion 1: unknown field(s) equal; use one of equals, not_equals, contains, exists
+cases/login.yaml: line 6 column 9: step 1: assertion 1: unknown field(s) equal; use one of equals, not_equals, contains, exists, gt, gte, lt, lte, length, matches, any_matches, all_match
  --> <input>:6:9
   |
 4 |       command: da
 5 |     expect:
 6 |       - path: $.exit_code
-  |         ^ step 1: assertion 1: unknown field(s) equal; use one of equals, not_equals, contains, exists
+  |         ^ step 1: assertion 1: unknown field(s) equal; use one of equals, not_equals, contains, exists, gt, gte, lt, lte, length, matches, any_matches, all_match
 7 |         equal: 0
   |
 cases/logout.yaml: line 2 column 1: unknown field `naem`, expected one of name, vars, project, suite, layer, tags, observe, steps
@@ -1794,6 +1794,14 @@ expression such as `$.body.items[0].id` — and exactly one comparison:
 | `not_equals` | The selected value differs from the expected JSON value. |
 | `contains` | A string contains a substring, or an array contains a value. |
 | `exists` | `true` requires a value, `false` requires none. |
+| `gt` | The selected number is strictly greater than the expected number. |
+| `gte` | The selected number is greater than or equal to the expected number. |
+| `lt` | The selected number is strictly less than the expected number. |
+| `lte` | The selected number is less than or equal to the expected number. |
+| `length` | The selected list, mapping or string has the exact expected length (Unicode scalar count for strings). |
+| `matches` | The selected mapping recursively contains all expected fields and values (extra fields such as timestamps are ignored). Requires at least one field. |
+| `any_matches` | At least one mapping in the selected list satisfies `matches`. Requires at least one field. |
+| `all_match` | The selected list is non-empty and every item is a mapping satisfying `matches`. Requires at least one field. |
 
 Except for `exists`, the path must select exactly one value; a path that matches
 nothing fails the assertion and is reported as such instead of being compared

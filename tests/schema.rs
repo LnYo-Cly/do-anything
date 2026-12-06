@@ -238,7 +238,7 @@ fn an_unknown_comparison_is_rejected() {
         "name": "Unknown comparison",
         "steps": [{
             "cli.run": {"command": "da"},
-            "expect": [{"path": "$.exit_code", "matches": 0}]
+            "expect": [{"path": "$.exit_code", "approx": 0}]
         }]
     });
 
@@ -246,6 +246,59 @@ fn an_unknown_comparison_is_rejected() {
         !validator.is_valid(&instance),
         "an unknown comparison must not validate"
     );
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn structured_comparisons_match_the_parser_and_schema() {
+    let validator = validator(schema());
+    let valid = json!({
+        "name": "Structured comparisons",
+        "steps": [{
+            "cli.run": {"command": "da"},
+            "expect": [
+                {"path": "$.count", "gt": 0},
+                {"path": "$.count", "gte": 1.5},
+                {"path": "$.count", "lt": 10},
+                {"path": "$.count", "lte": 9.5},
+                {"path": "$.items", "length": 2},
+                {"path": "$.summary", "matches": {"status": "ok"}},
+                {"path": "$.items", "any_matches": {"id": 1}},
+                {"path": "$.items", "all_match": {"active": true}}
+            ]
+        }]
+    });
+    assert!(
+        validator.is_valid(&valid),
+        "all 8 structured matchers must validate against the emitted schema"
+    );
+
+    let invalid_cases = [
+        json!({"path": "$.count", "gt": "1"}),
+        json!({"path": "$.count", "gte": true}),
+        json!({"path": "$.count", "lt": []}),
+        json!({"path": "$.count", "lte": {}}),
+        json!({"path": "$.items", "length": -1}),
+        json!({"path": "$.items", "length": 1.5}),
+        json!({"path": "$.items", "length": "2"}),
+        json!({"path": "$.summary", "matches": {}}),
+        json!({"path": "$.summary", "matches": 0}),
+        json!({"path": "$.items", "any_matches": {}}),
+        json!({"path": "$.items", "all_match": {}}),
+    ];
+    for assertion in invalid_cases {
+        let instance = json!({
+            "name": "Invalid structured comparison",
+            "steps": [{
+                "cli.run": {"command": "da"},
+                "expect": [assertion]
+            }]
+        });
+        assert!(
+            !validator.is_valid(&instance),
+            "invalid structured assertion must be rejected by the schema: {instance}"
+        );
+    }
 }
 
 #[cfg(feature = "cli")]

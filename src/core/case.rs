@@ -135,6 +135,22 @@ pub enum Matcher {
     Contains(Value),
     /// A value is present (`true`) or absent (`false`).
     Exists(bool),
+    /// The selected number is strictly greater than the expected number.
+    GreaterThan(Value),
+    /// The selected number is greater than or equal to the expected number.
+    GreaterThanOrEqual(Value),
+    /// The selected number is strictly less than the expected number.
+    LessThan(Value),
+    /// The selected number is less than or equal to the expected number.
+    LessThanOrEqual(Value),
+    /// The selected list, mapping or string has the expected length.
+    Length(usize),
+    /// The selected mapping recursively contains all expected fields and values.
+    Matches(Value),
+    /// At least one mapping in the selected list satisfies [`Self::Matches`].
+    AnyMatches(Value),
+    /// Every mapping in a non-empty selected list satisfies [`Self::Matches`].
+    AllMatch(Value),
 }
 
 impl Matcher {
@@ -145,14 +161,32 @@ impl Matcher {
             Self::NotEquals(_) => "not_equals",
             Self::Contains(_) => "contains",
             Self::Exists(_) => "exists",
+            Self::GreaterThan(_) => "gt",
+            Self::GreaterThanOrEqual(_) => "gte",
+            Self::LessThan(_) => "lt",
+            Self::LessThanOrEqual(_) => "lte",
+            Self::Length(_) => "length",
+            Self::Matches(_) => "matches",
+            Self::AnyMatches(_) => "any_matches",
+            Self::AllMatch(_) => "all_match",
         }
     }
 
     /// The expected value shown in reports.
     pub fn expected(&self) -> Value {
         match self {
-            Self::Equals(value) | Self::NotEquals(value) | Self::Contains(value) => value.clone(),
+            Self::Equals(value)
+            | Self::NotEquals(value)
+            | Self::Contains(value)
+            | Self::GreaterThan(value)
+            | Self::GreaterThanOrEqual(value)
+            | Self::LessThan(value)
+            | Self::LessThanOrEqual(value)
+            | Self::Matches(value)
+            | Self::AnyMatches(value)
+            | Self::AllMatch(value) => value.clone(),
             Self::Exists(wanted) => Value::Bool(*wanted),
+            Self::Length(len) => Value::from(*len),
         }
     }
 }
@@ -1608,7 +1642,20 @@ fn parse_positive_ms(step_label: &str, field: &str, node: Spanned<Value>) -> Res
     }
 }
 
-const COMPARISONS: [&str; 4] = ["equals", "not_equals", "contains", "exists"];
+const COMPARISONS: [&str; 12] = [
+    "equals",
+    "not_equals",
+    "contains",
+    "exists",
+    "gt",
+    "gte",
+    "lt",
+    "lte",
+    "length",
+    "matches",
+    "any_matches",
+    "all_match",
+];
 
 fn parse_expectation(
     step_label: &str,
@@ -1715,6 +1762,63 @@ fn parse_expectation(
                     message: format!(
                         "{step_label}: assertion {position}: `exists` takes true or false, found {}",
                         kind_name(&other)
+                    ),
+                });
+            }
+        },
+        "gt" | "gte" | "lt" | "lte" => {
+            if !expected.is_number() {
+                return Err(Problem {
+                    location,
+                    message: format!(
+                        "{step_label}: assertion {position}: `{comparison}` takes a number, found {}",
+                        kind_name(&expected)
+                    ),
+                });
+            }
+            match comparison {
+                "gt" => Matcher::GreaterThan(expected),
+                "gte" => Matcher::GreaterThanOrEqual(expected),
+                "lt" => Matcher::LessThan(expected),
+                _ => Matcher::LessThanOrEqual(expected),
+            }
+        }
+        "length" => match expected.as_u64().and_then(|n| usize::try_from(n).ok()) {
+            Some(len) => Matcher::Length(len),
+            None => {
+                let detail = if expected.is_number() {
+                    expected.to_string()
+                } else {
+                    kind_name(&expected).to_string()
+                };
+                return Err(Problem {
+                    location,
+                    message: format!(
+                        "{step_label}: assertion {position}: `length` takes a non-negative integer, found {detail}"
+                    ),
+                });
+            }
+        },
+        "matches" | "any_matches" | "all_match" => match &expected {
+            Value::Object(map) if map.is_empty() => {
+                return Err(Problem {
+                    location,
+                    message: format!(
+                        "{step_label}: assertion {position}: `{comparison}` requires at least one field"
+                    ),
+                });
+            }
+            Value::Object(_) => match comparison {
+                "matches" => Matcher::Matches(expected),
+                "any_matches" => Matcher::AnyMatches(expected),
+                _ => Matcher::AllMatch(expected),
+            },
+            other => {
+                return Err(Problem {
+                    location,
+                    message: format!(
+                        "{step_label}: assertion {position}: `{comparison}` takes a mapping of fields, found {}",
+                        kind_name(other)
                     ),
                 });
             }
@@ -3002,5 +3106,89 @@ steps:
         )
         .expect_err("finally step enforces the same step rules");
         assert!(structural.contains("finally step 1"), "got: {structural}");
+    }
+
+    #[test]
+    fn parses_numeric_length_and_subset_matchers_and_rejects_bad_shapes() {
+        let yaml = r#"
+name: Structured assertions
+steps:
+  - sample.read:
+      id: order
+    expect:
+      - path: $.total
+        gt: 0
+      - path: $.total
+        gte: 10.5
+      - path: $.discount
+        lt: 100
+      - path: $.discount
+        lte: 50.25
+      - path: $.items
+        length: 2
+      - path: $.summary
+        matches:
+          status: paid
+          meta:
+            source: web
+      - path: $.items
+        any_matches:
+          sku: SKU-1
+      - path: $.items
+        all_match:
+          in_stock: true
+"#;
+        let case = parse(yaml).expect("all structured matchers must parse");
+        let comparisons: Vec<&str> = case.steps[0]
+            .expect
+            .iter()
+            .map(|e| e.matcher.comparison())
+            .collect();
+        assert_eq!(
+            comparisons,
+            vec![
+                "gt",
+                "gte",
+                "lt",
+                "lte",
+                "length",
+                "matches",
+                "any_matches",
+                "all_match"
+            ]
+        );
+        assert_eq!(case.steps[0].expect[4].matcher, Matcher::Length(2));
+
+        let rejected = [
+            ("gt: \"5\"", "`gt` takes a number"),
+            ("gte: true", "`gte` takes a number"),
+            ("lt: []", "`lt` takes a number"),
+            ("lte: {}", "`lte` takes a number"),
+            ("length: -1", "`length` takes a non-negative integer"),
+            ("length: 1.5", "`length` takes a non-negative integer"),
+            ("length: \"2\"", "`length` takes a non-negative integer"),
+            ("matches: {}", "`matches` requires at least one field"),
+            ("matches: [1]", "`matches` takes a mapping of fields"),
+            (
+                "any_matches: {}",
+                "`any_matches` requires at least one field",
+            ),
+            (
+                "any_matches: \"row\"",
+                "`any_matches` takes a mapping of fields",
+            ),
+            ("all_match: {}", "`all_match` requires at least one field"),
+            ("all_match: 1", "`all_match` takes a mapping of fields"),
+        ];
+        for (line, expected_fragment) in rejected {
+            let input = format!(
+                "name: Bad\nsteps:\n  - sample.read:\n      id: a\n    expect:\n      - path: $.v\n        {line}\n"
+            );
+            let err = parse(&input).expect_err("invalid matcher value must be rejected");
+            assert!(
+                err.contains(expected_fragment),
+                "{line}: expected {expected_fragment:?}, got {err:?}"
+            );
+        }
     }
 }

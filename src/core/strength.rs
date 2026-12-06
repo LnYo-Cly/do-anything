@@ -697,13 +697,33 @@ fn compare_expectations(
 }
 
 fn matcher_weakened(base: &Matcher, cand: &Matcher) -> Option<String> {
+    use std::cmp::Ordering;
+
+    use crate::core::assert::compare_json_numbers;
+
     match (base, cand) {
-        (Matcher::Equals(_), Matcher::Contains(_) | Matcher::Exists(_) | Matcher::NotEquals(_)) => {
-            Some(format!("`equals` -> `{}`", cand.comparison()))
+        (Matcher::Equals(_), other) if !matches!(other, Matcher::Equals(_)) => {
+            Some(format!("`equals` -> `{}`", other.comparison()))
         }
-        (Matcher::Contains(_), Matcher::Exists(_) | Matcher::NotEquals(_)) => {
-            Some(format!("`contains` -> `{}`", cand.comparison()))
-        }
+        (
+            Matcher::AllMatch(_),
+            Matcher::AnyMatches(_) | Matcher::Exists(_) | Matcher::NotEquals(_),
+        ) => Some(format!("`all_match` -> `{}`", cand.comparison())),
+        (
+            Matcher::Contains(_)
+            | Matcher::Length(_)
+            | Matcher::Matches(_)
+            | Matcher::AnyMatches(_)
+            | Matcher::GreaterThan(_)
+            | Matcher::GreaterThanOrEqual(_)
+            | Matcher::LessThan(_)
+            | Matcher::LessThanOrEqual(_),
+            Matcher::Exists(_) | Matcher::NotEquals(_),
+        ) => Some(format!(
+            "`{}` -> `{}`",
+            base.comparison(),
+            cand.comparison()
+        )),
         (Matcher::Contains(Value::String(b)), Matcher::Contains(Value::String(c)))
             if b != c && b.contains(c.as_str()) =>
         {
@@ -711,12 +731,82 @@ fn matcher_weakened(base: &Matcher, cand: &Matcher) -> Option<String> {
                 "`contains` substring shortened from {b:?} to {c:?}"
             ))
         }
+        (Matcher::Matches(b), Matcher::Matches(c))
+        | (Matcher::AnyMatches(b), Matcher::AnyMatches(c))
+        | (Matcher::AllMatch(b), Matcher::AllMatch(c)) => subset_dropped_field(b, c, "")
+            .map(|field| format!("`{}` dropped expected field `{field}`", base.comparison())),
+        (Matcher::GreaterThan(b), Matcher::GreaterThan(c))
+            if compare_json_numbers(c, b) == Some(Ordering::Less) =>
+        {
+            Some(format!("`gt` bound lowered from {b} to {c}"))
+        }
+        (Matcher::GreaterThan(b), Matcher::GreaterThanOrEqual(c))
+            if matches!(
+                compare_json_numbers(c, b),
+                Some(Ordering::Less | Ordering::Equal)
+            ) =>
+        {
+            Some(format!("`gt: {b}` -> `gte: {c}`"))
+        }
+        (Matcher::GreaterThanOrEqual(b), Matcher::GreaterThanOrEqual(c))
+            if compare_json_numbers(c, b) == Some(Ordering::Less) =>
+        {
+            Some(format!("`gte` bound lowered from {b} to {c}"))
+        }
+        (Matcher::GreaterThanOrEqual(b), Matcher::GreaterThan(c))
+            if compare_json_numbers(c, b) == Some(Ordering::Less) =>
+        {
+            Some(format!("`gte: {b}` -> `gt: {c}`"))
+        }
+        (Matcher::LessThan(b), Matcher::LessThan(c))
+            if compare_json_numbers(c, b) == Some(Ordering::Greater) =>
+        {
+            Some(format!("`lt` bound raised from {b} to {c}"))
+        }
+        (Matcher::LessThan(b), Matcher::LessThanOrEqual(c))
+            if matches!(
+                compare_json_numbers(c, b),
+                Some(Ordering::Greater | Ordering::Equal)
+            ) =>
+        {
+            Some(format!("`lt: {b}` -> `lte: {c}`"))
+        }
+        (Matcher::LessThanOrEqual(b), Matcher::LessThanOrEqual(c))
+            if compare_json_numbers(c, b) == Some(Ordering::Greater) =>
+        {
+            Some(format!("`lte` bound raised from {b} to {c}"))
+        }
+        (Matcher::LessThanOrEqual(b), Matcher::LessThan(c))
+            if compare_json_numbers(c, b) == Some(Ordering::Greater) =>
+        {
+            Some(format!("`lte: {b}` -> `lt: {c}`"))
+        }
         (Matcher::NotEquals(_), Matcher::Exists(_)) => Some("`not_equals` -> `exists`".to_string()),
         (Matcher::Exists(true), Matcher::Exists(false)) => {
             Some("`exists: true` -> `exists: false`".to_string())
         }
         _ => None,
     }
+}
+
+fn subset_dropped_field(base: &Value, cand: &Value, prefix: &str) -> Option<String> {
+    let (Value::Object(base_map), Value::Object(cand_map)) = (base, cand) else {
+        return None;
+    };
+    for (key, base_val) in base_map {
+        let field = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        let Some(cand_val) = cand_map.get(key) else {
+            return Some(field);
+        };
+        if let Some(dropped) = subset_dropped_field(base_val, cand_val, &field) {
+            return Some(dropped);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -859,6 +949,119 @@ mod tests {
                 .iter()
                 .any(|finding| finding.kind == "step_deleted"),
             "replacing an action must not hide the deleted step: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn detects_weakening_of_numeric_subset_and_collection_matchers() {
+        // Weakening transitions must be reported.
+        assert!(
+            matcher_weakened(
+                &Matcher::Equals(json!(5)),
+                &Matcher::GreaterThanOrEqual(json!(5))
+            )
+            .is_some()
+        );
+        assert!(
+            matcher_weakened(
+                &Matcher::Equals(json!({"a": 1})),
+                &Matcher::Matches(json!({"a": 1}))
+            )
+            .is_some()
+        );
+        assert!(
+            matcher_weakened(
+                &Matcher::AllMatch(json!({"ok": true})),
+                &Matcher::AnyMatches(json!({"ok": true}))
+            )
+            .is_some()
+        );
+        assert!(matcher_weakened(&Matcher::Length(3), &Matcher::Exists(true)).is_some());
+        assert!(
+            matcher_weakened(
+                &Matcher::GreaterThan(json!(5)),
+                &Matcher::GreaterThan(json!(3))
+            )
+            .is_some()
+        );
+        assert!(
+            matcher_weakened(
+                &Matcher::GreaterThan(json!(5)),
+                &Matcher::GreaterThanOrEqual(json!(5))
+            )
+            .is_some()
+        );
+        assert!(
+            matcher_weakened(
+                &Matcher::GreaterThanOrEqual(json!(5)),
+                &Matcher::GreaterThan(json!(4))
+            )
+            .is_some()
+        );
+        assert!(
+            matcher_weakened(&Matcher::LessThan(json!(10)), &Matcher::LessThan(json!(20)))
+                .is_some()
+        );
+        assert!(
+            matcher_weakened(
+                &Matcher::LessThan(json!(10)),
+                &Matcher::LessThanOrEqual(json!(10))
+            )
+            .is_some()
+        );
+        assert!(
+            matcher_weakened(
+                &Matcher::LessThanOrEqual(json!(10)),
+                &Matcher::LessThan(json!(11))
+            )
+            .is_some()
+        );
+        assert!(
+            matcher_weakened(
+                &Matcher::Matches(json!({"a": 1, "meta": {"b": 2, "c": 3}})),
+                &Matcher::Matches(json!({"a": 1, "meta": {"b": 2}})),
+            )
+            .is_some_and(|msg| msg.contains("meta.c"))
+        );
+
+        // Tightening or equivalent transitions must not be reported.
+        assert!(
+            matcher_weakened(
+                &Matcher::GreaterThan(json!(5)),
+                &Matcher::GreaterThan(json!(10))
+            )
+            .is_none()
+        );
+        assert!(
+            matcher_weakened(
+                &Matcher::GreaterThanOrEqual(json!(5)),
+                &Matcher::GreaterThan(json!(5))
+            )
+            .is_none()
+        );
+        assert!(
+            matcher_weakened(&Matcher::LessThan(json!(10)), &Matcher::LessThan(json!(5))).is_none()
+        );
+        assert!(
+            matcher_weakened(
+                &Matcher::LessThanOrEqual(json!(10)),
+                &Matcher::LessThan(json!(10))
+            )
+            .is_none()
+        );
+        assert!(
+            matcher_weakened(
+                &Matcher::AnyMatches(json!({"ok": true})),
+                &Matcher::AllMatch(json!({"ok": true}))
+            )
+            .is_none()
+        );
+        assert!(
+            matcher_weakened(
+                &Matcher::Matches(json!({"a": 1})),
+                &Matcher::Matches(json!({"a": 1, "b": 2})),
+            )
+            .is_none()
         );
     }
 }
