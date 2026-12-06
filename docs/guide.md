@@ -81,6 +81,16 @@ Options, set as environment variables:
 
 You can also download an archive from [GitHub Releases](https://github.com/LnYo-Cly/do-anything/releases) yourself, extract it, and put `da` on your `PATH`. Each release includes a `SHA256SUMS` file.
 
+Cargo (crates.io, requires Rust 1.89+):
+
+```sh
+cargo install do-anything --locked
+# Include optional Android and desktop drivers:
+cargo install do-anything --locked --features android,desktop
+```
+
+The crate name is `do-anything`; it installs the `da` binary.
+
 ## Build
 
 Requires Rust 1.89 or newer (edition 2024).

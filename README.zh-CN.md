@@ -7,6 +7,7 @@
 用 YAML 写测试，用 `da` 运行，得到明确的结论、精确的退出码和机器可读的证据。
 
 [![CI](https://github.com/LnYo-Cly/do-anything/actions/workflows/ci.yml/badge.svg)](https://github.com/LnYo-Cly/do-anything/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/do-anything.svg)](https://crates.io/crates/do-anything)
 [![Release](https://img.shields.io/github/v/release/LnYo-Cly/do-anything?sort=semver)](https://github.com/LnYo-Cly/do-anything/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org)
@@ -54,6 +55,16 @@ curl -fsSL https://cdn.jsdelivr.net/gh/LnYo-Cly/do-anything@main/install.sh | sh
 ```powershell
 irm https://cdn.jsdelivr.net/gh/LnYo-Cly/do-anything@main/install.ps1 | iex
 ```
+
+**Cargo（crates.io，需要 Rust 1.89+）**
+
+```sh
+cargo install do-anything --locked
+# 可选开启 Android 和桌面端驱动：
+# cargo install do-anything --locked --features android,desktop
+```
+
+包名为 `do-anything`，安装后的命令行程序为 `da`。
 
 指定版本、下载镜像等选项见[安装说明](docs/guide.md#installation)；也可以在 [Releases](https://github.com/LnYo-Cly/do-anything/releases) 页面直接下载压缩包。
 
