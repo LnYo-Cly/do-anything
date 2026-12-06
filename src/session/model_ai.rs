@@ -527,6 +527,24 @@ fn build_act_step_system_prompt(
          If `goal` cannot succeed, return {{\"status\":\"failed\",\"summary\":\"<what blocked progress>\",\"reason\":\"<details>\",\"action\":null,\"confidence\":<0..1 or null>}}."
         );
     }
+    if has_visual && session_kind == "desktop" {
+        return format!(
+            "You drive one step of a bounded native desktop automation loop to accomplish `goal` (see `step_index` of `max_steps`, `snapshot`, `history`, `available_actions`, and optional masked screenshot). Reply ONLY with a JSON object.\n\
+         When another action is needed, set `status` to \"continue\" and return ONE `action`:\n\
+         - {{\"status\":\"continue\",\"summary\":\"<short step note>\",\"action\":{{\"kind\":\"step\",\"use\":\"<action from available_actions>\",\"with\":{{...}}}},\"confidence\":<0..1 or null>}}\n\
+         - {visual_coord_hint}:\n\
+           {{\"status\":\"continue\",\"summary\":\"<short note>\",\"action\":{{\"kind\":\"locate_click\",\"x\":<number>,\"y\":<number>}},\"confidence\":<0..1 or null>}}\n\
+           OR {{\"status\":\"continue\",\"summary\":\"<short note>\",\"action\":{{\"kind\":\"locate_type\",\"x\":<number>,\"y\":<number>,\"text\":\"<text>\"}},\"confidence\":<0..1 or null>}}{som_hint}\n\
+         Desktop conventions (`desktop.*`):\n\
+         - Prefer top-level `ref` (`{{\"ref\":\"eN\"}}`) from `snapshot.elements` whenever the target control is listed (exports a deterministic semantic locator); otherwise pass flat top-level locator fields (never nest under `target`): `automation_id`, `role` (`Button`, `Edit`, `CheckBox`, `RadioButton`, `ComboBox`, `ListItem`, `TabItem`, `MenuItem`, `Text`, `Window`), `name`, `text`, `class_name`, `within`, or `nth`.\n\
+         - Use `desktop.type` with `{{\"ref\":\"eN\",\"text\":\"...\"}}` (or a locator plus `\"text\"`, or `\"value\"` when `\"text\"` locates the control) to set text in `Edit`/`ComboBox` controls directly; note that masked inputs in screenshots still expose live non-password `value` in `snapshot.elements`.\n\
+         - Use `desktop.click` with `{{\"ref\":\"eN\"}}` (plus optional `\"button\":\"left\"|\"right\"|\"double\"`) for buttons, checkboxes, radio buttons, tabs, menu items, and owned modal dialog controls (if a modal popup blocks the main window, inspect `snapshot.elements` and dismiss it first).\n\
+         - Use `desktop.press` with `{{\"key\":\"Enter\"}}` or chords like `\"Ctrl+S\"` for keyboard shortcuts; use `desktop.wait` with a `ref` or locator plus optional `\"state\":\"present\"|\"gone\"|\"enabled\"|\"visible\"` and `\"timeout_ms\":5000` (never `\"timeout\"`); use `desktop.read` with a `ref` or locator to verify a label's `name` or control's `value`.\n\
+         - Use `locate_click` or `locate_type` only for custom-drawn canvas or pane surfaces missing from `snapshot.elements`.\n\
+         When `goal` is complete and verified from the current snapshot/screen, return {{\"status\":\"done\",\"summary\":\"<what succeeded>\",\"reason\":\"<evidence>\",\"action\":null,\"confidence\":<0..1 or null>}}.\n\
+         If `goal` cannot succeed, return {{\"status\":\"failed\",\"summary\":\"<what blocked progress>\",\"reason\":\"<details>\",\"action\":null,\"confidence\":<0..1 or null>}}."
+        );
+    }
     if has_visual {
         format!(
             "You drive one step of a bounded interactive automation loop to accomplish `goal` (see `step_index` of `max_steps`, `snapshot`, `history`, `available_actions`, and optional masked screenshot). Reply ONLY with a JSON object.\n\
@@ -1401,5 +1419,15 @@ mod tests {
         assert!(android_prompt.contains("android.swipe"));
         assert!(android_prompt.contains("android.input_text"));
         assert!(android_prompt.contains("locate_type"));
+
+        let desktop_prompt = build_act_step_system_prompt("desktop", true, "visual hint", "");
+        assert!(desktop_prompt.contains("desktop.click"));
+        assert!(desktop_prompt.contains("desktop.type"));
+        assert!(desktop_prompt.contains("desktop.press"));
+        assert!(desktop_prompt.contains("desktop.wait"));
+        assert!(desktop_prompt.contains("desktop.read"));
+        assert!(desktop_prompt.contains("automation_id"));
+        assert!(!desktop_prompt.contains("browser.click"));
+        assert!(!desktop_prompt.contains("url_contains"));
     }
 }

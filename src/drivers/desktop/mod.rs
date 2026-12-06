@@ -40,6 +40,18 @@ use crate::core::session::{Evidence, MaskedViewportCapture, Session, Sessions, S
 /// Registered session kind for native desktop automation.
 pub const SESSION_KIND: &str = "desktop";
 
+/// Enables the Windows isolated UIA invoke helper when running inside the `da` CLI binary.
+#[cfg(windows)]
+pub fn enable_internal_uia_invoke_helper() {
+    backend::enable_internal_uia_invoke_helper();
+}
+
+/// Runs the hidden Windows isolated UIA button invoke helper if invoked internally by `da`.
+#[cfg(windows)]
+pub fn maybe_run_internal_uia_invoke() -> Option<u8> {
+    backend::maybe_run_internal_uia_invoke()
+}
+
 const DEFAULT_LAUNCH_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_ATTACH_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_STEP_TIMEOUT_MS: u64 = 5_000;
