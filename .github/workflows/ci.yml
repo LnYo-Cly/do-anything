@@ -67,6 +67,10 @@ jobs:
         run: cargo clippy --all-targets --no-default-features --features ai -- -D warnings
       - name: Clippy (db only)
         run: cargo clippy --all-targets --no-default-features --features db -- -D warnings
+      - name: Clippy (mysql feature)
+        run: cargo clippy --all-targets --no-default-features --features mysql -- -D warnings
+      - name: Clippy (default features with mysql)
+        run: cargo clippy --features mysql --all-targets -- -D warnings
       - name: Clippy (log only)
         run: cargo clippy --all-targets --no-default-features --features log -- -D warnings
       - name: Clippy (browser only)
@@ -146,6 +150,8 @@ jobs:
         run: cargo test --no-default-features --features ai ${{ steps.targets.outputs.args }}
       - name: Test (db only)
         run: cargo test --no-default-features --features db ${{ steps.targets.outputs.args }}
+      - name: Test (mysql feature)
+        run: cargo test --no-default-features --features mysql --lib --test db --test schema
       - name: Test (log only)
         run: cargo test --no-default-features --features log ${{ steps.targets.outputs.args }}
       - name: Test (browser only)
@@ -171,10 +177,10 @@ jobs:
       - name: Doctests
         run: cargo test --doc
 
-  # The PostgreSQL half of `db.query` needs a server, which the check job does
-  # not have: there the tests skip and print why. This job runs them for real
-  # against a throwaway container. The password exists only in this file and the
-  # database is discarded with the container.
+  # The PostgreSQL and MySQL halves of `db.query` need real servers, which the
+  # check job does not have: there the tests skip and print why. This job runs
+  # them for real against throwaway containers. The passwords exist only in this
+  # file and the databases are discarded with the containers.
   database:
     name: Database (ubuntu-latest)
     runs-on: ubuntu-latest
@@ -192,14 +198,29 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 10
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: da-root-ci-only
+          MYSQL_USER: da
+          MYSQL_PASSWORD: da-ci-only
+          MYSQL_DATABASE: da
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -u da -pda-ci-only"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 15
     env:
       DA_TEST_POSTGRES_URL: "postgres://da:da-ci-only@localhost:5432/da?sslmode=disable"
+      DA_TEST_MYSQL_URL: "mysql://da:da-ci-only@127.0.0.1:3306/da"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test against PostgreSQL
-        run: cargo test --test db
+      - name: Test against PostgreSQL and MySQL
+        run: cargo test --features mysql --test db
 
   check_ubuntu:
     name: Check (ubuntu-latest)

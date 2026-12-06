@@ -111,7 +111,10 @@ steps](#android-steps) and is off by default, because it is only useful on a
 machine with an Android device: build it with `cargo build --features android`.
 The `desktop` feature provides the [`desktop.*` steps](#desktop-steps) and is
 also off by default, because it drives a local graphical desktop session: build
-it with `cargo build --features desktop`. The `live-preview` feature (`browser`
+it with `cargo build --features desktop`. The `mysql` feature enables MySQL and
+MariaDB (`mysql://` and `mysqls://`) inside [`db.query`](#dbquery) and is off by
+default to keep the default dependency tree slim: build it with
+`cargo build --features mysql`. The `live-preview` feature (`browser`
 required) adds the `127.0.0.1` loopback CDP Screencast & human-takeover bridge
 (`da session preview-bridge`), the single-file interactive `da playground` UI,
 and the MV3 Chrome extension bridge (`da browser-bridge`) with zero extra
@@ -2197,12 +2200,12 @@ steps:
 ### `db.query`
 
 Reads the database to check what an earlier step wrote. The step runs exactly
-one read-only statement against SQLite or PostgreSQL and returns what the
-database answered.
+one read-only statement against SQLite, PostgreSQL, or (when built with
+`--features mysql`) MySQL/MariaDB and returns what the database answered.
 
 | Argument | Meaning |
 | --- | --- |
-| `url` | Connection string. Required. `sqlite:<path>` names a SQLite file, `postgres://` and `postgresql://` are a PostgreSQL URL. |
+| `url` | Connection string. Required. `sqlite:<path>` names a SQLite file, `postgres://` and `postgresql://` are a PostgreSQL URL, and `mysql://` / `mysqls://` are a MySQL or MariaDB URL (requires `--features mysql`). |
 | `sql` | One SQL statement. Required. |
 | `params` | Values bound to the placeholders, in order. Each one is a string, a number, a boolean or null. |
 | `max_rows` | Largest number of rows to return. Defaults to `1000`; the step reads one row more to know whether the result was longer. |
@@ -2245,9 +2248,9 @@ prefix is an invalid argument (exit 3).
 #### Parameters
 
 SQLite takes `?` for an anonymous placeholder and `?1`, `?2` for numbered ones;
-PostgreSQL takes `$1`, `$2`. A boolean bound to SQLite becomes `1` or `0`,
-because SQLite has no boolean type of its own. A parameter list that does not
-match the placeholders is refused by the database.
+PostgreSQL takes `$1`, `$2`; MySQL/MariaDB takes `?`. A boolean bound to SQLite
+or MySQL becomes `1` or `0`. A parameter list that does not match the
+placeholders is refused by the database.
 
 On PostgreSQL each value is sent at the width its placeholder declares, so
 `WHERE id = $1` works against an `integer` column with `params: [42]`. A number
@@ -2264,8 +2267,8 @@ and the type.
 | text, varchar, char, enum | string |
 | boolean (PostgreSQL) | `true` / `false` |
 | `NULL` | `null` |
-| blob, bytea | lower-case hexadecimal string, for example `"00ff"` |
-| `numeric`, `decimal`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`, `interval`, arrays, ranges, and any other PostgreSQL type | string, exactly as PostgreSQL prints it under `::text` |
+| blob, bytea, varbinary, bit | lower-case hexadecimal string, for example `"00ff"` |
+| `numeric`, `decimal`, `uuid`, `date`, `time`, `datetime`, `timestamp`, `timestamptz`, `interval`, arrays, ranges, and any other PostgreSQL type | string (PostgreSQL `::text` or formatted MySQL date/time/decimal string) |
 | `json`, `jsonb` | the JSON value itself |
 
 A PostgreSQL column whose type is not in the first rows of that table is
@@ -2293,9 +2296,13 @@ unchanged by that wrapper.
 - PostgreSQL sets `SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` and runs
   the statement in an explicit `READ ONLY` transaction that is always rolled
   back. A statement that tries to write is refused by the server.
+- MySQL/MariaDB sets `SET SESSION TRANSACTION READ ONLY`, starts an explicit
+  `READ ONLY` transaction that is always rolled back, and executes through the
+  binary prepared statement protocol (`COM_STMT_PREPARE`), which rejects
+  multi-statement SQL on the server before execution.
 - Only one statement is accepted. SQLite refuses a second statement after it
-  prepares the first one, and PostgreSQL prepares through the extended protocol,
-  which cannot carry two commands.
+  prepares the first one, and PostgreSQL and MySQL prepare through protocols
+  that cannot carry two commands.
 
 `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, a write hidden in a common table
 expression such as `WITH gone AS (DELETE FROM orders RETURNING *) SELECT * FROM

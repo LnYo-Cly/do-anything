@@ -38,6 +38,9 @@ db = [
     "dep:tokio-postgres-rustls",
     "dep:rustls",
 ]
+# Opt-in MySQL/MariaDB support for `db.query` (`mysql://` and `mysqls://`).
+# Off by default so builds without MySQL keep a smaller dependency tree.
+mysql = ["db", "dep:mysql_async", "dep:tokio"]
 # The `browser.*` steps and the Chrome DevTools Protocol client they need.
 browser = ["dep:schemars", "dep:tungstenite", "dep:sysinfo"]
 # Loopback-only (`127.0.0.1`) CDP Screencast & human takeover bridge
@@ -96,6 +99,10 @@ wait-timeout = { version = "0.2", optional = true }
 # refuses a statement while it is prepared.
 rusqlite = { version = "0.43", features = ["bundled", "hooks"], optional = true }
 postgres = { version = "0.19", features = ["with-serde_json-1"], optional = true }
+# Pure-Rust MySQL wire client (`minimal-rust` avoids C `libz-sys`, and
+# `rustls-tls` + `ring` + `tls12` reuses `tokio`, `tokio-rustls`, `rustls`, and
+# `webpki-roots` already pulled by `db` without unmaintained `rustls-pemfile`).
+mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"], optional = true }
 tokio-postgres-rustls = { version = "0.14", features = ["ring", "webpki-roots"], optional = true }
 # Only to install the crypto provider `tokio-postgres-rustls` and `reqwest` ask
 # for; this is the same crate and version `ureq` already builds with.
