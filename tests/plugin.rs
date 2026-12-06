@@ -2347,6 +2347,7 @@ fn mcp_composes_plugin_and_model_hook_flags() {
             "extract",
             "act",
             "wait_for",
+            "replay",
             "export",
             "run",
             "session_stop"
