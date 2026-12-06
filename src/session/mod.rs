@@ -5382,12 +5382,7 @@ fn build_step_record(
         .map(|item| StoredExpectation {
             path: item.path.clone(),
             comparison: item.matcher.comparison().to_string(),
-            expected: match &item.matcher {
-                crate::core::case::Matcher::Equals(v)
-                | crate::core::case::Matcher::NotEquals(v)
-                | crate::core::case::Matcher::Contains(v) => v.clone(),
-                crate::core::case::Matcher::Exists(flag) => Value::Bool(*flag),
-            },
+            expected: item.matcher.expected(),
         })
         .collect();
     let save = step

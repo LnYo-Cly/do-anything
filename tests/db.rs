@@ -187,6 +187,73 @@ steps:
 }
 
 #[test]
+fn structured_matchers_assert_query_counts_rows_and_partial_columns() {
+    let dir = TempDir::new("db-structured-matchers");
+    fixture(&dir);
+    let case = r#"
+name: Structured SQL row assertions
+steps:
+  - db.query:
+      url: sqlite:app.db
+      sql: SELECT id, name, score, flag, note FROM items ORDER BY id
+    expect:
+      - path: $.row_count
+        gte: 3
+      - path: $.row_count
+        gt: 2
+      - path: $.row_count
+        lte: 3
+      - path: $.row_count
+        lt: 10
+      - path: $.rows
+        length: 3
+      - path: $.rows[0]
+        matches:
+          name: alice
+          score: 1.5
+      - path: $.rows
+        any_matches:
+          name: bob
+          note: hello
+      - path: $.rows
+        all_match:
+          flag: 1
+"#;
+    // `all_match` fails on row 1 (bob has flag: 0) with pinpoint diagnostics.
+    let failing = run_case(&dir, case);
+    assert_eq!(exit_code(&failing), Some(1), "stderr: {}", stderr(&failing));
+    assert!(
+        stdout(&failing).contains("item 1:") && stdout(&failing).contains("flag"),
+        "expected item 1 flag diagnostic, got stdout: {}",
+        stdout(&failing)
+    );
+
+    let passing_case = r#"
+name: Structured SQL row assertions pass
+steps:
+  - db.query:
+      url: sqlite:app.db
+      sql: SELECT id, name, score, flag, note FROM items WHERE flag = 1 ORDER BY id
+    expect:
+      - path: $.row_count
+        gte: 2
+      - path: $.rows
+        length: 2
+      - path: $.rows[0]
+        matches:
+          name: alice
+      - path: $.rows
+        any_matches:
+          name: carol
+      - path: $.rows
+        all_match:
+          flag: 1
+"#;
+    let passing = run_case(&dir, passing_case);
+    assert_eq!(exit_code(&passing), Some(0), "stderr: {}", stderr(&passing));
+}
+
+#[test]
 fn parameters_are_bound_in_order() {
     let dir = TempDir::new("db-params");
     fixture(&dir);

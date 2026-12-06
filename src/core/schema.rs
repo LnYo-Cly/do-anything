@@ -5,7 +5,7 @@
 //! `steps` and optional `finally`; a step carries exactly one registered step name plus optional
 //! `optional`, `retry`, `expect` and `save`, and a `save` needs a step that is
 //! not optional; an observation carries exactly one registered observer plus
-//! its arguments; and every assertion uses one of the four comparisons. Step
+//! its arguments; and every assertion uses one of the supported comparisons. Step
 //! and observer argument schemas come from the registry, so a declared schema
 //! and the exported schema cannot drift apart.
 
@@ -225,6 +225,42 @@ fn expectation_item_schema() -> Value {
             comparison_branch("exists", json!({
                 "type": "boolean",
                 "description": "`true` requires a value, `false` requires none."
+            })),
+            comparison_branch("gt", json!({
+                "type": "number",
+                "description": "Requires the selected number to be strictly greater than this value."
+            })),
+            comparison_branch("gte", json!({
+                "type": "number",
+                "description": "Requires the selected number to be greater than or equal to this value."
+            })),
+            comparison_branch("lt", json!({
+                "type": "number",
+                "description": "Requires the selected number to be strictly less than this value."
+            })),
+            comparison_branch("lte", json!({
+                "type": "number",
+                "description": "Requires the selected number to be less than or equal to this value."
+            })),
+            comparison_branch("length", json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": "Requires the selected list, mapping or string to have this exact length."
+            })),
+            comparison_branch("matches", json!({
+                "type": "object",
+                "minProperties": 1,
+                "description": "Requires the selected mapping to recursively contain all expected fields and values."
+            })),
+            comparison_branch("any_matches", json!({
+                "type": "object",
+                "minProperties": 1,
+                "description": "Requires at least one mapping in the selected list to match all expected fields and values."
+            })),
+            comparison_branch("all_match", json!({
+                "type": "object",
+                "minProperties": 1,
+                "description": "Requires the selected list to be non-empty and every item to match all expected fields and values."
             }))
         ]
     })
@@ -538,9 +574,9 @@ mod tests {
         let expect = expectation_schema();
         let branches = expect["items"]["oneOf"]
             .as_array()
-            .expect("the four comparisons must produce a oneOf");
+            .expect("the comparisons must produce a oneOf");
 
-        assert_eq!(branches.len(), 4);
+        assert_eq!(branches.len(), 12);
         for branch in branches {
             assert_eq!(branch["additionalProperties"], false);
             assert_eq!(branch["required"][0], "path");
