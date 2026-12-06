@@ -53,9 +53,17 @@ use crate::core::registry::{
     no_lint_warnings,
 };
 use crate::core::session::{Evidence, MaskedViewportCapture, Session, Sessions, SynthesizedTarget};
+use crate::report::base64_encode;
 
 /// Registered session kind for Android `adb` trace evidence and cached screen geometry.
 pub const SESSION_KIND: &str = "android";
+
+/// Short settle window after switching the active Android IME to ADBKeyboard so
+/// `AdbIME` finishes registering its broadcast receiver before `ADB_INPUT_B64`.
+const IME_SWITCH_SETTLE: Duration = Duration::from_millis(100);
+
+/// Android `KeyEvent.KEYCODE_PASTE`.
+const KEYCODE_PASTE: &str = "279";
 
 /// Step names, in the order they are registered.
 pub const STEP_NAMES: [&str; 15] = [
@@ -129,15 +137,18 @@ struct AndroidSessionHandle {
     refs: Vec<SnapshotRefEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     forwards: Vec<ActiveForward>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_ime: Option<String>,
 }
 
 /// Per-case / persistent interactive session state for Android `adb` steps.
 ///
 /// Holds an exclusive cross-process [`ResourceLease`] for the target device
-/// while active, tracks `adb forward`/`adb reverse` tunnels for cleanup on
-/// close, caches screen `(width, height)`, the most recent parsed UI hierarchy
-/// and interactive `ref` table for `da session`, and captures password-masked
-/// screenshots when `--trace-steps`, `--record`, or visual `da session` is used.
+/// while active, tracks `adb forward`/`adb reverse` tunnels and temporarily
+/// switched IMEs for cleanup on close, caches screen `(width, height)`, the
+/// most recent parsed UI hierarchy and interactive `ref` table for `da session`,
+/// and captures password-masked screenshots when `--trace-steps`, `--record`,
+/// or visual `da session` is used.
 struct AndroidSession {
     adb: Adb,
     viewport: Option<(u32, u32)>,
@@ -147,6 +158,7 @@ struct AndroidSession {
     refs: Vec<SnapshotRefEntry>,
     last_step_metadata: Option<Value>,
     forwards: Vec<ActiveForward>,
+    previous_ime: Option<String>,
     lease: Option<ResourceLease>,
     lease_key: Option<String>,
 }
@@ -162,6 +174,7 @@ impl AndroidSession {
             refs: Vec::new(),
             last_step_metadata: None,
             forwards: Vec::new(),
+            previous_ime: None,
             lease: None,
             lease_key: None,
         }
@@ -200,6 +213,11 @@ impl AndroidSession {
     fn cleanup_forwards(&mut self) -> Result<(), String> {
         let forwards = std::mem::take(&mut self.forwards);
         cleanup_forward_list(&self.adb, &forwards)
+    }
+
+    fn restore_previous_ime(&mut self) -> Result<(), String> {
+        let previous = self.previous_ime.take();
+        restore_ime_if_set(&self.adb, previous.as_deref())
     }
 
     fn capture_png(&mut self) -> Result<Vec<Evidence>, String> {
@@ -257,12 +275,45 @@ fn cleanup_forward_list(adb: &Adb, forwards: &[ActiveForward]) -> Result<(), Str
     }
 }
 
+fn restore_ime_if_set(adb: &Adb, ime: Option<&str>) -> Result<(), String> {
+    let Some(ime) = ime.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    let bounded = adb.bounded_by(EVIDENCE_TIMEOUT);
+    let quoted = shell_quote(ime);
+    bounded
+        .shell_combined(
+            &["ime", "set", &quoted],
+            "restore previous Android input method",
+        )
+        .map_err(|err| err.message().to_string())
+        .and_then(|out| {
+            if let Some(line) = broadcast_error_line(&out) {
+                Err(format!(
+                    "could not restore previous Android input method: {line}"
+                ))
+            } else {
+                Ok(())
+            }
+        })
+}
+
 impl Session for AndroidSession {
     fn close(&mut self) -> Result<(), String> {
-        let forward_res = self.cleanup_forwards();
+        let mut errors = Vec::new();
+        if let Err(err) = self.cleanup_forwards() {
+            errors.push(err);
+        }
+        if let Err(err) = self.restore_previous_ime() {
+            errors.push(err);
+        }
         self.lease = None;
         self.lease_key = None;
-        forward_res
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
     }
 
     fn evidence(&mut self) -> Result<Vec<Evidence>, String> {
@@ -292,6 +343,7 @@ impl Session for AndroidSession {
             viewport: self.viewport,
             refs: self.refs.clone(),
             forwards: self.forwards.clone(),
+            previous_ime: self.previous_ime.clone(),
         };
         serde_json::to_value(handle)
             .map(Some)
@@ -383,13 +435,14 @@ fn reattach_session(handle: &Value) -> Result<Box<dyn Session>, String> {
     session.viewport = parsed.viewport;
     session.refs = parsed.refs;
     session.forwards = parsed.forwards;
+    session.previous_ime = parsed.previous_ime;
     Ok(Box::new(session))
 }
 
 fn dispose_session_handle(handle: &Value) -> Result<(), String> {
     let parsed: AndroidSessionHandle = serde_json::from_value(handle.clone())
         .map_err(|err| format!("invalid Android session handle: {err}"))?;
-    if parsed.forwards.is_empty() {
+    if parsed.forwards.is_empty() && parsed.previous_ime.is_none() {
         return Ok(());
     }
     let adb = Adb::from_arguments(
@@ -397,7 +450,18 @@ fn dispose_session_handle(handle: &Value) -> Result<(), String> {
         parsed.serial.as_deref(),
         parsed.timeout_ms.clamp(1, MAX_TIMEOUT_MS),
     );
-    cleanup_forward_list(&adb, &parsed.forwards)
+    let mut errors = Vec::new();
+    if let Err(err) = cleanup_forward_list(&adb, &parsed.forwards) {
+        errors.push(err);
+    }
+    if let Err(err) = restore_ime_if_set(&adb, parsed.previous_ime.as_deref()) {
+        errors.push(err);
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 /// Registers every Android step, persistent session lifecycle handler, and
@@ -465,7 +529,7 @@ fn tap_step() -> Result<StepDefinition, String> {
 fn input_text_step() -> Result<StepDefinition, String> {
     let mut definition = step::<InputTextArgs>(
         STEP_NAMES[2],
-        "Types `text` into the focused field with `input text` and returns how many `characters` it sent.",
+        "Types `text` into the focused field (`method`: `auto`, `input`, `adb_keyboard`, or `clipboard`) and returns the number of `characters` sent and the resolved `method`.",
         validate_input_text,
         run_input_text,
     )?;
@@ -857,6 +921,35 @@ struct TapArgs {
     timeout_ms: u64,
 }
 
+/// Delivery method used by `android.input_text`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+enum InputTextMethod {
+    /// Use native `adb shell input text` for single-line printable ASCII
+    /// without `%`; otherwise use an installed ADBKeyboard IME (`ADB_INPUT_B64`)
+    /// or Clipper clipboard paste (`clipper.set` + `KEYCODE_PASTE`).
+    #[default]
+    Auto,
+    /// Force native `adb shell input text` (single-line printable ASCII without `%`).
+    Input,
+    /// Force open-source ADBKeyboard UTF-8 Base64 broadcast (`ADB_INPUT_B64`).
+    AdbKeyboard,
+    /// Force Clipper clipboard broadcast (`clipper.set`) followed by `KEYCODE_PASTE`.
+    Clipboard,
+}
+
+impl InputTextMethod {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Input => "input",
+            Self::AdbKeyboard => "adb_keyboard",
+            Self::Clipboard => "clipboard",
+        }
+    }
+}
+
 /// Arguments of `android.input_text`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -864,6 +957,9 @@ struct InputTextArgs {
     /// Text to type into the field that currently has focus.
     #[schemars(extend("minLength" = 1))]
     text: String,
+    /// Delivery method: `auto` (default), `input`, `adb_keyboard`, or `clipboard`.
+    #[serde(default)]
+    method: InputTextMethod,
     /// Device serial for this step; overrides `DA_ANDROID_SERIAL`.
     #[schemars(extend("minLength" = 1))]
     #[serde(default)]
@@ -1618,30 +1714,47 @@ fn check_tap(args: &TapArgs) -> Result<(), String> {
 
 /// Checks the arguments of `android.input_text`.
 ///
-/// `input text` sends key events, so it has no key for a newline or a tab, and
-/// it reads `%s` as a space, so a literal percent sign cannot be typed through
-/// it. Refusing those values is better than sending text that the device
-/// silently changes.
+/// Non-whitespace control characters (such as NUL or escape codes) are refused
+/// for every method. Under `method: input`, newlines, tabs, `%` and non-ASCII
+/// characters are also rejected at validation time because `adb shell input
+/// text` sends ASCII key events and interprets `%s` as a space.
 fn check_input_text(args: &InputTextArgs) -> Result<(), String> {
     check_timeout(args.timeout_ms)?;
     check_serial(args.serial.as_deref())?;
     if args.text.is_empty() {
         return Err(
-            "invalid arguments: `text` must not be empty; `input text` types characters into the field that has focus"
+            "invalid arguments: `text` must not be empty; `android.input_text` types characters into the field that has focus"
                 .to_string(),
         );
     }
-    if let Some(character) = args.text.chars().find(|character| character.is_control()) {
+    if let Some(character) = args
+        .text
+        .chars()
+        .find(|character| character.is_control() && !matches!(character, '\n' | '\t'))
+    {
         return Err(format!(
-            "invalid arguments: `text` contains the control character `{}`; `input text` has no key for a newline, a tab or another control character",
+            "invalid arguments: `text` contains the unsupported control character `{}`",
             character.escape_default()
         ));
     }
-    if args.text.contains('%') {
-        return Err(
-            "invalid arguments: `text` contains `%`; `input text` reads `%s` as a space and has no escape for a literal percent sign"
-                .to_string(),
-        );
+    if args.method == InputTextMethod::Input {
+        if let Some(character) = args.text.chars().find(|character| character.is_control()) {
+            return Err(format!(
+                "invalid arguments: `text` contains the control character `{}`; `input text` has no key for a newline, a tab or another control character; use `method: auto`, `adb_keyboard` or `clipboard`",
+                character.escape_default()
+            ));
+        }
+        if args.text.contains('%') {
+            return Err(
+                "invalid arguments: `text` contains `%`; `input text` reads `%s` as a space and has no escape for a literal percent sign; use `method: auto`, `adb_keyboard` or `clipboard`"
+                    .to_string(),
+            );
+        }
+        if let Some(character) = args.text.chars().find(|character| !character.is_ascii()) {
+            return Err(format!(
+                "invalid arguments: `text` contains non-ASCII character `{character}`; `input text` only supports printable ASCII; use `method: auto`, `adb_keyboard` or `clipboard`"
+            ));
+        }
     }
     Ok(())
 }
@@ -2162,13 +2275,274 @@ fn run_input_text(args: &Value, sessions: &mut Sessions) -> Result<Value, StepEr
     let args: InputTextArgs = parse(args)?;
     check_input_text(&args).map_err(StepError::InvalidArguments)?;
     let adb = Adb::from_arguments(STEP_NAMES[2], args.serial.as_deref(), args.timeout_ms);
-    with_evidence(&adb, STEP_NAMES[2], sessions, |_sessions| {
-        adb.shell(
-            &["input", "text", &escape_input_text(&args.text)],
-            "type the text into the field that has focus",
-        )?;
-        Ok(json!({ "characters": args.text.chars().count() }))
+    with_evidence(&adb, STEP_NAMES[2], sessions, |sessions| {
+        let resolved = match args.method {
+            InputTextMethod::Input => {
+                send_via_native_input(&adb, &args.text)?;
+                InputTextMethod::Input
+            }
+            InputTextMethod::AdbKeyboard => {
+                if ensure_adb_keyboard_active(&adb, sessions)?.is_none() {
+                    return Err(StepError::Execution(
+                        "no ADBKeyboard input method is installed on the device: install open-source ADBKeyboard (`adb install ADBKeyboard.apk`) and run `adb shell ime enable com.android.adbkeyboard/.AdbIME` (da never silently installs APKs), or pass `method: clipboard` if Clipper is installed"
+                            .to_string(),
+                    ));
+                }
+                broadcast_adb_keyboard(&adb, &args.text)?;
+                InputTextMethod::AdbKeyboard
+            }
+            InputTextMethod::Clipboard => {
+                if !try_send_via_clipboard(&adb, &args.text)? {
+                    return Err(StepError::Execution(
+                        "Android clipboard broadcast (`clipper.set`) had no receiver: install and start Clipper (`ca.zgrs.clipper`) on the device (da never silently installs APKs), or install ADBKeyboard and pass `method: adb_keyboard`"
+                            .to_string(),
+                    ));
+                }
+                InputTextMethod::Clipboard
+            }
+            InputTextMethod::Auto => {
+                if !needs_unicode_transport(&args.text) {
+                    send_via_native_input(&adb, &args.text)?;
+                    InputTextMethod::Input
+                } else if ensure_adb_keyboard_active(&adb, sessions)?.is_some() {
+                    broadcast_adb_keyboard(&adb, &args.text)?;
+                    InputTextMethod::AdbKeyboard
+                } else if try_send_via_clipboard(&adb, &args.text)? {
+                    InputTextMethod::Clipboard
+                } else {
+                    return Err(StepError::Execution(
+                        "could not type non-ASCII, `%`, or multiline text: native `adb shell input text` only supports single-line printable ASCII without `%`, and neither ADBKeyboard nor Clipper is installed on the device (da never silently installs APKs); install open-source ADBKeyboard (`adb install ADBKeyboard.apk && adb shell ime enable com.android.adbkeyboard/.AdbIME`) or Clipper (`ca.zgrs.clipper`) and retry"
+                            .to_string(),
+                    ));
+                }
+            }
+        };
+        Ok(json!({
+            "characters": args.text.chars().count(),
+            "method": resolved.as_str(),
+        }))
     })
+}
+
+/// Returns true when `text` cannot be sent losslessly through native
+/// `adb shell input text` (non-ASCII Unicode, `%`, newlines, or tabs).
+fn needs_unicode_transport(text: &str) -> bool {
+    text.chars()
+        .any(|character| !character.is_ascii() || character.is_control() || character == '%')
+}
+
+fn send_via_native_input(adb: &Adb, text: &str) -> Result<(), StepError> {
+    adb.shell(
+        &["input", "text", &escape_input_text(text)],
+        "type the text into the field that has focus",
+    )
+    .map(|_| ())
+    .map_err(|err| scrub_input_error(err, text, None))
+}
+
+fn is_adb_keyboard_ime(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    !lower.is_empty() && lower != "null" && lower.contains("adbkeyboard")
+}
+
+fn find_adb_keyboard_in_list(output: &str) -> Option<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .find(|line| is_adb_keyboard_ime(line))
+        .map(str::to_string)
+}
+
+fn broadcast_error_line(output: &str) -> Option<&str> {
+    output
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("Error:") || line.contains("Exception"))
+}
+
+/// Returns true when `am broadcast -a clipper.set` reports that a receiver
+/// accepted the copy (Clipper sets `RESULT_OK = -1` and `data=`). A bare
+/// `result=0` with no data means no Clipper receiver handled the broadcast.
+fn clipper_broadcast_accepted(output: &str) -> bool {
+    if broadcast_error_line(output).is_some() {
+        return false;
+    }
+    output.contains("result=-1") || output.contains("data=")
+}
+
+fn scrub_input_error(error: StepError, raw_text: &str, encoded_b64: Option<&str>) -> StepError {
+    let scrub = |mut msg: String| -> String {
+        if !raw_text.is_empty() {
+            msg = msg.replace(raw_text, "<redacted>");
+        }
+        let escaped = escape_input_text(raw_text);
+        if !escaped.is_empty() {
+            msg = msg.replace(&escaped, "<redacted>");
+        }
+        let quoted = shell_quote(raw_text);
+        if !quoted.is_empty() {
+            msg = msg.replace(&quoted, "<redacted>");
+        }
+        if let Some(b64) = encoded_b64
+            && !b64.is_empty()
+        {
+            msg = msg.replace(b64, "<redacted>");
+        }
+        msg
+    };
+    match error {
+        StepError::InvalidArguments(m) => StepError::InvalidArguments(scrub(m)),
+        StepError::Environment(m) => StepError::Environment(scrub(m)),
+        StepError::Timeout(m) => StepError::Timeout(scrub(m)),
+        StepError::Execution(m) => StepError::Execution(scrub(m)),
+    }
+}
+
+fn read_default_ime(adb: &Adb) -> Result<Option<String>, StepError> {
+    let out = adb.shell_combined(
+        &["settings", "get", "secure", "default_input_method"],
+        "read the active Android input method",
+    )?;
+    if let Some(line) = broadcast_error_line(&out) {
+        return Err(StepError::Execution(format!(
+            "could not read the active Android input method: {line}"
+        )));
+    }
+    let active = out
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .filter(|line| !line.eq_ignore_ascii_case("null"))
+        .map(str::to_string);
+    Ok(active)
+}
+
+fn record_previous_ime(sessions: &mut Sessions, ime: &str) {
+    let trimmed = ime.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") || is_adb_keyboard_ime(trimmed) {
+        return;
+    }
+    if let Ok(Some(session)) = sessions.get::<AndroidSession>(SESSION_KIND)
+        && session.previous_ime.is_none()
+    {
+        session.previous_ime = Some(trimmed.to_string());
+    }
+}
+
+fn ensure_adb_keyboard_active(
+    adb: &Adb,
+    sessions: &mut Sessions,
+) -> Result<Option<String>, StepError> {
+    let active = read_default_ime(adb)?;
+    if let Some(ref current) = active
+        && is_adb_keyboard_ime(current)
+    {
+        return Ok(Some(current.clone()));
+    }
+    let list_out = adb.shell_combined(
+        &["ime", "list", "-a", "-s"],
+        "list installed Android input methods",
+    )?;
+    if let Some(line) = broadcast_error_line(&list_out) {
+        return Err(StepError::Execution(format!(
+            "could not list installed Android input methods: {line}"
+        )));
+    }
+    let Some(adb_ime) = find_adb_keyboard_in_list(&list_out) else {
+        return Ok(None);
+    };
+    if let Some(prev) = active.as_deref() {
+        record_previous_ime(sessions, prev);
+    }
+    let quoted_ime = shell_quote(&adb_ime);
+    let enable_out = adb.shell_combined(
+        &["ime", "enable", &quoted_ime],
+        "enable ADBKeyboard input method",
+    )?;
+    if let Some(line) = broadcast_error_line(&enable_out) {
+        return Err(StepError::Execution(format!(
+            "could not enable ADBKeyboard input method `{adb_ime}`: {line}"
+        )));
+    }
+    let set_out = adb.shell_combined(
+        &["ime", "set", &quoted_ime],
+        "activate ADBKeyboard input method",
+    )?;
+    if let Some(line) = broadcast_error_line(&set_out) {
+        return Err(StepError::Execution(format!(
+            "could not activate ADBKeyboard input method `{adb_ime}`: {line}"
+        )));
+    }
+    thread::sleep(IME_SWITCH_SETTLE);
+    Ok(Some(adb_ime))
+}
+
+fn broadcast_adb_keyboard(adb: &Adb, text: &str) -> Result<(), StepError> {
+    let encoded = base64_encode(text.as_bytes());
+    let out = adb
+        .shell_combined(
+            &[
+                "am",
+                "broadcast",
+                "-a",
+                "ADB_INPUT_B64",
+                "--es",
+                "msg",
+                &encoded,
+            ],
+            "send Unicode text via ADBKeyboard",
+        )
+        .map_err(|err| scrub_input_error(err, text, Some(&encoded)))?;
+    if let Some(line) = broadcast_error_line(&out) {
+        return Err(scrub_input_error(
+            StepError::Execution(format!(
+                "could not send text via ADBKeyboard (`ADB_INPUT_B64`): {line}"
+            )),
+            text,
+            Some(&encoded),
+        ));
+    }
+    Ok(())
+}
+
+fn try_send_via_clipboard(adb: &Adb, text: &str) -> Result<bool, StepError> {
+    let quoted = shell_quote(text);
+    let out = adb
+        .shell_combined(
+            &[
+                "am",
+                "broadcast",
+                "-a",
+                "clipper.set",
+                "--es",
+                "text",
+                &quoted,
+            ],
+            "copy text to Android clipboard via Clipper",
+        )
+        .map_err(|err| scrub_input_error(err, text, None))?;
+    if let Some(line) = broadcast_error_line(&out) {
+        return Err(scrub_input_error(
+            StepError::Execution(format!(
+                "could not copy text via Clipper (`clipper.set`): {line}"
+            )),
+            text,
+            None,
+        ));
+    }
+    if !clipper_broadcast_accepted(&out) {
+        return Ok(false);
+    }
+    let paste_out = adb.shell_combined(
+        &["input", "keyevent", KEYCODE_PASTE],
+        "paste clipboard text into the focused field",
+    )?;
+    if let Some(line) = broadcast_error_line(&paste_out) {
+        return Err(StepError::Execution(format!(
+            "could not paste clipboard text with KEYCODE_PASTE ({KEYCODE_PASTE}): {line}"
+        )));
+    }
+    Ok(true)
 }
 
 /// Prepares text for `input text`.
@@ -3622,15 +3996,118 @@ mod tests {
     }
 
     #[test]
-    fn input_text_refuses_what_input_text_cannot_type() {
-        let newline = rejects("android.input_text", json!({"text": "a\nb"}));
+    fn input_text_validates_by_method_and_accepts_unicode_and_percent_by_default() {
+        // Default `auto` accepts Unicode, `%`, newlines, and tabs while refusing NUL/ESC.
+        accepts("android.input_text", json!({"text": "生椰拿铁 50%糖"}));
+        accepts("android.input_text", json!({"text": "line 1\nline 2\tok"}));
+        accepts(
+            "android.input_text",
+            json!({"text": "瑞幸☕", "method": "adb_keyboard"}),
+        );
+        accepts(
+            "android.input_text",
+            json!({"text": "100% 拿铁", "method": "clipboard"}),
+        );
+        accepts(
+            "android.input_text",
+            json!({"text": "plain ascii", "method": "input"}),
+        );
+
+        let nul = rejects("android.input_text", json!({"text": "a\0b"}));
+        assert!(nul.contains("unsupported control character"), "got: {nul}");
+        let esc = rejects(
+            "android.input_text",
+            json!({"text": "a\x1bb", "method": "adb_keyboard"}),
+        );
+        assert!(esc.contains("unsupported control character"), "got: {esc}");
+
+        // Explicit `method: input` still refuses newline, tab, `%`, and non-ASCII.
+        let newline = rejects(
+            "android.input_text",
+            json!({"text": "a\nb", "method": "input"}),
+        );
         assert!(newline.contains("control character"), "got: {newline}");
 
-        let tab = rejects("android.input_text", json!({"text": "a\tb"}));
+        let tab = rejects(
+            "android.input_text",
+            json!({"text": "a\tb", "method": "input"}),
+        );
         assert!(tab.contains("control character"), "got: {tab}");
 
-        let percent = rejects("android.input_text", json!({"text": "100%"}));
+        let percent = rejects(
+            "android.input_text",
+            json!({"text": "100%", "method": "input"}),
+        );
         assert!(percent.contains("literal percent sign"), "got: {percent}");
+
+        let cjk = rejects(
+            "android.input_text",
+            json!({"text": "生椰拿铁", "method": "input"}),
+        );
+        assert!(cjk.contains("non-ASCII"), "got: {cjk}");
+
+        let bad_method = rejects(
+            "android.input_text",
+            json!({"text": "hello", "method": "magic"}),
+        );
+        assert!(
+            bad_method.contains("invalid arguments"),
+            "got: {bad_method}"
+        );
+    }
+
+    #[test]
+    fn unicode_input_helpers_classify_transport_ime_clipper_and_redaction() {
+        assert!(!needs_unicode_transport("hello world"));
+        assert!(!needs_unicode_transport("it's $(ok)"));
+        assert!(needs_unicode_transport("生椰拿铁"));
+        assert!(needs_unicode_transport("50% sugar"));
+        assert!(needs_unicode_transport("line1\nline2"));
+        assert!(needs_unicode_transport("col1\tcol2"));
+
+        assert!(is_adb_keyboard_ime("com.android.adbkeyboard/.AdbIME"));
+        assert!(is_adb_keyboard_ime(
+            "  com.example.ADBKeyboard/.CustomIME\n"
+        ));
+        assert!(!is_adb_keyboard_ime("null"));
+        assert!(!is_adb_keyboard_ime(
+            "com.google.android.inputmethod.latin/.LatinIME"
+        ));
+
+        let ime_list =
+            "com.google.android.inputmethod.latin/.LatinIME\ncom.android.adbkeyboard/.AdbIME\n";
+        assert_eq!(
+            find_adb_keyboard_in_list(ime_list).as_deref(),
+            Some("com.android.adbkeyboard/.AdbIME")
+        );
+        assert_eq!(
+            find_adb_keyboard_in_list("com.google.android.inputmethod.latin/.LatinIME\n"),
+            None
+        );
+
+        assert!(clipper_broadcast_accepted(
+            "Broadcasting: Intent { act=clipper.set }\nBroadcast completed: result=-1, data=\"Text is copied into clipboard.\"\n"
+        ));
+        assert!(!clipper_broadcast_accepted(
+            "Broadcasting: Intent { act=clipper.set }\nBroadcast completed: result=0\n"
+        ));
+        assert!(!clipper_broadcast_accepted(
+            "Error: SecurityException: permission denied\nBroadcast completed: result=-1\n"
+        ));
+
+        let b64 = base64_encode("生椰拿铁 50%".as_bytes());
+        let scrubbed = scrub_input_error(
+            StepError::Execution(format!("failed sending 生椰拿铁 50% ({b64})")),
+            "生椰拿铁 50%",
+            Some(&b64),
+        );
+        let msg = scrubbed.message();
+        assert!(!msg.contains("生椰拿铁"), "raw text leaked: {msg}");
+        assert!(!msg.contains(&b64), "base64 leaked: {msg}");
+        assert!(
+            msg.contains("<redacted>"),
+            "missing redaction marker: {msg}"
+        );
     }
 
     #[test]
