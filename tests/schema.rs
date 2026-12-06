@@ -65,7 +65,8 @@ fn schema() -> &'static Value {
     feature = "desktop",
     feature = "fs",
     feature = "http",
-    feature = "proc"
+    feature = "proc",
+    feature = "redis"
 ))]
 fn validator(schema: &'static Value) -> jsonschema::Validator {
     jsonschema::validator_for(schema).expect("the emitted schema must compile")
@@ -357,7 +358,7 @@ fn an_http_timeout_of_zero_is_rejected_by_the_schema_and_by_validate() {
 
 /// A registered step definition, for tests that compare the schema with
 /// `validate`.
-#[cfg(any(feature = "cli", feature = "http"))]
+#[cfg(any(feature = "cli", feature = "http", feature = "redis"))]
 fn step_definition(name: &str) -> do_anything::core::registry::StepRef<'static> {
     static REGISTRY: std::sync::OnceLock<do_anything::core::registry::Registry> =
         std::sync::OnceLock::new();
@@ -375,7 +376,8 @@ fn step_definition(name: &str) -> do_anything::core::registry::StepRef<'static> 
     feature = "desktop",
     feature = "fs",
     feature = "http",
-    feature = "proc"
+    feature = "proc",
+    feature = "redis"
 ))]
 fn built_in_registry() -> do_anything::core::registry::Registry {
     let mut registry = do_anything::core::registry::Registry::new();
@@ -395,7 +397,8 @@ fn built_in_registry() -> do_anything::core::registry::Registry {
     feature = "db",
     feature = "desktop",
     feature = "http",
-    feature = "proc"
+    feature = "proc",
+    feature = "redis"
 ))]
 fn valid_arguments(step: &str) -> Value {
     match step {
@@ -440,6 +443,7 @@ fn valid_arguments(step: &str) -> Value {
         "proc.send" => json!({"input": "x"}),
         "proc.wait_output" => json!({"pattern": "ok"}),
         "proc.stop" => json!({}),
+        "redis.command" => json!({"url": "redis://127.0.0.1:6379/0", "command": "PING"}),
         other => panic!("add the valid arguments of `{other}` to this test"),
     }
 }
@@ -454,7 +458,8 @@ fn valid_arguments(step: &str) -> Value {
     feature = "db",
     feature = "desktop",
     feature = "http",
-    feature = "proc"
+    feature = "proc",
+    feature = "redis"
 ))]
 fn declared_bounds(schema: &Value) -> Vec<(&'static str, Value)> {
     ["minimum", "minLength", "pattern"]
@@ -471,7 +476,8 @@ fn declared_bounds(schema: &Value) -> Vec<(&'static str, Value)> {
     feature = "db",
     feature = "desktop",
     feature = "http",
-    feature = "proc"
+    feature = "proc",
+    feature = "redis"
 ))]
 fn bound_values(keyword: &str, bound: &Value) -> (Value, Option<Value>) {
     match keyword {
@@ -514,7 +520,8 @@ fn bound_values(keyword: &str, bound: &Value) -> (Value, Option<Value>) {
     feature = "db",
     feature = "desktop",
     feature = "http",
-    feature = "proc"
+    feature = "proc",
+    feature = "redis"
 ))]
 #[test]
 fn every_declared_argument_bound_is_enforced_by_validate() {
@@ -577,7 +584,8 @@ fn every_declared_argument_bound_is_enforced_by_validate() {
         + usize::from(cfg!(feature = "cli"))
         + usize::from(cfg!(feature = "desktop"))
         + usize::from(cfg!(feature = "http"))
-        + usize::from(cfg!(feature = "proc"));
+        + usize::from(cfg!(feature = "proc"))
+        + usize::from(cfg!(feature = "redis"));
     assert!(
         checked >= drivers,
         "expected at least one bounded argument per built-in driver, checked {checked}"
@@ -1084,7 +1092,8 @@ fn the_schema_embeds_each_registered_step_with_its_description() {
     feature = "db",
     feature = "desktop",
     feature = "http",
-    feature = "proc"
+    feature = "proc",
+    feature = "redis"
 )))]
 #[test]
 fn the_schema_is_valid_when_no_step_is_registered() {
@@ -1913,6 +1922,41 @@ fn browser_wave1_steps_and_options_match_schema() {
             "schema must reject invalid Wave 1 case: {bad}"
         );
     }
+}
+
+#[cfg(feature = "redis")]
+#[test]
+fn redis_command_schema_agrees_with_validate() {
+    let validator = validator(schema());
+    let valid = json!({
+        "name": "Redis check",
+        "steps": [{
+            "redis.command": {
+                "url": "${env:REDIS_URL}",
+                "command": "HGETALL",
+                "args": ["order:42"],
+                "timeout_ms": 5000
+            },
+            "retry": {
+                "timeout_ms": 3000,
+                "until": [{"path": "$.value", "matches": {"status": "paid"}}]
+            },
+            "expect": [{"path": "$.type", "equals": "map"}]
+        }]
+    });
+    assert!(
+        validator.is_valid(&valid),
+        "valid redis.command step must match the emitted schema"
+    );
+
+    let definition = step_definition("redis.command");
+    let zero_timeout = json!({
+        "url": "redis://127.0.0.1:6379/0",
+        "command": "PING",
+        "timeout_ms": 0
+    });
+    assert!(definition.validate(&zero_timeout).is_err());
+    assert!(!jsonschema::is_valid(definition.args_schema, &zero_timeout));
 }
 
 /// Every file directly inside `dir` with the given extension, sorted by path.

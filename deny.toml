@@ -18,6 +18,9 @@ allow = [
     # MIT without the attribution clause; `borrow-or-share`, pulled in by the
     # `jsonschema` dev-dependency.
     "MIT-0",
+    # Boost Software License 1.0 (permissive, non-copyleft); `xxhash-rust`,
+    # pulled in by the opt-in `redis` driver.
+    "BSL-1.0",
 ]
 
 [bans]

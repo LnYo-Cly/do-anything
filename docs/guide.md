@@ -33,6 +33,7 @@ The complete reference for `da`: installation options, building from source, the
   - [`cli.run`](#clirun)
   - [Process sessions (`proc.*`)](#process-sessions-proc)
   - [`db.query`](#dbquery)
+  - [`redis.command`](#rediscommand)
   - [Browser steps](#browser-steps)
   - [Android steps](#android-steps)
   - [Desktop steps](#desktop-steps)
@@ -114,7 +115,10 @@ also off by default, because it drives a local graphical desktop session: build
 it with `cargo build --features desktop`. The `mysql` feature enables MySQL and
 MariaDB (`mysql://` and `mysqls://`) inside [`db.query`](#dbquery) and is off by
 default to keep the default dependency tree slim: build it with
-`cargo build --features mysql`. The `live-preview` feature (`browser`
+`cargo build --features mysql`. The `redis` feature provides the read-only
+[`redis.command`](#rediscommand) step for Redis and Valkey (`redis://`,
+`rediss://`, `valkey://`, `valkeys://`) and is also off by default: build it
+with `cargo build --features redis`. The `live-preview` feature (`browser`
 required) adds the `127.0.0.1` loopback CDP Screencast & human-takeover bridge
 (`da session preview-bridge`), the single-file interactive `da playground` UI,
 and the MV3 Chrome extension bridge (`da browser-bridge`) with zero extra
@@ -1908,6 +1912,7 @@ Only read-only steps may declare `retry`:
 
 - `http.request` with exact uppercase `method` `GET` or `HEAD` (including when `method` is omitted, which defaults to `GET`)
 - `db.query`
+- `redis.command` (when built with `--features redis`)
 - `browser.read`
 - `browser.read_clipboard`
 - `browser.wait`
@@ -2335,8 +2340,59 @@ connection string that appears in an error message cannot leak the password. See
 
 A refused connection and a statement the server rejects are both environment
 errors (exit 4); exceeding `timeout_ms` is a timeout (exit 5). The message names
-the SQLite file it could not open, but never repeats a PostgreSQL URL, which
-usually carries a password.
+the SQLite file it could not open, but never repeats a PostgreSQL or MySQL URL,
+which usually carries a password.
+
+### `redis.command`
+
+Reads cache, session, queue, or rate-limit state from a Redis or Valkey server.
+Provided by the opt-in `redis` feature (`cargo build --features redis`). Every
+step opens a fresh connection, runs one allowlisted read-only command, and
+closes the connection on completion.
+
+| Argument | Meaning |
+| --- | --- |
+| `url` | Connection string. Required. Must start with `redis://`, `rediss://`, `valkey://` or `valkeys://`. Pass credentials through `${env:REDIS_URL}`. |
+| `command` | One allowlisted read-only command name (case-insensitive), for example `GET`, `HGETALL`, `TTL`, `EXISTS`, `LRANGE`, `SMEMBERS`, `ZRANGE`, `PING`, or `JSON.GET`. Required. |
+| `args` | Positional scalar arguments (string, number or boolean) sent to the command. Defaults to `[]`. |
+| `timeout_ms` | Connect, read and write timeout in milliseconds. Defaults to `10000`. |
+
+```yaml
+name: Cache and queue state match the order
+steps:
+  - redis.command:
+      url: ${env:REDIS_URL}
+      command: HGETALL
+      args: ["order:${order_id}"]
+    retry:
+      timeout_ms: 5000
+      until:
+        - path: $.value
+          matches:
+            status: paid
+    expect:
+      - path: $.type
+        equals: map
+  - redis.command:
+      url: ${env:REDIS_URL}
+      command: TTL
+      args: ["order:${order_id}"]
+    expect:
+      - path: $.value
+        gt: 0
+```
+
+The result is an object with `command`, `type` and `value`:
+
+| Field | Meaning |
+| --- | --- |
+| `command` | Uppercase canonical command name that ran. |
+| `type` | Decoded reply kind: `nil`, `integer`, `double`, `boolean`, `string`, `bytes` (non-UTF-8 rendered as lowercase hex), `array`, `set`, or `map`. |
+| `value` | The decoded JSON value (`HGETALL` flat RESP2 arrays are decoded into JSON objects with `type: "map"`). |
+
+Write, administrative, destructive, scripting, pub/sub, transaction, blocking
+(`BLPOP`, `BRPOP`, `XREAD`), and full-keyspace scan (`KEYS`) commands are
+refused statically during validation (exit 3) without opening a socket.
 
 ### Browser steps
 
