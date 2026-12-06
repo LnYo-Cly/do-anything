@@ -7,6 +7,7 @@
 Write a test as YAML, run it with `da`, get a clear verdict, a precise exit code and machine-readable evidence.
 
 [![CI](https://github.com/LnYo-Cly/do-anything/actions/workflows/ci.yml/badge.svg)](https://github.com/LnYo-Cly/do-anything/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/do-anything.svg)](https://crates.io/crates/do-anything)
 [![Release](https://img.shields.io/github/v/release/LnYo-Cly/do-anything?sort=semver)](https://github.com/LnYo-Cly/do-anything/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org)
@@ -44,6 +45,16 @@ irm https://raw.githubusercontent.com/LnYo-Cly/do-anything/main/install.ps1 | ie
 ```
 
 The scripts pick the right build for your system and CPU, verify it against `SHA256SUMS`, and need no administrator rights. Mirror, version pinning and other options are in the [installation guide](docs/guide.md#installation); archives are also on the [Releases](https://github.com/LnYo-Cly/do-anything/releases) page.
+
+**Cargo (crates.io, Rust 1.89+)**
+
+```sh
+cargo install do-anything --locked
+# Include optional Android and desktop drivers:
+# cargo install do-anything --locked --features android,desktop
+```
+
+The crate name is `do-anything`; it installs the `da` command.
 
 ## Quick start
 
