@@ -41,6 +41,9 @@ db = [
 # Opt-in MySQL/MariaDB support for `db.query` (`mysql://` and `mysqls://`).
 # Off by default so builds without MySQL keep a smaller dependency tree.
 mysql = ["db", "dep:mysql_async", "dep:tokio"]
+# Opt-in read-only `redis.command` step for Redis / Valkey (`redis://` and `rediss://`).
+# Off by default so builds without Redis keep a smaller dependency tree.
+redis = ["dep:schemars", "dep:redis", "dep:rustls"]
 # The `browser.*` steps and the Chrome DevTools Protocol client they need.
 browser = ["dep:schemars", "dep:tungstenite", "dep:sysinfo"]
 # Loopback-only (`127.0.0.1`) CDP Screencast & human takeover bridge
@@ -103,6 +106,9 @@ postgres = { version = "0.19", features = ["with-serde_json-1"], optional = true
 # `rustls-tls` + `ring` + `tls12` reuses `tokio`, `tokio-rustls`, `rustls`, and
 # `webpki-roots` already pulled by `db` without unmaintained `rustls-pemfile`).
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"], optional = true }
+# Synchronous pure-Rust Redis / Valkey client (`tls-rustls-webpki-roots` shares
+# the workspace `rustls` + `ring` stack with zero OpenSSL and no async runtime).
+redis = { version = "1.8", default-features = false, features = ["tls-rustls-webpki-roots"], optional = true }
 tokio-postgres-rustls = { version = "0.14", features = ["ring", "webpki-roots"], optional = true }
 # Only to install the crypto provider `tokio-postgres-rustls` and `reqwest` ask
 # for; this is the same crate and version `ureq` already builds with.

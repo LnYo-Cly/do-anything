@@ -23,6 +23,8 @@ pub mod http;
 pub mod log;
 #[cfg(feature = "proc")]
 pub mod proc;
+#[cfg(feature = "redis")]
+pub mod redis;
 
 /// Registers every driver enabled at build time.
 pub fn register(registry: &mut Registry) -> Result<(), String> {
@@ -54,6 +56,10 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
     {
         proc::register(registry)?;
     }
+    #[cfg(feature = "redis")]
+    {
+        redis::register(registry)?;
+    }
     #[cfg(not(any(
         feature = "android",
         feature = "browser",
@@ -61,7 +67,8 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
         feature = "db",
         feature = "desktop",
         feature = "http",
-        feature = "proc"
+        feature = "proc",
+        feature = "redis"
     )))]
     {
         let _ = registry;
