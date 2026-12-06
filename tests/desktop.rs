@@ -1658,6 +1658,7 @@ steps:
     )
     .expect("write modal case");
 
+    let bundle_dir = dir.path().join("bundles");
     let start = Instant::now();
     let output = run_da(
         dir.path(),
@@ -1665,16 +1666,32 @@ steps:
             "run",
             "--output",
             "json",
-            "--no-bundle",
+            "--bundle-dir",
+            bundle_dir.to_str().unwrap(),
             case_path.to_str().unwrap(),
         ],
         &[],
     );
     let elapsed = start.elapsed();
     let report = json_stdout(&output);
+    let mut tree_diag = String::new();
+    if !output.status.success()
+        && let Ok(entries) = std::fs::read_dir(&bundle_dir)
+    {
+        for run_entry in entries.flatten() {
+            if let Ok(case_entries) = std::fs::read_dir(run_entry.path()) {
+                for case_entry in case_entries.flatten() {
+                    let tree_path = case_entry.path().join("desktop").join("uia-tree.json");
+                    if let Ok(text) = std::fs::read_to_string(&tree_path) {
+                        tree_diag = text;
+                    }
+                }
+            }
+        }
+    }
     assert!(
         output.status.success(),
-        "modal dialog flow should succeed without hanging COM InvokePattern: {report}"
+        "modal dialog flow should succeed without hanging COM InvokePattern: {report}\nuia-tree:\n{tree_diag}"
     );
     let open_step = &report["cases"][0]["steps"][1];
     assert_eq!(open_step["status"], "passed", "{report}");

@@ -54,6 +54,7 @@ const DEFAULT_SNAPSHOT_MAX_DEPTH: usize = 8;
 const DEFAULT_SNAPSHOT_MAX_NODES: usize = 250;
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MODAL_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const DISCOVERY_SLICE_TIMEOUT: Duration = Duration::from_millis(1_200);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const INTERNAL_UIA_INVOKE_ENV: &str = "DA_INTERNAL_UIA_INVOKE";
 const INTERNAL_UIA_INVOKE_ARG: &str = "__da-win-uia-invoke";
@@ -955,6 +956,7 @@ impl DesktopBackend {
         deadline: Instant,
     ) -> Result<ClickJobOutcome, StepError> {
         let mut in_flight_target: Option<(TreeData, NodeData)> = None;
+        let attempt_start = Instant::now();
 
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -994,6 +996,16 @@ impl DesktopBackend {
                                 clicked_via_pattern: true,
                             });
                         }
+                    } else if attempt_start.elapsed() >= DISCOVERY_SLICE_TIMEOUT
+                        && deadline.saturating_duration_since(Instant::now())
+                            > Duration::from_millis(400)
+                    {
+                        // If a single UIA tree discovery call stalled (for example,
+                        // right as Windows ALPC is tearing down a previous modal
+                        // helper call), detach the worker and let the outer polling
+                        // loop retry on a fresh worker before `deadline` expires.
+                        self.worker.detach_and_replace()?;
+                        return Ok(ClickJobOutcome::NotFound);
                     }
 
                     if Instant::now() >= deadline {
@@ -1843,7 +1855,7 @@ fn invoke_button_via_isolated_helper(
                 }
                 let _ = child.kill();
                 let _ = child.wait();
-                thread::sleep(Duration::from_millis(50));
+                thread::sleep(Duration::from_millis(150));
                 return Ok(true);
             }
         }
@@ -2242,10 +2254,15 @@ fn enumerate_owned_visible_hwnds(owner_hwnd: isize, pid: u32) -> Vec<isize> {
         if win_pid != pid {
             return true;
         }
-        // Walk up to 4 GW_OWNER hops to catch nested owned modal dialogs.
-        let mut cur = hwnd;
+        // Walk up to 4 GW_OWNER hops to catch directly or transitively owned
+        // modal dialogs, as well as dialogs owned by a hidden framework parking
+        // window (or ownerless dialogs such as `MessageBox(NULL, ...)`) in the
+        // same process.
+        let mut next_owner = hwnd.GetWindow(co::GW::OWNER).ok();
+        let mut matched_owner = false;
+        let mut owned_by_other_visible_window = false;
         for _ in 0..4 {
-            let Ok(parent_owner) = cur.GetWindow(co::GW::OWNER) else {
+            let Some(parent_owner) = next_owner else {
                 break;
             };
             let parent_raw = parent_owner.ptr() as isize;
@@ -2253,10 +2270,41 @@ fn enumerate_owned_visible_hwnds(owner_hwnd: isize, pid: u32) -> Vec<isize> {
                 break;
             }
             if parent_raw == owner_hwnd {
-                out.push(raw);
+                matched_owner = true;
                 break;
             }
-            cur = parent_owner;
+            if parent_owner.IsWindowVisible() {
+                owned_by_other_visible_window = true;
+            }
+            next_owner = parent_owner.GetWindow(co::GW::OWNER).ok();
+        }
+        if matched_owner {
+            out.push(raw);
+            return true;
+        }
+        if !owned_by_other_visible_window {
+            let title = hwnd.GetWindowText().unwrap_or_default();
+            let class_name = hwnd.GetClassName().unwrap_or_default();
+            let (width, height) = hwnd
+                .GetWindowRect()
+                .map(|rc| {
+                    (
+                        (rc.right - rc.left).max(0) as u32,
+                        (rc.bottom - rc.top).max(0) as u32,
+                    )
+                })
+                .unwrap_or((0, 0));
+            let summary = EnumeratedWindow {
+                hwnd: raw,
+                pid: win_pid,
+                title,
+                class_name,
+                width,
+                height,
+            };
+            if is_modal_or_popup_window(&summary) {
+                out.push(raw);
+            }
         }
         true
     });
