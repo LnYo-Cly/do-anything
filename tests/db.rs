@@ -513,7 +513,7 @@ fn a_url_with_an_unknown_scheme_is_invalid_arguments() {
 name: Unknown scheme
 steps:
   - db.query:
-      url: mysql://localhost/app
+      url: oracle://localhost/app
       sql: SELECT 1
 "#;
     let output = run_case(&dir, case);
@@ -523,6 +523,69 @@ steps:
         messages(&output).contains("sqlite:") && messages(&output).contains("postgres://"),
         "the message must name the accepted schemes: {}",
         messages(&output)
+    );
+}
+
+#[cfg(not(feature = "mysql"))]
+#[test]
+fn mysql_scheme_without_feature_explains_how_to_enable_it() {
+    let dir = TempDir::new("db-mysql-disabled");
+    let case = r#"
+name: MySQL without feature
+steps:
+  - db.query:
+      url: ${env:DA_TEST_MYSQL_DISABLED_URL}
+      sql: SELECT 1
+"#;
+    let path = dir.write("case.yaml", case);
+    let output = run_da_with_env(
+        dir.path(),
+        &["--output", "json", "run", path_str(&path), "--no-bundle"],
+        &[(
+            "DA_TEST_MYSQL_DISABLED_URL",
+            "mysql://da:do-not-leak@localhost/app",
+        )],
+    );
+
+    assert_eq!(exit_code(&output), Some(3), "stderr: {}", stderr(&output));
+    let said = messages(&output);
+    assert!(said.contains("--features mysql"), "got: {said}");
+    assert!(
+        !said.contains("do-not-leak"),
+        "error leaked password: {said}"
+    );
+}
+
+#[cfg(feature = "mysql")]
+#[test]
+fn an_unreachable_mysql_server_is_an_environment_error() {
+    let dir = TempDir::new("db-mysql-refused");
+    let port = support::closed_port();
+    let case = format!(
+        r#"
+name: The MySQL database is not there
+steps:
+  - db.query:
+      url: "mysql://da:secret-mysql-pass@127.0.0.1:{port}/app"
+      sql: SELECT 1
+      timeout_ms: 5000
+"#
+    );
+    let output = run_case(&dir, &case);
+
+    assert_eq!(exit_code(&output), Some(4), "stderr: {}", stderr(&output));
+    let parsed: Value =
+        serde_json::from_slice(&output.stdout).expect("stdout must contain the JSON report");
+    let err_msg = parsed["cases"][0]["steps"][0]["error"]["message"]
+        .as_str()
+        .expect("step error message must be present");
+    assert!(
+        err_msg.contains("connect") || err_msg.contains("connection"),
+        "the message must say the connection failed: {err_msg}"
+    );
+    assert!(
+        !err_msg.contains("secret-mysql-pass"),
+        "error message leaked password: {err_msg}"
     );
 }
 
@@ -1030,5 +1093,297 @@ fn postgres_refuses_every_write_and_leaves_the_data_unchanged() {
             before,
             "`{sql}` changed the database"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MySQL / MariaDB (behind `--features mysql`). The server comes from
+// `DA_TEST_MYSQL_URL`; without it these tests skip and print why.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "mysql")]
+mod mysql_integration {
+    use super::*;
+    use mysql_async::prelude::Queryable;
+    use mysql_async::{Conn, Opts, OptsBuilder};
+
+    fn mysql_url() -> Option<String> {
+        match std::env::var("DA_TEST_MYSQL_URL") {
+            Ok(url) if !url.trim().is_empty() => Some(url),
+            _ => None,
+        }
+    }
+
+    fn mysql_or_skip(test: &str) -> Option<String> {
+        match mysql_url() {
+            Some(url) => Some(url),
+            None => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "skipping `{test}`: DA_TEST_MYSQL_URL is not set, so there is no MySQL server to query"
+                );
+                None
+            }
+        }
+    }
+
+    fn mysql_opts(url: &str) -> Opts {
+        let opts = Opts::from_url(url).expect("DA_TEST_MYSQL_URL must be a valid mysql:// URL");
+        Opts::from(OptsBuilder::from_opts(opts).prefer_socket(false))
+    }
+
+    fn mysql_block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test tokio runtime must start")
+            .block_on(future)
+    }
+
+    fn mysql_table(url: &str) -> &'static str {
+        static TABLE: OnceLock<String> = OnceLock::new();
+        TABLE.get_or_init(|| {
+            let table = format!("da_db_query_{}", std::process::id());
+            let opts = mysql_opts(url);
+            mysql_block_on(async {
+                let mut conn = Conn::new(opts)
+                    .await
+                    .expect("the MySQL test server must accept the connection");
+                conn.query_drop(format!("DROP TABLE IF EXISTS {table}"))
+                    .await
+                    .expect("old fixture table must drop");
+                conn.query_drop(format!(
+                    "CREATE TABLE {table} (
+                        id INT PRIMARY KEY,
+                        name VARCHAR(64),
+                        score DOUBLE,
+                        price DECIMAL(10, 2),
+                        flag TINYINT(1),
+                        note TEXT,
+                        payload JSON,
+                        data VARBINARY(16),
+                        created DATE
+                    )"
+                ))
+                .await
+                .expect("fixture table must be created");
+                conn.query_drop(format!(
+                    "INSERT INTO {table} VALUES
+                        (1, 'alice', 1.5, 19.90, 1, NULL, '{{\"tier\":\"pro\"}}', X'00FF', '2026-12-06'),
+                        (2, 'bob', 2.25, 0.50, 0, 'hello', '{{\"tier\":\"free\"}}', NULL, '2026-12-05'),
+                        (3, 'carol', 3.0, 42.00, 1, 'bye', '{{\"tier\":\"pro\"}}', X'10', '2026-12-04')"
+                ))
+                .await
+                .expect("fixture rows must be inserted");
+                let _ = conn.disconnect().await;
+            });
+            table
+        })
+    }
+
+    fn mysql_rows(url: &str, table: &str) -> Vec<(i64, String)> {
+        let opts = mysql_opts(url);
+        mysql_block_on(async {
+            let mut conn = Conn::new(opts)
+                .await
+                .expect("the MySQL test server must accept us");
+            let rows: Vec<(i64, String)> = conn
+                .query(format!("SELECT id, name FROM {table} ORDER BY id"))
+                .await
+                .expect("the fixture must be readable");
+            let _ = conn.disconnect().await;
+            rows
+        })
+    }
+
+    #[test]
+    fn mysql_one_query_returns_columns_rows_and_types() {
+        let Some(url) = mysql_or_skip("mysql_one_query_returns_columns_rows_and_types") else {
+            return;
+        };
+        let table = mysql_table(&url);
+        let dir = TempDir::new("db-mysql-types");
+        let case = format!(
+            r#"
+name: Reads the MySQL rows
+steps:
+  - db.query:
+      url: '{url}'
+      sql: SELECT id, name, score, price, flag, note, payload, data, created FROM {table} ORDER BY id
+    expect:
+      - path: $.columns
+        equals: [id, name, score, price, flag, note, payload, data, created]
+      - path: $.row_count
+        equals: 3
+      - path: $.truncated
+        equals: false
+      - path: $.rows
+        length: 3
+      - path: $.rows[0]
+        matches:
+          id: 1
+          name: alice
+          score: 1.5
+          price: "19.90"
+          flag: 1
+          note: null
+          payload:
+            tier: pro
+          data: "00ff"
+          created: "2026-12-06"
+      - path: $.rows[1].data
+        equals: null
+      - path: $.rows
+        any_matches:
+          name: bob
+          note: hello
+"#
+        );
+
+        let output = run_case(&dir, &case);
+
+        assert_eq!(
+            exit_code(&output),
+            Some(0),
+            "stdout: {}\nstderr: {}",
+            stdout(&output),
+            stderr(&output)
+        );
+    }
+
+    #[test]
+    fn mysql_parameters_are_bound_in_order() {
+        let Some(url) = mysql_or_skip("mysql_parameters_are_bound_in_order") else {
+            return;
+        };
+        let table = mysql_table(&url);
+        let dir = TempDir::new("db-mysql-params");
+        let case = format!(
+            r#"
+name: Binds MySQL parameters
+steps:
+  - db.query:
+      url: '{url}'
+      sql: SELECT name, score FROM {table} WHERE id = ? AND flag = ?
+      params: [2, false]
+    expect:
+      - path: $.rows
+        equals:
+          - {{ name: bob, score: 2.25 }}
+"#
+        );
+
+        let output = run_case(&dir, &case);
+
+        assert_eq!(
+            exit_code(&output),
+            Some(0),
+            "stdout: {}\nstderr: {}",
+            stdout(&output),
+            stderr(&output)
+        );
+    }
+
+    #[test]
+    fn mysql_max_rows_truncates() {
+        let Some(url) = mysql_or_skip("mysql_max_rows_truncates") else {
+            return;
+        };
+        let table = mysql_table(&url);
+        let dir = TempDir::new("db-mysql-max-rows");
+        let case = format!(
+            r#"
+name: Truncates MySQL rows
+steps:
+  - db.query:
+      url: '{url}'
+      sql: SELECT id FROM {table} ORDER BY id
+      max_rows: 2
+    expect:
+      - path: $.row_count
+        equals: 2
+      - path: $.truncated
+        equals: true
+      - path: $.rows
+        equals:
+          - {{ id: 1 }}
+          - {{ id: 2 }}
+"#
+        );
+
+        let output = run_case(&dir, &case);
+
+        assert_eq!(
+            exit_code(&output),
+            Some(0),
+            "stdout: {}\nstderr: {}",
+            stdout(&output),
+            stderr(&output)
+        );
+    }
+
+    #[test]
+    fn mysql_a_server_error_keeps_the_server_message() {
+        let Some(url) = mysql_or_skip("mysql_a_server_error_keeps_the_server_message") else {
+            return;
+        };
+        let dir = TempDir::new("db-mysql-error");
+        let case = format!(
+            r#"
+name: Reads a missing MySQL table
+steps:
+  - db.query:
+      url: '{url}'
+      sql: SELECT * FROM da_no_such_mysql_table_for_a_test
+"#
+        );
+
+        let output = run_case(&dir, &case);
+
+        assert_eq!(exit_code(&output), Some(4), "stdout: {}", stdout(&output));
+        let said = messages(&output);
+        assert!(said.contains("42S02"), "the SQLSTATE must be shown: {said}");
+        assert!(
+            said.contains("da_no_such_mysql_table_for_a_test"),
+            "the server's own message must be shown: {said}"
+        );
+    }
+
+    #[test]
+    fn mysql_refuses_every_write_and_leaves_the_data_unchanged() {
+        let Some(url) = mysql_or_skip("mysql_refuses_every_write_and_leaves_the_data_unchanged")
+        else {
+            return;
+        };
+        let table = mysql_table(&url);
+        let before = mysql_rows(&url, table);
+        assert_eq!(before.len(), 3);
+        let dir = TempDir::new("db-mysql-writes");
+
+        for sql in WRITE_STATEMENTS {
+            let sql = sql.replace("items", table);
+            let case = format!(
+                "name: Writes\nsteps:\n  - db.query:\n      url: '{url}'\n      sql: {sql:?}\n"
+            );
+            let output = run_case(&dir, &case);
+
+            assert_eq!(
+                exit_code(&output),
+                Some(4),
+                "`{sql}` must be refused, stdout: {}\nstderr: {}",
+                stdout(&output),
+                stderr(&output)
+            );
+            let said = messages(&output);
+            assert!(
+                said.contains("read-only"),
+                "the message must say the step is read-only for `{sql}`: {said}"
+            );
+            assert_eq!(
+                mysql_rows(&url, table),
+                before,
+                "`{sql}` changed the database"
+            );
+        }
     }
 }

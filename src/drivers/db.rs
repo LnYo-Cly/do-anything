@@ -21,6 +21,8 @@ pub const STEP_NAME: &str = "db.query";
 const DEFAULT_MAX_ROWS: u64 = 1000;
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
+#[cfg(feature = "mysql")]
+mod mysql;
 mod postgres;
 mod sqlite;
 
@@ -30,7 +32,11 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
         .map_err(|error| format!("could not build the schema of `{STEP_NAME}`: {error}"))?;
     registry.register(StepDefinition {
         name: STEP_NAME,
-        description: "Runs one read-only SQL query on SQLite or PostgreSQL and returns `columns`, `rows`, `row_count` and `truncated`.",
+        description: if cfg!(feature = "mysql") {
+            "Runs one read-only SQL query on SQLite, PostgreSQL or MySQL and returns `columns`, `rows`, `row_count` and `truncated`."
+        } else {
+            "Runs one read-only SQL query on SQLite or PostgreSQL and returns `columns`, `rows`, `row_count` and `truncated`."
+        },
         args_schema,
         validate,
         check_retry: allow_retry,
@@ -44,13 +50,14 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
 #[serde(deny_unknown_fields)]
 struct DbQueryArgs {
     /// Connection string: `sqlite:<path>` for a SQLite file, `postgres://` or
-    /// `postgresql://` for a PostgreSQL server.
+    /// `postgresql://` for a PostgreSQL server, or `mysql://` / `mysqls://`
+    /// when built with `--features mysql`.
     // The scheme is not a `pattern` in the schema: the documented way to pass a
     // URL is `${env:DATABASE_URL}`, which no pattern could accept. `check`
     // enforces the rule on the expanded value instead.
     url: String,
     /// One read-only SQL statement. `?` and `?1` bind SQLite parameters, `$1`
-    /// binds PostgreSQL parameters.
+    /// binds PostgreSQL parameters, and `?` binds MySQL parameters.
     #[schemars(extend("minLength" = 1))]
     sql: String,
     /// Values bound to the statement's placeholders, in order. Each one is a
@@ -132,12 +139,15 @@ enum Target<'a> {
     Sqlite(&'a str),
     /// A PostgreSQL connection string, unchanged.
     Postgres(&'a str),
+    /// A MySQL / MariaDB connection string, unchanged.
+    #[cfg(feature = "mysql")]
+    Mysql(&'a str),
 }
 
 /// Reads the scheme of a `url`.
 ///
-/// The message never repeats the URL: a PostgreSQL URL usually carries a
-/// password, and an error is the wrong place to copy one into.
+/// The message never repeats the URL: a PostgreSQL or MySQL URL usually carries
+/// a password, and an error is the wrong place to copy one into.
 fn target(url: &str) -> Result<Target<'_>, String> {
     if let Some(path) = url.strip_prefix("sqlite:") {
         if path.is_empty() {
@@ -151,10 +161,33 @@ fn target(url: &str) -> Result<Target<'_>, String> {
     if url.starts_with("postgres://") || url.starts_with("postgresql://") {
         return Ok(Target::Postgres(url));
     }
-    Err(
-        "invalid arguments: `url` must start with `sqlite:`, `postgres://` or `postgresql://`"
-            .to_string(),
-    )
+    if url.starts_with("mysql://") || url.starts_with("mysqls://") {
+        #[cfg(feature = "mysql")]
+        {
+            return Ok(Target::Mysql(url));
+        }
+        #[cfg(not(feature = "mysql"))]
+        {
+            return Err(
+                "invalid arguments: MySQL support is optional; rebuild with `--features mysql` (supported in this build: `sqlite:`, `postgres://` or `postgresql://`)"
+                    .to_string(),
+            );
+        }
+    }
+    #[cfg(feature = "mysql")]
+    {
+        Err(
+            "invalid arguments: `url` must start with `sqlite:`, `postgres://`, `postgresql://`, `mysql://` or `mysqls://`"
+                .to_string(),
+        )
+    }
+    #[cfg(not(feature = "mysql"))]
+    {
+        Err(
+            "invalid arguments: `url` must start with `sqlite:`, `postgres://` or `postgresql://`"
+                .to_string(),
+        )
+    }
 }
 
 fn run(args: &Value, _sessions: &mut Sessions) -> Result<Value, StepError> {
@@ -172,6 +205,8 @@ fn run(args: &Value, _sessions: &mut Sessions) -> Result<Value, StepError> {
         Target::Postgres(url) => {
             postgres::query(url, &args.sql, &args.params, args.max_rows, timeout)
         }
+        #[cfg(feature = "mysql")]
+        Target::Mysql(url) => mysql::query(url, &args.sql, &args.params, args.max_rows, timeout),
     }
 }
 
@@ -234,7 +269,7 @@ mod tests {
 
     #[test]
     fn rejects_a_url_whose_scheme_is_not_a_database() {
-        for url in ["mysql://localhost/app", "app.db", "http://localhost/app"] {
+        for url in ["oracle://localhost/app", "app.db", "http://localhost/app"] {
             let error = validate(&json!({"url": url, "sql": "SELECT 1"}))
                 .expect_err("the url must be refused");
 
@@ -245,6 +280,22 @@ mod tests {
                 "the message must not repeat the url, got: {error}"
             );
         }
+    }
+
+    #[cfg(not(feature = "mysql"))]
+    #[test]
+    fn mysql_url_without_mysql_feature_hints_at_the_feature_flag() {
+        let url = "mysql://user:secret-pass@localhost/app";
+        let error = validate(&json!({"url": url, "sql": "SELECT 1"}))
+            .expect_err("mysql url must be refused when feature is disabled");
+
+        assert!(error.contains("--features mysql"), "got: {error}");
+        assert!(error.contains("sqlite:"), "got: {error}");
+        assert!(error.contains("postgres://"), "got: {error}");
+        assert!(
+            !error.contains("secret-pass"),
+            "the message must not repeat the url, got: {error}"
+        );
     }
 
     #[test]
@@ -261,6 +312,17 @@ mod tests {
             target("postgresql://user@host/app").expect("a postgres url"),
             Target::Postgres("postgresql://user@host/app")
         );
+        #[cfg(feature = "mysql")]
+        {
+            assert_eq!(
+                target("mysql://user@host/app").expect("a mysql url"),
+                Target::Mysql("mysql://user@host/app")
+            );
+            assert_eq!(
+                target("mysqls://user@host/app").expect("a mysqls url"),
+                Target::Mysql("mysqls://user@host/app")
+            );
+        }
     }
 
     #[test]
