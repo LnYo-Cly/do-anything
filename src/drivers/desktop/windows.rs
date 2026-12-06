@@ -5,16 +5,19 @@
 //! stays safely `Send` with zero `unsafe` in this crate and no `UIElement`
 //! crosses thread boundaries.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::BufWriter;
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Mutex, MutexGuard, Once};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -50,9 +53,88 @@ const MAX_COLLECTED_NODES: usize = 4_000;
 const DEFAULT_SNAPSHOT_MAX_DEPTH: usize = 8;
 const DEFAULT_SNAPSHOT_MAX_NODES: usize = 250;
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
+const MODAL_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const DISCOVERY_SLICE_TIMEOUT: Duration = Duration::from_millis(1_200);
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const INTERNAL_UIA_INVOKE_ENV: &str = "DA_INTERNAL_UIA_INVOKE";
+const INTERNAL_UIA_INVOKE_ARG: &str = "__da-win-uia-invoke";
 
 static DPI_INIT: Once = Once::new();
 static DESKTOP_INPUT_LOCK: Mutex<()> = Mutex::new(());
+static INTERNAL_UIA_INVOKE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn enable_internal_uia_invoke_helper() {
+    INTERNAL_UIA_INVOKE_ENABLED.store(true, Ordering::Relaxed);
+}
+
+fn is_internal_uia_invoke_helper_enabled() -> bool {
+    INTERNAL_UIA_INVOKE_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Fast-path internal helper executed only when `da` spawns itself to invoke a
+/// Win32/WinForms button HWND in an isolated process. If the button opens a
+/// modal dialog (`ShowDialog` / `MessageBox`), terminating this short-lived
+/// helper process tears down the COM/ALPC call immediately instead of locking
+/// the target app's UIA provider for 60 seconds.
+pub(super) fn maybe_run_internal_uia_invoke() -> Option<u8> {
+    if std::env::var_os(INTERNAL_UIA_INVOKE_ENV).as_deref() != Some(OsStr::new("1")) {
+        return None;
+    }
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() != 4 || args[1] != INTERNAL_UIA_INVOKE_ARG {
+        return None;
+    }
+    let Ok(btn_hwnd) = args[2].parse::<isize>() else {
+        return Some(3);
+    };
+    let Ok(expected_pid) = args[3].parse::<u32>() else {
+        return Some(3);
+    };
+    if btn_hwnd == 0 || expected_pid == 0 {
+        return Some(3);
+    }
+
+    let Ok(automation) = UIAutomation::new() else {
+        return Some(3);
+    };
+    let Ok(el) = automation.element_from_handle(Handle::from(btn_hwnd)) else {
+        return Some(3);
+    };
+    if let Ok(actual_pid) = el.get_process_id()
+        && actual_pid != expected_pid
+    {
+        return Some(3);
+    }
+    if let Ok(invoke) = el.get_pattern::<UIInvokePattern>() {
+        return match invoke.invoke() {
+            Ok(()) => Some(0),
+            Err(err)
+                if matches!(
+                    err.code(),
+                    UIA_E_ELEMENTNOTAVAILABLE_HRESULT | ERROR_INVALID_WINDOW_HANDLE_HRESULT
+                ) =>
+            {
+                Some(0)
+            }
+            Err(_) => Some(3),
+        };
+    }
+    if let Ok(legacy) = el.get_pattern::<UILegacyIAccessiblePattern>() {
+        return match legacy.do_default_action() {
+            Ok(()) => Some(0),
+            Err(err)
+                if matches!(
+                    err.code(),
+                    UIA_E_ELEMENTNOTAVAILABLE_HRESULT | ERROR_INVALID_WINDOW_HANDLE_HRESULT
+                ) =>
+            {
+                Some(0)
+            }
+            Err(_) => Some(3),
+        };
+    }
+    Some(2)
+}
 
 type WorkerJob = Box<dyn FnOnce(&WorkerCtx) + Send>;
 
@@ -63,6 +145,10 @@ struct WorkerCtx {
 struct MtaWorker {
     tx: Option<mpsc::SyncSender<WorkerJob>>,
     join: Option<JoinHandle<()>>,
+    /// Set when a COM call exceeded its deadline or triggered a modal dialog
+    /// whose nested Win32 loop keeps the old thread blocked until dismissed.
+    /// Detached workers are not joined on `Drop` so callers never stall on exit.
+    detached: bool,
 }
 
 impl MtaWorker {
@@ -102,6 +188,7 @@ impl MtaWorker {
             Ok(Ok(())) => Ok(Self {
                 tx: Some(tx),
                 join: Some(join),
+                detached: false,
             }),
             Ok(Err(msg)) => {
                 let _ = join.join();
@@ -114,7 +201,7 @@ impl MtaWorker {
         }
     }
 
-    fn exec<R, F>(&self, f: F) -> Result<R, StepError>
+    fn dispatch<R, F>(&self, f: F) -> Result<mpsc::Receiver<R>, StepError>
     where
         R: Send + 'static,
         F: FnOnce(&WorkerCtx) -> R + Send + 'static,
@@ -130,16 +217,38 @@ impl MtaWorker {
         .map_err(|_| {
             StepError::Environment("desktop UIA worker channel closed unexpectedly".to_string())
         })?;
+        Ok(res_rx)
+    }
+
+    fn exec<R, F>(&self, f: F) -> Result<R, StepError>
+    where
+        R: Send + 'static,
+        F: FnOnce(&WorkerCtx) -> R + Send + 'static,
+    {
+        let res_rx = self.dispatch(f)?;
         res_rx.recv().map_err(|_| {
             StepError::Environment("desktop UIA worker dropped task without response".to_string())
         })
+    }
+
+    fn detach_and_install(&mut self, replacement: Self) {
+        self.detached = true;
+        *self = replacement;
+    }
+
+    fn detach_and_replace(&mut self) -> Result<(), StepError> {
+        let replacement = Self::new().map_err(StepError::Environment)?;
+        self.detach_and_install(replacement);
+        Ok(())
     }
 }
 
 impl Drop for MtaWorker {
     fn drop(&mut self) {
         self.tx.take();
-        if let Some(join) = self.join.take() {
+        if !self.detached
+            && let Some(join) = self.join.take()
+        {
             let _ = join.join();
         }
     }
@@ -203,6 +312,11 @@ struct PersistedHandle {
     /// `dispose_handle` never interact with or terminate an unrelated process after PID reuse.
     #[serde(default)]
     process_start_filetime: Option<i64>,
+    /// Set when `desktop.launch` attached to a window hosted by a shared Windows
+    /// system broker (such as `ApplicationFrameHost.exe`) where teardown must close
+    /// only this HWND via UIA rather than terminating the shared host PID.
+    #[serde(default)]
+    close_window_only: bool,
     #[serde(default)]
     local_only_reason: Option<String>,
     #[serde(default)]
@@ -227,6 +341,7 @@ struct NodeData {
     enabled: bool,
     offscreen: bool,
     is_password: bool,
+    native_hwnd: isize,
     screen_rect: (i32, i32, i32, i32),
     bounds: BoundsRect,
 }
@@ -263,6 +378,8 @@ pub struct DesktopBackend {
     hwnd: isize,
     owned_launch: bool,
     process_start_filetime: Option<i64>,
+    close_window_only: bool,
+    detached: bool,
     local_only_reason: Option<String>,
     title: String,
     refs: BTreeMap<String, StoredRef>,
@@ -288,6 +405,9 @@ impl DesktopBackend {
                 base_dir.join(cwd_path)
             }
         });
+
+        let pre_launch_hwnds = enumerate_top_level_hwnds();
+        let launch_epoch_secs = current_unix_secs();
 
         let (mut child, pid, process_start_filetime) = if interactive {
             let (pid, start_filetime) = spawn_detached_via_powershell(
@@ -317,44 +437,93 @@ impl DesktopBackend {
 
         let deadline = Instant::now() + Duration::from_millis(args.timeout_ms);
         let title_filter = args.window_title_contains.clone();
+        let mut launcher_exited_cleanly = false;
 
         loop {
-            if let Some(c) = &mut child {
-                if let Ok(Some(status)) = c.try_wait() {
-                    return Err(StepError::Environment(format!(
-                        "desktop application `{}` (PID {pid}) exited with {status} before opening a window",
-                        args.command
-                    )));
+            if !launcher_exited_cleanly {
+                if let Some(c) = &mut child {
+                    if let Ok(Some(status)) = c.try_wait() {
+                        let has_descendants = has_living_descendants(pid, launch_epoch_secs);
+                        match decide_launcher_exit_policy(
+                            status.success(),
+                            title_filter.is_some(),
+                            has_descendants,
+                        ) {
+                            LaunchExitPolicy::KeepWaiting => {
+                                launcher_exited_cleanly = true;
+                            }
+                            LaunchExitPolicy::FailFast => {
+                                return Err(StepError::Environment(format!(
+                                    "desktop application `{}` (PID {pid}) exited with {status} before opening a window",
+                                    args.command
+                                )));
+                            }
+                        }
+                    }
+                } else if !is_pid_running(pid) {
+                    let has_descendants = has_living_descendants(pid, launch_epoch_secs);
+                    match decide_launcher_exit_policy(true, title_filter.is_some(), has_descendants)
+                    {
+                        LaunchExitPolicy::KeepWaiting => {
+                            launcher_exited_cleanly = true;
+                        }
+                        LaunchExitPolicy::FailFast => {
+                            return Err(StepError::Environment(format!(
+                                "desktop application `{}` (PID {pid}) exited before opening a window",
+                                args.command
+                            )));
+                        }
+                    }
                 }
-            } else if !is_pid_running(pid) {
-                return Err(StepError::Environment(format!(
-                    "desktop application `{}` (PID {pid}) exited before opening a window",
-                    args.command
-                )));
             }
 
             let filter_clone = title_filter.clone();
+            let pre_launch_clone = pre_launch_hwnds.clone();
             let found = worker.exec(move |ctx| {
-                find_top_level_window(&ctx.automation, Some(pid), None, filter_clone.as_deref())
+                find_launch_window(
+                    &ctx.automation,
+                    pid,
+                    filter_clone.as_deref(),
+                    &pre_launch_clone,
+                    launch_epoch_secs,
+                )
             })?;
 
             match found {
                 Ok(Some(win)) => {
+                    let (final_child, final_owned, final_start_filetime, close_window_only) =
+                        if win.pid == pid {
+                            (child, true, process_start_filetime, false)
+                        } else {
+                            let exe_map = pid_executable_map_for_pids(&[win.pid]);
+                            let shared_host = exe_map
+                                .get(&win.pid)
+                                .is_some_and(|exe| is_shared_windows_host_exe(exe));
+                            if shared_host {
+                                (None, false, None, true)
+                            } else {
+                                let actual_ft = query_exact_process_start_filetime(win.pid).ok();
+                                (None, actual_ft.is_some(), actual_ft, false)
+                            }
+                        };
+
                     let result = json!({
                         "pid": win.pid,
                         "hwnd": win.hwnd,
                         "title": win.title,
                         "window": { "width": win.width, "height": win.height },
                         "viewport": { "width": win.width, "height": win.height },
-                        "owned": true,
+                        "owned": final_owned || close_window_only,
                     });
                     let backend = Self {
                         worker,
-                        child,
+                        child: final_child,
                         pid: win.pid,
                         hwnd: win.hwnd,
-                        owned_launch: true,
-                        process_start_filetime,
+                        owned_launch: final_owned,
+                        process_start_filetime: final_start_filetime,
+                        close_window_only,
+                        detached: false,
                         local_only_reason: None,
                         title: win.title,
                         refs: BTreeMap::new(),
@@ -421,6 +590,8 @@ impl DesktopBackend {
                     hwnd: win.hwnd,
                     owned_launch: false,
                     process_start_filetime: None,
+                    close_window_only: false,
+                    detached: false,
                     local_only_reason: Some(reason),
                     title: win.title,
                     refs: BTreeMap::new(),
@@ -489,6 +660,8 @@ impl DesktopBackend {
             hwnd,
             owned_launch: parsed.owned_launch,
             process_start_filetime: parsed.process_start_filetime,
+            close_window_only: parsed.close_window_only,
+            detached: false,
             local_only_reason: parsed.local_only_reason,
             title: parsed.title,
             refs: parsed.refs,
@@ -503,6 +676,8 @@ impl DesktopBackend {
             .map_err(|err| format!("invalid persisted desktop session handle: {err}"))?;
         if parsed.owned_launch {
             terminate_owned_detached_pid(parsed.pid, parsed.process_start_filetime)?;
+        } else if parsed.close_window_only && parsed.hwnd != 0 && parsed.pid != 0 {
+            let _ = close_window_via_uia_oneshot(parsed.hwnd, parsed.pid);
         }
         Ok(())
     }
@@ -530,12 +705,14 @@ impl DesktopBackend {
             hwnd: self.hwnd,
             owned_launch,
             process_start_filetime: self.process_start_filetime,
+            close_window_only: self.close_window_only,
             local_only_reason: self.local_only_reason.clone(),
             title: self.title.clone(),
             refs: self.refs.clone(),
         };
-        // Detach relinquishes ownership of `self.child` so process Drop will not
+        // Detach relinquishes ownership of the process so `Drop` will not
         // kill a persisted `da session` process between CLI commands.
+        self.detached = true;
         self.child.take();
         serde_json::to_value(handle)
             .map(Some)
@@ -543,12 +720,19 @@ impl DesktopBackend {
     }
 
     pub fn close(&mut self) -> Result<(), String> {
+        self.detached = true;
         if self.owned_launch {
             if let Some(mut child) = self.child.take() {
                 terminate_owned_child(&mut child, self.pid)?;
             } else {
                 terminate_owned_detached_pid(self.pid, self.process_start_filetime)?;
             }
+        } else if self.close_window_only {
+            let hwnd = self.hwnd;
+            let pid = self.pid;
+            let _ = self
+                .worker
+                .exec(move |ctx| close_window_via_uia(&ctx.automation, hwnd, pid));
         }
         Ok(())
     }
@@ -587,70 +771,115 @@ impl DesktopBackend {
             let t = target_clone.clone();
             let r = ref_clone.clone();
             let refs = refs_clone.clone();
+            let before_hwnds = enumerate_top_level_hwnds();
+            let (found_tx, found_rx) = mpsc::sync_channel::<(TreeData, NodeData)>(1);
 
-            let outcome = self.worker.exec(move |ctx| {
+            let use_isolated_helper =
+                button == ClickButton::Left && is_internal_uia_invoke_helper_enabled();
+            let res_rx = self.worker.dispatch(move |ctx| {
                 let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
                 let live = collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?;
                 let Some(idx) = resolve_node_in_tree(&live.data, t.as_ref(), r.as_deref(), &refs)?
                 else {
-                    return Ok(None);
+                    return Ok(ClickJobOutcome::NotFound);
                 };
                 let node = live.data.nodes[idx].clone();
                 if !node.enabled {
-                    return Ok(Some((false, live.data, node, false)));
+                    return Ok(ClickJobOutcome::Disabled(node));
                 }
-                let clicked_via_pattern = button == ClickButton::Left
-                    && try_pattern_click(&live.elements[idx], node.role).unwrap_or(false);
-                Ok(Some((true, live.data, node, clicked_via_pattern)))
-            })??;
+                if use_isolated_helper
+                    && node.native_hwnd != 0
+                    && matches!(node.role, DesktopRole::Button | DesktopRole::SplitButton)
+                {
+                    return Ok(ClickJobOutcome::NeedsIsolatedInvoke {
+                        tree: live.data,
+                        node,
+                    });
+                }
+                if button == ClickButton::Left {
+                    // Notify the caller right before `try_pattern_click` so it can
+                    // detect modal dialogs (`ShowDialog` / `MessageBox`) whose nested
+                    // Win32 message loop blocks synchronous `UIInvokePattern::invoke()`.
+                    let _ = found_tx.send((live.data.clone(), node.clone()));
+                    let clicked_via_pattern =
+                        try_pattern_click(&live.elements[idx], node.role).unwrap_or(false);
+                    Ok(ClickJobOutcome::Resolved {
+                        tree: live.data,
+                        node,
+                        clicked_via_pattern,
+                    })
+                } else {
+                    Ok(ClickJobOutcome::Resolved {
+                        tree: live.data,
+                        node,
+                        clicked_via_pattern: false,
+                    })
+                }
+            })?;
+
+            let outcome = self.await_click_job(
+                res_rx,
+                found_rx,
+                before_hwnds.clone(),
+                pid,
+                ref_id,
+                timeout_ms,
+                deadline,
+            )?;
 
             match outcome {
-                Some((true, tree_data, node, clicked_via_pattern)) => {
-                    let (locator, fragile) = synthesize_locator(node.index, &tree_data.nodes);
-                    if interactive {
-                        self.last_step_meta = Some(json!({
-                            "ref": ref_id,
-                            "synthesized_locator": locator,
-                            "fragile": fragile,
-                        }));
-                    }
-
+                ClickJobOutcome::NeedsIsolatedInvoke {
+                    tree: tree_data,
+                    node,
+                } => {
+                    // For unobstructed on-screen native buttons on the primary
+                    // monitor, prefer asynchronous mouse input first so buttons
+                    // whose click handler opens `ShowDialog` / `MessageBox` never
+                    // lock Windows's UIA server (which can block for minutes on
+                    // Windows Server 2022/2025). On off-screen, occluded,
+                    // multi-monitor, or non-input desktops, fall back cleanly to
+                    // the isolated UIA invoke helper.
+                    let mut clicked_via_pattern =
+                        self.try_onscreen_button_mouse_click(hwnd, pid, &node, timeout_ms)?;
                     if !clicked_via_pattern {
-                        let _lock = acquire_desktop_input_lock(timeout_ms)?;
-                        let cx = node.screen_rect.0 + (node.screen_rect.2 - node.screen_rect.0) / 2;
-                        let cy = node.screen_rect.1 + (node.screen_rect.3 - node.screen_rect.1) / 2;
-                        let exit_status2 = self.try_child_status();
-                        self.worker.exec(move |ctx| {
-                            let win_el =
-                                ensure_window_alive(&ctx.automation, hwnd, pid, exit_status2)?;
-                            focus_window(&win_el).map_err(|err| {
-                                classify_uia_error(&ctx.automation, hwnd, pid, err)
-                            })?;
-                            send_mouse_click(Point::new(cx, cy), button).map_err(|msg| {
-                                StepError::Execution(format!("desktop mouse click failed: {msg}"))
-                            })
-                        })??;
+                        clicked_via_pattern = invoke_button_via_isolated_helper(
+                            node.native_hwnd,
+                            pid,
+                            &before_hwnds,
+                            timeout_ms,
+                            deadline,
+                        )?;
                     }
-
-                    self.last_target_bounds = Some(super::desktop_rect_target_bounds(
-                        node.bounds.x,
-                        node.bounds.y,
-                        node.bounds.width,
-                        node.bounds.height,
-                        tree_data.win_width,
-                        tree_data.win_height,
-                    ));
-
-                    return Ok(json!({
-                        "clicked": true,
-                        "button": click_button_name(button),
-                        "role": node.role.as_str(),
-                        "name": node.name,
-                        "automation_id": node.automation_id,
-                        "window": { "width": tree_data.win_width, "height": tree_data.win_height },
-                    }));
+                    return self.finish_click_resolved(
+                        hwnd,
+                        pid,
+                        ref_id,
+                        button,
+                        timeout_ms,
+                        interactive,
+                        tree_data,
+                        node,
+                        clicked_via_pattern,
+                    );
                 }
-                Some((false, _, node, _)) => {
+                ClickJobOutcome::Resolved {
+                    tree: tree_data,
+                    node,
+                    clicked_via_pattern,
+                } => {
+                    return self.finish_click_resolved(
+                        hwnd,
+                        pid,
+                        ref_id,
+                        button,
+                        timeout_ms,
+                        interactive,
+                        tree_data,
+                        node,
+                        clicked_via_pattern,
+                    );
+                }
+                ClickJobOutcome::Disabled(node) => {
                     if Instant::now() >= deadline {
                         return Err(StepError::Execution(format!(
                             "desktop element (`{}`) is disabled",
@@ -658,13 +887,201 @@ impl DesktopBackend {
                         )));
                     }
                 }
-                None => {
+                ClickJobOutcome::NotFound => {
                     if Instant::now() >= deadline {
                         return Err(missing_target_timeout(ref_id, timeout_ms));
                     }
                 }
             }
             thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    fn try_onscreen_button_mouse_click(
+        &mut self,
+        hwnd: isize,
+        pid: u32,
+        node: &NodeData,
+        timeout_ms: u64,
+    ) -> Result<bool, StepError> {
+        if node.offscreen
+            || node.screen_rect.2 <= node.screen_rect.0
+            || node.screen_rect.3 <= node.screen_rect.1
+        {
+            return Ok(false);
+        }
+        let cx = node.screen_rect.0 + (node.screen_rect.2 - node.screen_rect.0) / 2;
+        let cy = node.screen_rect.1 + (node.screen_rect.3 - node.screen_rect.1) / 2;
+        if !is_point_within_primary_screen(cx, cy) {
+            return Ok(false);
+        }
+        let _lock = acquire_desktop_input_lock(timeout_ms)?;
+        let expected_rid = node.runtime_id.clone();
+        let expected_hwnd = node.native_hwnd;
+        let exit_status = self.try_child_status();
+        self.worker.exec(move |ctx| {
+            let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
+            let pt = Point::new(cx, cy);
+            let hit_matches = |automation: &UIAutomation| -> bool {
+                let Ok(hit) = automation.element_from_point(pt) else {
+                    return false;
+                };
+                if hit.get_process_id().ok() != Some(pid) {
+                    return false;
+                }
+                if !expected_rid.is_empty()
+                    && hit.get_runtime_id().ok() == Some(expected_rid.clone())
+                {
+                    return true;
+                }
+                expected_hwnd != 0
+                    && hit.get_native_window_handle().map(isize::from).ok() == Some(expected_hwnd)
+            };
+            if !hit_matches(&ctx.automation) {
+                let _ = focus_window(&win_el);
+                thread::sleep(Duration::from_millis(30));
+                if !hit_matches(&ctx.automation) {
+                    return Ok(false);
+                }
+            }
+            Ok(send_mouse_click(pt, ClickButton::Left).is_ok())
+        })?
+    }
+
+    // Finalizes a resolved desktop click, executing mouse fallback only when UIA patterns did not fire.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_click_resolved(
+        &mut self,
+        hwnd: isize,
+        pid: u32,
+        ref_id: Option<&str>,
+        button: ClickButton,
+        timeout_ms: u64,
+        interactive: bool,
+        tree_data: TreeData,
+        node: NodeData,
+        clicked_via_pattern: bool,
+    ) -> Result<Value, StepError> {
+        let (locator, fragile) = synthesize_locator(node.index, &tree_data.nodes);
+        if interactive {
+            self.last_step_meta = Some(json!({
+                "ref": ref_id,
+                "synthesized_locator": locator,
+                "fragile": fragile,
+            }));
+        }
+
+        if !clicked_via_pattern {
+            let _lock = acquire_desktop_input_lock(timeout_ms)?;
+            let cx = node.screen_rect.0 + (node.screen_rect.2 - node.screen_rect.0) / 2;
+            let cy = node.screen_rect.1 + (node.screen_rect.3 - node.screen_rect.1) / 2;
+            let exit_status2 = self.try_child_status();
+            self.worker.exec(move |ctx| {
+                let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status2)?;
+                focus_window(&win_el)
+                    .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
+                send_mouse_click(Point::new(cx, cy), button).map_err(|msg| {
+                    StepError::Execution(format_desktop_input_error("desktop mouse click", &msg))
+                })
+            })??;
+        }
+
+        self.last_target_bounds = Some(super::desktop_rect_target_bounds(
+            node.bounds.x,
+            node.bounds.y,
+            node.bounds.width,
+            node.bounds.height,
+            tree_data.win_width,
+            tree_data.win_height,
+        ));
+
+        Ok(json!({
+            "clicked": true,
+            "button": click_button_name(button),
+            "role": node.role.as_str(),
+            "name": node.name,
+            "automation_id": node.automation_id,
+            "window": { "width": tree_data.win_width, "height": tree_data.win_height },
+        }))
+    }
+
+    // Waits on an in-flight click job with bounded timeout enforcement and modal-dialog detection.
+    #[allow(clippy::too_many_arguments)]
+    fn await_click_job(
+        &mut self,
+        res_rx: mpsc::Receiver<Result<ClickJobOutcome, StepError>>,
+        found_rx: mpsc::Receiver<(TreeData, NodeData)>,
+        before_hwnds: HashSet<isize>,
+        pid: u32,
+        ref_id: Option<&str>,
+        timeout_ms: u64,
+        deadline: Instant,
+    ) -> Result<ClickJobOutcome, StepError> {
+        let mut in_flight_target: Option<(TreeData, NodeData)> = None;
+        let attempt_start = Instant::now();
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let slice = remaining.min(MODAL_POLL_INTERVAL);
+
+            match res_rx.recv_timeout(slice) {
+                Ok(result) => return result,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(StepError::Environment(
+                        "desktop UIA worker dropped task without response".to_string(),
+                    ));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if in_flight_target.is_none()
+                        && let Ok(pair) = found_rx.try_recv()
+                    {
+                        in_flight_target = Some(pair);
+                    }
+
+                    if in_flight_target.is_some() {
+                        let tree_pids = collect_process_tree_pids(pid, 0);
+                        let opened_owned_window =
+                            enumerate_top_level_windows().into_iter().any(|w| {
+                                !before_hwnds.contains(&w.hwnd)
+                                    && is_modal_or_popup_window(&w)
+                                    && tree_pids.contains(&w.pid)
+                            });
+                        if opened_owned_window && let Some((tree, node)) = in_flight_target.take() {
+                            // `UIInvokePattern::invoke()` opened a modal dialog or new
+                            // owned window on the target process. Detach the worker
+                            // blocked inside the dialog's message loop and continue on
+                            // a fresh worker immediately.
+                            self.worker.detach_and_replace()?;
+                            return Ok(ClickJobOutcome::Resolved {
+                                tree,
+                                node,
+                                clicked_via_pattern: true,
+                            });
+                        }
+                    } else if attempt_start.elapsed() >= DISCOVERY_SLICE_TIMEOUT
+                        && deadline.saturating_duration_since(Instant::now())
+                            > Duration::from_millis(400)
+                    {
+                        // If a single UIA tree discovery call stalled (for example,
+                        // right as Windows ALPC is tearing down a previous modal
+                        // helper call), detach the worker and let the outer polling
+                        // loop retry on a fresh worker before `deadline` expires.
+                        self.worker.detach_and_replace()?;
+                        return Ok(ClickJobOutcome::NotFound);
+                    }
+
+                    if Instant::now() >= deadline {
+                        self.worker.detach_and_replace()?;
+                        return if in_flight_target.is_some() {
+                            Err(StepError::Timeout(format!(
+                                "timed out after {timeout_ms}ms clicking desktop control"
+                            )))
+                        } else {
+                            Err(missing_target_timeout(ref_id, timeout_ms))
+                        };
+                    }
+                }
+            }
         }
     }
 
@@ -695,7 +1112,7 @@ impl DesktopBackend {
                 None
             };
             send_mouse_click(Point::new(sx, sy), button).map_err(|msg| {
-                StepError::Execution(format!("desktop mouse click failed: {msg}"))
+                StepError::Execution(format_desktop_input_error("desktop mouse click", &msg))
             })?;
             Ok::<(u32, u32, Option<(Value, bool)>), StepError>((
                 live.data.win_width,
@@ -757,13 +1174,16 @@ impl DesktopBackend {
                     None
                 };
                 send_mouse_click(Point::new(sx, sy), ClickButton::Left).map_err(|msg| {
-                    StepError::Execution(format!("desktop focus click failed: {msg}"))
+                    StepError::Execution(format_desktop_input_error("desktop focus click", &msg))
                 })?;
                 Keyboard::new()
                     .interval(5)
                     .send_text(&owned_text)
                     .map_err(|err| {
-                        StepError::Execution(format!("desktop keyboard type failed: {err}"))
+                        StepError::Execution(format_desktop_input_error(
+                            "desktop keyboard type",
+                            &err.to_string(),
+                        ))
                     })?;
                 Ok::<(u32, u32, Option<(Value, bool)>), StepError>((
                     live.data.win_width,
@@ -816,10 +1236,20 @@ impl DesktopBackend {
                     return Ok(Some((false, live.data, node, false)));
                 }
                 let el = &live.elements[idx];
-                // Prefer ValuePattern when non-readonly so typing succeeds off-screen
-                // without moving the cursor or stealing foreground focus.
-                let typed_via_pattern = if let Ok(vp) = el.get_pattern::<UIValuePattern>()
-                    && !vp.is_readonly().unwrap_or(false)
+                // Prefer cached ValuePattern when non-readonly so typing avoids an
+                // extra cross-process pattern lookup and succeeds without moving
+                // the cursor or stealing foreground focus.
+                let cached_readonly = el
+                    .get_cached_property_value(UIProperty::ValueIsReadOnly)
+                    .ok()
+                    .and_then(|v| match v.get_value().ok() {
+                        Some(UiaValue::BOOL(b)) => Some(b),
+                        _ => None,
+                    });
+                let typed_via_pattern = if let Ok(vp) = el
+                    .get_cached_pattern::<UIValuePattern>()
+                    .or_else(|_| el.get_pattern::<UIValuePattern>())
+                    && !cached_readonly.unwrap_or_else(|| vp.is_readonly().unwrap_or(false))
                 {
                     vp.set_value(&owned_text).is_ok()
                 } else {
@@ -870,14 +1300,18 @@ impl DesktopBackend {
                                 .interval(5)
                                 .send_keys("{ctrl}(a){BACKSPACE}")
                                 .map_err(|err| {
-                                    StepError::Execution(format!("desktop clear failed: {err}"))
+                                    StepError::Execution(format_desktop_input_error(
+                                        "desktop clear",
+                                        &err.to_string(),
+                                    ))
                                 })?;
                             Keyboard::new()
                                 .interval(5)
                                 .send_text(&owned_text2)
                                 .map_err(|err| {
-                                    StepError::Execution(format!(
-                                        "desktop keyboard type failed: {err}"
+                                    StepError::Execution(format_desktop_input_error(
+                                        "desktop keyboard type",
+                                        &err.to_string(),
                                     ))
                                 })
                         })??;
@@ -928,10 +1362,12 @@ impl DesktopBackend {
             let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
             focus_window(&win_el)
                 .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
-            Keyboard::new()
-                .interval(5)
-                .send_keys(&expr)
-                .map_err(|err| StepError::Execution(format!("desktop key press failed: {err}")))
+            Keyboard::new().interval(5).send_keys(&expr).map_err(|err| {
+                StepError::Execution(format_desktop_input_error(
+                    "desktop key press",
+                    &err.to_string(),
+                ))
+            })
         })??;
 
         Ok(json!({ "pressed": true }))
@@ -1382,12 +1818,168 @@ impl DesktopBackend {
 
 impl Drop for DesktopBackend {
     fn drop(&mut self) {
-        if self.owned_launch
-            && let Some(child) = &mut self.child
-        {
-            let _ = terminate_owned_child(child, self.pid);
+        if self.detached {
+            return;
+        }
+        if self.owned_launch {
+            if let Some(child) = &mut self.child {
+                let _ = terminate_owned_child(child, self.pid);
+            } else {
+                let _ = terminate_owned_detached_pid(self.pid, self.process_start_filetime);
+            }
+        } else if self.close_window_only {
+            let hwnd = self.hwnd;
+            let pid = self.pid;
+            let _ = self
+                .worker
+                .exec(move |ctx| close_window_via_uia(&ctx.automation, hwnd, pid));
         }
     }
+}
+
+enum ClickJobOutcome {
+    NotFound,
+    Disabled(NodeData),
+    NeedsIsolatedInvoke {
+        tree: TreeData,
+        node: NodeData,
+    },
+    Resolved {
+        tree: TreeData,
+        node: NodeData,
+        clicked_via_pattern: bool,
+    },
+}
+
+fn invoke_button_via_isolated_helper(
+    btn_hwnd: isize,
+    pid: u32,
+    before_hwnds: &HashSet<isize>,
+    timeout_ms: u64,
+    deadline: Instant,
+) -> Result<bool, StepError> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Ok(false);
+    };
+    let mut child = Command::new(exe)
+        .args([
+            INTERNAL_UIA_INVOKE_ARG,
+            &btn_hwnd.to_string(),
+            &pid.to_string(),
+        ])
+        .env(INTERNAL_UIA_INVOKE_ENV, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|err| {
+            StepError::Environment(format!(
+                "failed to spawn isolated desktop UIA invoke helper: {err}"
+            ))
+        })?;
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return match status.code() {
+                    Some(0) => Ok(true),
+                    Some(2) => Ok(false),
+                    _ => Ok(!is_pid_running(pid)),
+                };
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(false);
+            }
+        }
+
+        let new_windows: Vec<EnumeratedWindow> = enumerate_top_level_windows()
+            .into_iter()
+            .filter(|w| !before_hwnds.contains(&w.hwnd) && is_modal_or_popup_window(w))
+            .collect();
+        if !new_windows.is_empty() {
+            let mut opened_owned = new_windows.iter().any(|w| w.pid == pid);
+            if !opened_owned {
+                let tree_pids = collect_process_tree_pids(pid, 0);
+                opened_owned = new_windows.iter().any(|w| tree_pids.contains(&w.pid));
+            }
+            if opened_owned {
+                // Allow the modal dialog to finish entering its nested message loop
+                // (or let a fast non-blocking invoke exit cleanly), then terminate
+                // the isolated invoke helper so Windows ALPC/RPC releases the target
+                // process's UIA provider lock immediately while keeping the dialog open.
+                thread::sleep(Duration::from_millis(120));
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Ok(status.code() != Some(2));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                thread::sleep(Duration::from_millis(150));
+                return Ok(true);
+            }
+        }
+
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(StepError::Timeout(format!(
+                "timed out after {timeout_ms}ms clicking desktop control"
+            )));
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchExitPolicy {
+    KeepWaiting,
+    FailFast,
+}
+
+fn decide_launcher_exit_policy(
+    exited_cleanly: bool,
+    has_title_filter: bool,
+    has_living_descendants: bool,
+) -> LaunchExitPolicy {
+    if has_living_descendants || (exited_cleanly && has_title_filter) {
+        LaunchExitPolicy::KeepWaiting
+    } else {
+        LaunchExitPolicy::FailFast
+    }
+}
+
+fn is_shared_windows_host_exe(exe_name: &str) -> bool {
+    matches!(
+        exe_name.trim().to_ascii_lowercase().as_str(),
+        "applicationframehost.exe" | "explorer.exe"
+    )
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn close_window_via_uia(automation: &UIAutomation, hwnd: isize, pid: u32) -> Result<(), String> {
+    let win_el = ensure_window_alive(automation, hwnd, pid, None)
+        .map_err(|err| step_error_message(&err).to_string())?;
+    if let Ok(wp) = win_el.get_pattern::<UIWindowPattern>() {
+        wp.close()
+            .map_err(|err| format!("failed to close desktop window HWND {hwnd}: {err}"))?;
+    }
+    Ok(())
+}
+
+fn close_window_via_uia_oneshot(hwnd: isize, pid: u32) -> Result<(), String> {
+    let worker = MtaWorker::new()?;
+    worker
+        .exec(move |ctx| close_window_via_uia(&ctx.automation, hwnd, pid))
+        .map_err(|err| step_error_message(&err).to_string())?
 }
 
 fn step_error_message(err: &StepError) -> &str {
@@ -1437,89 +2029,207 @@ fn build_window_summary_cache(automation: &UIAutomation) -> Result<UICacheReques
     Ok(cache)
 }
 
+struct EnumeratedWindow {
+    hwnd: isize,
+    pid: u32,
+    title: String,
+    class_name: String,
+    width: u32,
+    height: u32,
+}
+
+fn is_modal_or_popup_window(w: &EnumeratedWindow) -> bool {
+    if w.title.trim().is_empty() || w.width < 50 || w.height < 30 {
+        return false;
+    }
+    let class_lower = w.class_name.to_ascii_lowercase();
+    !matches!(
+        class_lower.as_str(),
+        "tooltips_class32" | "sysshadow" | "ime" | "msctfime ui" | "cicerouiwndframe"
+    )
+}
+
+fn enumerate_top_level_windows() -> Vec<EnumeratedWindow> {
+    // On an empty or isolated Windows desktop (0 top-level windows), Win32
+    // `EnumWindows` returns `FALSE` with `ERROR_SUCCESS`. Ignore that error so
+    // `desktop.launch` and `desktop.attach` keep polling until `timeout_ms`,
+    // and read PIDs directly via non-blocking `GetWindowThreadProcessId` with
+    // zero COM/UIA IPC so in-flight modal dialogs never stall enumeration.
+    let mut out = Vec::new();
+    let _ = winsafe::EnumWindows(|hwnd| {
+        if !hwnd.IsWindowVisible() {
+            return true;
+        }
+        let (_, pid) = hwnd.GetWindowThreadProcessId();
+        if pid == 0 {
+            return true;
+        }
+        let title = hwnd.GetWindowText().unwrap_or_default();
+        let class_name = hwnd.GetClassName().unwrap_or_default();
+        let (width, height) = hwnd
+            .GetWindowRect()
+            .map(|rc| {
+                (
+                    (rc.right - rc.left).max(0) as u32,
+                    (rc.bottom - rc.top).max(0) as u32,
+                )
+            })
+            .unwrap_or((0, 0));
+        out.push(EnumeratedWindow {
+            hwnd: hwnd.ptr() as isize,
+            pid,
+            title,
+            class_name,
+            width,
+            height,
+        });
+        true
+    });
+    out
+}
+
+fn enumerate_top_level_hwnds() -> HashSet<isize> {
+    enumerate_top_level_windows()
+        .into_iter()
+        .map(|w| w.hwnd)
+        .collect()
+}
+
+fn collect_visible_window_candidates(
+    automation: &UIAutomation,
+    title_contains: Option<&str>,
+) -> Result<Vec<FoundWindow>, StepError> {
+    let cache = build_window_summary_cache(automation)?;
+    let title_lower = title_contains.map(|s| s.to_ascii_lowercase());
+
+    // Use lightweight non-blocking Win32 EnumWindows instead of querying
+    // `Desktop` root children in UIA, which can stall indefinitely on
+    // unresponsive third-party windows or invisible COM proxies.
+    let windows = enumerate_top_level_windows();
+
+    let mut out = Vec::new();
+    for w in windows {
+        if w.title.is_empty() {
+            continue;
+        }
+        if let Some(needle) = &title_lower
+            && !w.title.to_ascii_lowercase().contains(needle)
+        {
+            continue;
+        }
+        let Ok(win) = automation.element_from_handle_build_cache(Handle::from(w.hwnd), &cache)
+        else {
+            continue;
+        };
+        let pid = win.get_cached_process_id().unwrap_or(w.pid as i32) as u32;
+        if pid == 0 {
+            continue;
+        }
+        let hwnd: isize = win
+            .get_cached_native_window_handle()
+            .map(isize::from)
+            .unwrap_or(w.hwnd);
+        if hwnd == 0 {
+            continue;
+        }
+        let rect = win.get_cached_bounding_rectangle().unwrap_or_default();
+        let (width, height) = rect_dimensions(&rect);
+        if width == 0 || height == 0 {
+            continue;
+        }
+        let title = win.get_cached_name().unwrap_or(w.title);
+        if let Some(needle) = &title_lower
+            && !title.to_ascii_lowercase().contains(needle)
+        {
+            continue;
+        }
+        out.push(FoundWindow {
+            pid,
+            hwnd,
+            title,
+            width,
+            height,
+        });
+    }
+    Ok(out)
+}
+
+fn select_launch_window(
+    candidates: &[FoundWindow],
+    launched_pid: u32,
+    tree_pids: &HashSet<u32>,
+    has_title_filter: bool,
+    pre_launch_hwnds: &HashSet<isize>,
+) -> Option<usize> {
+    if let Some(idx) = candidates.iter().position(|w| w.pid == launched_pid) {
+        return Some(idx);
+    }
+    if let Some(idx) = candidates.iter().position(|w| tree_pids.contains(&w.pid)) {
+        return Some(idx);
+    }
+    if has_title_filter {
+        return candidates
+            .iter()
+            .position(|w| !pre_launch_hwnds.contains(&w.hwnd));
+    }
+    None
+}
+
+fn find_launch_window(
+    automation: &UIAutomation,
+    launched_pid: u32,
+    title_contains: Option<&str>,
+    pre_launch_hwnds: &HashSet<isize>,
+    launch_epoch_secs: u64,
+) -> Result<Option<FoundWindow>, StepError> {
+    let mut candidates = collect_visible_window_candidates(automation, title_contains)?;
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    if let Some(idx) = candidates.iter().position(|w| w.pid == launched_pid) {
+        return Ok(Some(candidates.swap_remove(idx)));
+    }
+    let tree_pids = collect_process_tree_pids(launched_pid, launch_epoch_secs);
+    let Some(idx) = select_launch_window(
+        &candidates,
+        launched_pid,
+        &tree_pids,
+        title_contains.is_some(),
+        pre_launch_hwnds,
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(candidates.swap_remove(idx)))
+}
+
 fn find_top_level_window(
     automation: &UIAutomation,
     pid_filter: Option<u32>,
     exe_filter: Option<&str>,
     title_contains: Option<&str>,
 ) -> Result<Option<FoundWindow>, StepError> {
-    let cache = build_window_summary_cache(automation)?;
+    let candidates = collect_visible_window_candidates(automation, title_contains)?;
     let exe_lower = exe_filter.map(|s| s.to_ascii_lowercase());
-    let title_lower = title_contains.map(|s| s.to_ascii_lowercase());
-
-    // Use lightweight Win32 EnumWindows (via win_screenshot) instead of
-    // querying `Desktop` root children in UIA, which can stall indefinitely on
-    // unresponsive third-party windows or invisible COM proxies.
-    let windows = win_screenshot::utils::window_list().map_err(|err| {
-        StepError::Environment(format!("failed to enumerate visible windows: {err:?}"))
-    })?;
-
-    let mut candidates: Vec<UIElement> = Vec::new();
-    for w in windows {
-        if let Some(needle) = &title_lower
-            && !w.window_name.to_ascii_lowercase().contains(needle)
-        {
-            continue;
-        }
-        if let Ok(el) = automation.element_from_handle_build_cache(Handle::from(w.hwnd), &cache) {
-            candidates.push(el);
-        }
-    }
-
     let exe_map = exe_filter.map(|_| {
-        let candidate_pids: Vec<u32> = candidates
-            .iter()
-            .filter_map(|win| {
-                let pid = win.get_cached_process_id().unwrap_or(0) as u32;
-                (pid != 0).then_some(pid)
-            })
-            .collect();
+        let candidate_pids: Vec<u32> = candidates.iter().map(|win| win.pid).collect();
         pid_executable_map_for_pids(&candidate_pids)
     });
 
     for win in candidates {
-        let pid = win.get_cached_process_id().unwrap_or(0) as u32;
-        if pid == 0 {
-            continue;
-        }
         if let Some(expected_pid) = pid_filter
-            && pid != expected_pid
-        {
-            continue;
-        }
-        let hwnd: isize = win
-            .get_cached_native_window_handle()
-            .map(isize::from)
-            .unwrap_or(0);
-        if hwnd == 0 {
-            continue;
-        }
-        let rect = win.get_cached_bounding_rectangle().unwrap_or_default();
-        let (w, h) = rect_dimensions(&rect);
-        if w == 0 || h == 0 {
-            continue;
-        }
-        let title = win.get_cached_name().unwrap_or_default();
-        if let Some(needle) = &title_lower
-            && !title.to_ascii_lowercase().contains(needle)
+            && win.pid != expected_pid
         {
             continue;
         }
         if let (Some(needle_exe), Some(map)) = (&exe_lower, &exe_map) {
             let matches_exe = map
-                .get(&pid)
+                .get(&win.pid)
                 .is_some_and(|img| img.to_ascii_lowercase() == *needle_exe);
             if !matches_exe {
                 continue;
             }
         }
-        return Ok(Some(FoundWindow {
-            pid,
-            hwnd,
-            title,
-            width: w,
-            height: h,
-        }));
+        return Ok(Some(win));
     }
     Ok(None)
 }
@@ -1589,6 +2299,80 @@ fn classify_uia_error(
     ))
 }
 
+fn enumerate_owned_visible_hwnds(owner_hwnd: isize, pid: u32) -> Vec<isize> {
+    if owner_hwnd == 0 || pid == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let _ = winsafe::EnumWindows(|hwnd| {
+        if !hwnd.IsWindowVisible() {
+            return true;
+        }
+        let raw = hwnd.ptr() as isize;
+        if raw == 0 || raw == owner_hwnd {
+            return true;
+        }
+        let (_, win_pid) = hwnd.GetWindowThreadProcessId();
+        if win_pid != pid {
+            return true;
+        }
+        // Walk up to 4 GW_OWNER hops to catch directly or transitively owned
+        // modal dialogs, as well as dialogs owned by a hidden framework parking
+        // window (or ownerless dialogs such as `MessageBox(NULL, ...)`) in the
+        // same process.
+        let mut next_owner = hwnd.GetWindow(co::GW::OWNER).ok();
+        let mut matched_owner = false;
+        let mut owned_by_other_visible_window = false;
+        for _ in 0..4 {
+            let Some(parent_owner) = next_owner else {
+                break;
+            };
+            let parent_raw = parent_owner.ptr() as isize;
+            if parent_raw == 0 {
+                break;
+            }
+            if parent_raw == owner_hwnd {
+                matched_owner = true;
+                break;
+            }
+            if parent_owner.IsWindowVisible() {
+                owned_by_other_visible_window = true;
+            }
+            next_owner = parent_owner.GetWindow(co::GW::OWNER).ok();
+        }
+        if matched_owner {
+            out.push(raw);
+            return true;
+        }
+        if !owned_by_other_visible_window {
+            let title = hwnd.GetWindowText().unwrap_or_default();
+            let class_name = hwnd.GetClassName().unwrap_or_default();
+            let (width, height) = hwnd
+                .GetWindowRect()
+                .map(|rc| {
+                    (
+                        (rc.right - rc.left).max(0) as u32,
+                        (rc.bottom - rc.top).max(0) as u32,
+                    )
+                })
+                .unwrap_or((0, 0));
+            let summary = EnumeratedWindow {
+                hwnd: raw,
+                pid: win_pid,
+                title,
+                class_name,
+                width,
+                height,
+            };
+            if is_modal_or_popup_window(&summary) {
+                out.push(raw);
+            }
+        }
+        true
+    });
+    out
+}
+
 fn collect_live_tree(
     automation: &UIAutomation,
     win_el: &UIElement,
@@ -1611,6 +2395,7 @@ fn collect_live_tree(
 
     let mut nodes: Vec<NodeData> = Vec::new();
     let mut elements: Vec<UIElement> = Vec::new();
+    let mut seen_hwnds: HashSet<isize> = HashSet::new();
     let mut truncated = false;
     flatten_cached_element(
         &cached_root,
@@ -1620,8 +2405,38 @@ fn collect_live_tree(
         win_top,
         &mut nodes,
         &mut elements,
+        &mut seen_hwnds,
         &mut truncated,
     );
+
+    // Some owned modal dialogs (for example WinForms `ShowDialog(this)` without
+    // `FixedDialog`, Win32 `MessageBox`, or WPF `Window.ShowDialog`) are exposed
+    // by UIA as top-level siblings under the desktop root instead of children of
+    // their owner window. Merge any visible owned HWNDs not already present in
+    // `seen_hwnds` so snapshots, locators, and clicks reach them seamlessly.
+    for owned_hwnd in enumerate_owned_visible_hwnds(hwnd, pid) {
+        if seen_hwnds.contains(&owned_hwnd) || nodes.len() >= MAX_COLLECTED_NODES {
+            continue;
+        }
+        if let Ok(owned_root) =
+            automation.element_from_handle_build_cache(Handle::from(owned_hwnd), &cache)
+        {
+            flatten_cached_element(
+                &owned_root,
+                Some(0),
+                1,
+                win_left,
+                win_top,
+                &mut nodes,
+                &mut elements,
+                &mut seen_hwnds,
+                &mut truncated,
+            );
+        }
+    }
+    if !nodes.is_empty() {
+        nodes[0].subtree_end = nodes.len();
+    }
 
     Ok(LiveTree {
         data: TreeData {
@@ -1680,6 +2495,7 @@ fn flatten_cached_element(
     win_top: i32,
     nodes: &mut Vec<NodeData>,
     elements: &mut Vec<UIElement>,
+    seen_hwnds: &mut HashSet<isize>,
     truncated: &mut bool,
 ) {
     if nodes.len() >= MAX_COLLECTED_NODES {
@@ -1696,6 +2512,9 @@ fn flatten_cached_element(
         .get_cached_native_window_handle()
         .map(isize::from)
         .unwrap_or(0);
+    if native_hwnd != 0 {
+        seen_hwnds.insert(native_hwnd);
+    }
     let raw_aid = el.get_cached_automation_id().unwrap_or_default();
     let automation_id = normalize_automation_id(&raw_aid, native_hwnd);
     let name = el.get_cached_name().unwrap_or_default();
@@ -1743,6 +2562,7 @@ fn flatten_cached_element(
         enabled,
         offscreen,
         is_password,
+        native_hwnd,
         screen_rect: (
             rect.get_left(),
             rect.get_top(),
@@ -1767,6 +2587,7 @@ fn flatten_cached_element(
                 win_top,
                 nodes,
                 elements,
+                seen_hwnds,
                 truncated,
             );
         }
@@ -2127,6 +2948,12 @@ fn focus_window(win_el: &UIElement) -> Result<(), uiautomation::Error> {
     win_el.set_focus()
 }
 
+fn is_point_within_primary_screen(cx: i32, cy: i32) -> bool {
+    let screen_w = winsafe::GetSystemMetrics(co::SM::CXSCREEN);
+    let screen_h = winsafe::GetSystemMetrics(co::SM::CYSCREEN);
+    cx >= 0 && cy >= 0 && cx < screen_w && cy < screen_h
+}
+
 fn send_mouse_click(pt: Point, button: ClickButton) -> Result<(), String> {
     let mouse = Mouse::new().move_time(0).interval(10);
     match button {
@@ -2135,6 +2962,22 @@ fn send_mouse_click(pt: Point, button: ClickButton) -> Result<(), String> {
         ClickButton::Double => mouse.double_click(&pt),
     }
     .map_err(|err| err.to_string())
+}
+
+fn format_desktop_input_error(action: &str, raw_err: &str) -> String {
+    let lower = raw_err.to_ascii_lowercase();
+    let is_access_denied = lower.contains("access is denied")
+        || lower.contains("access denied")
+        || lower.contains("e_accessdenied")
+        || lower.contains("0x80070005")
+        || raw_err.contains("拒绝访问");
+    if is_access_denied {
+        format!(
+            "{action} failed: {raw_err} (Windows blocked SendInput: ensure the target window is not elevated above `da` (UIPI) and that `da` runs on an unlocked active interactive desktop; prefer semantic UIA locators or snapshot refs when possible)"
+        )
+    } else {
+        format!("{action} failed: {raw_err}")
+    }
 }
 
 fn capture_window_png(
@@ -2484,6 +3327,57 @@ fn pid_executable_map_for_pids(pids: &[u32]) -> HashMap<u32, String> {
             )
         })
         .collect()
+}
+
+fn collect_process_tree_pids(root_pid: u32, min_start_epoch_secs: u64) -> HashSet<u32> {
+    let mut tree = HashSet::new();
+    if root_pid == 0 {
+        return tree;
+    }
+    tree.insert(root_pid);
+
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    let root_running = sys.process(Pid::from_u32(root_pid)).is_some();
+    let min_start = min_start_epoch_secs.saturating_sub(2);
+
+    loop {
+        let mut added = false;
+        for (pid, proc_info) in sys.processes() {
+            let child_pid = pid.as_u32();
+            if child_pid == 0 || tree.contains(&child_pid) {
+                continue;
+            }
+            let Some(parent) = proc_info.parent().map(|p| p.as_u32()) else {
+                continue;
+            };
+            if !tree.contains(&parent) {
+                continue;
+            }
+            // If the launcher PID has already exited, require the child to have started
+            // around or after launch time so a pre-existing process with an ancient dead
+            // parent PID cannot match on PID reuse.
+            let started = proc_info.start_time();
+            if !root_running && min_start_epoch_secs > 0 && started > 0 && started < min_start {
+                continue;
+            }
+            if is_pid_handle_signaled_exited(child_pid) {
+                continue;
+            }
+            tree.insert(child_pid);
+            added = true;
+        }
+        if !added {
+            break;
+        }
+    }
+    tree
+}
+
+fn has_living_descendants(root_pid: u32, launch_epoch_secs: u64) -> bool {
+    collect_process_tree_pids(root_pid, launch_epoch_secs)
+        .into_iter()
+        .any(|pid| pid != root_pid)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3428,5 +4322,173 @@ mod tests {
             probe_windows_process_identity(pid, ticks),
             ProcessIdentityMatch::NotRunning
         );
+    }
+
+    #[test]
+    fn decide_launcher_exit_policy_handles_wrappers_brokers_and_failures() {
+        assert_eq!(
+            decide_launcher_exit_policy(false, false, false),
+            LaunchExitPolicy::FailFast
+        );
+        assert_eq!(
+            decide_launcher_exit_policy(false, true, false),
+            LaunchExitPolicy::FailFast
+        );
+        assert_eq!(
+            decide_launcher_exit_policy(true, false, false),
+            LaunchExitPolicy::FailFast
+        );
+        assert_eq!(
+            decide_launcher_exit_policy(true, true, false),
+            LaunchExitPolicy::KeepWaiting
+        );
+        assert_eq!(
+            decide_launcher_exit_policy(true, false, true),
+            LaunchExitPolicy::KeepWaiting
+        );
+        assert_eq!(
+            decide_launcher_exit_policy(false, false, true),
+            LaunchExitPolicy::KeepWaiting
+        );
+    }
+
+    #[test]
+    fn select_launch_window_prefers_direct_then_descendant_then_new_titled_window() {
+        let mk = |pid: u32, hwnd: isize, title: &str| FoundWindow {
+            pid,
+            hwnd,
+            title: title.to_string(),
+            width: 640,
+            height: 480,
+        };
+        let pre: HashSet<isize> = [10, 20].into_iter().collect();
+        let tree: HashSet<u32> = [100, 200].into_iter().collect();
+
+        // Direct PID beats descendant and unrelated new windows.
+        let candidates = vec![mk(999, 30, "App"), mk(200, 31, "App"), mk(100, 32, "App")];
+        assert_eq!(
+            select_launch_window(&candidates, 100, &tree, true, &pre),
+            Some(2)
+        );
+
+        // Descendant PID beats unrelated new window when direct PID has no window.
+        let candidates = vec![mk(999, 30, "App"), mk(200, 31, "App")];
+        assert_eq!(
+            select_launch_window(&candidates, 100, &tree, true, &pre),
+            Some(1)
+        );
+
+        // Broker fallback matches only a newly appeared HWND (never a pre-existing HWND)
+        // and only when `window_title_contains` was explicitly supplied.
+        let candidates = vec![mk(999, 10, "App"), mk(888, 40, "App")];
+        assert_eq!(
+            select_launch_window(&candidates, 100, &tree, true, &pre),
+            Some(1)
+        );
+        assert_eq!(
+            select_launch_window(&candidates, 100, &tree, false, &pre),
+            None
+        );
+        let pre_only = vec![mk(999, 10, "App"), mk(888, 20, "App")];
+        assert_eq!(
+            select_launch_window(&pre_only, 100, &tree, true, &pre),
+            None
+        );
+    }
+
+    #[test]
+    fn is_shared_windows_host_exe_and_input_error_formatting() {
+        assert!(is_shared_windows_host_exe("ApplicationFrameHost.exe"));
+        assert!(is_shared_windows_host_exe("  applicationframehost.exe "));
+        assert!(is_shared_windows_host_exe("EXPLORER.EXE"));
+        assert!(!is_shared_windows_host_exe("OrderDesktopApp.exe"));
+        assert!(!is_shared_windows_host_exe("notepad.exe"));
+
+        for raw in [
+            "Access is denied. (0x80070005)",
+            "E_ACCESSDENIED",
+            "拒绝访问。",
+        ] {
+            let msg = format_desktop_input_error("desktop mouse click", raw);
+            assert!(
+                msg.contains("SendInput") && msg.contains("UIPI"),
+                "expected actionable SendInput/UIPI guidance for `{raw}`, got: {msg}"
+            );
+        }
+
+        let plain = format_desktop_input_error("desktop mouse click", "invalid coordinate");
+        assert_eq!(plain, "desktop mouse click failed: invalid coordinate");
+
+        let mk_win = |title: &str, class_name: &str, width: u32, height: u32| EnumeratedWindow {
+            hwnd: 1,
+            pid: 100,
+            title: title.to_string(),
+            class_name: class_name.to_string(),
+            width,
+            height,
+        };
+        assert!(is_modal_or_popup_window(&mk_win(
+            "DA Modal Dialog",
+            "WindowsForms10.Window.8.app.0.1",
+            260,
+            140
+        )));
+        assert!(!is_modal_or_popup_window(&mk_win(
+            "",
+            "WindowsForms10",
+            260,
+            140
+        )));
+        assert!(!is_modal_or_popup_window(&mk_win(
+            "Tip",
+            "tooltips_class32",
+            120,
+            40
+        )));
+        assert!(!is_modal_or_popup_window(&mk_win(
+            "IME",
+            "MSCTFIME UI",
+            120,
+            40
+        )));
+        assert!(!is_modal_or_popup_window(&mk_win(
+            "Shadow",
+            "SysShadow",
+            260,
+            140
+        )));
+        assert!(!is_modal_or_popup_window(&mk_win("Tiny", "#32770", 20, 20)));
+    }
+
+    #[test]
+    fn mta_worker_detach_and_replace_recovers_without_blocking_drop() {
+        let mut worker = MtaWorker::new().expect("worker init");
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
+
+        let _blocked_rx = worker
+            .dispatch(move |_| {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+            })
+            .expect("dispatch blocking job");
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocking job started");
+
+        let start = Instant::now();
+        worker
+            .detach_and_replace()
+            .expect("replace wedged worker without blocking");
+        let val = worker.exec(|_| 42usize).expect("fresh worker executes");
+        assert_eq!(val, 42);
+        drop(worker);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "detach_and_replace + drop must not block on wedged COM thread"
+        );
+
+        // Release the detached thread so it exits cleanly before process shutdown.
+        let _ = release_tx.send(());
     }
 }

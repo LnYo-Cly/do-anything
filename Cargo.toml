@@ -127,10 +127,11 @@ process-wrap = { version = "11.0", default-features = false, features = ["std", 
 # for `browser` teardown and `desktop` Toolhelp process queries without spawning
 # `powershell.exe` or `tasklist.exe`. Reuses `windows` 0.62 and `memchr` already in `Cargo.lock`.
 sysinfo = { version = "0.38", default-features = false, features = ["system"], optional = true }
-# Zero-dependency safe Win32 kernel handle wrappers (`OpenProcess`, `GetProcessTimes`,
-# `WaitForSingleObject`, `GetExitCodeProcess`) for `desktop` exact 100ns `FILETIME`
-# process-identity verification without spawning `powershell.exe`.
-winsafe = { version = "0.0.29", default-features = false, features = ["kernel"], optional = true }
+# Zero-dependency safe Win32 kernel/user handle wrappers (`OpenProcess`,
+# `GetProcessTimes`, `WaitForSingleObject`, `GetExitCodeProcess`, `EnumWindows`,
+# `GetWindowThreadProcessId`) for `desktop` exact 100ns `FILETIME` process-identity
+# verification and non-blocking window enumeration without spawning `powershell.exe`.
+winsafe = { version = "0.0.29", default-features = false, features = ["kernel", "user"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Pure-Rust synchronous D-Bus client (`async-io`, no `tokio`) for AT-SPI2.

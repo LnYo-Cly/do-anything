@@ -3888,13 +3888,22 @@ steps:
 
 #### Platform permissions, Wayland boundaries, and custom-drawn surfaces
 
-- **Windows UIPI and closed windows**: Windows User Interface Privilege Isolation
-  (UIPI) blocks a standard medium-integrity `da` process from driving an
-  elevated Administrator window (`E_ACCESSDENIED`, `0x80070005`). Because UIA
+- **Windows UIPI, modal dialogs, multi-process launchers, and closed windows**:
+  Windows User Interface Privilege Isolation (UIPI) blocks a standard
+  medium-integrity `da` process from driving an elevated Administrator window
+  (`E_ACCESSDENIED`, `0x80070005`), and Windows also blocks `SendInput`
+  coordinate/keyboard fallbacks on locked or non-input desktops. Because UIA
   also briefly returns `0x80070005` while tearing down a window that just
   exited, `da` checks child exit status and `element_from_handle` / process
   liveness before reporting a UIPI elevation mismatch — closed windows fail fast
   with `"desktop window closed"` instead of a misleading elevation error.
+  On Windows, `desktop.launch` tracks descendant process trees and newly
+  appeared `window_title_contains` windows when a wrapper or broker launcher
+  spawns the GUI in another process (closing shared hosts like
+  `ApplicationFrameHost.exe` via UIA `WindowPattern` instead of `taskkill`),
+  and `desktop.click` detects owned modal dialogs (`ShowDialog` / `MessageBox`)
+  opened by `InvokePattern` so clicks return promptly within `timeout_ms`
+  instead of blocking until COM times out.
 - **macOS TCC Accessibility & Screen Recording**: macOS requires **Accessibility**
   permission (`System Settings -> Privacy & Security -> Accessibility`) for the
   terminal or CI runner driving `AXUIElement` and `CGEvent`, and **Screen

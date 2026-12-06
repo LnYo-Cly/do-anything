@@ -789,6 +789,14 @@ fn parse_repeat(text: &str) -> Result<usize, String> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(all(windows, feature = "desktop"))]
+    {
+        if let Some(code) = drivers::desktop::maybe_run_internal_uia_invoke() {
+            return ExitCode::from(code);
+        }
+        drivers::desktop::enable_internal_uia_invoke_helper();
+    }
+
     #[cfg(windows)]
     {
         // Windows MSVC defaults the OS main-thread PE stack reserve to 1 MiB,

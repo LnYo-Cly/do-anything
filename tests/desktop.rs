@@ -195,6 +195,31 @@ public class FixtureForm : Form {
         };
         this.Controls.Add(closeBtn);
 
+        var openModalBtn = new Button();
+        openModalBtn.Name = "openModalBtn";
+        openModalBtn.Text = "Modal";
+        openModalBtn.Location = new Point(320, 200);
+        openModalBtn.Size = new Size(100, 32);
+        openModalBtn.Click += (s, e) => {
+            var dlg = new Form();
+            dlg.Text = "DA Modal Dialog";
+            dlg.Size = new Size(260, 140);
+            dlg.StartPosition = FormStartPosition.Manual;
+            dlg.Location = _onscreen ? new Point(120, 120) : new Point(-3100, -3100);
+            var dismissBtn = new Button();
+            dismissBtn.Name = "dismissModalBtn";
+            dismissBtn.Text = "Dismiss";
+            dismissBtn.Location = new Point(70, 40);
+            dismissBtn.Size = new Size(100, 32);
+            dismissBtn.Click += (ds, de) => {
+                _statusLabel.Text = "ModalDismissed";
+                dlg.Close();
+            };
+            dlg.Controls.Add(dismissBtn);
+            dlg.ShowDialog(this);
+        };
+        this.Controls.Add(openModalBtn);
+
         if (!string.IsNullOrEmpty(secretLabel)) {
             var secretLbl = new Label();
             secretLbl.Name = "secretDisplay";
@@ -1592,6 +1617,178 @@ fn desktop_session_stop_kills_owned_pid_and_refuses_recycled_or_tampered_pid() {
             .unwrap()
             .is_none(),
         "fail-closed stop must NEVER kill an unrelated process when identity metadata is missing"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn desktop_modal_dialog_click_returns_promptly_and_allows_dismissal() {
+    let _guard = desktop_test_guard();
+    let dir = TempDir::new("desktop-modal-click");
+    let exe = compile_fixture(dir.path());
+    let title = format!("DA Modal Fixture {}", std::process::id());
+    let exe_yaml = exe.to_string_lossy().replace('\\', "\\\\");
+    let case_path = dir.path().join("modal-dialog.yaml");
+
+    std::fs::write(
+        &case_path,
+        format!(
+            "\
+name: Modal dialog click and dismissal
+steps:
+  - desktop.launch:
+      command: \"{exe_yaml}\"
+      args:
+        - --title
+        - \"{title}\"
+        - --onscreen
+      window_title_contains: \"{title}\"
+  - desktop.click:
+      automation_id: openModalBtn
+      timeout_ms: 4000
+  - desktop.click:
+      automation_id: dismissModalBtn
+      timeout_ms: 4000
+  - desktop.read:
+      automation_id: statusLabel
+    expect:
+      - path: $.name
+        equals: ModalDismissed
+"
+        ),
+    )
+    .expect("write modal case");
+
+    let bundle_dir = dir.path().join("bundles");
+    let start = Instant::now();
+    let output = run_da(
+        dir.path(),
+        &[
+            "run",
+            "--output",
+            "json",
+            "--bundle-dir",
+            bundle_dir.to_str().unwrap(),
+            case_path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    let elapsed = start.elapsed();
+    let report = json_stdout(&output);
+    let mut tree_diag = String::new();
+    if !output.status.success()
+        && let Ok(entries) = std::fs::read_dir(&bundle_dir)
+    {
+        for run_entry in entries.flatten() {
+            if let Ok(case_entries) = std::fs::read_dir(run_entry.path()) {
+                for case_entry in case_entries.flatten() {
+                    let tree_path = case_entry.path().join("desktop").join("uia-tree.json");
+                    if let Ok(text) = std::fs::read_to_string(&tree_path) {
+                        tree_diag = text;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        output.status.success(),
+        "modal dialog flow should succeed without hanging COM InvokePattern: {report}\nuia-tree:\n{tree_diag}"
+    );
+    let open_step = &report["cases"][0]["steps"][1];
+    assert_eq!(open_step["status"], "passed", "{report}");
+    assert!(
+        open_step["duration_ms"].as_u64().unwrap_or(99_999) < 4_000,
+        "modal-opening desktop.click must return promptly inside timeout_ms: {open_step}"
+    );
+    assert!(
+        elapsed.as_secs() < 20,
+        "modal dialog case took {elapsed:?}; expected fast completion well below COM 60s timeout"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn desktop_launch_tracks_wrapper_child_window_and_cleans_up() {
+    let _guard = desktop_test_guard();
+    let dir = TempDir::new("desktop-wrapper-launch");
+    let exe = compile_fixture(dir.path());
+    let title = format!("DA Wrapper Fixture {}", std::process::id());
+    let wrapper = dir.path().join("launch-wrapper.cmd");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "@echo off\r\nstart \"\" \"{}\" --title \"{title}\"\r\nexit /b 0\r\n",
+            exe.display()
+        ),
+    )
+    .expect("write wrapper cmd");
+
+    let started = json_stdout(&run_da(
+        dir.path(),
+        &["session", "start", "--output", "json"],
+        &[],
+    ));
+    let session_id = started["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_string();
+
+    let launch = json_stdout(&run_da(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &session_id,
+            "desktop.launch",
+            "--output",
+            "json",
+            "--with",
+            &json!({
+                "command": "cmd.exe",
+                "args": ["/c", wrapper],
+                "window_title_contains": title,
+                "timeout_ms": 15000
+            })
+            .to_string(),
+        ],
+        &[],
+    ));
+    assert!(
+        launch["ok"].as_bool().unwrap_or(false),
+        "wrapper desktop.launch should attach to spawned child window: {launch}"
+    );
+    let child_pid = launch["step"]["result"]["pid"]
+        .as_u64()
+        .expect("spawned GUI pid") as u32;
+    assert!(child_pid > 0);
+    assert_eq!(launch["step"]["result"]["owned"], json!(true));
+
+    let read = json_stdout(&run_da(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &session_id,
+            "desktop.read",
+            "--output",
+            "json",
+            "--with",
+            &json!({ "automation_id": "statusLabel" }).to_string(),
+        ],
+        &[],
+    ));
+    assert!(read["ok"].as_bool().unwrap_or(false), "{read}");
+    assert_eq!(read["step"]["result"]["name"], json!("Status:Ready"));
+
+    let stopped = json_stdout(&run_da(
+        dir.path(),
+        &["session", "stop", &session_id, "--output", "json"],
+        &[],
+    ));
+    assert!(stopped["ok"].as_bool().unwrap_or(false), "{stopped}");
+    assert!(
+        !is_windows_pid_alive(child_pid),
+        "stopping wrapper-launched desktop session must terminate spawned GUI PID {child_pid}"
     );
 }
 
