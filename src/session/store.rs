@@ -175,6 +175,9 @@ pub struct StepRecord {
     /// Optional calibrated model confidence in `0.0..=1.0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<f64>,
+    /// Optional provenance of the step (`replayed` or `healed` during `da session replay`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 /// Exclusive non-blocking lock on one session directory.
@@ -659,6 +662,43 @@ pub fn append_step(
     })
 }
 
+/// Tags newly appended non-diagnostic steps starting at 0-based `start_count`
+/// in `steps.jsonl` with `origin` (for example `"healed"`), rewriting the log
+/// atomically and returning how many records were tagged.
+pub fn tag_steps_origin_from(
+    session_dir: &Path,
+    start_count: usize,
+    origin: &str,
+    secrets: &Secrets,
+) -> Result<usize, String> {
+    let mut records = load_steps(session_dir)?;
+    let mut tagged = 0usize;
+    for record in records.iter_mut().skip(start_count) {
+        if !record.action.starts_with("model.") {
+            record.origin = Some(origin.to_string());
+            tagged += 1;
+        }
+    }
+    if tagged == 0 {
+        return Ok(0);
+    }
+    let mut buf = String::new();
+    for record in &records {
+        let line = serde_json::to_string(record)
+            .map_err(|error| format!("could not serialize step record: {error}"))?;
+        buf.push_str(&secrets.redact(&line));
+        buf.push('\n');
+    }
+    let path = session_dir.join(STEPS_FILE);
+    atomic_write_bytes(&path, buf.as_bytes()).map_err(|error| {
+        format!(
+            "could not update step log `{}`: {error}",
+            paths::display(&path)
+        )
+    })?;
+    Ok(tagged)
+}
+
 /// Populates a [`Secrets`] instance in memory from recorded `${env:NAME}` names
 /// without storing any secret value in the session directory.
 pub fn secrets_from_env_names(env_names: &BTreeSet<String>) -> Secrets {
@@ -1029,6 +1069,7 @@ mod tests {
             usage: None,
             trace_id: None,
             confidence: None,
+            origin: None,
         };
 
         append_step(&dir, &record, &secrets).expect("append_step");

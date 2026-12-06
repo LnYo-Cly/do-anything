@@ -402,6 +402,7 @@ fn the_handshake_lists_the_six_tools_and_answers_ping() {
             "unfreeze_context",
             "pause_for_human",
             "resume",
+            "replay",
             "export",
             "run",
             "session_stop"
@@ -484,7 +485,7 @@ fn content_length_frames_are_answered_with_content_length_frames() {
         listed["result"]["tools"]
             .as_array()
             .map(|tools| tools.len()),
-        Some(10)
+        Some(11)
     );
 
     // The next message can still be line framed: the stream is not switched.
@@ -927,6 +928,7 @@ fn mcp_with_model_hook_exposes_model_tools_redacts_secrets_and_omits_from_export
             "extract",
             "act",
             "wait_for",
+            "replay",
             "export",
             "run",
             "session_stop"
@@ -1249,6 +1251,7 @@ mod ai_mcp_tests {
                 "extract",
                 "act",
                 "wait_for",
+                "replay",
                 "export",
                 "run",
                 "session_stop"
@@ -1375,11 +1378,12 @@ mod ai_mcp_tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert_eq!(names.len(), 16, "{names:?}");
+        assert_eq!(names.len(), 17, "{names:?}");
         assert!(names.contains(&"judge"));
         assert!(names.contains(&"extract"));
         assert!(names.contains(&"act"));
         assert!(names.contains(&"wait_for"));
+        assert!(names.contains(&"replay"));
         assert!(names.contains(&"freeze_context"));
         assert!(names.contains(&"unfreeze_context"));
 

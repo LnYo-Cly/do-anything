@@ -27,9 +27,10 @@ use do_anything::session::model_hook::{
     BuiltinModelSpec, CoordMode, DEFAULT_HOOK_TIMEOUT_MS, ModelHookSpec, validate_reasoning_effort,
 };
 use do_anything::session::{
-    self, ActRequest, DEFAULT_ACT_MAX_STEPS, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_SESSIONS_DIR,
-    DEFAULT_WAIT_FOR_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS, ExtractRequest, JudgeRequest,
-    LocateRequest, SelectRefAction, SelectRefRequest, SessionRequest, StepInput, WaitForRequest,
+    self, ActRequest, DEFAULT_ACT_MAX_STEPS, DEFAULT_IDLE_TIMEOUT_MS,
+    DEFAULT_REPLAY_HEAL_MAX_STEPS, DEFAULT_SESSIONS_DIR, DEFAULT_WAIT_FOR_INTERVAL_MS,
+    DEFAULT_WAIT_FOR_TIMEOUT_MS, ExtractRequest, JudgeRequest, LocateRequest, ReplayOnFailure,
+    ReplayRequest, SelectRefAction, SelectRefRequest, SessionRequest, StepInput, WaitForRequest,
 };
 use do_anything::update::{self, UpdateOptions};
 
@@ -577,6 +578,44 @@ struct SessionActArgs {
 }
 
 #[derive(Debug, Args)]
+struct SessionReplayArgs {
+    /// Session identifier returned by `da session start`.
+    id: String,
+    /// Path to the YAML case file to replay inside the live session.
+    #[arg(value_name = "CASE_FILE")]
+    case: PathBuf,
+    /// Override a case variable (`--var name=value`). Repeat for more than one.
+    #[arg(long = "var", value_name = "NAME=VALUE", value_parser = parse_var)]
+    vars: Vec<(String, String)>,
+    /// Load variable overrides from a YAML file. Repeat for more than one.
+    #[arg(long = "vars-file", value_name = "FILE")]
+    vars_files: Vec<PathBuf>,
+    /// First 1-based step index of the case to replay. Defaults to 1.
+    #[arg(long, value_name = "N")]
+    from_step: Option<usize>,
+    /// Last 1-based step index of the case to replay (inclusive). Defaults to the last step.
+    #[arg(long, value_name = "N")]
+    until_step: Option<usize>,
+    /// Behavior when a replayed step fails (`stop` or `ai-heal`). Defaults to `stop`.
+    #[arg(long, value_name = "MODE", default_value = "stop")]
+    on_failure: String,
+    /// Maximum AI steps allowed to heal a single failed replay step. Defaults to 4.
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_REPLAY_HEAL_MAX_STEPS)]
+    heal_max_steps: usize,
+    /// Capture and attach an input-masked PNG screenshot when `--on-failure ai-heal` triggers.
+    #[arg(long)]
+    screenshot: bool,
+    /// Draw Set-of-Mark (SoM) badges during `--on-failure ai-heal` (implies `--screenshot`).
+    #[arg(long)]
+    som: bool,
+    /// Coordinate adapter override during `--on-failure ai-heal`.
+    #[arg(long, value_name = "MODE")]
+    coord_mode: Option<String>,
+    #[command(flatten)]
+    model: ModelCallArgs,
+}
+
+#[derive(Debug, Args)]
 struct SessionWaitForArgs {
     /// Session identifier returned by `da session start`.
     id: String,
@@ -685,6 +724,8 @@ enum SessionCommand {
     Extract(Box<SessionExtractArgs>),
     /// Run a bounded autonomous observe → decide → execute loop toward `--goal`, recording deterministic UI steps.
     Act(Box<SessionActArgs>),
+    /// Replay a parameterized YAML case (or step range) inside the live session at 0 tokens, with optional bounded `--on-failure ai-heal`.
+    Replay(Box<SessionReplayArgs>),
     /// Poll a semantic `--assertion` during exploration until true (skipping unchanged polls) or timed out.
     WaitFor(Box<SessionWaitForArgs>),
     /// Freeze the current redacted snapshot and masked screenshot for repeated read-only exploration queries.
@@ -1618,6 +1659,41 @@ fn run_session(
                 goal: args.goal,
                 max_steps: args.max_steps,
                 evidence: parsed_evidence,
+                screenshot: args.screenshot,
+                som: args.som,
+                coord_mode,
+                hook_override: resolved_models.hook,
+                model_override: resolved_models.model,
+                reasoning_effort_override: resolved_models.reasoning_effort,
+                timeout_ms,
+            })
+        }
+        SessionCommand::Replay(args) => {
+            let args = *args;
+            let on_failure = match ReplayOnFailure::parse(&args.on_failure) {
+                Ok(mode) => mode,
+                Err(message) => return session_usage_error(format, &message),
+            };
+            let (resolved_models, timeout_ms) = match args.model.resolve() {
+                Ok(models) => models,
+                Err(message) => return session_usage_error(format, &message),
+            };
+            let coord_mode = match args.coord_mode.as_deref().map(CoordMode::parse).transpose() {
+                Ok(mode) => mode,
+                Err(message) => return session_usage_error(format, &message),
+            };
+            let base_directory = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            SessionRequest::Replay(ReplayRequest {
+                sessions_dir,
+                id: args.id,
+                base_directory,
+                case_path: args.case,
+                vars: args.vars,
+                vars_files: args.vars_files,
+                from_step: args.from_step,
+                until_step: args.until_step,
+                on_failure,
+                heal_max_steps: args.heal_max_steps,
                 screenshot: args.screenshot,
                 som: args.som,
                 coord_mode,

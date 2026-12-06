@@ -1,5 +1,7 @@
 //! Deterministic export of executed session steps into a replayable YAML case.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde_json::{Map, Value, json};
 
 use crate::core::case;
@@ -32,6 +34,19 @@ pub struct ExportResult {
 pub fn export_session(
     session_id: &str,
     observe: &[StoredObservation],
+    records: &[StepRecord],
+    options: &ExportOptions,
+) -> Result<ExportResult, String> {
+    export_session_with_vars(session_id, observe, &BTreeMap::new(), records, options)
+}
+
+/// Builds a deterministic, `da lint`-valid YAML case file from recorded session
+/// steps, emitting a `vars:` block for any non-redacted session variables
+/// referenced by exported steps that are not defined by an earlier step's `save:`.
+pub fn export_session_with_vars(
+    session_id: &str,
+    observe: &[StoredObservation],
+    session_vars: &BTreeMap<String, String>,
     records: &[StepRecord],
     options: &ExportOptions,
 ) -> Result<ExportResult, String> {
@@ -125,8 +140,20 @@ pub fn export_session(
         );
     }
 
+    let exported_vars = collect_unbound_case_vars(&exported, session_vars);
+
     let mut yaml = String::new();
     yaml.push_str(&format!("name: {}\n", format_scalar_string(&case_name)));
+    if !exported_vars.is_empty() {
+        yaml.push_str("vars:\n");
+        for (name, value) in &exported_vars {
+            yaml.push_str(&format!(
+                "  {}: {}\n",
+                format_key(name),
+                format_scalar_string(value)
+            ));
+        }
+    }
     if !observe.is_empty() {
         yaml.push_str("observe:\n");
         for item in observe {
@@ -217,6 +244,73 @@ pub fn export_session(
         skipped_steps,
         fragile,
     })
+}
+
+/// Collects session variables referenced via `${name}` in exported steps before
+/// any earlier step defines them via `save:`, excluding redacted placeholders.
+fn collect_unbound_case_vars(
+    exported: &[(&StepRecord, Value)],
+    session_vars: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    if session_vars.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut saved_so_far = BTreeSet::new();
+    let mut referenced = BTreeSet::new();
+    for (record, args) in exported {
+        let mut step_refs = BTreeSet::new();
+        collect_plain_var_refs(args, &mut step_refs);
+        for item in &record.expect {
+            collect_plain_var_refs(&item.expected, &mut step_refs);
+        }
+        for name in step_refs {
+            if !saved_so_far.contains(&name) {
+                referenced.insert(name);
+            }
+        }
+        for saved_name in record.save.keys() {
+            saved_so_far.insert(saved_name.clone());
+        }
+    }
+    let mut out = BTreeMap::new();
+    for name in referenced {
+        if let Some(value) = session_vars.get(&name)
+            && value != "***"
+        {
+            out.insert(name, value.clone());
+        }
+    }
+    out
+}
+
+fn collect_plain_var_refs(value: &Value, out: &mut BTreeSet<String>) {
+    match value {
+        Value::String(text) => {
+            let mut rest = text.as_str();
+            while let Some(start) = rest.find("${") {
+                let after = &rest[start + 2..];
+                let Some(end) = after.find('}') else {
+                    break;
+                };
+                let name = &after[..end];
+                if !name.is_empty() && !name.starts_with("env:") {
+                    out.insert(name.to_string());
+                }
+                rest = &after[end + 1..];
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_plain_var_refs(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values() {
+                collect_plain_var_refs(item, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Returns whether a skipped optional step left any `ref` without a synthesized locator.
@@ -672,6 +766,7 @@ mod tests {
             usage: None,
             trace_id: None,
             confidence: None,
+            origin: None,
         }
     }
 
@@ -911,6 +1006,67 @@ mod tests {
         assert!(
             !result.yaml.contains("browser.drag") && !result.yaml.contains("ref:"),
             "optional skipped drag with unresolved `to.ref` must be omitted:\n{}",
+            result.yaml
+        );
+    }
+
+    #[test]
+    fn export_with_vars_emits_unbound_case_vars_and_skips_saved_and_redacted_vars() {
+        let mut s1 = base_record(
+            1,
+            "http.request",
+            json!({
+                "url": "${base}/search?shop=${shop}&drink=${drink}",
+                "headers": { "Authorization": "Bearer ${env:API_KEY}" }
+            }),
+        );
+        s1.save
+            .insert("order_id".to_string(), "$.body.id".to_string());
+        let s2 = base_record(
+            2,
+            "http.request",
+            json!({ "url": "${base}/orders/${order_id}?redacted=${secret_var}" }),
+        );
+
+        let mut session_vars = BTreeMap::new();
+        session_vars.insert("base".to_string(), "http://127.0.0.1:8080".to_string());
+        session_vars.insert("shop".to_string(), "瑞幸".to_string());
+        session_vars.insert("drink".to_string(), "生椰拿铁".to_string());
+        session_vars.insert("order_id".to_string(), "ord-42".to_string());
+        session_vars.insert("secret_var".to_string(), "***".to_string());
+        session_vars.insert("unused".to_string(), "ignore-me".to_string());
+
+        let result = export_session_with_vars(
+            "replay-vars",
+            &[],
+            &session_vars,
+            &[s1, s2],
+            &ExportOptions::default(),
+        )
+        .expect("export with vars must succeed");
+
+        assert!(result.yaml.contains("vars:\n"), "{}", result.yaml);
+        assert!(result.yaml.contains("shop: 瑞幸"), "{}", result.yaml);
+        assert!(result.yaml.contains("drink: 生椰拿铁"), "{}", result.yaml);
+        assert!(
+            result.yaml.contains("base: \"http://127.0.0.1:8080\"")
+                || result.yaml.contains("base: http://127.0.0.1:8080"),
+            "{}",
+            result.yaml
+        );
+        assert!(
+            !result.yaml.contains("order_id: ord-42"),
+            "saved step vars must not be copied into top-level vars:\n{}",
+            result.yaml
+        );
+        assert!(
+            !result.yaml.contains("secret_var:") && !result.yaml.contains("unused:"),
+            "redacted and unused vars must be omitted:\n{}",
+            result.yaml
+        );
+        assert!(
+            result.yaml.contains("${env:API_KEY}"),
+            "env placeholder must stay intact:\n{}",
             result.yaml
         );
     }

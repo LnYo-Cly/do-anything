@@ -11,6 +11,7 @@ pub mod live_preview;
 #[cfg(feature = "ai")]
 pub(crate) mod model_ai;
 pub mod model_hook;
+pub mod replay;
 pub mod store;
 
 use std::borrow::Cow;
@@ -40,6 +41,7 @@ use self::model_hook::{
     STEP_ACTION_SELECT_REF, STEP_ACTION_WAIT_FOR, SelectRefOutcome, SelectRefParams, merge_usage,
     validate_point_in_viewport, validate_reasoning_effort,
 };
+pub use self::replay::{DEFAULT_REPLAY_HEAL_MAX_STEPS, ReplayOnFailure, ReplayRequest};
 use self::store::{
     FrozenContext, LockError, SessionLock, SessionState, StepRecord, StoredExpectation,
     StoredObservation,
@@ -233,6 +235,7 @@ pub enum SessionRequest {
     Judge(JudgeRequest),
     Extract(ExtractRequest),
     Act(ActRequest),
+    Replay(ReplayRequest),
     WaitFor(WaitForRequest),
     FreezeContext {
         sessions_dir: PathBuf,
@@ -323,6 +326,7 @@ pub fn handle(request: SessionRequest, registry: &Registry) -> SessionResponse {
         SessionRequest::Judge(req) => handle_judge(req, registry),
         SessionRequest::Extract(req) => handle_extract(req, registry),
         SessionRequest::Act(req) => handle_act(req, registry),
+        SessionRequest::Replay(req) => replay::handle_replay(req, registry),
         SessionRequest::WaitFor(req) => handle_wait_for(req, registry),
         SessionRequest::FreezeContext {
             sessions_dir,
@@ -1715,6 +1719,7 @@ fn build_model_diagnostic_record(spec: ModelDiagnosticSpec<'_>, audit: &ModelAud
         usage: audit.usage.clone(),
         trace_id: audit.trace_id.clone(),
         confidence: audit.confidence,
+        origin: None,
     }
 }
 
@@ -5063,7 +5068,13 @@ fn handle_export(
         Ok(records) => records,
         Err(message) => return error_response(ExitCode::Environment, "environment", message),
     };
-    let result = match export::export_session(&state.id, &state.observe, &records, options) {
+    let result = match export::export_session_with_vars(
+        &state.id,
+        &state.observe,
+        &state.vars,
+        &records,
+        options,
+    ) {
         Ok(result) => result,
         Err(message) => return error_response(ExitCode::InvalidCase, "invalid_input", message),
     };
@@ -5417,6 +5428,7 @@ fn build_step_record(
         usage: None,
         trace_id: None,
         confidence: None,
+        origin: None,
     }
 }
 
@@ -5905,6 +5917,7 @@ mod tests {
                 usage: None,
                 trace_id: None,
                 confidence: None,
+                origin: None,
             };
             let report = StepReport {
                 name: action.to_string(),
