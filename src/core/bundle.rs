@@ -149,14 +149,30 @@ impl FailureBundles {
         evidence: &[SessionEvidence],
         step_traces: &[StepTrace],
     ) -> Result<PathBuf, String> {
-        // Checked before anything is created, so a case file that vanished
-        // leaves no empty directory behind.
-        std::fs::metadata(&case.file).map_err(|error| {
-            self.failure_message(
-                case,
-                format!("could not read `{}`: {error}", paths::display(&case.file)),
-            )
-        })?;
+        self.write_with_source(position, case, None, secrets, evidence, step_traces)
+    }
+
+    /// Writes a case bundle using either an in-memory `source_yaml` snapshot or
+    /// the on-disk file at `case.file`.
+    pub fn write_with_source(
+        &mut self,
+        position: usize,
+        case: &CaseReport,
+        source_yaml: Option<&str>,
+        secrets: &Secrets,
+        evidence: &[SessionEvidence],
+        step_traces: &[StepTrace],
+    ) -> Result<PathBuf, String> {
+        // Checked before anything is created, so a file-backed case that
+        // vanished leaves no empty directory behind.
+        if source_yaml.is_none() {
+            std::fs::metadata(&case.file).map_err(|error| {
+                self.failure_message(
+                    case,
+                    format!("could not read `{}`: {error}", paths::display(&case.file)),
+                )
+            })?;
+        }
 
         let run = self
             .run_directory()
@@ -174,7 +190,15 @@ impl FailureBundles {
             ));
         }
 
-        if let Err(detail) = stage(&staging, case, &final_dir, secrets, evidence, step_traces) {
+        if let Err(detail) = stage(
+            &staging,
+            case,
+            source_yaml,
+            &final_dir,
+            secrets,
+            evidence,
+            step_traces,
+        ) {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(self.failure_message(case, detail));
         }
@@ -233,19 +257,26 @@ impl FailureBundles {
 fn stage(
     staging: &Path,
     case: &CaseReport,
+    source_yaml: Option<&str>,
     final_dir: &Path,
     secrets: &Secrets,
     evidence: &[SessionEvidence],
     step_traces: &[StepTrace],
 ) -> Result<(), String> {
     let case_copy = staging.join("case.yaml");
-    std::fs::copy(&case.file, &case_copy).map_err(|error| {
-        format!(
-            "could not copy `{}` to `{}`: {error}",
-            paths::display(&case.file),
-            paths::display(&case_copy)
-        )
-    })?;
+    if let Some(yaml) = source_yaml {
+        std::fs::write(&case_copy, secrets.redact(yaml)).map_err(|error| {
+            format!("could not write `{}`: {error}", paths::display(&case_copy))
+        })?;
+    } else {
+        std::fs::copy(&case.file, &case_copy).map_err(|error| {
+            format!(
+                "could not copy `{}` to `{}`: {error}",
+                paths::display(&case.file),
+                paths::display(&case_copy)
+            )
+        })?;
+    }
 
     // The report is the same object `--output json` shows for this case, so a
     // reader of the bundle and a reader of the output see one shape. Both are

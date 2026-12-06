@@ -41,6 +41,7 @@ The complete reference for `da`: installation options, building from source, the
   - [`fs.watch`](#fswatch)
 - [Failure bundles](#failure-bundles)
 - [Run records and HTML reports](#run-records-and-html-reports)
+- [Embedded Rust SDK](#embedded-rust-sdk)
 - [RSI verification loop](#rsi-verification-loop)
 - [Output](#output)
 - [Exit codes](#exit-codes)
@@ -4573,6 +4574,113 @@ passes its text, JSON and `repeat-summary.json` through the same redaction as an
 ordinary run, so a value read through `${env:NAME}` stays `***` on every path.
 Records also contain the copied `case.yaml` and step evidence; treat them as
 sensitive even after redaction, exactly like a failure bundle.
+## Embedded Rust SDK
+
+`do-anything` can also be embedded directly inside Rust `#[test]` suites without
+spawning the `da` binary. Add it under `[dev-dependencies]` (enabling only the
+driver features your tests need):
+
+```toml
+[dev-dependencies]
+do-anything = { version = "0.2", features = ["mysql", "redis"] }
+serde_json = "1"
+```
+
+The facade lives in `do_anything::sdk` and wraps the same `Registry`, `runner`,
+secret redaction, failure bundles, offline HTML reports, and `SessionRequest`
+engine used by the CLI.
+
+### Running deterministic cross-layer cases in `cargo test`
+
+```rust
+use do_anything::sdk::{CaseBuilder, Da, DbQueryStep, HttpStep, RedisStep};
+use serde_json::json;
+
+#[test]
+fn checkout_persists_order_and_updates_cache() -> Result<(), Box<dyn std::error::Error>> {
+    let da = Da::new()?
+        .secret_var("api_token", "demo-token")
+        .record("target/da-record");
+
+    let result = da.run_case(
+        CaseBuilder::new("checkout creates paid order")
+            .var("base_url", "http://127.0.0.1:8080")
+            .step(
+                HttpStep::post("${base_url}/orders")
+                    .header("Authorization", "Bearer ${api_token}")
+                    .json(json!({ "sku": "book-1", "qty": 2 }))
+                    .into_step()
+                    .expect_eq("$.status", 201)
+                    .save("order_id", "$.body.id"),
+            )
+            .step(
+                DbQueryStep::new(
+                    "${env:DATABASE_URL}",
+                    "SELECT id, status, qty FROM orders WHERE id = $1",
+                )
+                .param("${order_id}")
+                .into_step()
+                .expect_eq("$.row_count", 1)
+                .expect_matches("$.rows[0]", json!({ "status": "paid" }))
+                .expect_gt("$.rows[0].qty", 1),
+            )
+            .step(
+                RedisStep::new("redis://127.0.0.1:6379/0", "HGETALL")
+                    .arg("order:${order_id}")
+                    .into_step()
+                    .expect_matches("$.value", json!({ "status": "paid" })),
+            ),
+    )?;
+
+    result.ensure_passed()?;
+    result.write_html_report("target/da-report.html", false)?;
+    Ok(())
+}
+```
+
+Key capabilities on `Da`, `CaseBuilder`, `StepBuilder`, and `RunResult`:
+
+- **Typed builders and custom steps**: `HttpStep`, `CliStep`, `DbQueryStep`,
+  `RedisStep`, `ProcStartStep`, `BrowserOpenStep`, and `StepBuilder` convenience
+  helpers cover built-in drivers behind their Cargo features, while
+  `Da::empty().register_step(...)` and `StepBuilder::new("custom.step", json!({...}))`
+  work even under `--no-default-features`.
+- **All 12 matchers and polling**: `expect_eq`, `expect_ne`, `expect_contains`,
+  `expect_exists`, `expect_missing`, `expect_gt`, `expect_gte`, `expect_lt`,
+  `expect_lte`, `expect_len`, `expect_matches`, `expect_any_matches`,
+  `expect_all_match`, plus `RetryBuilder` for read-only polling.
+- **YAML interoperability**: run existing YAML files with `da.run_path(...)` or
+  `da.run_yaml(...)`, validate without executing via `da.lint_case(...)`, or
+  render a programmatic `CaseBuilder` back to reviewable YAML with `case.to_yaml()?`.
+- **Rust 2024 secret safety**: `da.secret_var(name, value)` injects a variable
+  and registers its value for `***` redaction across text output, JSON output,
+  failure bundles, and HTML reports without calling `unsafe` `std::env::set_var`.
+
+### Stateful sessions and hybrid replay (`LiveSession`)
+
+Use `da.session(sessions_dir).start()?` to run steps incrementally, replay
+parameterized YAML skeletons inside a live session, export the recorded flow to
+deterministic YAML, and release browser/desktop/device handles automatically on
+drop:
+
+```rust
+use do_anything::sdk::{Da, StepBuilder};
+use do_anything::session::ReplayOnFailure;
+use do_anything::session::export::ExportOptions;
+
+let da = Da::new()?;
+let session = da.session(".da/sessions").start()?;
+session
+    .replay("cases/login.yaml")
+    .var("user", "alice")
+    .until_step(3)
+    .on_failure(ReplayOnFailure::Stop)
+    .run()?;
+session.step(StepBuilder::browser_click_testid("submit-order"))?;
+let exported = session.export(ExportOptions::default())?;
+session.stop()?;
+```
+
 ## Output
 
 `--output` is a global option, so it may stand before or after the subcommand:

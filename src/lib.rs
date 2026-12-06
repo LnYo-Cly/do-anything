@@ -1,7 +1,8 @@
-//! Library target for the `da` binary.
+//! Library target for `do-anything` and its `da` binary.
 //!
-//! The command-line entry point lives in `src/main.rs`. Modules that later
-//! tasks build on, or that need unit tests, live here.
+//! For embedded Rust tests (`cargo test`), start with the fluent facade in
+//! [`sdk`] (`Da`, `CaseBuilder`, `StepBuilder`, and `LiveSession`). The
+//! command-line entry point lives in `src/main.rs`.
 
 #[cfg(feature = "live-preview")]
 pub mod browser_bridge;
@@ -17,6 +18,7 @@ pub mod playground;
 pub mod plugin;
 pub mod repair;
 pub mod report;
+pub mod sdk;
 pub mod session;
 pub mod update;
 
