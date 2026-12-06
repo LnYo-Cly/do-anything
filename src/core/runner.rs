@@ -271,7 +271,14 @@ fn run_one(
         // differ by position, so nothing else is shared.
         let mut writer = lock(writer);
         let secrets = lock(secrets);
-        match writer.write_with_evidence(index, &report, &secrets, &evidence) {
+        match writer.write_with_source(
+            index,
+            &report,
+            loaded.source_yaml.as_deref(),
+            &secrets,
+            &evidence,
+            &[],
+        ) {
             Ok(directory) => report.bundle = Some(directory),
             Err(message) => lock(collected).bundle_errors.push((index, message)),
         }
@@ -281,9 +288,14 @@ fn run_one(
         // its workers take turns the same way.
         let mut writer = lock(writer);
         let secrets = lock(secrets);
-        if let Err(message) =
-            writer.write_with_traces(index, &report, &secrets, &evidence, &step_traces)
-        {
+        if let Err(message) = writer.write_with_source(
+            index,
+            &report,
+            loaded.source_yaml.as_deref(),
+            &secrets,
+            &evidence,
+            &step_traces,
+        ) {
             lock(collected).bundle_errors.push((index, message));
         }
     }
@@ -559,6 +571,12 @@ fn check_observation(
 /// file is read again. Loading has just read it; if it is gone now, the line and
 /// column are still reported without the snippet.
 fn render_at(loaded: &LoadedCase, location: Location, message: String) -> String {
+    if let Some(text) = &loaded.source_yaml {
+        if location.line() == 0 && location.column() == 0 {
+            return message;
+        }
+        return case::render_problem(text, location, message);
+    }
     match std::fs::read_to_string(&loaded.path) {
         Ok(text) => case::render_problem(&text, location, message),
         Err(_) => format!(

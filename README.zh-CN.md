@@ -133,13 +133,18 @@ HTML 是自包含的，离线可打开。`--shareable` 不嵌入任何截图，`
 | --- | --- | --- |
 | `http.request` | HTTP 与 HTTPS 接口 | `status`、`headers`、`body`（JSON 会被解析） |
 | `cli.run` | 命令行程序（不经 shell 启动） | `exit_code`、`stdout`、`stderr`、`json` |
-| `db.query` | 用 SQLite 或 PostgreSQL 读回前一步写入的数据 | `columns`、`rows`、`row_count`、`truncated` |
+| `db.query` | 用 SQLite、PostgreSQL 或可选 MySQL（`--features mysql`）读回前一步写入的数据 | `columns`、`rows`、`row_count`、`truncated` |
+| `redis.command` | 以严格只读白名单校验 Redis / Valkey 缓存状态（可选 `--features redis`） | `command`、`type`、`value` |
 | `browser.*` | 用无界面 Chrome 操作网页（默认启用）：打开、点击、输入、上传文件、按键、等待、读取、截图、切换标签页 | `url`、`title`、`text`、`value`（`testid`、`role`、`text`、`css`、`xpath` 定位与 `within`/`nth` 修饰，严格唯一匹配与可操作性检查） |
 | `android.*` | 通过 `adb` 操作 Android 设备（需 `--features android`）：枚举设备、启动/停止/清数据、端口正向与反向转发（会话结束自动清理）、点击、长按、滑动、按键、输入、密码区域自动遮罩截图、按 `text`/`contains`/`resource_id`/`content_desc`/`class`（含 `nth` 消歧）读取/等待/点击 UI 树节点、`--jobs` 同设备跨进程独占锁，以及 `da session` 交互探索（`snapshot`/`locate`/`act`/`extract`）导出零 token 确定性 YAML | `devices`、`package`、`component`、`stopped`、`cleared`、`direction`、`active`、`count`、`nodes`、`target`、`center`、`from`/`to`、`keycode`、`waited_ms`、`path`、`masked_regions`、`characters` |
 | `ios.*` / `harmony.*` | 外置 `--plugin` 参考移动端驱动（iOS WebDriverAgent 与 HarmonyOS `hdc` + `uitest`），遵循 [docs/mobile-plugins.md](docs/mobile-plugins.md) 统一契约，不增加主二进制体积 | 与 `android.*` 一致的定位器、回放报告焦点标记及 `da session`（`snapshot`/`locate`/`act`/`extract`/`export`）工作流 |
 | `desktop.*` | 在 Windows（UI Automation）、Linux（AT-SPI2 + X11）与 macOS（`AXUIElement`）上操作原生桌面窗口（需 `--features desktop`）：启动、附着、点击、输入、发送快捷键、等待、读取控件、截取脱敏截图 | `pid`、`hwnd`、`title`、`window`、`name`、`value`、`role`、`automation_id`、`bounds`、`enabled`、`path`；`da session` 可导出确定性 YAML，失败包默认遮盖 `Edit` 与密码输入区域 |
 
-断言：在任意 [JSONPath](https://www.rfc-editor.org/rfc/rfc9535.html) 上使用 `equals`、`not_equals`、`contains`、`exists`。变量：`vars`、`save`、`--var name=value` 和 `--vars-file`，以 `${name}` 引用；`${env:NAME}` 读取环境变量，其值在输出与失败包中替换为 `***`。
+断言：在任意 [JSONPath](https://www.rfc-editor.org/rfc/rfc9535.html) 上使用 `equals`、`not_equals`、`contains`、`exists`、`gt`、`gte`、`lt`、`lte`、`length`、`matches`、`any_matches` 与 `all_match`。变量：`vars`、`save`、`--var name=value` 和 `--vars-file`，以 `${name}` 引用；`${env:NAME}` 读取环境变量，其值在输出与失败包中替换为 `***`。
+
+### 嵌入式 Rust SDK
+
+除了命令行外，也可以通过 `do_anything::sdk` 将 `do-anything` 作为 Rust 库直接嵌入 `cargo test`（提供 `Da`、`CaseBuilder`、`StepBuilder`、各驱动强类型 Builder 以及带自动清理的 `LiveSession`），无需拉起子进程即可复用同一套断言、脱敏、失败包与离线 HTML 报告能力。详见[嵌入式 Rust SDK](docs/guide.md#embedded-rust-sdk)。
 
 用 `project`、`suite`、`layer` 和 `tags` 给用例分类，再用 `--project`、`--suite`、`--layer`、`--tag`、`--skip-tag` 选择要运行的部分。
 

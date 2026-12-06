@@ -211,6 +211,8 @@ pub struct LoadedCase {
     pub case_sha256: Option<String>,
     /// Sorted names of variables supplied via `--vars-file` or `--var`.
     pub overridden_vars: Vec<String>,
+    /// Optional in-memory YAML source for programmatic or inline cases not backed by a file on disk.
+    pub source_yaml: Option<String>,
 }
 
 impl LoadedCase {
@@ -221,6 +223,7 @@ impl LoadedCase {
             case,
             case_sha256: None,
             overridden_vars: Vec::new(),
+            source_yaml: None,
         }
     }
 }
@@ -1837,7 +1840,8 @@ fn parse_expectation(
     Ok(Expectation { path, matcher })
 }
 
-fn validate_path(path: &str) -> Result<(), String> {
+/// Checks that `path` is syntactically valid JSONPath.
+pub(crate) fn validate_path(path: &str) -> Result<(), String> {
     Value::Null
         .query(path)
         .map(|_| ())
@@ -2224,6 +2228,7 @@ pub fn load_file(path: &Path) -> Result<LoadedCase, CaseError> {
         case,
         case_sha256: Some(crate::core::sha256::hex(text.as_bytes())),
         overridden_vars: Vec::new(),
+        source_yaml: None,
     })
 }
 

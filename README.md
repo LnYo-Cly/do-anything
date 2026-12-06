@@ -121,13 +121,18 @@ A case talks to a program or service that is already running: `da` never starts,
 | --- | --- | --- |
 | `http.request` | HTTP and HTTPS APIs | `status`, `headers`, `body` (parsed when JSON) |
 | `cli.run` | Command-line programs, run without a shell | `exit_code`, `stdout`, `stderr`, `json` |
-| `db.query` | Data an earlier step wrote, read back through SQLite or PostgreSQL | `columns`, `rows`, `row_count`, `truncated` |
+| `db.query` | Data an earlier step wrote, read back through SQLite, PostgreSQL, or opt-in MySQL (`--features mysql`) | `columns`, `rows`, `row_count`, `truncated` |
+| `redis.command` | Read-only Redis / Valkey state checks behind a strict command allowlist (opt-in with `--features redis`) | `command`, `type`, `value` |
 | `browser.*` | Web pages in headless Chrome (enabled by default): open, click, type, upload, press, wait, read, screenshot, switch tabs | `url`, `title`, `text`, `value` (`testid`, `role`, `text`, `css`, `xpath` with `within`/`nth`, strict unique match, and actionability checks) |
 | `android.*` | Android devices over `adb` (opt-in with `--features android`): list devices, launch/stop/clear apps, port forward/reverse with automatic cleanup, tap, long-press, swipe, press, type, password-masked screenshots, dump/read/wait on the UI tree (`text`, `contains`, `resource_id`, `content_desc`, `class`, `nth`), per-device exclusive lock under `--jobs`, plus interactive `da session` (`snapshot`, `locate`, `act`, `extract`, deterministic YAML `export`) | `devices`, `package`, `component`, `stopped`, `cleared`, `direction`, `active`, `count`, `nodes`, `target`, `center`, `from`/`to`, `keycode`, `waited_ms`, `path`, `masked_regions`, `characters` |
 | `ios.*` / `harmony.*` | Reference external `--plugin` mobile drivers (iOS via WebDriverAgent, HarmonyOS via `hdc` + `uitest`) following the shared mobile contract in [docs/mobile-plugins.md](docs/mobile-plugins.md) without bloating the default `da` binary | Same locator, replay, `da report` focus overlay, and `da session` (`snapshot`/`locate`/`act`/`extract`/`export`) workflow as `android.*` |
 | `desktop.*` | Native desktop GUI apps on Windows (UI Automation), Linux (AT-SPI2 + X11), and macOS (`AXUIElement`) (opt-in with `--features desktop`): launch, attach, click, type, press shortcuts, wait, read controls, capture input-masked screenshots | `pid`, `hwnd`, `title`, `window`, `name`, `value`, `role`, `automation_id`, `bounds`, `enabled`, `path`; interactive `da session` exports deterministic YAML and masks `Edit`/password inputs in failure screenshots |
 
-Assertions: `equals`, `not_equals`, `contains`, `exists` on any [JSONPath](https://www.rfc-editor.org/rfc/rfc9535.html). Variables: `vars`, `save`, `--var name=value` and `--vars-file`, referenced as `${name}`; `${env:NAME}` reads the environment and its value is redacted from output and bundles.
+Assertions: `equals`, `not_equals`, `contains`, `exists`, `gt`, `gte`, `lt`, `lte`, `length`, `matches`, `any_matches`, and `all_match` on any [JSONPath](https://www.rfc-editor.org/rfc/rfc9535.html). Variables: `vars`, `save`, `--var name=value` and `--vars-file`, referenced as `${name}`; `${env:NAME}` reads the environment and its value is redacted from output and bundles.
+
+### Embedded Rust SDK
+
+You can also embed `do-anything` directly inside Rust `#[test]` suites via `do_anything::sdk` (`Da`, `CaseBuilder`, `StepBuilder`, typed driver builders, and RAII `LiveSession` over `da session`), generating the same failure bundles and offline HTML reports without spawning the CLI. See [Embedded Rust SDK](docs/guide.md#embedded-rust-sdk).
 
 Classify a case with `project`, `suite`, `layer` and `tags`, then run only what you need with `--project`, `--suite`, `--layer`, `--tag` and `--skip-tag`.
 
