@@ -339,12 +339,20 @@ impl Adb {
 
     /// The command line as a message shows it: `adb`, the arguments, no serial.
     ///
-    /// `input text` is shown without its argument: adb's shell escaping changes
-    /// spaces and apostrophes after `Secrets::redact` has recorded the value, so
-    /// the escaped text could otherwise survive every later redaction pass.
+    /// Text-typing transports (`input text`, `ADB_INPUT_B64`, `clipper.set`)
+    /// are shown without their payload: adb's shell escaping or UTF-8 Base64
+    /// encoding transforms the value after `Secrets::redact` has recorded the
+    /// raw secret, so the payload could otherwise survive every later redaction
+    /// pass.
     fn command_line(&self, argv: &[&str]) -> String {
         if argv.starts_with(&["shell", "input", "text"]) {
             return String::from("adb shell input text <redacted>");
+        }
+        if argv.starts_with(&["shell", "am", "broadcast", "-a", "ADB_INPUT_B64"]) {
+            return String::from("adb shell am broadcast -a ADB_INPUT_B64 --es msg <redacted>");
+        }
+        if argv.starts_with(&["shell", "am", "broadcast", "-a", "clipper.set"]) {
+            return String::from("adb shell am broadcast -a clipper.set --es text <redacted>");
         }
         let mut line = String::from("adb");
         for argument in argv {
@@ -1049,6 +1057,54 @@ mod tests {
         assert!(
             !message.contains("hunter") && !message.contains("%s") && !message.contains("'\\''"),
             "no escaped fragment of the typed text belongs in an error: {message}"
+        );
+
+        let b64_argv = [
+            "shell",
+            "am",
+            "broadcast",
+            "-a",
+            "ADB_INPUT_B64",
+            "--es",
+            "msg",
+            "55Sf5qSw5ou/6ZOB",
+        ];
+        let StepError::Timeout(b64_msg) =
+            deadlined.deadline_error(&b64_argv, Duration::from_millis(30_005), b"", b"")
+        else {
+            panic!("a missed deadline is a timeout");
+        };
+        assert!(
+            b64_msg.contains("`adb shell am broadcast -a ADB_INPUT_B64 --es msg <redacted>`"),
+            "ADB_INPUT_B64 identity must remain without base64 payload: {b64_msg}"
+        );
+        assert!(
+            !b64_msg.contains("55Sf5qSw5ou/6ZOB"),
+            "base64 payload must never appear in timeout error: {b64_msg}"
+        );
+
+        let clip_argv = [
+            "shell",
+            "am",
+            "broadcast",
+            "-a",
+            "clipper.set",
+            "--es",
+            "text",
+            "'secret 50%'",
+        ];
+        let StepError::Timeout(clip_msg) =
+            deadlined.deadline_error(&clip_argv, Duration::from_millis(30_005), b"", b"")
+        else {
+            panic!("a missed deadline is a timeout");
+        };
+        assert!(
+            clip_msg.contains("`adb shell am broadcast -a clipper.set --es text <redacted>`"),
+            "clipper.set identity must remain without clipboard payload: {clip_msg}"
+        );
+        assert!(
+            !clip_msg.contains("secret") && !clip_msg.contains("50%"),
+            "clipboard payload must never appear in timeout error: {clip_msg}"
         );
     }
 

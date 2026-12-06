@@ -412,6 +412,14 @@ fn the_schema_describes_every_android_step() {
         "a pixel is never negative: {}",
         schema["$defs"]["android.tap"]
     );
+    let input_method_schema = &schema["$defs"]["android.input_text"]["properties"]["method"];
+    let input_method_text = input_method_schema.to_string();
+    for expected in ["\"auto\"", "\"input\"", "\"adb_keyboard\"", "\"clipboard\""] {
+        assert!(
+            input_method_text.contains(expected),
+            "android.input_text method schema must declare {expected}: {input_method_schema}"
+        );
+    }
     let expected_locator_one_of = json!([
         { "required": ["text"] },
         { "required": ["contains"] },
@@ -2165,6 +2173,484 @@ exit /b 0
         "distinct-serial --jobs 2 must pass:\n{}\n{}",
         stdout(&diff_out),
         stderr(&diff_out)
+    );
+}
+
+#[test]
+fn unicode_input_auto_switches_to_adb_keyboard_and_restores_previous_ime() {
+    let work = TempDir::new("android-unicode-adbkeyboard");
+    let log_file = work.path().join("adb.log");
+    let log_text = path_str(&log_file).to_string();
+    let ime_state = work.path().join("current_ime.txt");
+    std::fs::write(&ime_state, "com.google.android.inputmethod.latin/.LatinIME")
+        .expect("seed initial IME");
+    let ime_path = path_str(&ime_state).to_string();
+
+    let adb = fake_adb(
+        &work,
+        "adb-keyboard-fake",
+        &format!(
+            r#"printf '%s\n' "$*" >> '{log_text}'
+if [ "$1" = "devices" ]; then
+  echo "List of devices attached"
+  echo "emu-1	device"
+  exit 0
+fi
+if [ "$1" = "shell" ] && [ "$2" = "settings" ] && [ "$3" = "get" ]; then
+  cat '{ime_path}'
+  echo ""
+  exit 0
+fi
+if [ "$1" = "shell" ] && [ "$2" = "ime" ] && [ "$3" = "list" ]; then
+  echo "com.google.android.inputmethod.latin/.LatinIME"
+  echo "com.android.adbkeyboard/.AdbIME"
+  exit 0
+fi
+if [ "$1" = "shell" ] && [ "$2" = "ime" ] && [ "$3" = "enable" ]; then
+  echo "Input method $4: now enabled"
+  exit 0
+fi
+if [ "$1" = "shell" ] && [ "$2" = "ime" ] && [ "$3" = "set" ]; then
+  cleaned=$(printf '%s' "$4" | tr -d "'")
+  printf '%s' "$cleaned" > '{ime_path}'
+  echo "Input method $cleaned selected"
+  exit 0
+fi
+if [ "$1" = "shell" ] && [ "$2" = "am" ] && [ "$3" = "broadcast" ]; then
+  echo "Broadcasting: Intent {{ act=ADB_INPUT_B64 }}"
+  echo "Broadcast completed: result=0"
+  exit 0
+fi
+exit 0
+"#
+        ),
+        &format!(
+            r#"@echo off
+setlocal enabledelayedexpansion
+echo %*>> "{log_text}"
+if "%~1"=="devices" (
+  echo List of devices attached
+  echo emu-1	device
+  exit /b 0
+)
+if "%~1"=="shell" if "%~2"=="settings" if "%~3"=="get" (
+  type "{ime_path}"
+  echo.
+  exit /b 0
+)
+if "%~1"=="shell" if "%~2"=="ime" if "%~3"=="list" (
+  echo com.google.android.inputmethod.latin/.LatinIME
+  echo com.android.adbkeyboard/.AdbIME
+  exit /b 0
+)
+if "%~1"=="shell" if "%~2"=="ime" if "%~3"=="enable" (
+  echo Input method enabled
+  exit /b 0
+)
+if "%~1"=="shell" if "%~2"=="ime" if "%~3"=="set" (
+  set "IME=%~4"
+  set "IME=!IME:'=!"
+  <nul set /p="!IME!"> "{ime_path}"
+  echo Input method selected
+  exit /b 0
+)
+if "%~1"=="shell" if "%~2"=="am" if "%~3"=="broadcast" (
+  echo Broadcasting: Intent {{ act=ADB_INPUT_B64 }}
+  echo Broadcast completed: result=0
+  exit /b 0
+)
+exit /b 0
+"#
+        ),
+    );
+
+    let text = "生椰拿铁 50%糖";
+    let expected_b64 = do_anything::report::base64_encode(text.as_bytes());
+    let case = work.write(
+        "unicode-input.yaml",
+        &format!(
+            "name: Android Unicode input via ADBKeyboard\nsteps:\n  - android.input_text:\n      text: \"{text}\"\n  - android.input_text:\n      text: \"少冰\"\n"
+        ),
+    );
+
+    let out = run_da_with_env(
+        work.path(),
+        &["--output", "json", "run", "--no-bundle", path_str(&case)],
+        &[("DA_ADB", adb.clone())],
+    );
+    assert_eq!(
+        exit_code(&out),
+        Some(0),
+        "Unicode auto input must pass:\n{}\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let report = json_stdout(&out);
+    let step0 = &report["cases"][0]["steps"][0]["result"];
+    assert_eq!(step0["characters"], json!(text.chars().count()));
+    assert_eq!(step0["method"], json!("adb_keyboard"));
+    let step1 = &report["cases"][0]["steps"][1]["result"];
+    assert_eq!(step1["characters"], json!(2));
+    assert_eq!(step1["method"], json!("adb_keyboard"));
+
+    let log = std::fs::read_to_string(&log_file).expect("read adb log");
+    assert!(
+        log.lines()
+            .any(|line| line.contains("ADB_INPUT_B64 --es msg") && line.contains(&expected_b64)),
+        "must broadcast exact UTF-8 base64 payload:\n{log}"
+    );
+    let enable_count = log.lines().filter(|l| l.contains("ime enable")).count();
+    assert_eq!(
+        enable_count, 1,
+        "second Unicode step in the same case should skip redundant IME switching:\n{log}"
+    );
+    let restored = std::fs::read_to_string(&ime_state).expect("read final IME state");
+    assert_eq!(
+        restored.trim(),
+        "com.google.android.inputmethod.latin/.LatinIME",
+        "original IME must be restored when the case closes:\n{log}"
+    );
+
+    // Also verify `da session` persists `previous_ime`, exports clean UTF-8 YAML,
+    // and restores the original IME on `da session stop`.
+    let sessions_dir = work.path().join("sessions");
+    let start_out = run_da_with_env(
+        work.path(),
+        &[
+            "session",
+            "start",
+            "--sessions-dir",
+            path_str(&sessions_dir),
+        ],
+        &[("DA_ADB", adb.clone())],
+    );
+    assert_eq!(exit_code(&start_out), Some(0));
+    let session_id = json_stdout(&start_out)["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_string();
+
+    let step_out = run_da_with_env(
+        work.path(),
+        &[
+            "session",
+            "step",
+            "--sessions-dir",
+            path_str(&sessions_dir),
+            &session_id,
+            "android.input_text",
+            "--with",
+            &format!(r#"{{"text":"{text}"}}"#),
+        ],
+        &[("DA_ADB", adb.clone())],
+    );
+    assert_eq!(
+        exit_code(&step_out),
+        Some(0),
+        "session Unicode step must pass:\n{}\n{}",
+        stdout(&step_out),
+        stderr(&step_out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&ime_state)
+            .expect("mid-session IME")
+            .trim(),
+        "com.android.adbkeyboard/.AdbIME",
+        "ADBKeyboard remains active while session is open"
+    );
+
+    let exported = work.path().join("exported.yaml");
+    let export_out = run_da_with_env(
+        work.path(),
+        &[
+            "session",
+            "export",
+            "--sessions-dir",
+            path_str(&sessions_dir),
+            &session_id,
+            "--out",
+            path_str(&exported),
+        ],
+        &[("DA_ADB", adb.clone())],
+    );
+    assert_eq!(exit_code(&export_out), Some(0));
+    let exported_yaml = std::fs::read_to_string(&exported).expect("read exported yaml");
+    assert!(
+        exported_yaml.contains(text),
+        "exported YAML must keep readable Unicode text:\n{exported_yaml}"
+    );
+
+    let stop_out = run_da_with_env(
+        work.path(),
+        &[
+            "session",
+            "stop",
+            "--sessions-dir",
+            path_str(&sessions_dir),
+            &session_id,
+        ],
+        &[("DA_ADB", adb)],
+    );
+    assert_eq!(exit_code(&stop_out), Some(0));
+    assert_eq!(
+        std::fs::read_to_string(&ime_state)
+            .expect("restored IME after stop")
+            .trim(),
+        "com.google.android.inputmethod.latin/.LatinIME",
+        "original IME must be restored on `da session stop`"
+    );
+}
+
+#[test]
+fn unicode_input_auto_falls_back_to_clipper_and_fails_cleanly_when_neither_is_installed() {
+    let work = TempDir::new("android-unicode-clipper");
+    let log_file = work.path().join("clipper.log");
+    let log_text = path_str(&log_file).to_string();
+
+    // Fake adb with NO ADBKeyboard installed, but Clipper responds `result=-1`.
+    let clipper_adb = fake_adb(
+        &work,
+        "clipper-adb",
+        &format!(
+            r#"printf '%s\n' "$1 $2 $3 $4 $5" >> '{log_text}'
+if [ "$1" = "devices" ]; then
+  echo "List of devices attached"
+  echo "emu-1	device"
+  exit 0
+fi
+if [ "$1" = "shell" ] && [ "$2" = "settings" ]; then
+  echo "com.google.android.inputmethod.latin/.LatinIME"
+  exit 0
+fi
+if [ "$1" = "shell" ] && [ "$2" = "ime" ] && [ "$3" = "list" ]; then
+  echo "com.google.android.inputmethod.latin/.LatinIME"
+  exit 0
+fi
+if [ "$1" = "shell" ] && [ "$2" = "am" ] && [ "$5" = "clipper.set" ]; then
+  echo 'Broadcasting: Intent {{ act=clipper.set }}'
+  echo 'Broadcast completed: result=-1, data="Text is copied into clipboard."'
+  exit 0
+fi
+if [ "$1" = "shell" ] && [ "$2" = "input" ] && [ "$3" = "keyevent" ]; then
+  exit 0
+fi
+exit 0
+"#
+        ),
+        &format!(
+            r#"@echo off
+echo %~1 %~2 %~3 %~4 %~5>> "{log_text}"
+if "%~1"=="devices" (
+  echo List of devices attached
+  echo emu-1	device
+  exit /b 0
+)
+if "%~1"=="shell" if "%~2"=="settings" (
+  echo com.google.android.inputmethod.latin/.LatinIME
+  exit /b 0
+)
+if "%~1"=="shell" if "%~2"=="ime" if "%~3"=="list" (
+  echo com.google.android.inputmethod.latin/.LatinIME
+  exit /b 0
+)
+if "%~1"=="shell" if "%~2"=="am" if "%~5"=="clipper.set" (
+  echo Broadcasting: Intent {{ act=clipper.set }}
+  echo Broadcast completed: result=-1, data="Text is copied into clipboard."
+  exit /b 0
+)
+exit /b 0
+"#
+        ),
+    );
+
+    let case = work.write(
+        "clipper.yaml",
+        "name: Clipper fallback\nsteps:\n  - android.input_text:\n      text: \"瑞幸 50%糖\"\n",
+    );
+    let out = run_da_with_env(
+        work.path(),
+        &["--output", "json", "run", "--no-bundle", path_str(&case)],
+        &[("DA_ADB", clipper_adb)],
+    );
+    assert_eq!(
+        exit_code(&out),
+        Some(0),
+        "Clipper fallback must pass:\n{}\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let report = json_stdout(&out);
+    assert_eq!(
+        report["cases"][0]["steps"][0]["result"]["method"],
+        json!("clipboard")
+    );
+    assert_eq!(
+        report["cases"][0]["steps"][0]["result"]["characters"],
+        json!(7)
+    );
+    let log = std::fs::read_to_string(&log_file).expect("read clipper log");
+    assert!(log.contains("clipper.set"), "expected clipper.set:\n{log}");
+    assert!(
+        log.contains("input keyevent 279"),
+        "expected KEYCODE_PASTE 279 after clipper.set:\n{log}"
+    );
+
+    // Now test when NEITHER ADBKeyboard NOR Clipper is installed (`result=0` bare).
+    let none_log = work.path().join("none.log");
+    let none_log_text = path_str(&none_log).to_string();
+    let none_adb = fake_adb(
+        &work,
+        "none-adb",
+        &format!(
+            r#"printf '%s\n' "$1 $2 $3 $4 $5" >> '{none_log_text}'
+if [ "$1" = "devices" ]; then
+  echo "List of devices attached"
+  echo "emu-1	device"
+  exit 0
+fi
+if [ "$1" = "shell" ] && [ "$2" = "settings" ]; then
+  echo "com.google.android.inputmethod.latin/.LatinIME"
+  exit 0
+fi
+if [ "$1" = "shell" ] && [ "$2" = "ime" ] && [ "$3" = "list" ]; then
+  echo "com.google.android.inputmethod.latin/.LatinIME"
+  exit 0
+fi
+if [ "$1" = "shell" ] && [ "$2" = "am" ] && [ "$5" = "clipper.set" ]; then
+  echo 'Broadcasting: Intent {{ act=clipper.set }}'
+  echo 'Broadcast completed: result=0'
+  exit 0
+fi
+exit 0
+"#
+        ),
+        &format!(
+            r#"@echo off
+echo %~1 %~2 %~3 %~4 %~5>> "{none_log_text}"
+if "%~1"=="devices" (
+  echo List of devices attached
+  echo emu-1	device
+  exit /b 0
+)
+if "%~1"=="shell" if "%~2"=="settings" (
+  echo com.google.android.inputmethod.latin/.LatinIME
+  exit /b 0
+)
+if "%~1"=="shell" if "%~2"=="ime" if "%~3"=="list" (
+  echo com.google.android.inputmethod.latin/.LatinIME
+  exit /b 0
+)
+if "%~1"=="shell" if "%~2"=="am" if "%~5"=="clipper.set" (
+  echo Broadcasting: Intent {{ act=clipper.set }}
+  echo Broadcast completed: result=0
+  exit /b 0
+)
+exit /b 0
+"#
+        ),
+    );
+    let fail_out = run_da_with_env(
+        work.path(),
+        &["--output", "json", "run", "--no-bundle", path_str(&case)],
+        &[("DA_ADB", none_adb)],
+    );
+    assert_eq!(exit_code(&fail_out), Some(1));
+    let fail_report = json_stdout(&fail_out);
+    let msg = fail_report["cases"][0]["error"]["message"]
+        .as_str()
+        .expect("error message");
+    assert!(
+        msg.contains("ADBKeyboard") && msg.contains("never silently installs APKs"),
+        "error must explain zero-silent-install setup:\n{msg}"
+    );
+    let nlog = std::fs::read_to_string(&none_log).expect("read none log");
+    assert!(
+        !nlog.contains("keyevent 279"),
+        "must NEVER send KEYCODE_PASTE when Clipper had no receiver:\n{nlog}"
+    );
+
+    // Explicit `method: input` rejects Unicode at validation time (exit code 3).
+    let strict_case = work.write(
+        "strict-input.yaml",
+        "name: Strict input rejects Unicode\nsteps:\n  - android.input_text:\n      text: \"拿铁\"\n      method: input\n",
+    );
+    let strict_out = run_da_with_env(
+        work.path(),
+        &[
+            "--output",
+            "json",
+            "run",
+            "--no-bundle",
+            path_str(&strict_case),
+        ],
+        &[],
+    );
+    assert_eq!(exit_code(&strict_out), Some(3));
+}
+
+#[test]
+fn adb_keyboard_timeout_redacts_secret_and_base64_payload() {
+    const SECRET_ENV: &str = "DA_TEST_ANDROID_UNICODE_SECRET";
+    let secret = "秘密密码 50%!";
+    let secret_b64 = do_anything::report::base64_encode(secret.as_bytes());
+    let work = TempDir::new("android-unicode-timeout");
+
+    // Fake adb reports ADBKeyboard already active, then hangs on `am broadcast`.
+    let adb = fake_adb(
+        &work,
+        "slow-b64-adb",
+        r#"if [ "$1" = "shell" ] && [ "$2" = "settings" ]; then
+  echo "com.android.adbkeyboard/.AdbIME"
+  exit 0
+fi
+if [ "$1" = "shell" ] && [ "$2" = "am" ] && [ "$3" = "broadcast" ]; then
+  sleep 2
+  exit 0
+fi
+exit 0
+"#,
+        r#"@echo off
+if "%~1"=="shell" if "%~2"=="settings" (
+  echo com.android.adbkeyboard/.AdbIME
+  exit /b 0
+)
+if "%~1"=="shell" if "%~2"=="am" if "%~3"=="broadcast" (
+  ping -n 4 127.0.0.1 >nul
+  exit /b 0
+)
+exit /b 0
+"#,
+    );
+
+    let case = work.write(
+        "slow-unicode.yaml",
+        &format!(
+            "name: Unicode ADBKeyboard timeout redacts payload\nsteps:\n  - android.input_text:\n      text: \"${{env:{SECRET_ENV}}}\"\n      method: adb_keyboard\n      timeout_ms: 400\n"
+        ),
+    );
+    let out = run_da_with_env(
+        work.path(),
+        &["--output", "json", "run", "--no-bundle", path_str(&case)],
+        &[("DA_ADB", adb), (SECRET_ENV, secret.to_string())],
+    );
+    assert_eq!(
+        exit_code(&out),
+        Some(5),
+        "ADBKeyboard broadcast timeout must exit 5:\n{}\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let report = json_stdout(&out);
+    let msg = report["cases"][0]["error"]["message"]
+        .as_str()
+        .expect("timeout message");
+    assert!(
+        msg.contains("`adb shell am broadcast -a ADB_INPUT_B64 --es msg <redacted>`"),
+        "timeout must keep redacted command identity:\n{msg}"
+    );
+    assert!(
+        !msg.contains(secret) && !msg.contains(&secret_b64),
+        "neither plaintext nor base64 payload may leak:\n{msg}"
     );
 }
 

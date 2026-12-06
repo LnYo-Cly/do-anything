@@ -3578,7 +3578,7 @@ transient `ERROR: could not get idle state.` failures while an animation settles
 | `android.tap` | `x`, `y` in pixels; optional `serial`, `timeout_ms` | `x`, `y` |
 | `android.swipe` | `from_x`, `from_y`, `to_x`, `to_y`, optional `duration_ms` (default 300), `serial`, `timeout_ms` | `from`, `to`, `duration_ms` |
 | `android.press` | `key` (`back`, `home`, `enter`, `recent`, `delete`, `KEYCODE_*`, or `0`-`1000`); optional `serial`, `timeout_ms` | `key`, `keycode` |
-| `android.input_text` | `text`; optional `serial`, `timeout_ms` | `characters` |
+| `android.input_text` | `text`; optional `method` (`auto`, `input`, `adb_keyboard`, `clipboard`), `serial`, `timeout_ms` | `characters`, `method` |
 | `android.screenshot` | `path`, optional `mask_passwords` (default `true`), `serial`, `timeout_ms` | `path`, `bytes`, `masked_regions`, `masked_from_tree` |
 | `android.dump` | optional `text`, `contains`, `resource_id`, `content_desc`, `class`, `nth`; optional `serial`, `timeout_ms` | `count`, `nodes`, and `target` when a filter is given |
 | `android.tap_on` | `text`, `contains`, `resource_id`, `content_desc` or `class` (with optional `nth`); optional `serial`, `timeout_ms` | `target`, `center` |
@@ -3601,15 +3601,27 @@ device answer containing `Error:` fails the step instead of passing it.
 
 `android.tap` taps pixels. Neither it nor any other action reads the tree first.
 
-`android.input_text` types into the field that currently has focus. Spaces
-become `%s`, which is how `input text` carries them, and the text is quoted for
-the device shell, so `$`, `;`, quotes and backslashes reach the field unchanged.
-The step refuses empty text, control characters and `%`: `input text` sends key
-events, so it has no key for a newline or a tab, and it reads `%s` as a space
-with no escape for a literal percent sign. The text is not echoed in the result
-or in an error message, including a timeout: that error names the command as
-`adb shell input text <redacted>`. The result is the number of `characters` sent,
-so a password stays out of the report.
+`android.input_text` types into the field that currently has focus and accepts an
+optional `method` (`auto` by default, or `input`, `adb_keyboard`, `clipboard`).
+For printable ASCII without `%` or control characters, `auto` uses native
+`adb shell input text` directly (encoding spaces as `%s` and quoting for the
+device shell so `$`, `;`, quotes and backslashes reach the field unchanged).
+For Unicode (such as CJK or emoji), literal `%`, newlines, or tabs, `auto`
+never silently installs an APK onto the device: it first checks whether an
+ADBKeyboard-compatible IME (`com.android.adbkeyboard/.AdbIME`) is active or
+installed, temporarily activating it and restoring the previous keyboard when
+the case or `da session` closes, and sends UTF-8 Base64 via
+`am broadcast -a ADB_INPUT_B64`; if no ADBKeyboard IME is installed, it probes
+the Clipper broadcast (`am broadcast -a clipper.set`) and sends
+`input keyevent 279` (`KEYCODE_PASTE`) only when the receiver acknowledges the
+copy, or fails with setup instructions when neither helper is present. Force
+`method: input` to reject non-ASCII, `%`, or control characters at validation
+time. Typed text and its encoded payloads are never echoed in the result or in
+error messages, including timeouts (`adb shell input text <redacted>`,
+`adb shell am broadcast -a ADB_INPUT_B64 --es msg <redacted>`, and
+`adb shell am broadcast -a clipper.set --es text <redacted>`). The result
+reports the number of `characters` sent and the resolved `method`, so passwords
+stay out of reports.
 
 `android.screenshot` writes a PNG of the screen. A relative `path` resolves
 against the directory of the case file, the way every other output path in the
