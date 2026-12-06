@@ -4582,7 +4582,7 @@ driver features your tests need):
 
 ```toml
 [dev-dependencies]
-do-anything = { version = "0.2", features = ["mysql", "redis"] }
+do-anything = { version = "0.3", features = ["mysql", "redis"] }
 serde_json = "1"
 ```
 
