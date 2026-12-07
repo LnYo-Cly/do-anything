@@ -25,8 +25,8 @@
 //! errors.
 
 pub(crate) mod cdp;
-mod connect;
-mod launch;
+pub(crate) mod connect;
+pub(crate) mod launch;
 mod mock;
 mod network;
 mod snapshot;
