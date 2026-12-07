@@ -935,6 +935,7 @@ fn run_main() -> ExitCode {
 
 fn dispatch_record(
     default_output: OutputFormat,
+    // `registry` is only consumed when the `desktop` feature is compiled in; kept unconditionally to keep one dispatch signature.
     #[allow(unused_variables)] registry: &Registry,
     args: RecordArgs,
 ) -> ExitCode {

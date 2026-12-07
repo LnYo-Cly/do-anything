@@ -9,7 +9,8 @@ use crate::core::registry::Registry;
 use crate::core::session::Sessions;
 
 use super::{
-    RecordResult, RecordedDesktopLocator, RecordedEvent, synthesize_recording, write_yaml_output,
+    RecordResult, RecordedDesktopLocator, RecordedDesktopWithin, RecordedEvent,
+    synthesize_recording, write_yaml_output,
 };
 
 /// Options for interactive native desktop recording.
@@ -267,6 +268,24 @@ fn resolve_desktop_target(
     let (_kind, synth) = sessions
         .synthesize_ref(Some("desktop"), target)?
         .ok_or_else(|| format!("could not synthesize deterministic locator for ref `{target}`"))?;
+    let within = synth
+        .locator
+        .get("within")
+        .and_then(Value::as_object)
+        .map(|w| RecordedDesktopWithin {
+            automation_id: w
+                .get("automation_id")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            role: w.get("role").and_then(Value::as_str).map(str::to_string),
+            name: w.get("name").and_then(Value::as_str).map(str::to_string),
+            text: w.get("text").and_then(Value::as_str).map(str::to_string),
+            class_name: w
+                .get("class_name")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            nth: w.get("nth").and_then(Value::as_u64),
+        });
     let rec = RecordedDesktopLocator {
         automation_id: synth
             .locator
@@ -283,6 +302,17 @@ fn resolve_desktop_target(
             .get("name")
             .and_then(Value::as_str)
             .map(str::to_string),
+        text: synth
+            .locator
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        class_name: synth
+            .locator
+            .get("class_name")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        within,
         nth: synth.locator.get("nth").and_then(Value::as_u64),
         ocr: None,
         image: None,

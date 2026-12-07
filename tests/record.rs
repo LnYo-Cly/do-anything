@@ -151,6 +151,8 @@ fn record_desktop_from_events_masks_secrets_and_passes_lint() {
         "\n",
         r##"{"kind":"desktop_type","locator":{"automation_id":"pin_input"},"text":"998877","sensitive":true,"secret_hint":"erp_pin"}"##,
         "\n",
+        r##"{"kind":"desktop_click","locator":{"role":"button","name":"Save","class_name":"WinBtn","within":{"role":"group","name":"Billing","nth":0},"nth":0}}"##,
+        "\n",
         r##"{"kind":"desktop_click","locator":{"ocr":"Approve"}}"##,
         "\n",
         r##"{"kind":"desktop_click","locator":{"image":"templates/ok.png"}}"##,
@@ -186,8 +188,8 @@ fn record_desktop_from_events_masks_secrets_and_passes_lint() {
 
     let json: Value = serde_json::from_slice(&output.stdout).expect("valid json");
     assert_eq!(json["ok"], true);
-    assert_eq!(json["raw_events"], 8);
-    assert_eq!(json["step_count"], 7);
+    assert_eq!(json["raw_events"], 9);
+    assert_eq!(json["step_count"], 8);
     assert_eq!(json["required_env_vars"], serde_json::json!(["ERP_PIN"]));
 
     let yaml = fs::read_to_string(&out_yaml).expect("read recorded desktop yaml");
@@ -195,6 +197,10 @@ fn record_desktop_from_events_masks_secrets_and_passes_lint() {
     assert!(yaml.contains("command: \"notepad.exe\""));
     assert!(yaml.contains("window_title_contains: \"Notepad\""));
     assert!(yaml.contains("executable: \"notepad.exe\""));
+    assert!(yaml.contains("class_name: \"WinBtn\""));
+    assert!(yaml.contains("within:"));
+    assert!(yaml.contains("name: \"Billing\""));
+    assert!(yaml.contains("nth: 0"));
     assert!(yaml.contains("${env:ERP_PIN}"));
 
     #[cfg(feature = "desktop")]

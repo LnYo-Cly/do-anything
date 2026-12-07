@@ -32,6 +32,23 @@ pub struct RecordedLocator {
     pub nth: Option<u64>,
 }
 
+/// Optional container scope captured for a native desktop interaction (`within:`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedDesktopWithin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nth: Option<u64>,
+}
+
 /// Locator captured for a native desktop interaction.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordedDesktopLocator {
@@ -41,6 +58,12 @@ pub struct RecordedDesktopLocator {
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<RecordedDesktopWithin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ocr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,8 +185,7 @@ impl RecordedLocator {
             args.insert("role".to_string(), json!(role));
             args.insert("name".to_string(), json!(name));
         } else if let Some(css) = non_empty(&self.css)
-            && css.starts_with('#')
-            && !looks_like_generated_id(css)
+            && is_stable_css_anchor(css)
         {
             args.insert("css".to_string(), json!(css));
         } else if !for_type_step
@@ -180,28 +202,57 @@ impl RecordedLocator {
             return Err("recorded browser event had no usable locator".to_string());
         }
 
-        if let Some(nth) = self.nth
-            && nth > 0
-        {
+        if let Some(nth) = self.nth {
             args.insert("nth".to_string(), json!(nth));
         }
         Ok(args)
     }
 
     fn identity_key(&self) -> String {
+        let nth_tag = self
+            .nth
+            .map_or_else(|| "none".to_string(), |n| n.to_string());
         if let Some(testid) = non_empty(&self.testid) {
-            return format!("testid:{testid}:{}", self.nth.unwrap_or(0));
+            return format!("testid:{testid}:{nth_tag}");
         }
         if let Some(css) = non_empty(&self.css) {
-            return format!("css:{css}:{}", self.nth.unwrap_or(0));
+            return format!("css:{css}:{nth_tag}");
         }
         if let (Some(role), Some(name)) = (non_empty(&self.role), non_empty(&self.name)) {
-            return format!("role:{role}:{name}:{}", self.nth.unwrap_or(0));
+            return format!("role:{role}:{name}:{nth_tag}");
         }
         if let Some(text) = non_empty(&self.text) {
-            return format!("text:{text}:{}", self.nth.unwrap_or(0));
+            return format!("text:{text}:{nth_tag}");
         }
         String::new()
+    }
+}
+
+impl RecordedDesktopWithin {
+    fn to_within_map(&self) -> Option<Map<String, Value>> {
+        let mut map = Map::new();
+        if let Some(automation_id) = non_empty(&self.automation_id) {
+            map.insert("automation_id".to_string(), json!(automation_id));
+        }
+        if let Some(role) = non_empty(&self.role) {
+            map.insert("role".to_string(), json!(role));
+        }
+        if let Some(name) = non_empty(&self.name) {
+            map.insert("name".to_string(), json!(name));
+        }
+        if let Some(text) = non_empty(&self.text) {
+            map.insert("text".to_string(), json!(text));
+        }
+        if let Some(class_name) = non_empty(&self.class_name) {
+            map.insert("class_name".to_string(), json!(class_name));
+        }
+        if map.is_empty() {
+            return None;
+        }
+        if let Some(nth) = self.nth {
+            map.insert("nth".to_string(), json!(nth));
+        }
+        Some(map)
     }
 }
 
@@ -226,12 +277,23 @@ impl RecordedDesktopLocator {
         if let Some(name) = non_empty(&self.name) {
             args.insert("name".to_string(), json!(name));
         }
+        if let Some(text) = non_empty(&self.text) {
+            args.insert("text".to_string(), json!(text));
+        }
+        if let Some(class_name) = non_empty(&self.class_name) {
+            args.insert("class_name".to_string(), json!(class_name));
+        }
         if args.is_empty() {
             return Err("recorded desktop event had no usable locator".to_string());
         }
-        if let Some(nth) = self.nth
-            && nth > 0
+        if let Some(within) = self
+            .within
+            .as_ref()
+            .and_then(RecordedDesktopWithin::to_within_map)
         {
+            args.insert("within".to_string(), Value::Object(within));
+        }
+        if let Some(nth) = self.nth {
             args.insert("nth".to_string(), json!(nth));
         }
         Ok(args)
@@ -254,7 +316,11 @@ pub fn coalesce_events(events: &[RecordedEvent]) -> Vec<RecordedEvent> {
                 out.push(event.clone());
             }
             RecordedEvent::Navigate { url } => {
-                if url == "about:blank" || last_url.as_deref() == Some(url.as_str()) {
+                if url == "about:blank"
+                    || last_url
+                        .as_deref()
+                        .is_some_and(|prev| urls_canonically_equal(prev, url))
+                {
                     continue;
                 }
                 last_url = Some(url.clone());
@@ -318,14 +384,15 @@ pub fn coalesce_events(events: &[RecordedEvent]) -> Vec<RecordedEvent> {
                 ..
             } => {
                 let key = locator.identity_key();
-                let is_toggle = matches!(input_type.as_deref(), Some("checkbox" | "radio"));
-                if is_toggle
+                // Only collapse repeated radio clicks (idempotent); checkbox clicks toggle state.
+                let is_idempotent_radio = input_type.as_deref() == Some("radio");
+                if is_idempotent_radio
                     && let Some(RecordedEvent::Click {
                         locator: prev_loc,
                         input_type: prev_type,
                         ..
                     }) = out.last()
-                    && prev_type.as_deref() == input_type.as_deref()
+                    && prev_type.as_deref() == Some("radio")
                     && !key.is_empty()
                     && prev_loc.identity_key() == key
                 {
@@ -564,7 +631,11 @@ pub fn synthesize_recording(
                 } else {
                     text.clone()
                 };
-                args.insert("text".to_string(), json!(final_text));
+                if args.contains_key("text") {
+                    args.insert("value".to_string(), json!(final_text));
+                } else {
+                    args.insert("text".to_string(), json!(final_text));
+                }
                 steps.push(SynthesizedStep {
                     action: "desktop.type".to_string(),
                     args,
@@ -758,10 +829,40 @@ fn non_empty(value: &Option<String>) -> Option<&str> {
     value.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
 
+fn is_stable_css_anchor(css: &str) -> bool {
+    if css.starts_with('#') {
+        return !looks_like_generated_id(css);
+    }
+    css.starts_with("[data-test-id=") || css.starts_with("[data-test=")
+}
+
 fn looks_like_generated_id(css: &str) -> bool {
     let raw = css.strip_prefix('#').unwrap_or(css);
     let digits = raw.bytes().filter(u8::is_ascii_digit).count();
     raw.len() > 24 || (raw.len() >= 8 && digits * 2 >= raw.len())
+}
+
+pub(crate) fn urls_canonically_equal(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    normalize_bare_origin(a) == normalize_bare_origin(b)
+}
+
+fn normalize_bare_origin(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(scheme_end) = trimmed.find("://") else {
+        return trimmed.to_string();
+    };
+    let after_scheme = &trimmed[scheme_end + 3..];
+    let split_idx = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let rest = &after_scheme[split_idx..];
+    if rest.starts_with('/') {
+        return trimmed.to_string();
+    }
+    format!("{}/{rest}", &trimmed[..scheme_end + 3 + split_idx])
 }
 
 fn locator_looks_sensitive(locator: &RecordedLocator, hint: Option<&str>) -> bool {
@@ -776,11 +877,39 @@ fn hint_looks_sensitive(raw: Option<&str>) -> bool {
         return false;
     };
     let lower = text.to_ascii_lowercase();
-    [
-        "password", "passwd", "passcode", "secret", "otp", "token", "cvv", "pin",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+    if ["password", "passwd", "passcode", "secret", "token"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return true;
+    }
+    identifier_tokens(text)
+        .iter()
+        .any(|tok| matches!(tok.as_str(), "pin" | "otp" | "cvv" | "cvc" | "pwd"))
+}
+
+fn identifier_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut prev_lower = false;
+    for ch in raw.chars() {
+        if !ch.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if ch.is_ascii_uppercase() && prev_lower && !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+        }
+        current.push(ch.to_ascii_lowercase());
+        prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
 }
 
 fn sanitize_env_ident(raw: &str) -> String {
@@ -948,5 +1077,139 @@ mod tests {
         assert!(!res.yaml.contains("998877"));
         assert!(res.yaml.contains("${env:VAULT_PIN}"));
         assert!(res.yaml.contains("text: \"Confirm\""));
+    }
+
+    #[test]
+    fn preserves_desktop_within_class_name_and_nth_zero() {
+        let events = vec![
+            RecordedEvent::DesktopAttach {
+                title_contains: Some("ERP".to_string()),
+                executable: Some("erp.exe".to_string()),
+            },
+            RecordedEvent::DesktopClick {
+                locator: RecordedDesktopLocator {
+                    role: Some("button".to_string()),
+                    name: Some("Save".to_string()),
+                    class_name: Some("WinBtn".to_string()),
+                    within: Some(RecordedDesktopWithin {
+                        role: Some("group".to_string()),
+                        name: Some("Billing".to_string()),
+                        nth: Some(0),
+                        ..Default::default()
+                    }),
+                    nth: Some(0),
+                    ..Default::default()
+                },
+            },
+        ];
+
+        let res = synthesize_recording("Desktop Scoped", &events).expect("synthesize");
+        assert!(res.yaml.contains("class_name: \"WinBtn\""), "{}", res.yaml);
+        assert!(res.yaml.contains("within:"), "{}", res.yaml);
+        assert!(res.yaml.contains("name: \"Billing\""), "{}", res.yaml);
+        assert_eq!(res.yaml.matches("nth: 0").count(), 2, "{}", res.yaml);
+    }
+
+    #[test]
+    fn sensitive_token_boundaries_preserve_shipping_and_mask_pin_variants() {
+        let events = vec![
+            RecordedEvent::Open {
+                url: "https://shop.example.test".to_string(),
+                connect: None,
+                profile: None,
+            },
+            RecordedEvent::Fill {
+                locator: loc_css("#shipping-city"),
+                value: "Seattle".to_string(),
+                sensitive: false,
+                secret_hint: Some("shipping_address".to_string()),
+            },
+            RecordedEvent::Fill {
+                locator: loc_css("#shopping_cart_note"),
+                value: "Leave at door".to_string(),
+                sensitive: false,
+                secret_hint: Some("opinion_note".to_string()),
+            },
+            RecordedEvent::Fill {
+                locator: loc_css("#pinCode"),
+                value: "1234".to_string(),
+                sensitive: false,
+                secret_hint: Some("pinCode".to_string()),
+            },
+            RecordedEvent::Fill {
+                locator: loc_css("#card-cvv"),
+                value: "789".to_string(),
+                sensitive: false,
+                secret_hint: Some("card_cvv".to_string()),
+            },
+        ];
+
+        let res = synthesize_recording("Sensitive Boundaries", &events).expect("synthesize");
+        assert!(res.yaml.contains("text: \"Seattle\""), "{}", res.yaml);
+        assert!(res.yaml.contains("text: \"Leave at door\""), "{}", res.yaml);
+        assert!(!res.yaml.contains("1234"), "{}", res.yaml);
+        assert!(!res.yaml.contains("789"), "{}", res.yaml);
+        assert!(res.yaml.contains("${env:PINCODE}"), "{}", res.yaml);
+        assert!(res.yaml.contains("${env:CARD_CVV}"), "{}", res.yaml);
+        assert_eq!(
+            res.required_env_vars,
+            vec!["PINCODE".to_string(), "CARD_CVV".to_string()]
+        );
+    }
+
+    #[test]
+    fn preserves_browser_nth_zero_bare_origin_dedup_and_checkbox_toggles() {
+        let events = vec![
+            RecordedEvent::Open {
+                url: "http://127.0.0.1:8080".to_string(),
+                connect: None,
+                profile: None,
+            },
+            RecordedEvent::Navigate {
+                url: "http://127.0.0.1:8080/".to_string(),
+            },
+            RecordedEvent::Click {
+                locator: RecordedLocator {
+                    role: Some("button".to_string()),
+                    name: Some("Edit".to_string()),
+                    nth: Some(0),
+                    ..Default::default()
+                },
+                tag: Some("button".to_string()),
+                input_type: None,
+            },
+            RecordedEvent::Click {
+                locator: loc_css("#tos"),
+                tag: Some("input".to_string()),
+                input_type: Some("checkbox".to_string()),
+            },
+            RecordedEvent::Click {
+                locator: loc_css("#tos"),
+                tag: Some("input".to_string()),
+                input_type: Some("checkbox".to_string()),
+            },
+            RecordedEvent::Click {
+                locator: loc_css("#plan-pro"),
+                tag: Some("input".to_string()),
+                input_type: Some("radio".to_string()),
+            },
+            RecordedEvent::Click {
+                locator: loc_css("#plan-pro"),
+                tag: Some("input".to_string()),
+                input_type: Some("radio".to_string()),
+            },
+        ];
+
+        let res = synthesize_recording("Coalesce Precision", &events).expect("synthesize");
+        assert_eq!(
+            res.yaml.matches("- browser.open:").count(),
+            1,
+            "{}",
+            res.yaml
+        );
+        assert!(res.yaml.contains("nth: 0"), "{}", res.yaml);
+        assert_eq!(res.yaml.matches("#tos").count(), 2, "{}", res.yaml);
+        assert_eq!(res.yaml.matches("#plan-pro").count(), 1, "{}", res.yaml);
+        assert_eq!(res.step_count, 5, "{}", res.yaml);
     }
 }
