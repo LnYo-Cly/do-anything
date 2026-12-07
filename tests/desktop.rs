@@ -95,7 +95,7 @@ public class FixtureForm : Form {
     private readonly Label _statusLabel;
     private readonly Panel _drawCanvas;
 
-    public FixtureForm(string title, bool onscreen, string secretLabel) {
+    public FixtureForm(string title, bool onscreen, string secretLabel, bool ocrFont) {
         _onscreen = onscreen;
         this.Text = title;
         this.ClientSize = new Size(440, 320);
@@ -106,6 +106,9 @@ public class FixtureForm : Form {
         this.Location = onscreen ? new Point(60, 60) : new Point(-3200, -3200);
         this.BackColor = Color.FromArgb(240, 240, 245);
         this.KeyPreview = true;
+        if (ocrFont) {
+            this.Font = new Font("Segoe UI", 11f, FontStyle.Regular);
+        }
 
         _usernameBox = new TextBox();
         _usernameBox.Name = "usernameBox";
@@ -265,6 +268,7 @@ public class FixtureForm : Form {
         string title = "DA Desktop Fixture";
         bool onscreen = false;
         string secret = null;
+        bool ocrFont = false;
         for (int i = 0; i < args.Length; i++) {
             if (args[i] == "--title" && i + 1 < args.Length) {
                 title = args[++i];
@@ -272,9 +276,11 @@ public class FixtureForm : Form {
                 onscreen = true;
             } else if (args[i] == "--secret" && i + 1 < args.Length) {
                 secret = args[++i];
+            } else if (args[i] == "--ocr-font") {
+                ocrFont = true;
             }
         }
-        Application.Run(new FixtureForm(title, onscreen, secret));
+        Application.Run(new FixtureForm(title, onscreen, secret, ocrFont));
     }
 }
 "#;
@@ -3746,7 +3752,7 @@ fn desktop_windows_live_image_and_ocr_read_wait() {
             "--with",
             &json!({
                 "command": exe,
-                "args": ["--title", &title, "--onscreen"],
+                "args": ["--title", &title, "--onscreen", "--ocr-font"],
                 "window_title_contains": &title,
                 "timeout_ms": 15000
             })
@@ -4082,7 +4088,7 @@ fn desktop_windows_live_image_and_ocr_click() {
             "--with",
             &json!({
                 "command": exe,
-                "args": ["--title", &title, "--onscreen"],
+                "args": ["--title", &title, "--onscreen", "--ocr-font"],
                 "window_title_contains": &title,
                 "timeout_ms": 15000
             })

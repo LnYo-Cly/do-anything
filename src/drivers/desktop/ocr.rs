@@ -156,6 +156,37 @@ pub fn match_ocr_document(doc: &OcrDocument, query: &str, exact: bool) -> Vec<Oc
     matches
 }
 
+fn span_matches_needle(span: &[OcrWord], needle: &str, exact: bool) -> Option<String> {
+    let joined = join_word_texts(span);
+    let lower = joined.to_lowercase();
+    let direct_hit = if exact {
+        lower == needle
+    } else {
+        lower.contains(needle)
+    };
+    if direct_hit {
+        return Some(joined);
+    }
+    // In non-exact mode, Windows OCR occasionally splits a single tight Latin word
+    // across a tiny sub-character gap (for example `Submi` + `t` with a 3px gap).
+    // Bridge only fragments whose inter-word gap is at most 1/3 of glyph height.
+    if !exact && span.len() > 1 && !needle.chars().any(char::is_whitespace) {
+        let tightly_adjacent = span.windows(2).all(|pair| {
+            let prev_right = pair[0].bounds.x.saturating_add(pair[0].bounds.width);
+            let gap = pair[1].bounds.x.saturating_sub(prev_right);
+            let max_gap = (pair[0].bounds.height.max(pair[1].bounds.height) / 3).max(2);
+            gap <= max_gap
+        });
+        if tightly_adjacent {
+            let compact: String = span.iter().map(|w| w.text.trim()).collect();
+            if compact.to_lowercase().contains(needle) {
+                return Some(compact);
+            }
+        }
+    }
+    None
+}
+
 fn match_in_line(line: &OcrLine, needle: &str, exact: bool, out: &mut Vec<OcrMatch>) {
     if line.words.is_empty() {
         let norm = normalize_cjk_spaces(&line.text);
@@ -186,44 +217,31 @@ fn match_in_line(line: &OcrLine, needle: &str, exact: bool, out: &mut Vec<OcrMat
         // Try shortest contiguous span starting at `cursor` that satisfies the match.
         let mut matched_end: Option<(usize, String)> = None;
         for end in cursor..total_words {
-            let joined = join_word_texts(&line.words[cursor..=end]);
-            let lower = joined.to_lowercase();
-            let hit = if exact {
-                lower == needle
-            } else {
-                lower.contains(needle)
-            };
-            if hit {
-                matched_end = Some((end, joined));
+            if let Some(hit_text) = span_matches_needle(&line.words[cursor..=end], needle, exact) {
+                matched_end = Some((end, hit_text));
                 break;
             }
-            if exact && lower.len() > needle.len() {
-                break;
+            if exact {
+                let joined_len = join_word_texts(&line.words[cursor..=end]).len();
+                if joined_len > needle.len() {
+                    break;
+                }
             }
         }
 
-        if let Some((end, joined)) = matched_end {
+        if let Some((end, mut tight_text)) = matched_end {
             // Shrink from the left so the span is tight (no leading unrelated words).
             let mut start = cursor;
             while start < end {
-                let candidate = join_word_texts(&line.words[start + 1..=end]);
-                let lower = candidate.to_lowercase();
-                let still_hit = if exact {
-                    lower == needle
-                } else {
-                    lower.contains(needle)
-                };
-                if still_hit {
+                if let Some(shorter) =
+                    span_matches_needle(&line.words[start + 1..=end], needle, exact)
+                {
                     start += 1;
+                    tight_text = shorter;
                 } else {
                     break;
                 }
             }
-            let tight_text = if start == cursor {
-                joined
-            } else {
-                join_word_texts(&line.words[start..=end])
-            };
             let span = &line.words[start..=end];
             let mut bounds = union_word_boxes(span);
             if !exact && span.len() == 1 {
@@ -578,17 +596,21 @@ fn recognize_windows_ocr(image: &RgbaImage, lang: Option<&str>) -> Result<OcrDoc
     };
 
     let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).max(256);
-    // Windows.Media.Ocr loses accuracy on small (~9-11pt) desktop UI fonts;
-    // upscaling compact captures by 2x (within MaxImageDimension) sharply
-    // improves both CJK and Latin recognition, while oversized 4K captures
-    // downscale cleanly to fit inside MaxImageDimension.
+    // Windows.Media.Ocr works best when character heights are ~20-35px.
+    // Crisp bicubic upscaling (3x for compact windows, 2x for medium windows,
+    // bounded by MaxImageDimension) lifts small 8-10pt Win32/WinForms UI fonts
+    // into that sweet spot without blurry bilinear halos.
     let (work_img, coord_scale) = if image.width > max_dim || image.height > max_dim {
         let ratio = (f64::from(max_dim) / f64::from(image.width.max(image.height))).min(1.0);
-        let scaled = scale_rgba_bilinear(image, ratio);
+        let scaled = scale_rgba_bicubic(image, ratio);
         (scaled, 1.0 / ratio)
+    } else if image.width.saturating_mul(3) <= max_dim && image.height.saturating_mul(3) <= max_dim
+    {
+        let scaled = scale_rgba_bicubic(image, 3.0);
+        (scaled, 1.0 / 3.0)
     } else if image.width.saturating_mul(2) <= max_dim && image.height.saturating_mul(2) <= max_dim
     {
-        let scaled = scale_rgba_bilinear(image, 2.0);
+        let scaled = scale_rgba_bicubic(image, 2.0);
         (scaled, 0.5)
     } else {
         (image.clone(), 1.0)
@@ -719,34 +741,82 @@ fn normalize_bcp47_for_windows(lang: &str) -> String {
 }
 
 #[cfg(windows)]
-fn scale_rgba_bilinear(img: &RgbaImage, ratio: f64) -> RgbaImage {
+fn catmull_rom_weight(t: f64) -> f64 {
+    let x = t.abs();
+    if x < 1.0 {
+        (1.5 * x - 2.5) * x * x + 1.0
+    } else if x < 2.0 {
+        ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0
+    } else {
+        0.0
+    }
+}
+
+#[cfg(windows)]
+fn scale_rgba_bicubic(img: &RgbaImage, ratio: f64) -> RgbaImage {
     let nw = ((f64::from(img.width) * ratio).round() as u32).max(1);
     let nh = ((f64::from(img.height) * ratio).round() as u32).max(1);
     let sw = img.width as usize;
     let sh = img.height as usize;
-    let mut out = Vec::with_capacity((nw as usize) * (nh as usize) * 4);
-    for dy in 0..nh {
-        let sy = ((f64::from(dy) + 0.5) / ratio - 0.5).clamp(0.0, (sh.saturating_sub(1)) as f64);
-        let y0 = sy.floor() as usize;
-        let y1 = (y0 + 1).min(sh - 1);
-        let fy = sy - (y0 as f64);
-        for dx in 0..nw {
-            let sx =
-                ((f64::from(dx) + 0.5) / ratio - 0.5).clamp(0.0, (sw.saturating_sub(1)) as f64);
-            let x0 = sx.floor() as usize;
-            let x1 = (x0 + 1).min(sw - 1);
-            let fx = sx - (x0 as f64);
+    let sw_i = sw as isize;
+    let sh_i = sh as isize;
 
-            let i00 = (y0 * sw + x0) * 4;
-            let i10 = (y0 * sw + x1) * 4;
-            let i01 = (y1 * sw + x0) * 4;
-            let i11 = (y1 * sw + x1) * 4;
+    // Separable Catmull-Rom pass (horizontal then vertical) for speed and crisp text edges.
+    let mut horiz = vec![0.0_f64; (nw as usize) * sh * 4];
+    for dx in 0..nw as usize {
+        let sx = ((dx as f64 + 0.5) / ratio) - 0.5;
+        let ix = sx.floor() as isize;
+        let fx = sx - (ix as f64);
+        let wx = [
+            catmull_rom_weight(fx + 1.0),
+            catmull_rom_weight(fx),
+            catmull_rom_weight(fx - 1.0),
+            catmull_rom_weight(fx - 2.0),
+        ];
+        let xs = [
+            (ix - 1).clamp(0, sw_i - 1) as usize,
+            ix.clamp(0, sw_i - 1) as usize,
+            (ix + 1).clamp(0, sw_i - 1) as usize,
+            (ix + 2).clamp(0, sw_i - 1) as usize,
+        ];
+        for y in 0..sh {
+            let row_src = y * sw;
+            let dst = (y * (nw as usize) + dx) * 4;
             for c in 0..4 {
-                let top = f64::from(img.rgba[i00 + c])
-                    + (f64::from(img.rgba[i10 + c]) - f64::from(img.rgba[i00 + c])) * fx;
-                let bot = f64::from(img.rgba[i01 + c])
-                    + (f64::from(img.rgba[i11 + c]) - f64::from(img.rgba[i01 + c])) * fx;
-                out.push((top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8);
+                let mut acc = 0.0;
+                for k in 0..4 {
+                    acc += f64::from(img.rgba[(row_src + xs[k]) * 4 + c]) * wx[k];
+                }
+                horiz[dst + c] = acc;
+            }
+        }
+    }
+
+    let mut out = vec![0u8; (nw as usize) * (nh as usize) * 4];
+    for dy in 0..nh as usize {
+        let sy = ((dy as f64 + 0.5) / ratio) - 0.5;
+        let iy = sy.floor() as isize;
+        let fy = sy - (iy as f64);
+        let wy = [
+            catmull_rom_weight(fy + 1.0),
+            catmull_rom_weight(fy),
+            catmull_rom_weight(fy - 1.0),
+            catmull_rom_weight(fy - 2.0),
+        ];
+        let ys = [
+            (iy - 1).clamp(0, sh_i - 1) as usize,
+            iy.clamp(0, sh_i - 1) as usize,
+            (iy + 1).clamp(0, sh_i - 1) as usize,
+            (iy + 2).clamp(0, sh_i - 1) as usize,
+        ];
+        for dx in 0..nw as usize {
+            let dst = (dy * (nw as usize) + dx) * 4;
+            for c in 0..4 {
+                let mut acc = 0.0;
+                for k in 0..4 {
+                    acc += horiz[(ys[k] * (nw as usize) + dx) * 4 + c] * wy[k];
+                }
+                out[dst + c] = acc.round().clamp(0.0, 255.0) as u8;
             }
         }
     }
@@ -971,5 +1041,84 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
         assert_eq!(hits.len(), 1);
         assert!(hits[0].bounds.x > 100 && hits[0].bounds.x < 200);
         assert!(hits[0].bounds.width < 120);
+    }
+
+    #[test]
+    fn micro_gap_bridges_split_word_without_merging_distinct_buttons() {
+        let doc = OcrDocument {
+            engine: "windows.media.ocr".to_string(),
+            text: "Submi t\nNew Save".to_string(),
+            lines: vec![
+                OcrLine {
+                    text: "Submi t".to_string(),
+                    bounds: OcrBox {
+                        x: 80,
+                        y: 176,
+                        width: 44,
+                        height: 13,
+                    },
+                    words: vec![
+                        OcrWord {
+                            text: "Submi".to_string(),
+                            bounds: OcrBox {
+                                x: 80,
+                                y: 176,
+                                width: 36,
+                                height: 13,
+                            },
+                            confidence: None,
+                        },
+                        OcrWord {
+                            text: "t".to_string(),
+                            bounds: OcrBox {
+                                x: 119,
+                                y: 179,
+                                width: 5,
+                                height: 10,
+                            },
+                            confidence: None,
+                        },
+                    ],
+                },
+                OcrLine {
+                    text: "New Save".to_string(),
+                    bounds: OcrBox {
+                        x: 10,
+                        y: 20,
+                        width: 115,
+                        height: 16,
+                    },
+                    words: vec![
+                        OcrWord {
+                            text: "New".to_string(),
+                            bounds: OcrBox {
+                                x: 10,
+                                y: 20,
+                                width: 40,
+                                height: 16,
+                            },
+                            confidence: None,
+                        },
+                        OcrWord {
+                            text: "Save".to_string(),
+                            bounds: OcrBox {
+                                x: 80,
+                                y: 20,
+                                width: 45,
+                                height: 16,
+                            },
+                            confidence: None,
+                        },
+                    ],
+                },
+            ],
+        };
+
+        let submit_hits = match_ocr_document(&doc, "Submit", false);
+        assert_eq!(submit_hits.len(), 1);
+        assert_eq!(submit_hits[0].bounds.x, 80);
+        assert_eq!(submit_hits[0].bounds.width, 44);
+        assert!(match_ocr_document(&doc, "Submit", true).is_empty());
+        assert!(match_ocr_document(&doc, "NewSave", false).is_empty());
     }
 }
