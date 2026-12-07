@@ -3001,6 +3001,12 @@ fn capture_window_png(
         ));
     }
 
+    // Normalize DPI-virtualized windows before forcing alpha or applying UIA
+    // masks: on high-DPI displays (e.g. 125%/150%), `PrintWindow` renders a
+    // 96-DPI window into only the top-left logical sub-rectangle while leaving
+    // an unpainted `[0,0,0,0]` L-border on the right and bottom.
+    normalize_dpi_virtualized_capture(&mut rgb.pixels[..expected_len], width, height, hwnd);
+
     // GDI PrintWindow can leave byte 3 (alpha) as 0; force opaque pixels so
     // PNG viewers and decoders observe crisp RGB values plus solid black masks.
     for px in rgb.pixels[..expected_len].as_chunks_mut::<4>().0 {
@@ -3034,6 +3040,134 @@ fn capture_window_png(
     }
 
     Ok((png_bytes, width, height, masked_count))
+}
+
+fn query_window_dpi(target_hwnd: isize) -> Option<u32> {
+    let mut found: Option<u32> = None;
+    let _ = winsafe::EnumWindows(|hwnd| {
+        if hwnd.ptr() as isize == target_hwnd {
+            let dpi = hwnd.GetDpiForWindow();
+            if dpi > 0 {
+                found = Some(dpi);
+            }
+            return false;
+        }
+        true
+    });
+    found
+}
+
+fn detect_unpainted_l_border(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    win_dpi: u32,
+    desktop_dpi: u32,
+) -> Option<(u32, u32)> {
+    let w = width as usize;
+    let h = height as usize;
+    if w < 16 || h < 16 || pixels.len() < w * h * 4 {
+        return None;
+    }
+
+    let mut max_x: Option<usize> = None;
+    let mut max_y: Option<usize> = None;
+    for y in 0..h {
+        let row = &pixels[y * w * 4..(y + 1) * w * 4];
+        for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+            if *px != [0, 0, 0, 0] {
+                max_x = Some(max_x.map_or(x, |cur| cur.max(x)));
+                max_y = Some(y);
+            }
+        }
+    }
+
+    let cw = (max_x? + 1) as u32;
+    let ch = (max_y? + 1) as u32;
+    if cw == 0 || ch == 0 || cw >= width || ch >= height {
+        return None;
+    }
+
+    let sx = f64::from(width) / f64::from(cw);
+    let sy = f64::from(height) / f64::from(ch);
+    if !(1.10..=4.0).contains(&sx) || (sx - sy).abs() > 0.04 {
+        return None;
+    }
+
+    if desktop_dpi > win_dpi && win_dpi > 0 {
+        let expected = f64::from(desktop_dpi) / f64::from(win_dpi);
+        if (sx - expected).abs() > 0.05 || (sy - expected).abs() > 0.05 {
+            return None;
+        }
+    }
+
+    Some((cw, ch))
+}
+
+fn upscale_top_left_rgba_in_place(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    src_w: u32,
+    src_h: u32,
+) {
+    let w = width as usize;
+    let h = height as usize;
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    if sw == 0 || sh == 0 || sw > w || sh > h || pixels.len() < w * h * 4 {
+        return;
+    }
+
+    let mut src = Vec::with_capacity(sw * sh * 4);
+    for y in 0..sh {
+        let row_start = y * w * 4;
+        src.extend_from_slice(&pixels[row_start..row_start + sw * 4]);
+    }
+
+    let scale_x = f64::from(src_w) / f64::from(width);
+    let scale_y = f64::from(src_h) / f64::from(height);
+
+    for dy in 0..h {
+        let sy = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f64);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = sy - (y0 as f64);
+        for dx in 0..w {
+            let sx = ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f64);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = sx - (x0 as f64);
+
+            let i00 = (y0 * sw + x0) * 4;
+            let i10 = (y0 * sw + x1) * 4;
+            let i01 = (y1 * sw + x0) * 4;
+            let i11 = (y1 * sw + x1) * 4;
+            let dst = (dy * w + dx) * 4;
+            for c in 0..4 {
+                let top = f64::from(src[i00 + c])
+                    + (f64::from(src[i10 + c]) - f64::from(src[i00 + c])) * fx;
+                let bot = f64::from(src[i01 + c])
+                    + (f64::from(src[i11 + c]) - f64::from(src[i01 + c])) * fx;
+                pixels[dst + c] = (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+fn normalize_dpi_virtualized_capture(pixels: &mut [u8], width: u32, height: u32, hwnd: isize) {
+    let Some(win_dpi) = query_window_dpi(hwnd) else {
+        return;
+    };
+    let desktop_dpi = winsafe::HWND::GetDesktopWindow().GetDpiForWindow();
+    if desktop_dpi > 0 && win_dpi >= desktop_dpi {
+        return;
+    }
+    let Some((cw, ch)) = detect_unpainted_l_border(pixels, width, height, win_dpi, desktop_dpi)
+    else {
+        return;
+    };
+    upscale_top_left_rgba_in_place(pixels, width, height, cw, ch);
 }
 
 fn should_mask_node(node: &NodeData) -> bool {
@@ -4490,5 +4624,45 @@ mod tests {
 
         // Release the detached thread so it exits cleanly before process shutdown.
         let _ = release_tx.send(());
+    }
+
+    #[test]
+    fn dpi_virtualized_l_border_detection_and_upscale_aligns_pixels() {
+        // Simulate a 125%-DPI window (125x100) whose 96-DPI PrintWindow painted only 100x80.
+        let w = 125u32;
+        let h = 100u32;
+        let cw = 100u32;
+        let ch = 80u32;
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..ch {
+            for x in 0..cw {
+                let off = ((y * w + x) * 4) as usize;
+                let color = if (40..60).contains(&x) && (32..48).contains(&y) {
+                    [200, 50, 20, 255]
+                } else {
+                    [240, 240, 240, 255]
+                };
+                pixels[off..off + 4].copy_from_slice(&color);
+            }
+        }
+
+        // DPI-aware window (120 == 120) or mismatched ratio must not trigger falsely.
+        assert_eq!(
+            detect_unpainted_l_border(&pixels, w, h, 96, 120),
+            Some((cw, ch))
+        );
+        assert_eq!(detect_unpainted_l_border(&pixels, w, h, 96, 144), None);
+
+        upscale_top_left_rgba_in_place(&mut pixels, w, h, cw, ch);
+        // The painted orange block [40..60, 32..48] scales 1.25x to [50..75, 40..60].
+        let center_off = ((50 * w + 62) * 4) as usize;
+        assert_eq!(pixels[center_off], 200);
+        assert_eq!(pixels[center_off + 1], 50);
+        // Bottom-right corner is now painted background rather than black [0,0,0,0].
+        let corner_off = (((h - 1) * w + (w - 1)) * 4) as usize;
+        assert_eq!(pixels[corner_off], 240);
+
+        // Full-painted buffer returns None.
+        assert_eq!(detect_unpainted_l_border(&pixels, w, h, 96, 120), None);
     }
 }

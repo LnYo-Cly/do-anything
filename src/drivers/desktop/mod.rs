@@ -9,8 +9,10 @@
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+mod ocr;
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod unsupported;
+mod vision;
 #[cfg(windows)]
 mod windows;
 
@@ -25,12 +27,15 @@ use windows as backend;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
+use crate::core::paths;
 use crate::core::registry::{
     Registry, SessionDefinition, StepDefinition, StepError, allow_retry, disallow_retry,
     no_lint_warnings,
@@ -55,6 +60,9 @@ pub fn maybe_run_internal_uia_invoke() -> Option<u8> {
 const DEFAULT_LAUNCH_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_ATTACH_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_STEP_TIMEOUT_MS: u64 = 5_000;
+const DEFAULT_IMAGE_THRESHOLD: f64 = 0.85;
+const VISUAL_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_IMAGE_SCALES: usize = 16;
 
 fn default_launch_timeout_ms() -> u64 {
     DEFAULT_LAUNCH_TIMEOUT_MS
@@ -66,6 +74,10 @@ fn default_attach_timeout_ms() -> u64 {
 
 fn default_step_timeout_ms() -> u64 {
     DEFAULT_STEP_TIMEOUT_MS
+}
+
+fn default_image_threshold() -> f64 {
+    DEFAULT_IMAGE_THRESHOLD
 }
 
 fn default_true() -> bool {
@@ -327,6 +339,93 @@ pub struct DesktopPoint {
     pub window: Option<WindowSize>,
 }
 
+/// Window-relative rectangular search region (ROI) in pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+pub struct DesktopRegion {
+    /// Left edge of the search region in window-relative pixels.
+    #[schemars(extend("minimum" = 0))]
+    pub x: u32,
+    /// Top edge of the search region in window-relative pixels.
+    #[schemars(extend("minimum" = 0))]
+    pub y: u32,
+    /// Width of the search region in pixels.
+    #[schemars(extend("minimum" = 1))]
+    pub width: u32,
+    /// Height of the search region in pixels.
+    #[schemars(extend("minimum" = 1))]
+    pub height: u32,
+}
+
+/// Pixel offset relative to the center of a matched image template or OCR text box.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+pub struct DesktopOffset {
+    /// Horizontal offset in pixels (positive moves right, negative moves left).
+    #[serde(default)]
+    pub x: i32,
+    /// Vertical offset in pixels (positive moves down, negative moves up).
+    #[serde(default)]
+    pub y: i32,
+}
+
+/// Local zero-token PNG template anchor locator for custom-drawn surfaces.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+pub struct ImageLocator {
+    /// Path to a PNG template image; relative paths resolve against the case directory.
+    #[schemars(extend("minLength" = 1))]
+    pub path: String,
+    /// Minimum ZNCC similarity score in `(0.0, 1.0]`. Defaults to `0.85`.
+    #[schemars(extend("exclusiveMinimum" = 0.0, "maximum" = 1.0))]
+    #[serde(default = "default_image_threshold")]
+    pub threshold: f64,
+    /// Optional window-relative search region (ROI) to narrow template search.
+    #[serde(default)]
+    pub region: Option<DesktopRegion>,
+    /// Optional pixel offset from the matched template center (for example clicking an input beside a label image).
+    #[serde(default)]
+    pub offset: Option<DesktopOffset>,
+    /// Optional template scales to search (for example `[0.8, 1.0, 1.25]` for DPI scaling). Defaults to `[1.0]`.
+    #[serde(default)]
+    pub scales: Option<Vec<f64>>,
+    /// Zero-based match index ordered by similarity score descending (ties broken top-to-bottom, left-to-right).
+    #[schemars(extend("minimum" = 0))]
+    #[serde(default)]
+    pub nth: Option<usize>,
+}
+
+/// Local zero-token OCR text locator for custom-drawn surfaces lacking accessibility text nodes.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+pub struct OcrLocator {
+    /// Text to locate (case-insensitive substring match by default; optional in `desktop.read` to extract all text).
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Require an exact normalized text match instead of substring match. Defaults to false.
+    #[serde(default)]
+    pub exact: bool,
+    /// Optional language tag (BCP-47 such as `zh-Hans-CN`/`en-US`, or Tesseract code such as `chi_sim+eng`).
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    pub lang: Option<String>,
+    /// Optional window-relative search region (ROI) to crop before running OCR.
+    #[serde(default)]
+    pub region: Option<DesktopRegion>,
+    /// Optional pixel offset from the matched text box center.
+    #[serde(default)]
+    pub offset: Option<DesktopOffset>,
+    /// Zero-based match index in reading order (top-to-bottom, left-to-right). Defaults to `0`.
+    #[schemars(extend("minimum" = 0))]
+    #[serde(default)]
+    pub nth: Option<usize>,
+}
+
 /// Scope container locator for narrowing descendant control matches.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -471,6 +570,12 @@ struct ClickArgs {
     nth: Option<usize>,
     #[serde(default)]
     at: Option<DesktopPoint>,
+    /// Local PNG image template anchor locator.
+    #[serde(default)]
+    image: Option<ImageLocator>,
+    /// Local zero-token OCR text locator.
+    #[serde(default)]
+    ocr: Option<OcrLocator>,
     #[serde(default)]
     button: ClickButton,
     #[schemars(extend("minimum" = 1))]
@@ -506,6 +611,12 @@ struct TypeArgs {
     value: Option<String>,
     #[serde(default)]
     at: Option<DesktopPoint>,
+    /// Local PNG image template anchor locator (clicks matched center + offset, then types).
+    #[serde(default)]
+    image: Option<ImageLocator>,
+    /// Local zero-token OCR text locator (clicks matched center + offset, then types).
+    #[serde(default)]
+    ocr: Option<OcrLocator>,
     #[schemars(extend("minimum" = 1))]
     #[serde(default = "default_step_timeout_ms")]
     timeout_ms: u64,
@@ -562,6 +673,12 @@ struct WaitArgs {
     #[schemars(extend("minimum" = 0))]
     #[serde(default)]
     nth: Option<usize>,
+    /// Local PNG image template anchor locator (supports `present`, `visible`, and `gone`).
+    #[serde(default)]
+    image: Option<ImageLocator>,
+    /// Local zero-token OCR text locator (supports `present`, `visible`, and `gone`).
+    #[serde(default)]
+    ocr: Option<OcrLocator>,
     #[serde(default)]
     state: WaitState,
     #[schemars(extend("minimum" = 1))]
@@ -592,6 +709,12 @@ struct ReadArgs {
     #[schemars(extend("minimum" = 0))]
     #[serde(default)]
     nth: Option<usize>,
+    /// Local PNG image template anchor locator (returns match bounds, score, and scale).
+    #[serde(default)]
+    image: Option<ImageLocator>,
+    /// Local zero-token OCR locator (omit `ocr.text` to extract all visible text in the window or `region`).
+    #[serde(default)]
+    ocr: Option<OcrLocator>,
     #[schemars(extend("minimum" = 1))]
     #[serde(default = "default_step_timeout_ms")]
     timeout_ms: u64,
@@ -659,16 +782,21 @@ struct RefReadArgs {
 /// Active desktop session stored inside [`Sessions`].
 pub struct DesktopSession {
     backend: Option<backend::DesktopBackend>,
+    override_target_bounds: Option<Value>,
 }
 
 impl DesktopSession {
     fn empty() -> Self {
-        Self { backend: None }
+        Self {
+            backend: None,
+            override_target_bounds: None,
+        }
     }
 
     fn from_backend(inner: backend::DesktopBackend) -> Self {
         Self {
             backend: Some(inner),
+            override_target_bounds: None,
         }
     }
 
@@ -679,6 +807,25 @@ impl DesktopSession {
                     .to_string(),
             )
         })
+    }
+
+    fn set_visual_target_bounds(
+        &mut self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        win_width: u32,
+        win_height: u32,
+    ) {
+        self.override_target_bounds = Some(desktop_rect_target_bounds(
+            x as i32,
+            y as i32,
+            width as i32,
+            height as i32,
+            win_width,
+            win_height,
+        ));
     }
 }
 
@@ -737,9 +884,11 @@ impl Session for DesktopSession {
     }
 
     fn take_target_bounds(&mut self) -> Option<Value> {
-        self.backend
+        let backend_bounds = self
+            .backend
             .as_mut()
-            .and_then(|inner| inner.take_target_bounds())
+            .and_then(|inner| inner.take_target_bounds());
+        self.override_target_bounds.take().or(backend_bounds)
     }
 
     fn masked_viewport_capture(&mut self) -> Result<Option<MaskedViewportCapture>, String> {
@@ -765,7 +914,6 @@ impl Session for DesktopSession {
     }
 }
 
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn desktop_rect_target_bounds(
     x: i32,
     y: i32,
@@ -835,7 +983,7 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
         },
         StepDefinition {
             name: "desktop.click",
-            description: "Click a desktop control by locator, session ref, or window coordinates.",
+            description: "Click a desktop control by accessibility locator, session ref, image template, OCR text, or window coordinates.",
             args_schema: schema_value::<ClickArgs>()?,
             validate: validate_click,
             check_retry: disallow_retry,
@@ -844,7 +992,7 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
         },
         StepDefinition {
             name: "desktop.type",
-            description: "Type text into a desktop control using ValuePattern or keyboard input.",
+            description: "Type text into a desktop control using accessibility locator, image template, OCR text, or coordinates.",
             args_schema: schema_value::<TypeArgs>()?,
             validate: validate_type,
             check_retry: disallow_retry,
@@ -862,7 +1010,7 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
         },
         StepDefinition {
             name: "desktop.wait",
-            description: "Wait until a desktop control reaches the requested UI state.",
+            description: "Wait until a desktop control, image template, or OCR text reaches the requested UI state.",
             args_schema: schema_value::<WaitArgs>()?,
             validate: validate_wait,
             check_retry: allow_retry,
@@ -871,7 +1019,7 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
         },
         StepDefinition {
             name: "desktop.read",
-            description: "Read metadata, value, and window-relative bounds from a desktop control.",
+            description: "Read metadata, value, image template match, or OCR text and window-relative bounds from a desktop window.",
             args_schema: schema_value::<ReadArgs>()?,
             validate: validate_read,
             check_retry: allow_retry,
@@ -1045,6 +1193,60 @@ fn check_at_point(at: &DesktopPoint) -> Result<(), String> {
     Ok(())
 }
 
+fn check_region(field: &str, region: &DesktopRegion) -> Result<(), String> {
+    if region.width == 0 || region.height == 0 {
+        return Err(format!(
+            "invalid arguments: `{field}.width` and `{field}.height` must be at least 1"
+        ));
+    }
+    Ok(())
+}
+
+fn check_image_locator(image: &ImageLocator) -> Result<(), String> {
+    if image.path.trim().is_empty() {
+        return Err("invalid arguments: `image.path` must not be empty".to_string());
+    }
+    if !image.threshold.is_finite() || image.threshold <= 0.0 || image.threshold > 1.0 {
+        return Err(
+            "invalid arguments: `image.threshold` must be a finite number in (0.0, 1.0]"
+                .to_string(),
+        );
+    }
+    if let Some(region) = &image.region {
+        check_region("image.region", region)?;
+    }
+    if let Some(scales) = &image.scales {
+        if scales.is_empty() {
+            return Err("invalid arguments: `image.scales` must not be empty".to_string());
+        }
+        if scales.len() > MAX_IMAGE_SCALES {
+            return Err(format!(
+                "invalid arguments: `image.scales` may specify at most {MAX_IMAGE_SCALES} scales"
+            ));
+        }
+        for &s in scales {
+            if !s.is_finite() || !(0.25..=4.0).contains(&s) {
+                return Err(format!(
+                    "invalid arguments: `image.scales` entry `{s}` must be finite and within [0.25, 4.0]"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_ocr_locator(ocr: &OcrLocator, require_text: bool) -> Result<(), String> {
+    check_non_empty("ocr.text", &ocr.text)?;
+    check_non_empty("ocr.lang", &ocr.lang)?;
+    if require_text && ocr.text.is_none() {
+        return Err("invalid arguments: `ocr.text` is required".to_string());
+    }
+    if let Some(region) = &ocr.region {
+        check_region("ocr.region", region)?;
+    }
+    Ok(())
+}
+
 fn has_any_locator_parts(
     automation_id: &Option<String>,
     role: &Option<String>,
@@ -1094,22 +1296,35 @@ fn validate_attach(args: &Value) -> Result<(), String> {
 fn validate_click(args: &Value) -> Result<(), String> {
     let parsed: ClickArgs = parse_validate(args)?;
     check_timeout(parsed.timeout_ms)?;
+    let has_uia = has_any_locator_parts(
+        &parsed.automation_id,
+        &parsed.role,
+        &parsed.name,
+        &parsed.text,
+        &parsed.class_name,
+        &parsed.within,
+        parsed.nth,
+    );
+    let mode_count = usize::from(parsed.at.is_some())
+        + usize::from(parsed.image.is_some())
+        + usize::from(parsed.ocr.is_some())
+        + usize::from(has_uia);
+    if mode_count > 1 {
+        return Err(
+            "invalid arguments: choose only one target mode in `desktop.click` (`at`, `image`, `ocr`, or accessibility locator fields)"
+                .to_string(),
+        );
+    }
     if let Some(at) = &parsed.at {
         check_at_point(at)?;
-        if has_any_locator_parts(
-            &parsed.automation_id,
-            &parsed.role,
-            &parsed.name,
-            &parsed.text,
-            &parsed.class_name,
-            &parsed.within,
-            parsed.nth,
-        ) {
-            return Err(
-                "invalid arguments: `at` cannot be combined with locator fields (`automation_id`, `role`, `name`, `text`, `class_name`, `within`, or `nth`)"
-                    .to_string(),
-            );
-        }
+        return Ok(());
+    }
+    if let Some(image) = &parsed.image {
+        check_image_locator(image)?;
+        return Ok(());
+    }
+    if let Some(ocr) = &parsed.ocr {
+        check_ocr_locator(ocr, true)?;
         return Ok(());
     }
     build_locator(
@@ -1124,43 +1339,79 @@ fn validate_click(args: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_type_parts(parsed: &TypeArgs) -> Result<(Option<DesktopLocator>, &str), String> {
+enum TypeTarget {
+    Uia(Box<DesktopLocator>),
+    Point,
+    Image,
+    Ocr,
+}
+
+fn validate_type_parts(parsed: &TypeArgs) -> Result<(TypeTarget, &str), String> {
     check_timeout(parsed.timeout_ms)?;
-    let typed = parsed.value.as_deref().or(parsed.text.as_deref()).ok_or_else(|| {
-        "invalid arguments: `text` is required; give the text to type, or `value` when `text` names the control"
-            .to_string()
-    })?;
 
-    if let Some(at) = &parsed.at {
-        check_at_point(at)?;
-        // Reject locator fields when `at` is used; remember `text` IS the typing text when `value` is None.
-        let text_as_locator = if parsed.value.is_some() {
-            &parsed.text
-        } else {
-            &None
-        };
-        if has_any_locator_parts(
-            &parsed.automation_id,
-            &parsed.role,
-            &parsed.name,
-            text_as_locator,
-            &parsed.class_name,
-            &parsed.within,
-            parsed.nth,
-        ) {
-            return Err(
-                "invalid arguments: `at` cannot be combined with locator fields in `desktop.type`"
-                    .to_string(),
-            );
+    let visual_or_point = parsed.at.is_some() || parsed.image.is_some() || parsed.ocr.is_some();
+    let typed = if visual_or_point {
+        match (parsed.text.as_deref(), parsed.value.as_deref()) {
+            (Some(_), Some(_)) => {
+                return Err(
+                    "invalid arguments: give either `text` or `value` with `at`/`image`/`ocr`, not both"
+                        .to_string(),
+                );
+            }
+            (Some(t), None) => t,
+            (None, Some(v)) => v,
+            (None, None) => {
+                return Err(
+                    "invalid arguments: `text` (or `value`) is required for `desktop.type`"
+                        .to_string(),
+                );
+            }
         }
-        return Ok((None, typed));
-    }
+    } else {
+        parsed.value.as_deref().or(parsed.text.as_deref()).ok_or_else(|| {
+            "invalid arguments: `text` is required; give the text to type, or `value` when `text` names the control"
+                .to_string()
+        })?
+    };
 
-    let locator_text = if parsed.value.is_some() {
+    let locator_text = if !visual_or_point && parsed.value.is_some() {
         &parsed.text
     } else {
         &None
     };
+    let has_uia = has_any_locator_parts(
+        &parsed.automation_id,
+        &parsed.role,
+        &parsed.name,
+        locator_text,
+        &parsed.class_name,
+        &parsed.within,
+        parsed.nth,
+    );
+    let mode_count = usize::from(parsed.at.is_some())
+        + usize::from(parsed.image.is_some())
+        + usize::from(parsed.ocr.is_some())
+        + usize::from(has_uia);
+    if mode_count > 1 {
+        return Err(
+            "invalid arguments: choose only one target mode in `desktop.type` (`at`, `image`, `ocr`, or accessibility locator fields)"
+                .to_string(),
+        );
+    }
+
+    if let Some(at) = &parsed.at {
+        check_at_point(at)?;
+        return Ok((TypeTarget::Point, typed));
+    }
+    if let Some(image) = &parsed.image {
+        check_image_locator(image)?;
+        return Ok((TypeTarget::Image, typed));
+    }
+    if let Some(ocr) = &parsed.ocr {
+        check_ocr_locator(ocr, true)?;
+        return Ok((TypeTarget::Ocr, typed));
+    }
+
     let locator = build_locator(
         &parsed.automation_id,
         &parsed.role,
@@ -1170,7 +1421,7 @@ fn validate_type_parts(parsed: &TypeArgs) -> Result<(Option<DesktopLocator>, &st
         &parsed.within,
         parsed.nth,
     )?;
-    Ok((Some(locator), typed))
+    Ok((TypeTarget::Uia(Box::new(locator)), typed))
 }
 
 fn validate_type(args: &Value) -> Result<(), String> {
@@ -1188,6 +1439,44 @@ fn validate_press(args: &Value) -> Result<(), String> {
 fn validate_wait(args: &Value) -> Result<(), String> {
     let parsed: WaitArgs = parse_validate(args)?;
     check_timeout(parsed.timeout_ms)?;
+    let has_uia = has_any_locator_parts(
+        &parsed.automation_id,
+        &parsed.role,
+        &parsed.name,
+        &parsed.text,
+        &parsed.class_name,
+        &parsed.within,
+        parsed.nth,
+    );
+    let mode_count = usize::from(parsed.image.is_some())
+        + usize::from(parsed.ocr.is_some())
+        + usize::from(has_uia);
+    if mode_count > 1 {
+        return Err(
+            "invalid arguments: choose only one target mode in `desktop.wait` (`image`, `ocr`, or accessibility locator fields)"
+                .to_string(),
+        );
+    }
+    if let Some(image) = &parsed.image {
+        check_image_locator(image)?;
+        if parsed.state == WaitState::Enabled {
+            return Err(
+                "invalid arguments: `state: enabled` is not supported for `image` locators; use `present`, `visible`, or `gone`"
+                    .to_string(),
+            );
+        }
+        return Ok(());
+    }
+    if let Some(ocr) = &parsed.ocr {
+        check_ocr_locator(ocr, true)?;
+        if parsed.state == WaitState::Enabled {
+            return Err(
+                "invalid arguments: `state: enabled` is not supported for `ocr` locators; use `present`, `visible`, or `gone`"
+                    .to_string(),
+            );
+        }
+        return Ok(());
+    }
     build_locator(
         &parsed.automation_id,
         &parsed.role,
@@ -1203,6 +1492,32 @@ fn validate_wait(args: &Value) -> Result<(), String> {
 fn validate_read(args: &Value) -> Result<(), String> {
     let parsed: ReadArgs = parse_validate(args)?;
     check_timeout(parsed.timeout_ms)?;
+    let has_uia = has_any_locator_parts(
+        &parsed.automation_id,
+        &parsed.role,
+        &parsed.name,
+        &parsed.text,
+        &parsed.class_name,
+        &parsed.within,
+        parsed.nth,
+    );
+    let mode_count = usize::from(parsed.image.is_some())
+        + usize::from(parsed.ocr.is_some())
+        + usize::from(has_uia);
+    if mode_count > 1 {
+        return Err(
+            "invalid arguments: choose only one target mode in `desktop.read` (`image`, `ocr`, or accessibility locator fields)"
+                .to_string(),
+        );
+    }
+    if let Some(image) = &parsed.image {
+        check_image_locator(image)?;
+        return Ok(());
+    }
+    if let Some(ocr) = &parsed.ocr {
+        check_ocr_locator(ocr, false)?;
+        return Ok(());
+    }
     build_locator(
         &parsed.automation_id,
         &parsed.role,
@@ -1513,8 +1828,227 @@ fn active_backend(sessions: &mut Sessions) -> Result<(bool, &mut DesktopSession)
     Ok((interactive, session))
 }
 
+fn load_template_image(path: &Path) -> Result<vision::RgbaImage, StepError> {
+    let bytes = std::fs::read(path).map_err(|err| {
+        StepError::Execution(format!(
+            "failed to read image template `{}`: {err}",
+            paths::display(path)
+        ))
+    })?;
+    vision::decode_png(&bytes).map_err(|err| {
+        StepError::Execution(format!(
+            "invalid PNG image template `{}`: {err}",
+            paths::display(path)
+        ))
+    })
+}
+
+fn capture_live_rgba(session: &mut DesktopSession) -> Result<vision::RgbaImage, StepError> {
+    let cap = session
+        .active_mut()?
+        .masked_viewport_capture()
+        .map_err(|msg| {
+            if msg.contains("unsupported") || msg.contains("no active desktop") {
+                StepError::Environment(msg)
+            } else {
+                StepError::Execution(msg)
+            }
+        })?
+        .ok_or_else(|| {
+            StepError::Environment(
+                "desktop backend returned no window capture for visual locator".to_string(),
+            )
+        })?;
+    vision::decode_png(&cap.png).map_err(|err| {
+        StepError::Execution(format!(
+            "failed to decode captured desktop window PNG: {err}"
+        ))
+    })
+}
+
+fn visual_click_point(
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    offset: Option<DesktopOffset>,
+    win_width: u32,
+    win_height: u32,
+) -> Result<DesktopPoint, StepError> {
+    let cx = (x as i32).saturating_add((width as i32) / 2);
+    let cy = (y as i32).saturating_add((height as i32) / 2);
+    let (ox, oy) = offset.map(|o| (o.x, o.y)).unwrap_or((0, 0));
+    let px = cx.saturating_add(ox);
+    let py = cy.saturating_add(oy);
+    if px < 0 || py < 0 || px >= win_width as i32 || py >= win_height as i32 {
+        return Err(StepError::Execution(format!(
+            "visual target point ({px}, {py}) after applying offset ({ox}, {oy}) lies outside window ({win_width}x{win_height})"
+        )));
+    }
+    Ok(DesktopPoint {
+        x: px,
+        y: py,
+        window: Some(WindowSize {
+            width: win_width,
+            height: win_height,
+        }),
+    })
+}
+
+fn remaining_timeout_ms(deadline: Instant) -> u64 {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    (rem.as_millis() as u64).max(1)
+}
+
+fn poll_image_match(
+    session: &mut DesktopSession,
+    template: &vision::RgbaImage,
+    display_path: &str,
+    locator: &ImageLocator,
+    timeout_ms: u64,
+) -> Result<(vision::ImageMatch, Vec<vision::ImageMatch>, u32, u32), StepError> {
+    let scales = locator.scales.as_deref().unwrap_or(&[1.0]);
+    let nth = locator.nth.unwrap_or(0);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+
+    loop {
+        let scene = capture_live_rgba(session)?;
+        let res = vision::match_template_rgba(
+            &scene,
+            template,
+            locator.threshold,
+            locator.region,
+            scales,
+        )
+        .map_err(StepError::Execution)?;
+
+        if let Some(chosen) = res.matches.get(nth).cloned() {
+            return Ok((chosen, res.matches, scene.width, scene.height));
+        }
+
+        if Instant::now() >= deadline {
+            if !res.any_scale_fit {
+                return Err(StepError::Timeout(format!(
+                    "timed out after {timeout_ms}ms matching image template `{display_path}`: template ({}x{}) is larger than the searched window/region ({}x{})",
+                    template.width, template.height, scene.width, scene.height
+                )));
+            }
+            if !res.matches.is_empty() {
+                return Err(StepError::Timeout(format!(
+                    "timed out after {timeout_ms}ms matching image template `{display_path}` at nth={nth}: only {} match(es) met threshold {:.2} (best_score={:.3})",
+                    res.matches.len(),
+                    locator.threshold,
+                    res.best_score
+                )));
+            }
+            return Err(StepError::Timeout(format!(
+                "timed out after {timeout_ms}ms matching image template `{display_path}` (threshold={:.2}, best_score={:.3})",
+                locator.threshold, res.best_score
+            )));
+        }
+        thread::sleep(VISUAL_POLL_INTERVAL);
+    }
+}
+
+fn poll_ocr_match(
+    session: &mut DesktopSession,
+    locator: &OcrLocator,
+    query: &str,
+    timeout_ms: u64,
+) -> Result<(ocr::OcrMatch, Vec<ocr::OcrMatch>, String, u32, u32), StepError> {
+    let nth = locator.nth.unwrap_or(0);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+
+    loop {
+        let scene = capture_live_rgba(session)?;
+        let doc = ocr::recognize_rgba(&scene, locator.region, locator.lang.as_deref())?;
+        let matches = ocr::match_ocr_document(&doc, query, locator.exact);
+        if let Some(chosen) = matches.get(nth).cloned() {
+            return Ok((chosen, matches, doc.engine, scene.width, scene.height));
+        }
+
+        if Instant::now() >= deadline {
+            let preview = summarize_ocr_preview(&doc.text);
+            if !matches.is_empty() {
+                return Err(StepError::Timeout(format!(
+                    "timed out after {timeout_ms}ms locating OCR text `{query}` at nth={nth} (engine={}, found {} match(es))",
+                    doc.engine,
+                    matches.len()
+                )));
+            }
+            return Err(StepError::Timeout(format!(
+                "timed out after {timeout_ms}ms locating OCR text `{query}` (engine={}, recognized: {preview})",
+                doc.engine
+            )));
+        }
+        thread::sleep(VISUAL_POLL_INTERVAL);
+    }
+}
+
+fn summarize_ocr_preview(text: &str) -> String {
+    let compact: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(160)
+        .collect();
+    if compact.is_empty() {
+        "<empty>".to_string()
+    } else {
+        format!("\"{compact}\"")
+    }
+}
+
+fn image_match_json(path: &str, m: &vision::ImageMatch, match_count: usize) -> Value {
+    json!({
+        "path": path,
+        "score": m.score,
+        "scale": m.scale,
+        "bounds": {
+            "x": m.x,
+            "y": m.y,
+            "width": m.width,
+            "height": m.height,
+        },
+        "center": {
+            "x": m.x + m.width / 2,
+            "y": m.y + m.height / 2,
+        },
+        "match_count": match_count,
+    })
+}
+
+fn ocr_match_json(engine: &str, m: &ocr::OcrMatch, match_count: usize) -> Value {
+    let mut obj = json!({
+        "engine": engine,
+        "text": m.text,
+        "bounds": m.bounds,
+        "center": {
+            "x": m.bounds.x + m.bounds.width / 2,
+            "y": m.bounds.y + m.bounds.height / 2,
+        },
+        "match_count": match_count,
+    });
+    if let Some(conf) = m.confidence {
+        obj["confidence"] = json!(conf);
+    }
+    obj
+}
+
+fn wait_state_label(state: WaitState) -> &'static str {
+    match state {
+        WaitState::Present => "present",
+        WaitState::Gone => "gone",
+        WaitState::Enabled => "enabled",
+        WaitState::Visible => "visible",
+    }
+}
+
 fn run_click(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    let base = base_dir(sessions);
     let (interactive, session) = active_backend(sessions)?;
+    session.override_target_bounds = None;
     if has_ref_field(args) {
         if !interactive {
             return Err(StepError::InvalidArguments(
@@ -1546,6 +2080,87 @@ fn run_click(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> 
             interactive,
         );
     }
+    if let Some(image) = &parsed.image {
+        let deadline = Instant::now() + Duration::from_millis(parsed.timeout_ms);
+        let tpl_path = resolve_from_base(&base, &image.path);
+        let display_path = paths::display(&tpl_path);
+        let template = load_template_image(&tpl_path)?;
+        let (matched, all, win_w, win_h) =
+            poll_image_match(session, &template, &display_path, image, parsed.timeout_ms)?;
+        let point = visual_click_point(
+            matched.x,
+            matched.y,
+            matched.width,
+            matched.height,
+            image.offset,
+            win_w,
+            win_h,
+        )?;
+        let mut result = session.active_mut()?.click(
+            None,
+            Some(&point),
+            None,
+            parsed.button,
+            remaining_timeout_ms(deadline),
+            interactive,
+        )?;
+        session.set_visual_target_bounds(
+            matched.x,
+            matched.y,
+            matched.width,
+            matched.height,
+            win_w,
+            win_h,
+        );
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert(
+                "image".to_string(),
+                image_match_json(&display_path, &matched, all.len()),
+            );
+        }
+        return Ok(result);
+    }
+    if let Some(ocr_loc) = &parsed.ocr {
+        let query = ocr_loc
+            .text
+            .as_deref()
+            .ok_or_else(|| StepError::InvalidArguments("`ocr.text` is required".to_string()))?;
+        let deadline = Instant::now() + Duration::from_millis(parsed.timeout_ms);
+        let (matched, all, engine, win_w, win_h) =
+            poll_ocr_match(session, ocr_loc, query, parsed.timeout_ms)?;
+        let point = visual_click_point(
+            matched.bounds.x,
+            matched.bounds.y,
+            matched.bounds.width,
+            matched.bounds.height,
+            ocr_loc.offset,
+            win_w,
+            win_h,
+        )?;
+        let mut result = session.active_mut()?.click(
+            None,
+            Some(&point),
+            None,
+            parsed.button,
+            remaining_timeout_ms(deadline),
+            interactive,
+        )?;
+        session.set_visual_target_bounds(
+            matched.bounds.x,
+            matched.bounds.y,
+            matched.bounds.width,
+            matched.bounds.height,
+            win_w,
+            win_h,
+        );
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert(
+                "ocr".to_string(),
+                ocr_match_json(&engine, &matched, all.len()),
+            );
+        }
+        return Ok(result);
+    }
     let locator = build_locator(
         &parsed.automation_id,
         &parsed.role,
@@ -1566,8 +2181,19 @@ fn run_click(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> 
     )
 }
 
+fn resolve_from_base(base: &Path, raw: &str) -> PathBuf {
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    }
+}
+
 fn run_type(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    let base = base_dir(sessions);
     let (interactive, session) = active_backend(sessions)?;
+    session.override_target_bounds = None;
     if has_ref_field(args) {
         if !interactive {
             return Err(StepError::InvalidArguments(
@@ -1595,16 +2221,115 @@ fn run_type(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
 
     validate_type(args).map_err(StepError::InvalidArguments)?;
     let parsed: TypeArgs = parse_args(args)?;
-    let (locator, typed) = validate_type_parts(&parsed).map_err(StepError::InvalidArguments)?;
+    let (target, typed) = validate_type_parts(&parsed).map_err(StepError::InvalidArguments)?;
     let owned_text = typed.to_string();
-    session.active_mut()?.type_text(
-        locator.as_ref(),
-        parsed.at.as_ref(),
-        None,
-        &owned_text,
-        parsed.timeout_ms,
-        interactive,
-    )
+
+    match target {
+        TypeTarget::Uia(locator) => session.active_mut()?.type_text(
+            Some(&locator),
+            None,
+            None,
+            &owned_text,
+            parsed.timeout_ms,
+            interactive,
+        ),
+        TypeTarget::Point => session.active_mut()?.type_text(
+            None,
+            parsed.at.as_ref(),
+            None,
+            &owned_text,
+            parsed.timeout_ms,
+            interactive,
+        ),
+        TypeTarget::Image => {
+            let image = parsed.image.as_ref().ok_or_else(|| {
+                StepError::InvalidArguments("missing `image` locator".to_string())
+            })?;
+            let deadline = Instant::now() + Duration::from_millis(parsed.timeout_ms);
+            let tpl_path = resolve_from_base(&base, &image.path);
+            let display_path = paths::display(&tpl_path);
+            let template = load_template_image(&tpl_path)?;
+            let (matched, all, win_w, win_h) =
+                poll_image_match(session, &template, &display_path, image, parsed.timeout_ms)?;
+            let point = visual_click_point(
+                matched.x,
+                matched.y,
+                matched.width,
+                matched.height,
+                image.offset,
+                win_w,
+                win_h,
+            )?;
+            let mut result = session.active_mut()?.type_text(
+                None,
+                Some(&point),
+                None,
+                &owned_text,
+                remaining_timeout_ms(deadline),
+                interactive,
+            )?;
+            session.set_visual_target_bounds(
+                matched.x,
+                matched.y,
+                matched.width,
+                matched.height,
+                win_w,
+                win_h,
+            );
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert(
+                    "image".to_string(),
+                    image_match_json(&display_path, &matched, all.len()),
+                );
+            }
+            Ok(result)
+        }
+        TypeTarget::Ocr => {
+            let ocr_loc = parsed
+                .ocr
+                .as_ref()
+                .ok_or_else(|| StepError::InvalidArguments("missing `ocr` locator".to_string()))?;
+            let query = ocr_loc
+                .text
+                .as_deref()
+                .ok_or_else(|| StepError::InvalidArguments("`ocr.text` is required".to_string()))?;
+            let deadline = Instant::now() + Duration::from_millis(parsed.timeout_ms);
+            let (matched, all, engine, win_w, win_h) =
+                poll_ocr_match(session, ocr_loc, query, parsed.timeout_ms)?;
+            let point = visual_click_point(
+                matched.bounds.x,
+                matched.bounds.y,
+                matched.bounds.width,
+                matched.bounds.height,
+                ocr_loc.offset,
+                win_w,
+                win_h,
+            )?;
+            let mut result = session.active_mut()?.type_text(
+                None,
+                Some(&point),
+                None,
+                &owned_text,
+                remaining_timeout_ms(deadline),
+                interactive,
+            )?;
+            session.set_visual_target_bounds(
+                matched.bounds.x,
+                matched.bounds.y,
+                matched.bounds.width,
+                matched.bounds.height,
+                win_w,
+                win_h,
+            );
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert(
+                    "ocr".to_string(),
+                    ocr_match_json(&engine, &matched, all.len()),
+                );
+            }
+            Ok(result)
+        }
+    }
 }
 
 fn run_press(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
@@ -1612,11 +2337,14 @@ fn run_press(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> 
     let parsed: PressArgs = parse_args(args)?;
     let expr = parse_key_spec(&parsed.key).map_err(StepError::InvalidArguments)?;
     let (_, session) = active_backend(sessions)?;
+    session.override_target_bounds = None;
     session.active_mut()?.press(&expr, parsed.timeout_ms)
 }
 
 fn run_wait(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    let base = base_dir(sessions);
     let (interactive, session) = active_backend(sessions)?;
+    session.override_target_bounds = None;
     if has_ref_field(args) {
         if !interactive {
             return Err(StepError::InvalidArguments(
@@ -1636,6 +2364,104 @@ fn run_wait(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
 
     validate_wait(args).map_err(StepError::InvalidArguments)?;
     let parsed: WaitArgs = parse_args(args)?;
+    if let Some(image) = &parsed.image {
+        let tpl_path = resolve_from_base(&base, &image.path);
+        let display_path = paths::display(&tpl_path);
+        let template = load_template_image(&tpl_path)?;
+        if parsed.state == WaitState::Gone {
+            let scales = image.scales.as_deref().unwrap_or(&[1.0]);
+            let nth = image.nth.unwrap_or(0);
+            let deadline = Instant::now() + Duration::from_millis(parsed.timeout_ms);
+            loop {
+                let scene = capture_live_rgba(session)?;
+                let res = vision::match_template_rgba(
+                    &scene,
+                    &template,
+                    image.threshold,
+                    image.region,
+                    scales,
+                )
+                .map_err(StepError::Execution)?;
+                if res.matches.get(nth).is_none() {
+                    return Ok(json!({
+                        "state": "gone",
+                        "matched": false,
+                        "path": display_path,
+                        "window": { "width": scene.width, "height": scene.height },
+                    }));
+                }
+                if Instant::now() >= deadline {
+                    return Err(StepError::Timeout(format!(
+                        "timed out after {}ms waiting for image template `{display_path}` to disappear (best_score={:.3})",
+                        parsed.timeout_ms, res.best_score
+                    )));
+                }
+                thread::sleep(VISUAL_POLL_INTERVAL);
+            }
+        }
+        let (matched, all, win_w, win_h) =
+            poll_image_match(session, &template, &display_path, image, parsed.timeout_ms)?;
+        session.set_visual_target_bounds(
+            matched.x,
+            matched.y,
+            matched.width,
+            matched.height,
+            win_w,
+            win_h,
+        );
+        return Ok(json!({
+            "state": wait_state_label(parsed.state),
+            "matched": true,
+            "image": image_match_json(&display_path, &matched, all.len()),
+            "window": { "width": win_w, "height": win_h },
+        }));
+    }
+    if let Some(ocr_loc) = &parsed.ocr {
+        let query = ocr_loc
+            .text
+            .as_deref()
+            .ok_or_else(|| StepError::InvalidArguments("`ocr.text` is required".to_string()))?;
+        if parsed.state == WaitState::Gone {
+            let nth = ocr_loc.nth.unwrap_or(0);
+            let deadline = Instant::now() + Duration::from_millis(parsed.timeout_ms);
+            loop {
+                let scene = capture_live_rgba(session)?;
+                let doc = ocr::recognize_rgba(&scene, ocr_loc.region, ocr_loc.lang.as_deref())?;
+                let hits = ocr::match_ocr_document(&doc, query, ocr_loc.exact);
+                if hits.get(nth).is_none() {
+                    return Ok(json!({
+                        "state": "gone",
+                        "matched": false,
+                        "engine": doc.engine,
+                        "window": { "width": scene.width, "height": scene.height },
+                    }));
+                }
+                if Instant::now() >= deadline {
+                    return Err(StepError::Timeout(format!(
+                        "timed out after {}ms waiting for OCR text `{query}` to disappear (engine={})",
+                        parsed.timeout_ms, doc.engine
+                    )));
+                }
+                thread::sleep(VISUAL_POLL_INTERVAL);
+            }
+        }
+        let (matched, all, engine, win_w, win_h) =
+            poll_ocr_match(session, ocr_loc, query, parsed.timeout_ms)?;
+        session.set_visual_target_bounds(
+            matched.bounds.x,
+            matched.bounds.y,
+            matched.bounds.width,
+            matched.bounds.height,
+            win_w,
+            win_h,
+        );
+        return Ok(json!({
+            "state": wait_state_label(parsed.state),
+            "matched": true,
+            "ocr": ocr_match_json(&engine, &matched, all.len()),
+            "window": { "width": win_w, "height": win_h },
+        }));
+    }
     let locator = build_locator(
         &parsed.automation_id,
         &parsed.role,
@@ -1656,7 +2482,9 @@ fn run_wait(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
 }
 
 fn run_read(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    let base = base_dir(sessions);
     let (interactive, session) = active_backend(sessions)?;
+    session.override_target_bounds = None;
     if has_ref_field(args) {
         if !interactive {
             return Err(StepError::InvalidArguments(
@@ -1675,6 +2503,79 @@ fn run_read(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
 
     validate_read(args).map_err(StepError::InvalidArguments)?;
     let parsed: ReadArgs = parse_args(args)?;
+    if let Some(image) = &parsed.image {
+        let tpl_path = resolve_from_base(&base, &image.path);
+        let display_path = paths::display(&tpl_path);
+        let template = load_template_image(&tpl_path)?;
+        let (matched, all, win_w, win_h) =
+            poll_image_match(session, &template, &display_path, image, parsed.timeout_ms)?;
+        session.set_visual_target_bounds(
+            matched.x,
+            matched.y,
+            matched.width,
+            matched.height,
+            win_w,
+            win_h,
+        );
+        return Ok(json!({
+            "matched": true,
+            "path": display_path,
+            "score": matched.score,
+            "scale": matched.scale,
+            "bounds": {
+                "x": matched.x,
+                "y": matched.y,
+                "width": matched.width,
+                "height": matched.height,
+            },
+            "center": {
+                "x": matched.x + matched.width / 2,
+                "y": matched.y + matched.height / 2,
+            },
+            "match_count": all.len(),
+            "matches": all,
+            "window": { "width": win_w, "height": win_h },
+        }));
+    }
+    if let Some(ocr_loc) = &parsed.ocr {
+        if let Some(query) = ocr_loc.text.as_deref() {
+            let (matched, all, engine, win_w, win_h) =
+                poll_ocr_match(session, ocr_loc, query, parsed.timeout_ms)?;
+            session.set_visual_target_bounds(
+                matched.bounds.x,
+                matched.bounds.y,
+                matched.bounds.width,
+                matched.bounds.height,
+                win_w,
+                win_h,
+            );
+            let mut out = json!({
+                "engine": engine,
+                "text": matched.text,
+                "bounds": matched.bounds,
+                "center": {
+                    "x": matched.bounds.x + matched.bounds.width / 2,
+                    "y": matched.bounds.y + matched.bounds.height / 2,
+                },
+                "match_count": all.len(),
+                "matches": all,
+                "window": { "width": win_w, "height": win_h },
+            });
+            if let Some(conf) = matched.confidence {
+                out["confidence"] = json!(conf);
+            }
+            return Ok(out);
+        }
+        let scene = capture_live_rgba(session)?;
+        let doc = ocr::recognize_rgba(&scene, ocr_loc.region, ocr_loc.lang.as_deref())?;
+        return Ok(json!({
+            "engine": doc.engine,
+            "text": doc.text,
+            "line_count": doc.lines.len(),
+            "lines": doc.lines,
+            "window": { "width": scene.width, "height": scene.height },
+        }));
+    }
     let locator = build_locator(
         &parsed.automation_id,
         &parsed.role,
@@ -1695,6 +2596,7 @@ fn run_screenshot(args: &Value, sessions: &mut Sessions) -> Result<Value, StepEr
     let parsed: ScreenshotArgs = parse_args(args)?;
     let resolved = resolve_path(sessions, &parsed.path);
     let (_, session) = active_backend(sessions)?;
+    session.override_target_bounds = None;
     session
         .active_mut()?
         .screenshot(&resolved, parsed.mask_inputs, parsed.timeout_ms)
