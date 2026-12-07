@@ -20,6 +20,7 @@ use do_anything::core::secrets::Secrets;
 use do_anything::core::strength::{self, StrengthCheck};
 use do_anything::drivers;
 use do_anything::exit::ExitCode as DaExitCode;
+use do_anything::record;
 use do_anything::repair::{self, DEFAULT_MAX_REPAIRS, RepairRequest};
 use do_anything::report as html_report;
 use do_anything::session::export::ExportOptions;
@@ -365,6 +366,49 @@ struct UpdateArgs {
     releases_url: Option<String>,
 }
 
+#[derive(Debug, Args)]
+struct RecordArgs {
+    /// Starting URL to open and record in Chrome/Edge.
+    #[arg(long, value_name = "URL")]
+    url: Option<String>,
+    /// Output YAML file path. Prints YAML to stdout when omitted in text mode.
+    #[arg(short = 'o', long = "out", value_name = "FILE")]
+    out: Option<PathBuf>,
+    /// Case name written into `name:`.
+    #[arg(long, value_name = "NAME")]
+    name: Option<String>,
+    /// Loopback Chrome DevTools endpoint (for example `http://127.0.0.1:9222` or `auto`).
+    #[arg(long, value_name = "ENDPOINT")]
+    connect: Option<String>,
+    /// Named persistent browser profile under `.da/profiles/<name>`.
+    #[arg(long, value_name = "NAME")]
+    profile: Option<String>,
+    /// Launch browser headless (useful for automated tests). Defaults to headed.
+    #[arg(long)]
+    headless: bool,
+    /// Stop recording automatically after capturing N user interactions.
+    #[arg(long, value_name = "N")]
+    max_events: Option<usize>,
+    /// Stop recording automatically after MS milliseconds.
+    #[arg(long, value_name = "MS")]
+    timeout_ms: Option<u64>,
+    /// Keep the launched browser open after recording ends.
+    #[arg(long)]
+    keep_open: bool,
+    /// Synthesize a deterministic YAML case from a JSONL stream of recorded events.
+    #[arg(long, value_name = "FILE")]
+    from_events: Option<PathBuf>,
+    /// Launch a native desktop command for interactive desktop recording (repeatable for args).
+    #[arg(long = "desktop", value_name = "ARG")]
+    desktop: Vec<String>,
+    /// Attach to an existing native desktop window whose title contains this substring.
+    #[arg(long = "desktop-title", value_name = "TEXT")]
+    desktop_title: Option<String>,
+    /// Attach to an existing native desktop window owned by this process name.
+    #[arg(long = "desktop-process", value_name = "NAME")]
+    desktop_process: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Run test cases from the given files or directories.
@@ -377,6 +421,8 @@ enum Command {
     Lint(Box<LintArgs>),
     /// Repair broken UI locators in a case file and verify with `da lint --against` and zero-token replay.
     Repair(Box<RepairArgs>),
+    /// Record interactive browser, desktop, or event-stream interactions into a deterministic YAML case.
+    Record(Box<RecordArgs>),
     /// Launch the local single-file Web Playground with live screencast, human takeover, AI exploration, and YAML export.
     #[cfg(feature = "live-preview")]
     Playground(Box<PlaygroundArgs>),
@@ -861,6 +907,7 @@ fn run_main() -> ExitCode {
         ),
         Command::Lint(args) => dispatch_lint(default_output, &registry, *args),
         Command::Repair(args) => dispatch_repair(default_output, &registry, *args),
+        Command::Record(args) => dispatch_record(default_output, &registry, *args),
         #[cfg(feature = "live-preview")]
         Command::Playground(args) => {
             dispatch_playground(default_output, &registry, &activated_plugins, *args)
@@ -883,6 +930,131 @@ fn run_main() -> ExitCode {
             &session_plugins,
             *action,
         ),
+    }
+}
+
+fn dispatch_record(
+    default_output: OutputFormat,
+    #[allow(unused_variables)] registry: &Registry,
+    args: RecordArgs,
+) -> ExitCode {
+    let has_from_events = args.from_events.is_some();
+    let has_browser = args.url.is_some();
+    let has_desktop =
+        !args.desktop.is_empty() || args.desktop_title.is_some() || args.desktop_process.is_some();
+    let mode_count =
+        usize::from(has_from_events) + usize::from(has_browser) + usize::from(has_desktop);
+    if mode_count == 0 {
+        return usage_error(
+            "choose one recording source: `--url <URL>`, `--from-events <FILE>`, or `--desktop <CMD>` / `--desktop-title <TEXT>`",
+        );
+    }
+    if mode_count > 1 {
+        return usage_error(
+            "cannot combine `--url`, `--from-events`, and `--desktop*` in one `da record` invocation",
+        );
+    }
+
+    let result: Result<record::RecordResult, String> = if let Some(events_path) = args.from_events {
+        record::record_from_events_file(&events_path, args.name.as_deref(), args.out.as_deref())
+    } else if let Some(url) = args.url {
+        #[cfg(feature = "browser")]
+        {
+            record::browser::record_browser(&record::browser::BrowserRecordOptions {
+                url,
+                case_name: args.name,
+                out_path: args.out,
+                connect: args.connect,
+                profile: args.profile,
+                headless: args.headless,
+                max_events: args.max_events,
+                timeout_ms: args.timeout_ms,
+                keep_open: args.keep_open,
+                quiet: default_output == OutputFormat::Json,
+                ..record::browser::BrowserRecordOptions::default()
+            })
+        }
+        #[cfg(not(feature = "browser"))]
+        {
+            let _ = url;
+            Err("browser recording requires the `browser` feature in this build".to_string())
+        }
+    } else {
+        #[cfg(feature = "desktop")]
+        {
+            record::desktop::record_desktop(
+                registry,
+                &record::desktop::DesktopRecordOptions {
+                    command: args.desktop,
+                    title_contains: args.desktop_title,
+                    process_name: args.desktop_process,
+                    case_name: args.name,
+                    out_path: args.out,
+                    quiet: default_output == OutputFormat::Json,
+                },
+            )
+        }
+        #[cfg(not(feature = "desktop"))]
+        {
+            Err("desktop recording requires the `desktop` feature in this build".to_string())
+        }
+    };
+
+    match result {
+        Ok(recorded) => {
+            match default_output {
+                OutputFormat::Json => {
+                    let payload = serde_json::json!({
+                        "ok": true,
+                        "case_name": recorded.case_name,
+                        "raw_events": recorded.raw_events,
+                        "step_count": recorded.step_count,
+                        "output_path": recorded.output_path,
+                        "required_env_vars": recorded.required_env_vars,
+                        "yaml": recorded.yaml,
+                    });
+                    let line =
+                        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
+                    let _ = write_stdout(&format!("{line}\n"));
+                }
+                OutputFormat::Text => {
+                    if let Some(path) = &recorded.output_path {
+                        let _ = write_stdout(&format!(
+                            "Recorded {} step(s) (from {} event(s)) -> {}\n",
+                            recorded.step_count,
+                            recorded.raw_events,
+                            path.display()
+                        ));
+                        if !recorded.required_env_vars.is_empty() {
+                            let _ = write_stdout(&format!(
+                                "Masked secrets via env vars: {}\n",
+                                recorded.required_env_vars.join(", ")
+                            ));
+                        }
+                    } else {
+                        let _ = write_stdout(&recorded.yaml);
+                    }
+                }
+            }
+            DaExitCode::Success.into()
+        }
+        Err(message) => {
+            match default_output {
+                OutputFormat::Json => {
+                    let payload = serde_json::json!({
+                        "ok": false,
+                        "error": message,
+                    });
+                    let line =
+                        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
+                    let _ = write_stdout(&format!("{line}\n"));
+                }
+                OutputFormat::Text => {
+                    let _ = write_stderr(&format!("da record: {message}\n"));
+                }
+            }
+            DaExitCode::Environment.into()
+        }
     }
 }
 

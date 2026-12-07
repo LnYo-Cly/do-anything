@@ -16,6 +16,7 @@ pub mod mcp;
 pub mod playground;
 #[cfg(feature = "plugin")]
 pub mod plugin;
+pub mod record;
 pub mod repair;
 pub mod report;
 pub mod sdk;
