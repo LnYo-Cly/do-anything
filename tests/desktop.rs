@@ -3400,3 +3400,813 @@ steps:
         "desktop.attach must never terminate the attached external macOS process"
     );
 }
+
+#[test]
+fn desktop_image_and_ocr_validation_schema_and_lint() {
+    let mut registry = do_anything::core::registry::Registry::new();
+    do_anything::drivers::register(&mut registry).expect("desktop driver should register cleanly");
+
+    for step_name in [
+        "desktop.click",
+        "desktop.type",
+        "desktop.wait",
+        "desktop.read",
+    ] {
+        let def = registry.get(step_name).expect(step_name);
+        let props = def.args_schema["properties"]
+            .as_object()
+            .expect("step schema should have properties");
+        assert!(
+            props.contains_key("image"),
+            "{step_name} schema missing `image` property"
+        );
+        assert!(
+            props.contains_key("ocr"),
+            "{step_name} schema missing `ocr` property"
+        );
+    }
+
+    let click = registry.get("desktop.click").expect("desktop.click");
+    assert!(
+        click
+            .validate(&json!({
+                "image": {
+                    "path": "templates/submit.png",
+                    "threshold": 0.9,
+                    "region": { "x": 10, "y": 20, "width": 200, "height": 100 },
+                    "offset": { "x": 15, "y": -5 },
+                    "scales": [0.8, 1.0, 1.25],
+                    "nth": 0
+                }
+            }))
+            .is_ok()
+    );
+    assert!(
+        click
+            .validate(&json!({
+                "ocr": {
+                    "text": "Submit",
+                    "exact": true,
+                    "lang": "en-US",
+                    "region": { "x": 0, "y": 0, "width": 400, "height": 300 },
+                    "offset": { "x": 0, "y": 0 },
+                    "nth": 1
+                }
+            }))
+            .is_ok()
+    );
+
+    assert!(
+        click
+            .validate(&json!({"image": {"path": "a.png"}, "ocr": {"text": "Submit"}}))
+            .is_err(),
+        "combining image and ocr must fail"
+    );
+    assert!(
+        click
+            .validate(&json!({"image": {"path": "a.png"}, "at": {"x": 10, "y": 10}}))
+            .is_err(),
+        "combining image and at must fail"
+    );
+    assert!(
+        click
+            .validate(&json!({"image": {"path": "a.png"}, "automation_id": "btn"}))
+            .is_err(),
+        "combining image and UIA locator must fail"
+    );
+    assert!(
+        click
+            .validate(&json!({"ocr": {"text": "Submit"}, "name": "Submit"}))
+            .is_err(),
+        "combining ocr and UIA locator must fail"
+    );
+    assert!(click.validate(&json!({"image": {"path": ""}})).is_err());
+    assert!(
+        click
+            .validate(&json!({"image": {"path": "a.png", "threshold": 0.0}}))
+            .is_err()
+    );
+    assert!(
+        click
+            .validate(&json!({"image": {"path": "a.png", "threshold": 1.2}}))
+            .is_err()
+    );
+    assert!(
+        click
+            .validate(&json!({"image": {"path": "a.png", "scales": []}}))
+            .is_err()
+    );
+    assert!(
+        click
+            .validate(&json!({"image": {"path": "a.png", "scales": [5.0]}}))
+            .is_err()
+    );
+    assert!(
+        click
+            .validate(&json!({
+                "image": {
+                    "path": "a.png",
+                    "region": { "x": 0, "y": 0, "width": 0, "height": 10 }
+                }
+            }))
+            .is_err()
+    );
+    assert!(
+        click.validate(&json!({"ocr": {}})).is_err(),
+        "desktop.click with ocr requires ocr.text"
+    );
+
+    let type_step = registry.get("desktop.type").expect("desktop.type");
+    assert!(
+        type_step
+            .validate(
+                &json!({"image": {"path": "lbl.png", "offset": {"x": 80, "y": 0}}, "text": "alice"})
+            )
+            .is_ok()
+    );
+    assert!(
+        type_step
+            .validate(
+                &json!({"ocr": {"text": "Username", "offset": {"x": 80, "y": 0}}, "value": "alice"})
+            )
+            .is_ok()
+    );
+    assert!(
+        type_step
+            .validate(&json!({"image": {"path": "lbl.png"}}))
+            .is_err(),
+        "missing text/value must fail"
+    );
+    assert!(
+        type_step
+            .validate(&json!({"ocr": {"text": "Username"}, "text": "a", "value": "b"}))
+            .is_err(),
+        "giving both text and value alongside ocr must fail"
+    );
+
+    let wait_step = registry.get("desktop.wait").expect("desktop.wait");
+    assert!(
+        wait_step
+            .validate(&json!({"image": {"path": "a.png"}, "state": "present"}))
+            .is_ok()
+    );
+    assert!(
+        wait_step
+            .validate(&json!({"image": {"path": "a.png"}, "state": "gone"}))
+            .is_ok()
+    );
+    assert!(
+        wait_step
+            .validate(&json!({"ocr": {"text": "Done"}, "state": "visible"}))
+            .is_ok()
+    );
+    assert!(
+        wait_step
+            .validate(&json!({"image": {"path": "a.png"}, "state": "enabled"}))
+            .is_err(),
+        "state: enabled must be rejected for image locators"
+    );
+    assert!(
+        wait_step
+            .validate(&json!({"ocr": {"text": "Done"}, "state": "enabled"}))
+            .is_err(),
+        "state: enabled must be rejected for ocr locators"
+    );
+
+    let read_step = registry.get("desktop.read").expect("desktop.read");
+    assert!(
+        read_step.validate(&json!({"ocr": {}})).is_ok(),
+        "desktop.read allows omitted ocr.text to extract all visible text"
+    );
+    assert!(
+        read_step
+            .validate(&json!({"ocr": {"region": {"x": 10, "y": 10, "width": 100, "height": 40}}}))
+            .is_ok()
+    );
+    assert!(
+        read_step
+            .validate(&json!({"image": {"path": "a.png"}}))
+            .is_ok()
+    );
+
+    let dir = TempDir::new("desktop-visual-lint");
+    let case_path = dir.path().join("visual-case.yaml");
+    std::fs::write(
+        &case_path,
+        "\
+name: Visual locator lint check
+steps:
+  - desktop.launch:
+      command: notepad.exe
+  - desktop.wait:
+      image:
+        path: templates/submit.png
+      state: present
+  - desktop.click:
+      image:
+        path: templates/submit.png
+        threshold: 0.88
+  - desktop.type:
+      ocr:
+        text: Username
+        offset:
+          x: 80
+          y: 0
+      value: alice
+  - desktop.read:
+      ocr: {}
+",
+    )
+    .expect("write visual case");
+
+    let output = run_da(
+        dir.path(),
+        &["lint", "--output", "json", case_path.to_str().unwrap()],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "da lint failed: {}",
+        stderr_str(&output)
+    );
+    let report = json_stdout(&output);
+    let warnings = report
+        .get("warnings")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    assert!(
+        warnings.is_empty(),
+        "expected zero lint warnings for image/ocr locators, got: {report}"
+    );
+}
+
+#[cfg(windows)]
+struct VisualSessionGuard<'a> {
+    dir: &'a Path,
+    id: String,
+}
+
+#[cfg(windows)]
+impl Drop for VisualSessionGuard<'_> {
+    fn drop(&mut self) {
+        let _ = run_da(
+            self.dir,
+            &["session", "stop", &self.id, "--output", "json"],
+            &[],
+        );
+    }
+}
+
+#[cfg(windows)]
+fn crop_png_file(src: &Path, dst: &Path, x: u32, y: u32, w: u32, h: u32) {
+    let file = std::fs::File::open(src).expect("open source png");
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().expect("read png info");
+    let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).expect("decode png frame");
+    let data = &buf[..info.buffer_size()];
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    let x0 = x.min(info.width.saturating_sub(1));
+    let y0 = y.min(info.height.saturating_sub(1));
+    let cw = w.min(info.width - x0).max(1);
+    let ch = h.min(info.height - y0).max(1);
+    let mut cropped = Vec::with_capacity((cw * ch * 4) as usize);
+    let stride = (info.width * 4) as usize;
+    let row_len = (cw * 4) as usize;
+    let x_off = (x0 * 4) as usize;
+    for row in y0..(y0 + ch) {
+        let start = (row as usize) * stride + x_off;
+        cropped.extend_from_slice(&data[start..start + row_len]);
+    }
+    let out_file = std::fs::File::create(dst).expect("create cropped png");
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(out_file), cw, ch);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().expect("write cropped header");
+    writer
+        .write_image_data(&cropped)
+        .expect("write cropped data");
+}
+
+#[cfg(windows)]
+fn write_synthetic_mismatch_png(dst: &Path) {
+    let w = 28u32;
+    let h = 20u32;
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let checker = ((x / 2 + y / 2) % 2) == 0;
+            let v = if checker { 15u8 } else { 245u8 };
+            pixels.extend_from_slice(&[v, 0, 255 - v, 255]);
+        }
+    }
+    let out_file = std::fs::File::create(dst).expect("create mismatch png");
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(out_file), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().expect("write mismatch header");
+    writer
+        .write_image_data(&pixels)
+        .expect("write mismatch data");
+}
+
+#[cfg(windows)]
+#[test]
+fn desktop_windows_live_image_and_ocr_read_wait() {
+    let _guard = desktop_test_guard();
+    let dir = TempDir::new("desktop-win-visual-rw");
+    let exe = compile_fixture(dir.path());
+    let title = format!("DA Visual RW {}", std::process::id());
+
+    let started = json_stdout(&run_da(
+        dir.path(),
+        &["session", "start", "--output", "json"],
+        &[],
+    ));
+    let session_id = started["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_string();
+    let _session_guard = VisualSessionGuard {
+        dir: dir.path(),
+        id: session_id.clone(),
+    };
+
+    let launch = json_stdout(&run_da(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &session_id,
+            "desktop.launch",
+            "--output",
+            "json",
+            "--with",
+            &json!({
+                "command": exe,
+                "args": ["--title", &title, "--onscreen"],
+                "window_title_contains": &title,
+                "timeout_ms": 15000
+            })
+            .to_string(),
+        ],
+        &[],
+    ));
+    assert!(
+        launch["ok"].as_bool().unwrap_or(false),
+        "desktop.launch failed: {launch}"
+    );
+
+    let shot_path = dir.path().join("window.png");
+    let shot = json_stdout(&run_da(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &session_id,
+            "desktop.screenshot",
+            "--output",
+            "json",
+            "--with",
+            &json!({ "path": "window.png" }).to_string(),
+        ],
+        &[],
+    ));
+    assert!(shot["ok"].as_bool().unwrap_or(false), "{shot}");
+
+    let sec_info = json_stdout(&run_da(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &session_id,
+            "desktop.read",
+            "--output",
+            "json",
+            "--with",
+            &json!({ "role": "Button", "name": "Secondary" }).to_string(),
+        ],
+        &[],
+    ));
+    assert!(sec_info["ok"].as_bool().unwrap_or(false), "{sec_info}");
+    let sec_bounds = &sec_info["step"]["result"]["bounds"];
+    let bx = sec_bounds["x"].as_i64().unwrap().max(0) as u32;
+    let by = sec_bounds["y"].as_i64().unwrap().max(0) as u32;
+    let bw = sec_bounds["width"].as_i64().unwrap().max(1) as u32;
+    let bh = sec_bounds["height"].as_i64().unwrap().max(1) as u32;
+
+    let sub_info = json_stdout(&run_da(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &session_id,
+            "desktop.read",
+            "--output",
+            "json",
+            "--with",
+            &json!({ "automation_id": "submitBtn" }).to_string(),
+        ],
+        &[],
+    ));
+    assert!(sub_info["ok"].as_bool().unwrap_or(false), "{sub_info}");
+    let sub_bounds = &sub_info["step"]["result"]["bounds"];
+    let sx0 = sub_bounds["x"].as_i64().unwrap().max(0) as u32;
+    let sy0 = sub_bounds["y"].as_i64().unwrap().max(0) as u32;
+    let sw = sub_bounds["width"].as_i64().unwrap().max(1) as u32;
+    let sh = sub_bounds["height"].as_i64().unwrap().max(1) as u32;
+
+    let tpl_path = dir.path().join("secondary_tpl.png");
+    crop_png_file(&shot_path, &tpl_path, bx, by, bw, bh);
+    let mismatch_path = dir.path().join("mismatch_tpl.png");
+    write_synthetic_mismatch_png(&mismatch_path);
+
+    // 1. Image template wait + read match the real Secondary button inside its UIA bounds.
+    let img_wait = json_stdout(&run_da(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &session_id,
+            "desktop.wait",
+            "--output",
+            "json",
+            "--with",
+            &json!({ "image": { "path": "secondary_tpl.png", "threshold": 0.90 } }).to_string(),
+        ],
+        &[],
+    ));
+    assert!(
+        img_wait["ok"].as_bool().unwrap_or(false),
+        "desktop.wait image failed: {img_wait}"
+    );
+
+    let img_read = json_stdout(&run_da(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &session_id,
+            "desktop.read",
+            "--output",
+            "json",
+            "--with",
+            &json!({ "image": { "path": "secondary_tpl.png", "threshold": 0.90 } }).to_string(),
+        ],
+        &[],
+    ));
+    assert!(
+        img_read["ok"].as_bool().unwrap_or(false),
+        "desktop.read image failed: {img_read}"
+    );
+    let img_res = &img_read["step"]["result"];
+    assert!(
+        img_res["score"].as_f64().unwrap_or(0.0) >= 0.95,
+        "expected score >= 0.95: {img_read}"
+    );
+    let icx = img_res["center"]["x"].as_u64().unwrap() as u32;
+    let icy = img_res["center"]["y"].as_u64().unwrap() as u32;
+    assert!(
+        icx >= bx && icx <= bx + bw && icy >= by && icy <= by + bh,
+        "image match center ({icx},{icy}) must fall inside Secondary UIA bounds ({bx},{by},{bw}x{bh}); shot={shot}; img_read={img_read}"
+    );
+
+    // 2. Failure paths: missing template fails fast; non-matching template times out with best_score; state=gone passes.
+    let t0 = Instant::now();
+    let missing_out = run_da(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &session_id,
+            "desktop.click",
+            "--output",
+            "json",
+            "--with",
+            &json!({ "image": { "path": "does_not_exist.png" }, "timeout_ms": 10000 }).to_string(),
+        ],
+        &[],
+    );
+    assert!(!missing_out.status.success());
+    assert!(
+        t0.elapsed().as_secs() < 5,
+        "missing template file must fail fast without waiting timeout_ms"
+    );
+
+    let mismatch_out = run_da(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &session_id,
+            "desktop.wait",
+            "--output",
+            "json",
+            "--with",
+            &json!({
+                "image": { "path": "mismatch_tpl.png", "threshold": 0.90 },
+                "timeout_ms": 250
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    assert!(!mismatch_out.status.success());
+    let mismatch_json = json_stdout(&mismatch_out);
+    let err_msg = mismatch_json["step"]["error"]["message"]
+        .as_str()
+        .or_else(|| mismatch_json["error"].as_str())
+        .unwrap_or_default();
+    assert!(
+        err_msg.contains("best_score="),
+        "expected best_score diagnostic in timeout error: {mismatch_json}"
+    );
+
+    let gone_img = json_stdout(&run_da(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &session_id,
+            "desktop.wait",
+            "--output",
+            "json",
+            "--with",
+            &json!({
+                "image": { "path": "mismatch_tpl.png", "threshold": 0.90 },
+                "state": "gone",
+                "timeout_ms": 1000
+            })
+            .to_string(),
+        ],
+        &[],
+    ));
+    assert!(
+        gone_img["ok"].as_bool().unwrap_or(false),
+        "desktop.wait state=gone failed: {gone_img}"
+    );
+
+    // 3. Native Windows OCR full-window read + tight bounding box match inside submitBtn UIA bounds.
+    let ocr_all = json_stdout(&run_da(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &session_id,
+            "desktop.read",
+            "--output",
+            "json",
+            "--with",
+            &json!({ "ocr": {} }).to_string(),
+        ],
+        &[],
+    ));
+    assert!(
+        ocr_all["ok"].as_bool().unwrap_or(false),
+        "Windows native OCR desktop.read failed: {ocr_all}"
+    );
+    let engine = ocr_all["step"]["result"]["engine"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        engine == "windows.media.ocr" || engine == "tesseract",
+        "unexpected OCR engine `{engine}`: {ocr_all}"
+    );
+    let recognized = ocr_all["step"]["result"]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        recognized.contains("Submit"),
+        "expected OCR to recognize `Submit`, got `{recognized}`"
+    );
+
+    let ocr_submit = json_stdout(&run_da(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &session_id,
+            "desktop.read",
+            "--output",
+            "json",
+            "--with",
+            &json!({ "ocr": { "text": "Submit" } }).to_string(),
+        ],
+        &[],
+    ));
+    assert!(
+        ocr_submit["ok"].as_bool().unwrap_or(false),
+        "desktop.read ocr Submit failed: {ocr_submit}"
+    );
+    let ocx = ocr_submit["step"]["result"]["center"]["x"]
+        .as_u64()
+        .unwrap() as u32;
+    let ocy = ocr_submit["step"]["result"]["center"]["y"]
+        .as_u64()
+        .unwrap() as u32;
+    assert!(
+        ocx >= sx0 && ocx <= sx0 + sw && ocy >= sy0 && ocy <= sy0 + sh,
+        "OCR center ({ocx},{ocy}) for `Submit` must fall inside submitBtn UIA bounds ({sx0},{sy0},{sw}x{sh})"
+    );
+
+    let ocr_wait_gone = json_stdout(&run_da(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &session_id,
+            "desktop.wait",
+            "--output",
+            "json",
+            "--with",
+            &json!({ "ocr": { "text": "NoSuchOcrToken999" }, "state": "gone", "timeout_ms": 1000 })
+                .to_string(),
+        ],
+        &[],
+    ));
+    assert!(
+        ocr_wait_gone["ok"].as_bool().unwrap_or(false),
+        "desktop.wait ocr state=gone failed: {ocr_wait_gone}"
+    );
+
+    let ocr_miss = run_da(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &session_id,
+            "desktop.wait",
+            "--output",
+            "json",
+            "--with",
+            &json!({ "ocr": { "text": "NoSuchOcrToken999" }, "timeout_ms": 250 }).to_string(),
+        ],
+        &[],
+    );
+    assert!(!ocr_miss.status.success());
+}
+
+#[cfg(windows)]
+#[test]
+fn desktop_windows_live_image_and_ocr_click() {
+    let _guard = desktop_test_guard();
+    let dir = TempDir::new("desktop-win-visual-click");
+    let exe = compile_fixture(dir.path());
+    let title = format!("DA Visual Click {}", std::process::id());
+
+    let started = json_stdout(&run_da(
+        dir.path(),
+        &["session", "start", "--output", "json"],
+        &[],
+    ));
+    let session_id = started["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_string();
+    let _session_guard = VisualSessionGuard {
+        dir: dir.path(),
+        id: session_id.clone(),
+    };
+
+    let launch = json_stdout(&run_da(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &session_id,
+            "desktop.launch",
+            "--output",
+            "json",
+            "--with",
+            &json!({
+                "command": exe,
+                "args": ["--title", &title, "--onscreen"],
+                "window_title_contains": &title,
+                "timeout_ms": 15000
+            })
+            .to_string(),
+        ],
+        &[],
+    ));
+    assert!(
+        launch["ok"].as_bool().unwrap_or(false),
+        "desktop.launch failed: {launch}"
+    );
+
+    let shot_path = dir.path().join("window.png");
+    let shot = json_stdout(&run_da(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &session_id,
+            "desktop.screenshot",
+            "--output",
+            "json",
+            "--with",
+            &json!({ "path": "window.png" }).to_string(),
+        ],
+        &[],
+    ));
+    assert!(shot["ok"].as_bool().unwrap_or(false), "{shot}");
+
+    let sec_info = json_stdout(&run_da(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &session_id,
+            "desktop.read",
+            "--output",
+            "json",
+            "--with",
+            &json!({ "role": "Button", "name": "Secondary" }).to_string(),
+        ],
+        &[],
+    ));
+    let sec_bounds = &sec_info["step"]["result"]["bounds"];
+    let bx = sec_bounds["x"].as_i64().unwrap().max(0) as u32;
+    let by = sec_bounds["y"].as_i64().unwrap().max(0) as u32;
+    let bw = sec_bounds["width"].as_i64().unwrap().max(1) as u32;
+    let bh = sec_bounds["height"].as_i64().unwrap().max(1) as u32;
+    let tpl_path = dir.path().join("secondary_tpl.png");
+    crop_png_file(&shot_path, &tpl_path, bx, by, bw, bh);
+
+    // 1. Click `Secondary` via image template anchor.
+    let img_click = json_stdout(&run_da(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &session_id,
+            "desktop.click",
+            "--output",
+            "json",
+            "--with",
+            &json!({ "image": { "path": "secondary_tpl.png", "threshold": 0.90 } }).to_string(),
+        ],
+        &[],
+    ));
+    assert!(
+        img_click["ok"].as_bool().unwrap_or(false),
+        "desktop.click image failed: {img_click}"
+    );
+    let after_img = json_stdout(&run_da(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &session_id,
+            "desktop.read",
+            "--output",
+            "json",
+            "--with",
+            &json!({ "automation_id": "statusLabel" }).to_string(),
+        ],
+        &[],
+    ));
+    assert_eq!(
+        after_img["step"]["result"]["name"],
+        json!("SecondaryClicked")
+    );
+
+    // 2. Click `Submit` purely via native OCR text locator and verify status update via OCR.
+    let ocr_click = json_stdout(&run_da(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &session_id,
+            "desktop.click",
+            "--output",
+            "json",
+            "--with",
+            &json!({ "ocr": { "text": "Submit" } }).to_string(),
+        ],
+        &[],
+    ));
+    assert!(
+        ocr_click["ok"].as_bool().unwrap_or(false),
+        "desktop.click ocr failed: {ocr_click}"
+    );
+    let ocr_wait = json_stdout(&run_da(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            &session_id,
+            "desktop.wait",
+            "--output",
+            "json",
+            "--with",
+            &json!({ "ocr": { "text": "Submitted" }, "timeout_ms": 5000 }).to_string(),
+        ],
+        &[],
+    ));
+    assert!(
+        ocr_wait["ok"].as_bool().unwrap_or(false),
+        "desktop.wait ocr Submitted failed: {ocr_wait}"
+    );
+}

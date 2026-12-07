@@ -63,6 +63,7 @@ desktop = [
     "dep:win-screenshot",
     "dep:sysinfo",
     "dep:winsafe",
+    "dep:windows",
     "dep:zbus",
     "dep:x11rb",
     "dep:axuielement",
@@ -145,6 +146,11 @@ sysinfo = { version = "0.38", default-features = false, features = ["system"], o
 # `GetWindowThreadProcessId`) for `desktop` exact 100ns `FILETIME` process-identity
 # verification and non-blocking window enumeration without spawning `powershell.exe`.
 winsafe = { version = "0.0.29", default-features = false, features = ["kernel", "user"], optional = true }
+# Safe WinRT `Windows.Media.Ocr` local text recognition (`OcrEngine`,
+# `SoftwareBitmap`, `DataWriter`, `Language`) for zero-token `desktop.*` OCR
+# locators without external tools or temporary files. Reuses `windows` 0.62
+# already in `Cargo.lock`.
+windows = { version = "0.62", default-features = false, features = ["Media_Ocr", "Graphics_Imaging", "Storage_Streams", "Foundation", "Foundation_Collections", "Globalization"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Pure-Rust synchronous D-Bus client (`async-io`, no `tokio`) for AT-SPI2.
