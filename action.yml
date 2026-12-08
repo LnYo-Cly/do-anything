@@ -329,14 +329,7 @@ runs:
             flaky="$(jq -r '.summary.cases_flaky // 0' "$json_file" 2>/dev/null || echo 0)"
             not_run="$(jq -r '.summary.not_run // 0' "$json_file" 2>/dev/null || echo 0)"
           elif command -v python3 >/dev/null 2>&1; then
-            read -r passed failed errors flaky not_run < <(python3 -c '
-import json, sys
-try:
-    s = json.load(open(sys.argv[1], encoding="utf-8")).get("summary") or {}
-    print(s.get("cases_passed", 0), s.get("cases_failed", 0), s.get("cases_errored", 0), s.get("cases_flaky", 0), s.get("not_run", 0))
-except Exception:
-    print(0, 0, 0, 0, 0)
-' "$json_file")
+            read -r passed failed errors flaky not_run < <(python3 -c "import json,sys; s=(json.load(open(sys.argv[1],encoding='utf-8')).get('summary') or {}); print(s.get('cases_passed',0),s.get('cases_failed',0),s.get('cases_errored',0),s.get('cases_flaky',0),s.get('not_run',0))" "$json_file" 2>/dev/null || echo "0 0 0 0 0")
           fi
         fi
 
