@@ -226,6 +226,87 @@ pub struct SavedValue {
     pub path: String,
 }
 
+/// Lifecycle hooks attached to a workspace project or a multi-case suite file.
+///
+/// Execution order across tiers is:
+/// `project.before_all` -> `file.before_all` ->
+///   (`project.before_each` -> `file.before_each` -> `case.steps` ->
+///    `case.finally` -> `file.after_each` -> `project.after_each`) ->
+/// `file.after_all` -> `project.after_all`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LifecycleHooks {
+    /// Steps executed once before any child scope or case runs.
+    pub before_all: Vec<Step>,
+    /// Cleanup steps executed once after all child scopes finish, even on
+    /// failure, timeout, `--bail`, or cancellation.
+    pub after_all: Vec<Step>,
+    /// Steps executed before each case inside that case's isolated `Sessions`.
+    pub before_each: Vec<Step>,
+    /// Cleanup steps executed after each case's `finally` inside that case's
+    /// isolated `Sessions`.
+    pub after_each: Vec<Step>,
+}
+
+impl LifecycleHooks {
+    /// Whether no hook steps are declared in any phase.
+    pub fn is_empty(&self) -> bool {
+        self.before_all.is_empty()
+            && self.after_all.is_empty()
+            && self.before_each.is_empty()
+            && self.after_each.is_empty()
+    }
+}
+
+/// One parsed YAML case or suite file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedFile {
+    /// Optional file-level suite title (`name:` on a multi-case file).
+    pub suite_name: Option<String>,
+    /// File-level variables available to `before_all`/`after_all` and inherited
+    /// by every case in the file.
+    pub file_vars: BTreeMap<String, String>,
+    /// File-level lifecycle hooks (`before_all`/`after_all`/`before_each`/`after_each`).
+    pub hooks: LifecycleHooks,
+    /// Cases declared in this file, in declaration order (always non-empty).
+    pub cases: Vec<Case>,
+    /// Whether the file used multi-case `cases:` syntax.
+    pub is_suite: bool,
+}
+
+/// One loaded YAML file from disk with its file-level hooks and expanded cases.
+#[derive(Debug, Clone)]
+pub struct LoadedFile {
+    /// Path shown in reports.
+    pub path: PathBuf,
+    /// File-level variables (after workspace/CLI variable overrides and `${env:...}` expansion).
+    pub file_vars: BTreeMap<String, String>,
+    /// File-level lifecycle hooks (`before_all`/`after_all`/`before_each`/`after_each`).
+    pub hooks: LifecycleHooks,
+    /// Cases in declaration order (always non-empty).
+    pub cases: Vec<LoadedCase>,
+}
+
+/// Deserializable non-empty list of [`Step`]s for external configs (`da.yaml`
+/// lifecycle hooks), reusing the exact case-file step grammar.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HookSteps(pub Vec<Step>);
+
+impl<'de> Deserialize<'de> for HookSteps {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawHookList::deserialize(deserializer)?;
+        let mut steps = Vec::with_capacity(raw.steps.len());
+        for (index, item) in raw.steps.into_iter().enumerate() {
+            let label = format!("hook step {}", index + 1);
+            let step = parse_step(&label, item).map_err(|p| D::Error::custom(p.message))?;
+            steps.push(step);
+        }
+        Ok(Self(steps))
+    }
+}
+
 /// A case together with the file it was loaded from.
 #[derive(Debug, Clone)]
 pub struct LoadedCase {
@@ -330,6 +411,239 @@ struct RawCase {
     steps: Vec<Spanned<RawStep>>,
     #[serde(default)]
     finally: RawFinally,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDocument {
+    name: Option<String>,
+    #[serde(default)]
+    vars: BTreeMap<String, Spanned<Value>>,
+    project: Option<String>,
+    suite: Option<String>,
+    layer: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    observe: RawObservations,
+    #[serde(default)]
+    on_overlay: RawOnOverlay,
+    steps: Option<Vec<Spanned<RawStep>>>,
+    #[serde(default)]
+    finally: RawFinally,
+    #[serde(default)]
+    before_all: Option<Spanned<RawHookList>>,
+    #[serde(default)]
+    after_all: Option<Spanned<RawHookList>>,
+    #[serde(default)]
+    before_each: Option<Spanned<RawHookList>>,
+    #[serde(default)]
+    after_each: Option<Spanned<RawHookList>>,
+    cases: Option<Spanned<RawSuiteCases>>,
+}
+
+#[derive(Debug, Default)]
+struct RawHookList {
+    steps: Vec<Spanned<RawStep>>,
+}
+
+impl<'de> Deserialize<'de> for RawHookList {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct HookListVisitor;
+
+        impl<'de> Visitor<'de> for HookListVisitor {
+            type Value = RawHookList;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a non-empty list of lifecycle hook steps")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<RawHookList, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut steps = Vec::new();
+                while let Some(step) = seq.next_element::<Spanned<RawStep>>()? {
+                    steps.push(step);
+                }
+                if steps.is_empty() {
+                    return Err(A::Error::custom(
+                        "lifecycle hook block has no steps; add at least one step or remove the hook",
+                    ));
+                }
+                Ok(RawHookList { steps })
+            }
+
+            fn visit_map<A>(self, _: A) -> Result<RawHookList, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                Err(A::Error::custom(
+                    "lifecycle hook must be a list of steps, found a mapping",
+                ))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<RawHookList, E>
+            where
+                E: DeError,
+            {
+                Err(E::custom(
+                    "lifecycle hook must be a list of steps, found a string",
+                ))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<RawHookList, E>
+            where
+                E: DeError,
+            {
+                Err(E::custom(
+                    "lifecycle hook must be a list of steps, found a number",
+                ))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<RawHookList, E>
+            where
+                E: DeError,
+            {
+                Err(E::custom(
+                    "lifecycle hook must be a list of steps, found a number",
+                ))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<RawHookList, E>
+            where
+                E: DeError,
+            {
+                Err(E::custom(
+                    "lifecycle hook must be a list of steps, found a number",
+                ))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<RawHookList, E>
+            where
+                E: DeError,
+            {
+                Err(E::custom(
+                    "lifecycle hook must be a list of steps, found a boolean",
+                ))
+            }
+
+            fn visit_unit<E>(self) -> Result<RawHookList, E>
+            where
+                E: DeError,
+            {
+                Err(E::custom(
+                    "lifecycle hook must be a list of steps, found null",
+                ))
+            }
+
+            fn visit_none<E>(self) -> Result<RawHookList, E>
+            where
+                E: DeError,
+            {
+                Err(E::custom(
+                    "lifecycle hook must be a list of steps, found null",
+                ))
+            }
+        }
+
+        deserializer.deserialize_any(HookListVisitor)
+    }
+}
+
+#[derive(Debug)]
+enum RawSuiteCases {
+    List(Vec<Spanned<RawCase>>),
+    Other(&'static str),
+}
+
+impl<'de> Deserialize<'de> for RawSuiteCases {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct SuiteCasesVisitor;
+
+        impl<'de> Visitor<'de> for SuiteCasesVisitor {
+            type Value = RawSuiteCases;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a non-empty list of cases")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<RawSuiteCases, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut cases = Vec::new();
+                while let Some(case) = seq.next_element::<Spanned<RawCase>>()? {
+                    cases.push(case);
+                }
+                Ok(RawSuiteCases::List(cases))
+            }
+
+            fn visit_map<A>(self, _: A) -> Result<RawSuiteCases, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                Ok(RawSuiteCases::Other("a mapping"))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<RawSuiteCases, E>
+            where
+                E: DeError,
+            {
+                Ok(RawSuiteCases::Other("a string"))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<RawSuiteCases, E>
+            where
+                E: DeError,
+            {
+                Ok(RawSuiteCases::Other("a number"))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<RawSuiteCases, E>
+            where
+                E: DeError,
+            {
+                Ok(RawSuiteCases::Other("a number"))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<RawSuiteCases, E>
+            where
+                E: DeError,
+            {
+                Ok(RawSuiteCases::Other("a number"))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<RawSuiteCases, E>
+            where
+                E: DeError,
+            {
+                Ok(RawSuiteCases::Other("a boolean"))
+            }
+
+            fn visit_unit<E>(self) -> Result<RawSuiteCases, E>
+            where
+                E: DeError,
+            {
+                Ok(RawSuiteCases::Other("null"))
+            }
+
+            fn visit_none<E>(self) -> Result<RawSuiteCases, E>
+            where
+                E: DeError,
+            {
+                Ok(RawSuiteCases::Other("null"))
+            }
+        }
+
+        deserializer.deserialize_any(SuiteCasesVisitor)
+    }
 }
 
 /// The optional `on_overlay:` rule list as written.
@@ -1500,7 +1814,7 @@ fn parser_message(message: &str) -> String {
     )
 }
 
-/// Parses one case file's text.
+/// Parses one single-case YAML document.
 ///
 /// Errors carry the location of the node they belong to: the one the YAML
 /// parser reports for a grammar error, and the one of the offending step,
@@ -1509,6 +1823,261 @@ pub fn parse(text: &str) -> Result<Case, String> {
     let raw: Spanned<RawCase> =
         serde_saphyr::from_str(text).map_err(|error| parser_message(&error.to_string()))?;
     build_case(raw).map_err(|problem| problem.render(text))
+}
+
+/// Parses either a single-case YAML document (`name` + `steps`) or a multi-case
+/// suite YAML document (`cases: [...]` with optional file-level defaults and
+/// `before_all` / `after_all` / `before_each` / `after_each` hooks).
+pub fn parse_file(text: &str) -> Result<ParsedFile, String> {
+    let raw: Spanned<RawDocument> =
+        serde_saphyr::from_str(text).map_err(|error| parser_message(&error.to_string()))?;
+    build_file(raw).map_err(|problem| problem.render(text))
+}
+
+fn parse_raw_vars(
+    vars: BTreeMap<String, Spanned<Value>>,
+) -> Result<BTreeMap<String, String>, Problem> {
+    let mut expanded = BTreeMap::new();
+    for (name, value) in vars {
+        let location = value.referenced;
+        let text = match value.value {
+            Value::String(text) => text,
+            Value::Number(number) => number.to_string(),
+            Value::Bool(flag) => flag.to_string(),
+            Value::Null => {
+                return Err(Problem {
+                    location,
+                    message: format!(
+                        "variable `{name}` has no value; use a string, number or boolean"
+                    ),
+                });
+            }
+            Value::Array(_) | Value::Object(_) => {
+                return Err(Problem {
+                    location,
+                    message: format!("variable `{name}` must be a string, number or boolean"),
+                });
+            }
+        };
+        expanded.insert(name, text);
+    }
+    Ok(expanded)
+}
+
+fn parse_hook_block(
+    hook_name: &str,
+    block: Option<Spanned<RawHookList>>,
+) -> Result<Vec<Step>, Problem> {
+    let Some(node) = block else {
+        return Ok(Vec::new());
+    };
+    let mut steps = Vec::with_capacity(node.value.steps.len());
+    for (index, raw_step) in node.value.steps.into_iter().enumerate() {
+        let label = format!("{hook_name} step {}", index + 1);
+        steps.push(parse_step(&label, raw_step)?);
+    }
+    Ok(steps)
+}
+
+fn build_file(raw: Spanned<RawDocument>) -> Result<ParsedFile, Problem> {
+    let document = raw.referenced;
+    let RawDocument {
+        name,
+        vars,
+        project,
+        suite,
+        layer,
+        tags,
+        observe,
+        on_overlay: raw_on_overlay,
+        steps: raw_steps,
+        finally: raw_finally,
+        before_all,
+        after_all,
+        before_each,
+        after_each,
+        cases: raw_cases,
+    } = raw.value;
+
+    let Some(cases_node) = raw_cases else {
+        // Classic single-case file.
+        for (hook_name, present) in [
+            ("before_all", before_all.as_ref().map(|n| n.referenced)),
+            ("after_all", after_all.as_ref().map(|n| n.referenced)),
+            ("before_each", before_each.as_ref().map(|n| n.referenced)),
+            ("after_each", after_each.as_ref().map(|n| n.referenced)),
+        ] {
+            if let Some(loc) = present {
+                return Err(Problem {
+                    location: loc,
+                    message: format!(
+                        "`{hook_name}` requires a multi-case `cases:` list; for a single case use `steps:` and `finally:`"
+                    ),
+                });
+            }
+        }
+        let Some(case_name) = name else {
+            return Err(Problem {
+                location: document,
+                message:
+                    "missing required field `name` (or declare a multi-case file with `cases:`)"
+                        .to_string(),
+            });
+        };
+        let Some(steps) = raw_steps else {
+            return Err(Problem {
+                location: document,
+                message: "missing required field `steps`".to_string(),
+            });
+        };
+        let case = build_case(Spanned {
+            value: RawCase {
+                name: case_name,
+                vars,
+                project,
+                suite,
+                layer,
+                tags,
+                observe,
+                on_overlay: raw_on_overlay,
+                steps,
+                finally: raw_finally,
+            },
+            referenced: document,
+            defined: raw.defined,
+        })?;
+        let file_vars = case.vars.clone();
+        return Ok(ParsedFile {
+            suite_name: None,
+            file_vars,
+            hooks: LifecycleHooks::default(),
+            cases: vec![case],
+            is_suite: false,
+        });
+    };
+
+    // Multi-case suite file.
+    if raw_steps.is_some() {
+        return Err(Problem {
+            location: document,
+            message: "a multi-case file uses `cases:` and cannot also declare top-level `steps:`"
+                .to_string(),
+        });
+    }
+    if !raw_finally.steps.is_empty() {
+        return Err(Problem {
+            location: document,
+            message: "a multi-case file uses `cases:` and cannot declare top-level `finally:`; use `after_each:` or `after_all:` instead".to_string(),
+        });
+    }
+    let suite_cases_location = cases_node.referenced;
+    let raw_case_list = match cases_node.value {
+        RawSuiteCases::List(list) => list,
+        RawSuiteCases::Other(kind) => {
+            return Err(Problem {
+                location: suite_cases_location,
+                message: format!("`cases` must be a non-empty list of cases, found {kind}"),
+            });
+        }
+    };
+    if raw_case_list.is_empty() {
+        return Err(Problem {
+            location: suite_cases_location,
+            message: "`cases` has no entries; add at least one case under `cases`".to_string(),
+        });
+    }
+
+    let file_vars = parse_raw_vars(vars)?;
+    let file_project = classification(project, "project", document)?;
+    let file_suite = classification(suite, "suite", document)?;
+    let file_layer = classification(layer, "layer", document)?;
+    let file_tags = classification_tags(tags, document)?;
+    let file_observe = parse_observations(observe)?;
+    let file_on_overlay = parse_on_overlay(raw_on_overlay)?;
+    let hooks = LifecycleHooks {
+        before_all: parse_hook_block("before_all", before_all)?,
+        after_all: parse_hook_block("after_all", after_all)?,
+        before_each: parse_hook_block("before_each", before_each)?,
+        after_each: parse_hook_block("after_each", after_each)?,
+    };
+
+    let mut cases = Vec::with_capacity(raw_case_list.len());
+    for raw_case in raw_case_list {
+        let case_loc = raw_case.referenced;
+        let mut built = build_case(raw_case)?;
+
+        // Merge file-level defaults under case-level overrides.
+        let mut merged_vars = file_vars.clone();
+        merged_vars.extend(built.vars);
+        built.vars = merged_vars;
+
+        if built.project.is_none() {
+            built.project.clone_from(&file_project);
+        }
+        if built.suite.is_none() {
+            built.suite.clone_from(&file_suite);
+        }
+        if built.layer.is_none() {
+            built.layer.clone_from(&file_layer);
+        }
+
+        if !file_tags.is_empty() {
+            let mut merged_tags = file_tags.clone();
+            for tag in built.tags {
+                if !merged_tags.contains(&tag) {
+                    merged_tags.push(tag);
+                }
+            }
+            built.tags = merged_tags;
+        }
+
+        if !file_observe.is_empty() {
+            let mut merged_obs = file_observe.clone();
+            for obs in built.observe {
+                if merged_obs.iter().any(|existing| existing.name == obs.name) {
+                    return Err(Problem {
+                        location: obs.location,
+                        message: format!(
+                            "observation `{}` is declared at both file level and case `{}`",
+                            obs.name, built.name
+                        ),
+                    });
+                }
+                merged_obs.push(obs);
+            }
+            built.observe = merged_obs;
+        }
+
+        if !file_on_overlay.is_empty() {
+            let mut merged_overlay = file_on_overlay.clone();
+            for rule in built.on_overlay {
+                if merged_overlay
+                    .iter()
+                    .any(|existing| existing.name == rule.name)
+                {
+                    return Err(Problem {
+                        location: case_loc,
+                        message: format!(
+                            "on_overlay rule `{}` is declared at both file level and case `{}`",
+                            rule.name, built.name
+                        ),
+                    });
+                }
+                merged_overlay.push(rule);
+            }
+            built.on_overlay = merged_overlay;
+        }
+
+        cases.push(built);
+    }
+
+    Ok(ParsedFile {
+        suite_name: name,
+        file_vars,
+        hooks,
+        cases,
+        is_suite: true,
+    })
 }
 
 /// Parses a single step in either case-file format (`<action>: { ... }`) or
@@ -1615,30 +2184,7 @@ fn build_case(raw: Spanned<RawCase>) -> Result<Case, Problem> {
         finally: raw_finally,
     } = raw.value;
 
-    let mut expanded = BTreeMap::new();
-    for (name, value) in vars {
-        let location = value.referenced;
-        let text = match value.value {
-            Value::String(text) => text,
-            Value::Number(number) => number.to_string(),
-            Value::Bool(flag) => flag.to_string(),
-            Value::Null => {
-                return Err(Problem {
-                    location,
-                    message: format!(
-                        "variable `{name}` has no value; use a string, number or boolean"
-                    ),
-                });
-            }
-            Value::Array(_) | Value::Object(_) => {
-                return Err(Problem {
-                    location,
-                    message: format!("variable `{name}` must be a string, number or boolean"),
-                });
-            }
-        };
-        expanded.insert(name, text);
-    }
+    let expanded = parse_raw_vars(vars)?;
 
     let mut steps = Vec::with_capacity(raw_steps.len());
     for (index, step) in raw_steps.into_iter().enumerate() {
@@ -2821,7 +3367,7 @@ fn vars_file_problem(path: &Path, source: &str, location: Location, message: Str
     )
 }
 
-/// Loads and parses one case file.
+/// Loads and parses one single-case file.
 pub fn load_file(path: &Path) -> Result<LoadedCase, CaseError> {
     let text = std::fs::read_to_string(path).map_err(|error| {
         CaseError::invalid(
@@ -2838,6 +3384,39 @@ pub fn load_file(path: &Path) -> Result<LoadedCase, CaseError> {
         case_sha256: Some(crate::core::sha256::hex(text.as_bytes())),
         overridden_vars: Vec::new(),
         source_yaml: None,
+    })
+}
+
+/// Loads and parses either a single-case file or a multi-case suite file
+/// (`cases:` with optional `before_all` / `after_all` / `before_each` / `after_each`).
+pub fn load_file_suite(path: &Path) -> Result<LoadedFile, CaseError> {
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        CaseError::invalid(
+            path.to_path_buf(),
+            format!(
+                "could not read the case file: {error}; check the path and that the file is UTF-8"
+            ),
+        )
+    })?;
+    let parsed =
+        parse_file(&text).map_err(|message| CaseError::invalid(path.to_path_buf(), message))?;
+    let sha = Some(crate::core::sha256::hex(text.as_bytes()));
+    let cases = parsed
+        .cases
+        .into_iter()
+        .map(|case| LoadedCase {
+            path: path.to_path_buf(),
+            case,
+            case_sha256: sha.clone(),
+            overridden_vars: Vec::new(),
+            source_yaml: None,
+        })
+        .collect();
+    Ok(LoadedFile {
+        path: path.to_path_buf(),
+        file_vars: parsed.file_vars,
+        hooks: parsed.hooks,
+        cases,
     })
 }
 

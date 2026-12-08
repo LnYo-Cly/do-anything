@@ -13,12 +13,12 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
 
-use crate::core::case::LoadedCase;
+use crate::core::case::{LifecycleHooks, LoadedCase};
 use crate::core::registry::{
     DynamicStepDefinition, Registry, StepDefinition, StepError, allow_retry,
 };
 use crate::core::report::{Problem, ProblemKind, UsageTotals};
-use crate::core::runner::{FailureContext, FailureHandler, RecoveryOutcome};
+use crate::core::runner::{FailureContext, FailureHandler, ProjectScope, RecoveryOutcome};
 use crate::core::secrets::Secrets;
 use crate::core::session::{MaskedViewportCapture, Sessions};
 #[cfg(feature = "ai")]
@@ -98,6 +98,37 @@ pub fn find_disallowed_ai_step(cases: &[LoadedCase]) -> Option<(PathBuf, String)
                 if is_ai_step(&step.action) {
                     return Some((loaded.path.clone(), step.action.clone()));
                 }
+            }
+        }
+    }
+    None
+}
+
+fn find_disallowed_ai_step_in_hooks(hooks: &LifecycleHooks) -> Option<String> {
+    hooks
+        .before_all
+        .iter()
+        .chain(&hooks.after_all)
+        .chain(&hooks.before_each)
+        .chain(&hooks.after_each)
+        .find(|step| is_ai_step(&step.action))
+        .map(|step| step.action.clone())
+}
+
+/// Finds the first `ai.*` step declared anywhere in `scopes`, including
+/// project-level hooks (`da.yaml`), file-level hooks, and every case's
+/// `steps`, `finally`, and `on_overlay` rules.
+pub fn find_disallowed_ai_step_in_scopes(scopes: &[ProjectScope]) -> Option<(PathBuf, String)> {
+    for project in scopes {
+        if let Some(action) = find_disallowed_ai_step_in_hooks(&project.hooks) {
+            return Some((project.source_file.clone(), action));
+        }
+        for file in &project.files {
+            if let Some(action) = find_disallowed_ai_step_in_hooks(&file.hooks) {
+                return Some((file.path.clone(), action));
+            }
+            if let Some(found) = find_disallowed_ai_step(&file.cases) {
+                return Some(found);
             }
         }
     }

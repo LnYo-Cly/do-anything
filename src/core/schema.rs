@@ -62,79 +62,150 @@ pub fn case_schema(registry: &Registry) -> Value {
         json!({ "oneOf": observer_branches })
     };
 
+    let single_case_properties = json!({
+        "name": {
+            // The parser reads the name as text and accepts a YAML
+            // string, number or boolean scalar there.
+            "type": ["string", "number", "boolean"],
+            "description": "Human-readable case name shown in reports."
+        },
+        "project": {
+            "type": "string",
+            "pattern": "\\S",
+            "description": "Project the case belongs to. Select it with `--project`."
+        },
+        "suite": {
+            "type": "string",
+            "pattern": "\\S",
+            "description": "Suite the case belongs to. Select it with `--suite`."
+        },
+        "layer": {
+            "type": "string",
+            "pattern": "\\S",
+            "description": "Free-form layer of the case, for example `unit`, `api`, `cli`, `ui`, `integration`, `e2e` or `db`. Select it with `--layer`."
+        },
+        "tags": {
+            "type": "array",
+            "description": "Tags of the case. Select them with `--tag` and exclude them with `--skip-tag`.",
+            "uniqueItems": true,
+            "items": {
+                "type": "string",
+                "pattern": "\\S"
+            }
+        },
+        "vars": {
+            "type": "object",
+            "description": "Variables available to every step as ${name}. Values are converted to text.",
+            "additionalProperties": {
+                "type": ["string", "number", "boolean"]
+            }
+        },
+        "observe": {
+            "type": "object",
+            "description": "Observations collected around every step. Each entry names one observer and its arguments; its collected value appears in the step result as `observed.<name>`.",
+            "propertyNames": {
+                "pattern": "^[a-z0-9._-]+$",
+                "description": "The name becomes a key of `observed`, so it uses lowercase letters, digits, `.`, `_` and `-`."
+            },
+            "additionalProperties": observation_items
+        },
+        "on_overlay": {
+            "type": "array",
+            "description": "Reactive overlay-dismissal rules evaluated only when a main step fails with an execution or timeout error.",
+            "minItems": 1,
+            "items": overlay_items
+        },
+        "steps": {
+            "type": "array",
+            "description": "Steps executed in order until one fails.",
+            "minItems": 1,
+            "items": step_items.clone()
+        },
+        "finally": {
+            "type": "array",
+            "description": "Cleanup steps executed in order after `steps`, before sessions close.",
+            "minItems": 1,
+            "items": step_items.clone()
+        }
+    });
+
+    let mut top_properties = single_case_properties
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    for (hook_field, desc) in [
+        (
+            "before_all",
+            "Lifecycle hook steps executed once before any case in `cases:` runs.",
+        ),
+        (
+            "after_all",
+            "Lifecycle cleanup steps executed once after all cases in `cases:` finish (even on failure, timeout, `--bail`, or interruption).",
+        ),
+        (
+            "before_each",
+            "Lifecycle hook steps executed before each case in `cases:`, inside that case's isolated sessions.",
+        ),
+        (
+            "after_each",
+            "Lifecycle cleanup steps executed after each case's `finally:`, inside that case's isolated sessions.",
+        ),
+    ] {
+        top_properties.insert(
+            hook_field.to_string(),
+            json!({
+                "type": "array",
+                "description": desc,
+                "minItems": 1,
+                "items": step_items.clone()
+            }),
+        );
+    }
+    top_properties.insert(
+        "cases".to_string(),
+        json!({
+            "type": "array",
+            "description": "Cases executed as part of this multi-case suite file.",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name", "steps"],
+                "properties": single_case_properties
+            }
+        }),
+    );
+
     json!({
         "$schema": crate::CASE_SCHEMA_DIALECT,
         "title": "da case file",
-        "description": "A declarative test case: a name, optional classification, optional variables, optional observations and an ordered list of steps.",
+        "description": "A declarative test case (with `name` and `steps`) or multi-case suite file (with `cases` and optional `before_all` / `after_all` / `before_each` / `after_each` lifecycle hooks).",
         "type": "object",
         "additionalProperties": false,
-        "required": ["name", "steps"],
-        "properties": {
-            "name": {
-                // The parser reads the name as text and accepts a YAML
-                // string, number or boolean scalar there.
-                "type": ["string", "number", "boolean"],
-                "description": "Human-readable case name shown in reports."
-            },
-            "project": {
-                "type": "string",
-                "pattern": "\\S",
-                "description": "Project the case belongs to. Select it with `--project`."
-            },
-            "suite": {
-                "type": "string",
-                "pattern": "\\S",
-                "description": "Suite the case belongs to. Select it with `--suite`."
-            },
-            "layer": {
-                "type": "string",
-                "pattern": "\\S",
-                "description": "Free-form layer of the case, for example `unit`, `api`, `cli`, `ui`, `integration`, `e2e` or `db`. Select it with `--layer`."
-            },
-            "tags": {
-                "type": "array",
-                "description": "Tags of the case. Select them with `--tag` and exclude them with `--skip-tag`.",
-                "uniqueItems": true,
-                "items": {
-                    "type": "string",
-                    "pattern": "\\S"
+        "properties": Value::Object(top_properties),
+        "oneOf": [
+            {
+                "required": ["name", "steps"],
+                "not": {
+                    "anyOf": [
+                        {"required": ["cases"]},
+                        {"required": ["before_all"]},
+                        {"required": ["after_all"]},
+                        {"required": ["before_each"]},
+                        {"required": ["after_each"]}
+                    ]
                 }
             },
-            "vars": {
-                "type": "object",
-                "description": "Variables available to every step as ${name}. Values are converted to text.",
-                "additionalProperties": {
-                    "type": ["string", "number", "boolean"]
+            {
+                "required": ["cases"],
+                "not": {
+                    "anyOf": [
+                        {"required": ["steps"]},
+                        {"required": ["finally"]}
+                    ]
                 }
-            },
-            "observe": {
-                "type": "object",
-                "description": "Observations collected around every step. Each entry names one observer and its arguments; its collected value appears in the step result as `observed.<name>`.",
-                "propertyNames": {
-                    "pattern": "^[a-z0-9._-]+$",
-                    "description": "The name becomes a key of `observed`, so it uses lowercase letters, digits, `.`, `_` and `-`."
-                },
-                "additionalProperties": observation_items
-            },
-            "on_overlay": {
-                "type": "array",
-                "description": "Reactive overlay-dismissal rules evaluated only when a main step fails with an execution or timeout error.",
-                "minItems": 1,
-                "items": overlay_items
-            },
-            "steps": {
-                "type": "array",
-                "description": "Steps executed in order until one fails.",
-                "minItems": 1,
-                "items": step_items.clone()
-            },
-            "finally": {
-                "type": "array",
-                "description": "Cleanup steps executed in order after `steps`, before sessions close.",
-                "minItems": 1,
-                "items": step_items
             }
-        },
+        ],
         "$defs": Value::Object(definitions)
     })
 }
@@ -478,13 +549,15 @@ mod tests {
 
         assert_eq!(schema["type"], "object");
         assert_eq!(schema["additionalProperties"], false);
-        assert_eq!(schema["required"], json!(["name", "steps"]));
+        assert_eq!(schema["oneOf"][0]["required"], json!(["name", "steps"]));
+        assert_eq!(schema["oneOf"][1]["required"], json!(["cases"]));
         assert_eq!(
             schema["properties"]["name"]["type"],
             json!(["string", "number", "boolean"]),
             "the parser accepts every YAML scalar as the case name"
         );
         assert_eq!(schema["properties"]["steps"]["minItems"], 1);
+        assert_eq!(schema["properties"]["cases"]["minItems"], 1);
     }
 
     #[test]
@@ -500,15 +573,17 @@ mod tests {
         assert_eq!(properties["tags"]["uniqueItems"], true);
         assert_eq!(properties["tags"]["items"]["type"], "string");
         assert_eq!(properties["tags"]["items"]["pattern"], "\\S");
-        assert!(
-            schema["required"]
-                .as_array()
-                .is_some_and(|required| !required.iter().any(|field| {
-                    matches!(field.as_str(), Some("project" | "suite" | "layer" | "tags"))
-                })),
-            "classification must stay optional: {}",
-            schema["required"]
-        );
+        for branch in schema["oneOf"].as_array().expect("document oneOf") {
+            assert!(
+                branch["required"]
+                    .as_array()
+                    .is_some_and(|required| !required.iter().any(|field| {
+                        matches!(field.as_str(), Some("project" | "suite" | "layer" | "tags"))
+                    })),
+                "classification must stay optional: {}",
+                branch["required"]
+            );
+        }
     }
 
     #[test]
@@ -661,7 +736,7 @@ mod tests {
             with_steps["properties"]["steps"]["items"]
         );
         assert!(
-            with_steps["required"]
+            with_steps["oneOf"][0]["required"]
                 .as_array()
                 .is_some_and(|required| !required.iter().any(|field| field == "finally")),
             "`finally` must stay optional"

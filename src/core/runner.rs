@@ -1,6 +1,7 @@
 //! Executes loaded cases against a registry.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -12,19 +13,55 @@ use serde_saphyr::Location;
 use crate::core::assert::{self, AssertionReport};
 use crate::core::bundle::{FailureBundles, StepPhase, StepTrace};
 use crate::core::case::{
-    self, CaseError, CaseErrorKind, CaseWarning, Expectation, LoadedCase, Observation, OverlayRule,
-    SavedValue, Step,
+    self, CaseError, CaseErrorKind, CaseWarning, Expectation, LifecycleHooks, LoadedCase,
+    Observation, OverlayRule, SavedValue, Step,
 };
 use crate::core::events::{Event, EventBus};
 use crate::core::filter::{self, Filters};
 use crate::core::observer::{Observer, ObserverError};
+use crate::core::paths;
 use crate::core::registry::{Registry, StepError};
 use crate::core::report::{
-    CaseReport, CaseStatus, OverlayDismissal, Problem, ProblemKind, RunOutcome, RunReport,
-    StepReport, StepStatus,
+    CaseReport, CaseStatus, HookPhase, HookReport, HookScopeKind, OverlayDismissal, Problem,
+    ProblemKind, RunOutcome, RunReport, StepReport, StepStatus,
 };
 use crate::core::secrets::Secrets;
 use crate::core::session::{SessionEvidence, Sessions};
+
+/// File-level execution scope holding file variables, file lifecycle hooks,
+/// and the cases declared in that file.
+#[derive(Debug, Clone)]
+pub struct FileScope {
+    /// Path to the YAML case or suite file.
+    pub path: PathBuf,
+    /// Optional in-memory YAML source text for located diagnostics.
+    pub source_yaml: Option<String>,
+    /// File-level variables (after workspace/CLI variable overrides and `${env:...}` expansion).
+    pub vars: BTreeMap<String, String>,
+    /// File-level lifecycle hooks (`before_all`/`after_all`/`before_each`/`after_each`).
+    pub hooks: LifecycleHooks,
+    /// Cases declared in this file, in declaration order.
+    pub cases: Vec<LoadedCase>,
+}
+
+/// Project-level execution scope grouping files that share project variables
+/// and project lifecycle hooks (or a single anonymous default scope for
+/// direct zero-config runs).
+#[derive(Debug, Clone)]
+pub struct ProjectScope {
+    /// Project name shown in hook reports (empty for direct non-workspace runs).
+    pub name: String,
+    /// Source file where project hooks were declared (for located diagnostics).
+    pub source_file: PathBuf,
+    /// Base directory used for project-level `before_all` / `after_all` sessions.
+    pub base_dir: Option<PathBuf>,
+    /// Project-level variables (merged defaults, project, and CLI overrides).
+    pub vars: BTreeMap<String, String>,
+    /// Combined project lifecycle hooks (defaults outer + project inner).
+    pub hooks: LifecycleHooks,
+    /// File scopes belonging to this project, in deterministic order.
+    pub files: Vec<FileScope>,
+}
 
 /// Cooperative cancellation signal shared between signal handlers and the runner.
 ///
@@ -333,6 +370,7 @@ pub fn run_configured(
 
     let report = RunReport {
         cases: finished_cases,
+        hooks: Vec::new(),
         filtered,
         duration: started.elapsed(),
         bundle_errors: bundle_errors
@@ -349,6 +387,487 @@ pub fn run_configured(
         duration: report.duration,
     });
     RunOutcome::Completed(report)
+}
+
+/// Runs project and file scopes with 3-tier lifecycle hooks
+/// (`project.before_all` -> `file.before_all` ->
+///  (`project.before_each` -> `file.before_each` -> `case.steps` -> `case.finally` ->
+///   `file.after_each` -> `project.after_each`) ->
+///  `file.after_all` -> `project.after_all`).
+///
+/// When no project or file declares any lifecycle hooks, this delegates
+/// directly to [`run_configured`] so zero-hook runs keep identical execution
+/// semantics and zero overhead.
+pub fn run_scoped(
+    scopes: &[ProjectScope],
+    registry: &Registry,
+    bus: &EventBus,
+    writers: RecordWriters<'_>,
+    secrets: &mut Secrets,
+    config: &RunConfig,
+) -> RunOutcome {
+    let errors = preflight_scopes(scopes, registry, secrets);
+    if !errors.is_empty() {
+        return RunOutcome::Rejected { errors };
+    }
+
+    let has_any_hooks = scopes.iter().any(|project| {
+        !project.hooks.is_empty() || project.files.iter().any(|f| !f.hooks.is_empty())
+    });
+    if !has_any_hooks {
+        let flat: Vec<LoadedCase> = scopes
+            .iter()
+            .flat_map(|project| project.files.iter())
+            .flat_map(|file| file.cases.iter().cloned())
+            .collect();
+        return run_configured(
+            &flat,
+            registry,
+            bus,
+            writers,
+            &Filters::default(),
+            secrets,
+            config,
+        );
+    }
+
+    let total_cases: usize = scopes
+        .iter()
+        .flat_map(|project| project.files.iter())
+        .map(|file| file.cases.len())
+        .sum();
+    let started = Instant::now();
+    bus.emit(Event::RunStarted { cases: total_cases });
+
+    let cancel = config.cancel.clone().unwrap_or_default();
+    let bailed = AtomicBool::new(false);
+    let trace_steps = writers.trace_steps && writers.record.is_some();
+    let bundles = writers.failures.map(Mutex::new);
+    let record = writers.record.map(Mutex::new);
+    let secrets = Mutex::new(secrets);
+
+    let mut all_cases = Vec::with_capacity(total_cases);
+    let mut all_hooks = Vec::new();
+    let mut all_bundle_errors = Vec::new();
+    let mut next_global_index = 0usize;
+
+    for project in scopes {
+        let project_case_count: usize = project.files.iter().map(|f| f.cases.len()).sum();
+        if project_case_count == 0 {
+            continue;
+        }
+        if cancel.is_cancelled() || (config.bail && bailed.load(Ordering::Acquire)) {
+            break;
+        }
+
+        let mut project_sessions = Sessions::new();
+        if let Some(dir) = &project.base_dir {
+            project_sessions.set_base_directory(dir);
+        }
+        let mut project_vars = project.vars.clone();
+        let mut project_saved = BTreeMap::new();
+        let mut project_failed = false;
+
+        if !project.hooks.before_all.is_empty() {
+            let hook_report = run_hook_block(
+                HookScopeKind::Project,
+                &project.name,
+                HookPhase::BeforeAll,
+                &project.hooks.before_all,
+                &mut project_vars,
+                Some(&mut project_saved),
+                &mut project_sessions,
+                registry,
+                &secrets,
+                Some(&cancel),
+            );
+            if hook_report.status != CaseStatus::Passed {
+                project_failed = true;
+                if config.bail && !cancel.is_cancelled() {
+                    bailed.store(true, Ordering::Release);
+                }
+            }
+            all_hooks.push(hook_report);
+        }
+
+        if !project_failed {
+            for file in &project.files {
+                if file.cases.is_empty() {
+                    continue;
+                }
+                if cancel.is_cancelled() || (config.bail && bailed.load(Ordering::Acquire)) {
+                    break;
+                }
+
+                let mut file_sessions = Sessions::new();
+                if let Some(dir) = file.path.parent() {
+                    file_sessions.set_base_directory(dir);
+                }
+                let mut file_vars = file.vars.clone();
+                file_vars.extend(project_saved.iter().map(|(k, v)| (k.clone(), v.clone())));
+                let mut file_saved = BTreeMap::new();
+                let mut file_failed = false;
+                let file_target = paths::display(&file.path);
+
+                if !file.hooks.before_all.is_empty() {
+                    let hook_report = run_hook_block(
+                        HookScopeKind::File,
+                        &file_target,
+                        HookPhase::BeforeAll,
+                        &file.hooks.before_all,
+                        &mut file_vars,
+                        Some(&mut file_saved),
+                        &mut file_sessions,
+                        registry,
+                        &secrets,
+                        Some(&cancel),
+                    );
+                    if hook_report.status != CaseStatus::Passed {
+                        file_failed = true;
+                        if config.bail && !cancel.is_cancelled() {
+                            bailed.store(true, Ordering::Release);
+                        }
+                    }
+                    all_hooks.push(hook_report);
+                }
+
+                let base_global_index = next_global_index;
+                next_global_index += file.cases.len();
+
+                if !file_failed {
+                    let mut inherited_saved = project_saved.clone();
+                    inherited_saved.extend(file_saved.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    let case_hooks = CaseHooks {
+                        inherited_saved: &inherited_saved,
+                        project_before_each: &project.hooks.before_each,
+                        file_before_each: &file.hooks.before_each,
+                        file_after_each: &file.hooks.after_each,
+                        project_after_each: &project.hooks.after_each,
+                    };
+
+                    let next = AtomicUsize::new(0);
+                    let collected = Mutex::new(Collected::new(file.cases.len()));
+                    let workers = config.jobs.max(1).min(file.cases.len());
+                    std::thread::scope(|scope| {
+                        for _ in 0..workers {
+                            scope.spawn(|| {
+                                loop {
+                                    if cancel.is_cancelled()
+                                        || (config.bail && bailed.load(Ordering::Acquire))
+                                    {
+                                        break;
+                                    }
+                                    let Some(local_index) = take_next(&next, file.cases.len())
+                                    else {
+                                        break;
+                                    };
+                                    if cancel.is_cancelled()
+                                        || (config.bail && bailed.load(Ordering::Acquire))
+                                    {
+                                        break;
+                                    }
+                                    run_one_with_hooks(
+                                        local_index,
+                                        base_global_index + local_index,
+                                        &file.cases[local_index],
+                                        case_hooks,
+                                        registry,
+                                        bus,
+                                        BundleWriters {
+                                            failures: bundles.as_ref(),
+                                            record: record.as_ref(),
+                                            trace_steps,
+                                        },
+                                        &collected,
+                                        &secrets,
+                                        &cancel,
+                                        config.retries,
+                                        config.bail.then_some(&bailed),
+                                        config.failure_handler.as_deref(),
+                                    );
+                                }
+                            });
+                        }
+                    });
+
+                    let Collected {
+                        reports,
+                        mut bundle_errors,
+                    } = collected
+                        .into_inner()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    bundle_errors.sort_by_key(|(index, _)| *index);
+                    all_cases.extend(reports.into_iter().flatten());
+                    all_bundle_errors.extend(bundle_errors.into_iter().map(|(_, message)| message));
+                }
+
+                // Exit file scope in strict reverse order: `file.after_all`
+                // runs even after failure, timeout, `--bail`, or cancellation,
+                // followed by closing all file-scoped sessions.
+                let mut file_after_report = if !file.hooks.after_all.is_empty() {
+                    Some(run_hook_block(
+                        HookScopeKind::File,
+                        &file_target,
+                        HookPhase::AfterAll,
+                        &file.hooks.after_all,
+                        &mut file_vars,
+                        None,
+                        &mut file_sessions,
+                        registry,
+                        &secrets,
+                        None,
+                    ))
+                } else {
+                    None
+                };
+                let file_close_errors = file_sessions.close_all();
+                finalize_after_all_close_errors(
+                    &mut file_after_report,
+                    file_close_errors,
+                    HookScopeKind::File,
+                    &file_target,
+                );
+                if let Some(hook_report) = file_after_report {
+                    if hook_report.status != CaseStatus::Passed
+                        && config.bail
+                        && !cancel.is_cancelled()
+                    {
+                        bailed.store(true, Ordering::Release);
+                    }
+                    all_hooks.push(hook_report);
+                }
+            }
+        }
+
+        // Exit project scope in strict reverse order: `project.after_all`
+        // runs even after failure, timeout, `--bail`, or cancellation,
+        // followed by closing all project-scoped sessions.
+        let mut project_after_report = if !project.hooks.after_all.is_empty() {
+            Some(run_hook_block(
+                HookScopeKind::Project,
+                &project.name,
+                HookPhase::AfterAll,
+                &project.hooks.after_all,
+                &mut project_vars,
+                None,
+                &mut project_sessions,
+                registry,
+                &secrets,
+                None,
+            ))
+        } else {
+            None
+        };
+        let project_close_errors = project_sessions.close_all();
+        finalize_after_all_close_errors(
+            &mut project_after_report,
+            project_close_errors,
+            HookScopeKind::Project,
+            &project.name,
+        );
+        if let Some(hook_report) = project_after_report {
+            if hook_report.status != CaseStatus::Passed && config.bail && !cancel.is_cancelled() {
+                bailed.store(true, Ordering::Release);
+            }
+            all_hooks.push(hook_report);
+        }
+    }
+
+    let not_run = total_cases.saturating_sub(all_cases.len());
+    let interrupted = cancel.is_cancelled();
+    let did_bail = config.bail && bailed.load(Ordering::Acquire) && not_run > 0;
+
+    let report = RunReport {
+        cases: all_cases,
+        hooks: all_hooks,
+        filtered: 0,
+        duration: started.elapsed(),
+        bundle_errors: all_bundle_errors,
+        interrupted,
+        bailed: did_bail,
+        not_run,
+        usage: None,
+    };
+    bus.emit(Event::RunFinished {
+        summary: report.summary(),
+        duration: report.duration,
+    });
+    RunOutcome::Completed(report)
+}
+
+/// Attaches session `close_errors` to an `after_all` hook report (or creates a
+/// synthetic teardown report when `after_all` was empty but closing a
+/// `before_all` session failed).
+fn finalize_after_all_close_errors(
+    after_report: &mut Option<HookReport>,
+    close_errors: Vec<String>,
+    scope: HookScopeKind,
+    target: &str,
+) {
+    if close_errors.is_empty() {
+        return;
+    }
+    match after_report {
+        Some(report) => {
+            if report.status == CaseStatus::Passed {
+                report.status = CaseStatus::Error;
+                report.error = Some(Problem {
+                    kind: ProblemKind::Environment,
+                    message: close_error_message(&close_errors),
+                });
+            }
+            report.close_errors = close_errors;
+        }
+        None => {
+            let message = close_error_message(&close_errors);
+            *after_report = Some(HookReport {
+                scope,
+                target: target.to_string(),
+                phase: HookPhase::AfterAll,
+                status: CaseStatus::Error,
+                duration: Duration::ZERO,
+                steps: Vec::new(),
+                error: Some(Problem {
+                    kind: ProblemKind::Environment,
+                    message,
+                }),
+                close_errors,
+            });
+        }
+    }
+}
+
+/// Runs one `before_all` or `after_all` hook step list against a scope's
+/// variables and sessions.
+///
+/// `BeforeAll` stops on the first non-optional failure or cancellation (marking
+/// remaining steps `Skipped`), while `AfterAll` always runs every teardown step
+/// even after cancellation or earlier cleanup failures, preserving the first
+/// problem.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "scope hook execution carries scope metadata, mutable vars/saved/sessions, registry, secrets, and optional cancellation"
+)]
+fn run_hook_block(
+    scope: HookScopeKind,
+    target: &str,
+    phase: HookPhase,
+    steps_def: &[Step],
+    vars: &mut BTreeMap<String, String>,
+    mut saved_out: Option<&mut BTreeMap<String, String>>,
+    sessions: &mut Sessions,
+    registry: &Registry,
+    secrets: &Mutex<&mut Secrets>,
+    cancel: Option<&CancelToken>,
+) -> HookReport {
+    let started = Instant::now();
+    let stop_on_failure = phase == HookPhase::BeforeAll;
+    let ctx = StepContext {
+        case_index: 0,
+        case_name: target,
+        total_steps: steps_def.len(),
+        registry,
+        bus: None,
+        secrets,
+        cancel,
+        failure_handler: None,
+    };
+
+    let mut step_reports = Vec::with_capacity(steps_def.len());
+    let mut first_problem: Option<Problem> = None;
+
+    for (position, step) in steps_def.iter().enumerate() {
+        if stop_on_failure
+            && first_problem.is_none()
+            && cancel.is_some_and(CancelToken::is_cancelled)
+        {
+            first_problem = Some(interrupted_problem());
+        }
+        if stop_on_failure && first_problem.is_some() {
+            step_reports.push(skipped_step_report(&step.action));
+            continue;
+        }
+        let mut no_observations = Vec::new();
+        let (report, problem) = run_one_step(
+            &ctx,
+            position,
+            step,
+            vars,
+            &mut no_observations,
+            sessions,
+            None,
+        );
+        if problem.is_none()
+            && let Some(out) = saved_out.as_deref_mut()
+        {
+            for saved in &step.save {
+                if let Some(raw) = vars.get(&saved.name) {
+                    out.insert(saved.name.clone(), raw.clone());
+                }
+            }
+        }
+        if first_problem.is_none()
+            && let Some(problem) = problem
+        {
+            first_problem = Some(problem);
+        }
+        step_reports.push(report);
+    }
+
+    let status = match first_problem.as_ref().map(|problem| problem.kind) {
+        None => CaseStatus::Passed,
+        Some(ProblemKind::Assertion) => CaseStatus::Failed,
+        Some(_) => CaseStatus::Error,
+    };
+
+    HookReport {
+        scope,
+        target: target.to_string(),
+        phase,
+        status,
+        duration: started.elapsed(),
+        steps: step_reports,
+        error: first_problem,
+        close_errors: Vec::new(),
+    }
+}
+
+/// Per-case lifecycle hooks inherited from enclosing project and file scopes.
+#[derive(Clone, Copy)]
+struct CaseHooks<'a> {
+    inherited_saved: &'a BTreeMap<String, String>,
+    project_before_each: &'a [Step],
+    file_before_each: &'a [Step],
+    file_after_each: &'a [Step],
+    project_after_each: &'a [Step],
+}
+
+impl<'a> CaseHooks<'a> {
+    fn empty(empty_map: &'a BTreeMap<String, String>) -> Self {
+        Self {
+            inherited_saved: empty_map,
+            project_before_each: &[],
+            file_before_each: &[],
+            file_after_each: &[],
+            project_after_each: &[],
+        }
+    }
+}
+
+fn skipped_step_report(action: &str) -> StepReport {
+    StepReport {
+        name: action.to_string(),
+        status: StepStatus::Skipped,
+        duration: Duration::ZERO,
+        args: None,
+        result: None,
+        target_bounds: None,
+        saved: BTreeMap::new(),
+        assertions: Vec::new(),
+        healed: false,
+        overlays_dismissed: Vec::new(),
+        error: None,
+    }
 }
 
 /// What every worker produces and one thread reads after the scope.
@@ -403,9 +922,11 @@ fn is_non_retryable(report: &CaseReport) -> bool {
         return true;
     }
     report
-        .steps
+        .before_each
         .iter()
+        .chain(&report.steps)
         .chain(&report.finally)
+        .chain(&report.after_each)
         .filter(|step| step.status != StepStatus::Skipped)
         .any(|step| {
             step.error
@@ -433,8 +954,45 @@ fn run_one(
     bail_flag: Option<&AtomicBool>,
     failure_handler: Option<&dyn FailureHandler>,
 ) {
+    let empty_saved = BTreeMap::new();
+    run_one_with_hooks(
+        index,
+        index,
+        loaded,
+        CaseHooks::empty(&empty_saved),
+        registry,
+        bus,
+        writers,
+        collected,
+        secrets,
+        cancel,
+        retries,
+        bail_flag,
+        failure_handler,
+    );
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "worker dispatch carries local/global positions, lifecycle hooks, writers, collectors, cancellation, retry, and bail controls"
+)]
+fn run_one_with_hooks(
+    slot_index: usize,
+    global_index: usize,
+    loaded: &LoadedCase,
+    hooks: CaseHooks<'_>,
+    registry: &Registry,
+    bus: &EventBus,
+    writers: BundleWriters<'_>,
+    collected: &Mutex<Collected>,
+    secrets: &Mutex<&mut Secrets>,
+    cancel: &CancelToken,
+    retries: usize,
+    bail_flag: Option<&AtomicBool>,
+    failure_handler: Option<&dyn FailureHandler>,
+) {
     bus.emit(Event::CaseStarted {
-        case: index,
+        case: global_index,
         name: loaded.case.name.clone(),
     });
     let case_started = Instant::now();
@@ -444,9 +1002,10 @@ fn run_one(
 
     while attempt < max_attempts {
         attempt += 1;
-        let run = run_case(
-            index,
+        let run = run_case_with_hooks(
+            global_index,
             loaded,
+            hooks,
             registry,
             bus,
             secrets,
@@ -489,7 +1048,7 @@ fn run_one(
         let mut writer = lock(writer);
         let secrets = lock(secrets);
         match writer.write_with_source(
-            index,
+            global_index,
             &report,
             loaded.source_yaml.as_deref(),
             &secrets,
@@ -497,7 +1056,7 @@ fn run_one(
             &[],
         ) {
             Ok(directory) => report.bundle = Some(directory),
-            Err(message) => lock(collected).bundle_errors.push((index, message)),
+            Err(message) => lock(collected).bundle_errors.push((slot_index, message)),
         }
     }
     if let Some(writer) = writers.record {
@@ -506,14 +1065,14 @@ fn run_one(
         let mut writer = lock(writer);
         let secrets = lock(secrets);
         if let Err(message) = writer.write_with_source(
-            index,
+            global_index,
             &report,
             loaded.source_yaml.as_deref(),
             &secrets,
             &evidence,
             &step_traces,
         ) {
-            lock(collected).bundle_errors.push((index, message));
+            lock(collected).bundle_errors.push((slot_index, message));
         }
     }
     if report.status != CaseStatus::Passed
@@ -523,12 +1082,45 @@ fn run_one(
         flag.store(true, Ordering::Release);
     }
     bus.emit(Event::CaseFinished {
-        case: index,
+        case: global_index,
         name: report.name.clone(),
         status: report.status,
         duration: report.duration,
     });
-    lock(collected).reports[index] = Some(report);
+    lock(collected).reports[slot_index] = Some(report);
+}
+
+/// Lightweight source location reference shared by case, file, and project
+/// preflight checks.
+#[derive(Clone, Copy)]
+struct SourceRef<'a> {
+    path: &'a Path,
+    source_yaml: Option<&'a str>,
+}
+
+impl<'a> SourceRef<'a> {
+    fn of_case(loaded: &'a LoadedCase) -> Self {
+        Self {
+            path: &loaded.path,
+            source_yaml: loaded.source_yaml.as_deref(),
+        }
+    }
+}
+
+fn step_hint(registry: &Registry) -> String {
+    let names = registry.names();
+    if names.is_empty() {
+        "no steps are registered; build with a driver feature enabled".to_string()
+    } else {
+        format!(
+            "registered steps: {}",
+            names
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
 }
 
 /// Checks everything that must hold before any case runs.
@@ -540,87 +1132,232 @@ pub fn preflight(
     registry: &Registry,
     secrets: &mut Secrets,
 ) -> Vec<CaseError> {
-    let names = registry.names();
-    let hint = if names.is_empty() {
-        "no steps are registered; build with a driver feature enabled".to_string()
-    } else {
-        format!(
-            "registered steps: {}",
-            names
-                .iter()
-                .map(|name| format!("`{name}`"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    };
+    let hint = step_hint(registry);
     let mut errors = Vec::new();
 
     for loaded in cases {
         let mut vars = loaded.case.vars.clone();
-        // Observations are declared before the steps and resolve when the case
-        // starts, so they are checked first and against the case's own
-        // variables only.
-        for observation in &loaded.case.observe {
-            if let Err(error) = check_observation(loaded, observation, registry, &vars, secrets) {
-                errors.push(error);
-            }
-        }
-        // `on_overlay` rules may trigger on any main step (including step 1), so
-        // they validate against the case's initial variables only.
-        for rule in &loaded.case.on_overlay {
-            let mut rule_vars = vars.clone();
+        check_loaded_case(loaded, &mut vars, registry, secrets, &hint, &mut errors);
+    }
+
+    errors
+}
+
+/// Checks every step, variable reference, and hook across all 3 tiers
+/// (`project.before_all` -> `file.before_all` -> `project.before_each` ->
+/// `file.before_each` -> `case.{observe, on_overlay, steps, finally}` ->
+/// `file.after_each` -> `project.after_each` -> `file.after_all` ->
+/// `project.after_all`) before execution begins.
+pub fn preflight_scopes(
+    scopes: &[ProjectScope],
+    registry: &Registry,
+    secrets: &mut Secrets,
+) -> Vec<CaseError> {
+    let hint = step_hint(registry);
+    let mut raw_errors = Vec::new();
+
+    for project in scopes {
+        let project_src = SourceRef {
+            path: &project.source_file,
+            source_yaml: None,
+        };
+        let mut project_vars = project.vars.clone();
+        let mut project_saved = BTreeMap::new();
+        for (index, step) in project.hooks.before_all.iter().enumerate() {
+            let label = format!("before_all step {}", index + 1);
             check_step(
-                loaded,
-                &format!("on_overlay `{}` when", rule.name),
-                &rule.when,
+                project_src,
+                &label,
+                step,
                 registry,
-                &mut rule_vars,
+                &mut project_vars,
                 secrets,
                 &hint,
-                &mut errors,
+                &mut raw_errors,
             );
-            for (step_index, step) in rule.do_steps.iter().enumerate() {
+            for saved in &step.save {
+                project_saved.insert(saved.name.clone(), format!("${{{}}}", saved.name));
+            }
+        }
+
+        for file in &project.files {
+            let file_src = SourceRef {
+                path: &file.path,
+                source_yaml: file.source_yaml.as_deref(),
+            };
+            let mut file_vars = file.vars.clone();
+            file_vars.extend(project_saved.iter().map(|(k, v)| (k.clone(), v.clone())));
+            let mut file_saved = BTreeMap::new();
+            for (index, step) in file.hooks.before_all.iter().enumerate() {
+                let label = format!("before_all step {}", index + 1);
                 check_step(
-                    loaded,
-                    &format!("on_overlay `{}` do step {}", rule.name, step_index + 1),
+                    file_src,
+                    &label,
                     step,
                     registry,
-                    &mut rule_vars,
+                    &mut file_vars,
                     secrets,
                     &hint,
-                    &mut errors,
+                    &mut raw_errors,
+                );
+                for saved in &step.save {
+                    file_saved.insert(saved.name.clone(), format!("${{{}}}", saved.name));
+                }
+            }
+
+            for loaded in &file.cases {
+                let mut vars = loaded.case.vars.clone();
+                vars.extend(project_saved.iter().map(|(k, v)| (k.clone(), v.clone())));
+                vars.extend(file_saved.iter().map(|(k, v)| (k.clone(), v.clone())));
+
+                for (index, step) in project.hooks.before_each.iter().enumerate() {
+                    let label = format!("before_each step {}", index + 1);
+                    check_step(
+                        project_src,
+                        &label,
+                        step,
+                        registry,
+                        &mut vars,
+                        secrets,
+                        &hint,
+                        &mut raw_errors,
+                    );
+                }
+                for (index, step) in file.hooks.before_each.iter().enumerate() {
+                    let label = format!("before_each step {}", index + 1);
+                    check_step(
+                        file_src,
+                        &label,
+                        step,
+                        registry,
+                        &mut vars,
+                        secrets,
+                        &hint,
+                        &mut raw_errors,
+                    );
+                }
+
+                check_loaded_case(loaded, &mut vars, registry, secrets, &hint, &mut raw_errors);
+
+                for (index, step) in file.hooks.after_each.iter().enumerate() {
+                    let label = format!("after_each step {}", index + 1);
+                    check_step(
+                        file_src,
+                        &label,
+                        step,
+                        registry,
+                        &mut vars,
+                        secrets,
+                        &hint,
+                        &mut raw_errors,
+                    );
+                }
+                for (index, step) in project.hooks.after_each.iter().enumerate() {
+                    let label = format!("after_each step {}", index + 1);
+                    check_step(
+                        project_src,
+                        &label,
+                        step,
+                        registry,
+                        &mut vars,
+                        secrets,
+                        &hint,
+                        &mut raw_errors,
+                    );
+                }
+            }
+
+            for (index, step) in file.hooks.after_all.iter().enumerate() {
+                let label = format!("after_all step {}", index + 1);
+                check_step(
+                    file_src,
+                    &label,
+                    step,
+                    registry,
+                    &mut file_vars,
+                    secrets,
+                    &hint,
+                    &mut raw_errors,
                 );
             }
         }
-        for (index, step) in loaded.case.steps.iter().enumerate() {
-            let label = format!("step {}", index + 1);
+
+        for (index, step) in project.hooks.after_all.iter().enumerate() {
+            let label = format!("after_all step {}", index + 1);
             check_step(
-                loaded,
+                project_src,
                 &label,
                 step,
                 registry,
-                &mut vars,
+                &mut project_vars,
                 secrets,
                 &hint,
-                &mut errors,
-            );
-        }
-        for (index, step) in loaded.case.finally.iter().enumerate() {
-            let label = format!("finally step {}", index + 1);
-            check_step(
-                loaded,
-                &label,
-                step,
-                registry,
-                &mut vars,
-                secrets,
-                &hint,
-                &mut errors,
+                &mut raw_errors,
             );
         }
     }
 
+    let mut seen = BTreeSet::new();
+    let mut errors = Vec::with_capacity(raw_errors.len());
+    for error in raw_errors {
+        if seen.insert((error.file.clone(), error.message.clone())) {
+            errors.push(error);
+        }
+    }
     errors
+}
+
+fn check_loaded_case(
+    loaded: &LoadedCase,
+    vars: &mut BTreeMap<String, String>,
+    registry: &Registry,
+    secrets: &mut Secrets,
+    hint: &str,
+    errors: &mut Vec<CaseError>,
+) {
+    let src = SourceRef::of_case(loaded);
+    // Observations are declared before the steps and resolve when the case
+    // starts, so they are checked first against the pre-step variables.
+    for observation in &loaded.case.observe {
+        if let Err(error) = check_observation(src, observation, registry, vars, secrets) {
+            errors.push(error);
+        }
+    }
+    // `on_overlay` rules may trigger on any main step (including step 1), so
+    // they validate against the case's initial variables only.
+    for rule in &loaded.case.on_overlay {
+        let mut rule_vars = vars.clone();
+        check_step(
+            src,
+            &format!("on_overlay `{}` when", rule.name),
+            &rule.when,
+            registry,
+            &mut rule_vars,
+            secrets,
+            hint,
+            errors,
+        );
+        for (step_index, step) in rule.do_steps.iter().enumerate() {
+            check_step(
+                src,
+                &format!("on_overlay `{}` do step {}", rule.name, step_index + 1),
+                step,
+                registry,
+                &mut rule_vars,
+                secrets,
+                hint,
+                errors,
+            );
+        }
+    }
+    for (index, step) in loaded.case.steps.iter().enumerate() {
+        let label = format!("step {}", index + 1);
+        check_step(src, &label, step, registry, vars, secrets, hint, errors);
+    }
+    for (index, step) in loaded.case.finally.iter().enumerate() {
+        let label = format!("finally step {}", index + 1);
+        check_step(src, &label, step, registry, vars, secrets, hint, errors);
+    }
 }
 
 /// Every warning the registry reports for `cases`.
@@ -637,59 +1374,213 @@ pub fn preflight_warnings(
     let mut warnings = Vec::new();
     for loaded in cases {
         let mut vars = loaded.case.vars.clone();
-        for rule in &loaded.case.on_overlay {
-            let mut rule_vars = vars.clone();
+        check_loaded_case_warnings(loaded, &mut vars, registry, secrets, &mut warnings);
+    }
+    warnings
+}
+
+/// Every warning the registry reports across all 3 lifecycle tiers.
+pub fn preflight_warnings_scopes(
+    scopes: &[ProjectScope],
+    registry: &Registry,
+    secrets: &mut Secrets,
+) -> Vec<CaseWarning> {
+    let mut raw_warnings = Vec::new();
+
+    for project in scopes {
+        let project_src = SourceRef {
+            path: &project.source_file,
+            source_yaml: None,
+        };
+        let mut project_vars = project.vars.clone();
+        let mut project_saved = BTreeMap::new();
+        for (index, step) in project.hooks.before_all.iter().enumerate() {
             check_step_warnings(
-                loaded,
-                &format!("on_overlay `{}` when", rule.name),
-                &rule.when,
+                project_src,
+                &format!("before_all step {}", index + 1),
+                step,
                 registry,
-                &mut rule_vars,
+                &mut project_vars,
                 secrets,
-                &mut warnings,
+                &mut raw_warnings,
             );
-            for (step_index, step) in rule.do_steps.iter().enumerate() {
+            for saved in &step.save {
+                project_saved.insert(saved.name.clone(), format!("${{{}}}", saved.name));
+            }
+        }
+
+        for file in &project.files {
+            let file_src = SourceRef {
+                path: &file.path,
+                source_yaml: file.source_yaml.as_deref(),
+            };
+            let mut file_vars = file.vars.clone();
+            file_vars.extend(project_saved.iter().map(|(k, v)| (k.clone(), v.clone())));
+            let mut file_saved = BTreeMap::new();
+            for (index, step) in file.hooks.before_all.iter().enumerate() {
                 check_step_warnings(
-                    loaded,
-                    &format!("on_overlay `{}` do step {}", rule.name, step_index + 1),
+                    file_src,
+                    &format!("before_all step {}", index + 1),
                     step,
                     registry,
-                    &mut rule_vars,
+                    &mut file_vars,
                     secrets,
-                    &mut warnings,
+                    &mut raw_warnings,
+                );
+                for saved in &step.save {
+                    file_saved.insert(saved.name.clone(), format!("${{{}}}", saved.name));
+                }
+            }
+
+            for loaded in &file.cases {
+                let mut vars = loaded.case.vars.clone();
+                vars.extend(project_saved.iter().map(|(k, v)| (k.clone(), v.clone())));
+                vars.extend(file_saved.iter().map(|(k, v)| (k.clone(), v.clone())));
+
+                for (index, step) in project.hooks.before_each.iter().enumerate() {
+                    check_step_warnings(
+                        project_src,
+                        &format!("before_each step {}", index + 1),
+                        step,
+                        registry,
+                        &mut vars,
+                        secrets,
+                        &mut raw_warnings,
+                    );
+                }
+                for (index, step) in file.hooks.before_each.iter().enumerate() {
+                    check_step_warnings(
+                        file_src,
+                        &format!("before_each step {}", index + 1),
+                        step,
+                        registry,
+                        &mut vars,
+                        secrets,
+                        &mut raw_warnings,
+                    );
+                }
+
+                check_loaded_case_warnings(loaded, &mut vars, registry, secrets, &mut raw_warnings);
+
+                for (index, step) in file.hooks.after_each.iter().enumerate() {
+                    check_step_warnings(
+                        file_src,
+                        &format!("after_each step {}", index + 1),
+                        step,
+                        registry,
+                        &mut vars,
+                        secrets,
+                        &mut raw_warnings,
+                    );
+                }
+                for (index, step) in project.hooks.after_each.iter().enumerate() {
+                    check_step_warnings(
+                        project_src,
+                        &format!("after_each step {}", index + 1),
+                        step,
+                        registry,
+                        &mut vars,
+                        secrets,
+                        &mut raw_warnings,
+                    );
+                }
+            }
+
+            for (index, step) in file.hooks.after_all.iter().enumerate() {
+                check_step_warnings(
+                    file_src,
+                    &format!("after_all step {}", index + 1),
+                    step,
+                    registry,
+                    &mut file_vars,
+                    secrets,
+                    &mut raw_warnings,
                 );
             }
         }
-        for (index, step) in loaded.case.steps.iter().enumerate() {
+
+        for (index, step) in project.hooks.after_all.iter().enumerate() {
             check_step_warnings(
-                loaded,
-                &format!("step {}", index + 1),
+                project_src,
+                &format!("after_all step {}", index + 1),
                 step,
                 registry,
-                &mut vars,
+                &mut project_vars,
                 secrets,
-                &mut warnings,
+                &mut raw_warnings,
             );
         }
-        for (index, step) in loaded.case.finally.iter().enumerate() {
-            check_step_warnings(
-                loaded,
-                &format!("finally step {}", index + 1),
-                step,
-                registry,
-                &mut vars,
-                secrets,
-                &mut warnings,
-            );
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut warnings = Vec::with_capacity(raw_warnings.len());
+    for warning in raw_warnings {
+        if seen.insert((warning.file.clone(), warning.message.clone())) {
+            warnings.push(warning);
         }
     }
     warnings
 }
 
+fn check_loaded_case_warnings(
+    loaded: &LoadedCase,
+    vars: &mut BTreeMap<String, String>,
+    registry: &Registry,
+    secrets: &mut Secrets,
+    warnings: &mut Vec<CaseWarning>,
+) {
+    let src = SourceRef::of_case(loaded);
+    for rule in &loaded.case.on_overlay {
+        let mut rule_vars = vars.clone();
+        check_step_warnings(
+            src,
+            &format!("on_overlay `{}` when", rule.name),
+            &rule.when,
+            registry,
+            &mut rule_vars,
+            secrets,
+            warnings,
+        );
+        for (step_index, step) in rule.do_steps.iter().enumerate() {
+            check_step_warnings(
+                src,
+                &format!("on_overlay `{}` do step {}", rule.name, step_index + 1),
+                step,
+                registry,
+                &mut rule_vars,
+                secrets,
+                warnings,
+            );
+        }
+    }
+    for (index, step) in loaded.case.steps.iter().enumerate() {
+        check_step_warnings(
+            src,
+            &format!("step {}", index + 1),
+            step,
+            registry,
+            vars,
+            secrets,
+            warnings,
+        );
+    }
+    for (index, step) in loaded.case.finally.iter().enumerate() {
+        check_step_warnings(
+            src,
+            &format!("finally step {}", index + 1),
+            step,
+            registry,
+            vars,
+            secrets,
+            warnings,
+        );
+    }
+}
+
 /// Collects the warnings of one step, keeping its `save` names visible to the
 /// steps after it exactly like [`check_step`] does.
 fn check_step_warnings(
-    loaded: &LoadedCase,
+    src: SourceRef<'_>,
     label: &str,
     step: &Step,
     registry: &Registry,
@@ -706,9 +1597,9 @@ fn check_step_warnings(
     {
         for warning in definition.lint_warnings(&args) {
             warnings.push(CaseWarning {
-                file: loaded.path.clone(),
+                file: src.path.to_path_buf(),
                 message: render_at(
-                    loaded,
+                    src,
                     step.args_location,
                     format!("{label}: `{}` {warning}", step.action),
                 ),
@@ -720,9 +1611,9 @@ fn check_step_warnings(
     }
 }
 
-#[allow(clippy::too_many_arguments)] // Preflight helper threads the shared validation inputs without duplicating `steps` and `finally` checks.
+#[allow(clippy::too_many_arguments)] // Preflight helper threads the shared validation inputs without duplicating hook, `steps`, and `finally` checks.
 fn check_step(
-    loaded: &LoadedCase,
+    src: SourceRef<'_>,
     label: &str,
     step: &Step,
     registry: &Registry,
@@ -733,13 +1624,13 @@ fn check_step(
 ) {
     match case::interpolate(&step.args, vars, secrets) {
         Err(error) => errors.push(positioned(
-            loaded,
+            src,
             step.location_of(&error.pointer),
             format!("{label}: {}", error.message),
         )),
         Ok(args) => match registry.get(&step.action) {
             None => errors.push(positioned(
-                loaded,
+                src,
                 step.location,
                 format!(
                     "{label}: `{}` is not a registered step; {hint}",
@@ -758,7 +1649,7 @@ fn check_step(
                     // Arguments are validated as one mapping, so the
                     // mapping start is the node the message names.
                     errors.push(positioned_with_kind(
-                        loaded,
+                        src,
                         step.args_location,
                         format!("{label}: `{}` {message}", step.action),
                         kind,
@@ -768,7 +1659,7 @@ fn check_step(
                     && let Err(message) = definition.check_retry(&args)
                 {
                     errors.push(positioned(
-                        loaded,
+                        src,
                         step.retry_location,
                         format!("{label}: `{}` {message}", step.action),
                     ));
@@ -804,7 +1695,7 @@ fn observer_hint(registry: &Registry) -> String {
 /// Every message points at the node in the case file it belongs to, because the
 /// parser kept the location and the user has to edit it there.
 fn check_observation(
-    loaded: &LoadedCase,
+    src: SourceRef<'_>,
     observation: &Observation,
     registry: &Registry,
     vars: &BTreeMap<String, String>,
@@ -813,14 +1704,14 @@ fn check_observation(
     let name = &observation.name;
     let args = case::interpolate(&observation.args, vars, secrets).map_err(|error| {
         positioned(
-            loaded,
+            src,
             observation.args_location,
             format!("observation `{name}`: {}", error.message),
         )
     })?;
     let Some(definition) = registry.observer(&observation.kind) else {
         return Err(positioned(
-            loaded,
+            src,
             observation.location,
             format!(
                 "observation `{name}`: `{}` is not a registered observer; {}",
@@ -831,26 +1722,22 @@ fn check_observation(
     };
     definition.validate(&args).map_err(|message| {
         positioned(
-            loaded,
+            src,
             observation.args_location,
             format!("observation `{name}`: `{}` {message}", observation.kind),
         )
     })
 }
 
-/// Renders a message at the place in the case file it belongs to.
-///
-/// The snippet needs the file text, which the parser no longer holds, so the
-/// file is read again. Loading has just read it; if it is gone now, the line and
-/// column are still reported without the snippet.
-fn render_at(loaded: &LoadedCase, location: Location, message: String) -> String {
-    if let Some(text) = &loaded.source_yaml {
+/// Renders a message at the place in the file it belongs to.
+fn render_at(src: SourceRef<'_>, location: Location, message: String) -> String {
+    if let Some(text) = src.source_yaml {
         if location.line() == 0 && location.column() == 0 {
             return message;
         }
         return case::render_problem(text, location, message);
     }
-    match std::fs::read_to_string(&loaded.path) {
+    match std::fs::read_to_string(src.path) {
         Ok(text) => case::render_problem(&text, location, message),
         Err(_) => format!(
             "line {} column {}: {message}",
@@ -860,20 +1747,20 @@ fn render_at(loaded: &LoadedCase, location: Location, message: String) -> String
     }
 }
 
-/// Renders one case error at the place in the case file it belongs to.
-fn positioned(loaded: &LoadedCase, location: Location, message: String) -> CaseError {
-    positioned_with_kind(loaded, location, message, CaseErrorKind::InvalidInput)
+/// Renders one case error at the place in the file it belongs to.
+fn positioned(src: SourceRef<'_>, location: Location, message: String) -> CaseError {
+    positioned_with_kind(src, location, message, CaseErrorKind::InvalidInput)
 }
 
 fn positioned_with_kind(
-    loaded: &LoadedCase,
+    src: SourceRef<'_>,
     location: Location,
     message: String,
     kind: CaseErrorKind,
 ) -> CaseError {
     CaseError {
-        file: loaded.path.clone(),
-        message: render_at(loaded, location, message),
+        file: src.path.to_path_buf(),
+        message: render_at(src, location, message),
         kind,
     }
 }
@@ -894,11 +1781,12 @@ fn interrupted_problem() -> Problem {
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "evidence flags and cancellation token reflect independent failure, record, trace, and signal options"
+    reason = "per-case execution carries lifecycle hooks, evidence flags, cancellation token, and optional failure handler"
 )]
-fn run_case(
+fn run_case_with_hooks(
     index: usize,
     loaded: &LoadedCase,
+    hooks: CaseHooks<'_>,
     registry: &Registry,
     bus: &EventBus,
     secrets: &Mutex<&mut Secrets>,
@@ -910,41 +1798,129 @@ fn run_case(
 ) -> CaseRun {
     let started = Instant::now();
     let mut vars = loaded.case.vars.clone();
+    vars.extend(
+        hooks
+            .inherited_saved
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone())),
+    );
     // One set of resources belongs to this case and to no other. It is created
     // here, on the worker that runs the case, so `--jobs` cannot share it.
     let mut sessions = Sessions::new();
     if let Some(directory) = loaded.path.parent() {
         sessions.set_base_directory(directory);
     }
+
+    let before_total = hooks.project_before_each.len() + hooks.file_before_each.len();
+    let mut before_each_reports = Vec::with_capacity(before_total);
     let mut steps = Vec::with_capacity(loaded.case.steps.len());
     let mut step_traces = Vec::new();
-    // One observation per declared name belongs to this case and to no other,
-    // so two cases that run at the same time never share what they collect.
-    let (mut observations, mut stopped) =
+    let mut stopped: Option<Problem> = None;
+
+    let before_ctx = StepContext {
+        case_index: index,
+        case_name: &loaded.case.name,
+        total_steps: before_total,
+        registry,
+        bus: Some(bus),
+        secrets,
+        cancel: Some(cancel),
+        failure_handler: None,
+    };
+
+    // 1. Project `before_each` (entered immediately so `project.after_each`
+    //    unwinds even if `project.before_each` fails partway through).
+    let mut next_step_idx = 0usize;
+    let mut no_obs_before = Vec::new();
+    for step in hooks.project_before_each {
+        if stopped.is_none() && cancel.is_cancelled() {
+            stopped = Some(interrupted_problem());
+        }
+        if stopped.is_some() {
+            before_each_reports.push(skipped_step_report(&step.action));
+            next_step_idx += 1;
+            continue;
+        }
+        let (report, problem) = run_one_step(
+            &before_ctx,
+            next_step_idx,
+            step,
+            &mut vars,
+            &mut no_obs_before,
+            &mut sessions,
+            None,
+        );
+        if let Some(problem) = problem {
+            stopped = Some(problem);
+        }
+        before_each_reports.push(report);
+        next_step_idx += 1;
+    }
+
+    // 2. File `before_each` (entered only if `project.before_each` succeeded).
+    let entered_file_each = stopped.is_none() && !cancel.is_cancelled();
+    for step in hooks.file_before_each {
+        if entered_file_each && stopped.is_none() && cancel.is_cancelled() {
+            stopped = Some(interrupted_problem());
+        }
+        if !entered_file_each || stopped.is_some() {
+            before_each_reports.push(skipped_step_report(&step.action));
+            next_step_idx += 1;
+            continue;
+        }
+        let (report, problem) = run_one_step(
+            &before_ctx,
+            next_step_idx,
+            step,
+            &mut vars,
+            &mut no_obs_before,
+            &mut sessions,
+            None,
+        );
+        if let Some(problem) = problem {
+            stopped = Some(problem);
+        }
+        before_each_reports.push(report);
+        next_step_idx += 1;
+    }
+
+    // 3. Case body (`observe` -> `steps` -> `finally`), entered only when both
+    //    `project.before_each` and `file.before_each` passed.
+    let entered_case_body = stopped.is_none();
+    let mut observations = if entered_case_body {
         match create_observations(&loaded.case.observe, registry, &vars, secrets) {
-            Ok(observations) => (observations, None),
-            Err(problem) => (Vec::new(), Some(problem)),
-        };
+            Ok(observations) => observations,
+            Err(problem) => {
+                stopped = Some(problem);
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
 
     let ctx = StepContext {
         case_index: index,
         case_name: &loaded.case.name,
         total_steps: loaded.case.steps.len(),
         registry,
-        bus,
+        bus: Some(bus),
         secrets,
         cancel: Some(cancel),
         failure_handler,
     };
-    let finally_ctx = StepContext {
+    let cleanup_ctx = StepContext {
         case_index: index,
         case_name: &loaded.case.name,
-        total_steps: loaded.case.finally.len(),
+        total_steps: loaded.case.finally.len()
+            + hooks.file_after_each.len()
+            + hooks.project_after_each.len(),
         registry,
-        bus,
+        bus: Some(bus),
         secrets,
-        // `finally` steps must run even after the first Ctrl+C so cleanup
-        // tears down external state cleanly before sessions close.
+        // Cleanup steps (`finally`, `after_each`) must run even after the
+        // first Ctrl+C so teardown releases external state cleanly before
+        // sessions close.
         cancel: None,
         failure_handler: None,
     };
@@ -956,19 +1932,8 @@ fn run_case(
             stopped = Some(interrupted_problem());
         }
         if stopped.is_some() {
-            steps.push(StepReport {
-                name: step.action.clone(),
-                status: StepStatus::Skipped,
-                duration: Duration::ZERO,
-                args: None,
-                result: None,
-                target_bounds: None,
-                saved: BTreeMap::new(),
-                assertions: Vec::new(),
-                healed: false,
-                overlays_dismissed: Vec::new(),
-                error: None,
-            });
+            steps.push(skipped_step_report(&step.action));
+            next_step_idx += 1;
             continue;
         }
 
@@ -978,7 +1943,7 @@ fn run_case(
         ));
         let (report, problem) = run_one_step(
             &ctx,
-            position,
+            next_step_idx,
             step,
             &mut vars,
             &mut observations,
@@ -999,11 +1964,12 @@ fn run_case(
             stopped = Some(problem);
         }
         steps.push(report);
+        next_step_idx += 1;
     }
 
-    // Lock in the failure scene before `finally` runs whenever main `steps` did
-    // not pass and evidence will be written: cleanup actions (such as navigating
-    // away or deleting records) must never overwrite the original failure state.
+    // Lock in the failure scene before `finally` / `after_each` run whenever
+    // `before_each` or main `steps` did not pass and evidence will be written:
+    // cleanup actions must never overwrite the original failure state.
     let main_failed = stopped.is_some();
     let mut evidence = if main_failed && (collect_failure_evidence || collect_passing_evidence) {
         Some(sessions.collect_evidence())
@@ -1012,39 +1978,96 @@ fn run_case(
     };
 
     let mut finally_reports = Vec::with_capacity(loaded.case.finally.len());
-    let mut finally_error: Option<Problem> = None;
-    for (position, step) in loaded.case.finally.iter().enumerate() {
+    let mut cleanup_error: Option<Problem> = None;
+    if entered_case_body {
+        for (position, step) in loaded.case.finally.iter().enumerate() {
+            let (report, problem) = run_one_step(
+                &cleanup_ctx,
+                next_step_idx,
+                step,
+                &mut vars,
+                &mut observations,
+                &mut sessions,
+                None,
+            );
+            if collect_step_evidence {
+                let captured = sessions.collect_step_evidence();
+                if !captured.is_empty() {
+                    step_traces.push(StepTrace {
+                        phase: StepPhase::Finally,
+                        index: position,
+                        evidence: captured,
+                    });
+                }
+            }
+            if cleanup_error.is_none()
+                && let Some(problem) = problem
+            {
+                cleanup_error = Some(problem);
+            }
+            finally_reports.push(report);
+            next_step_idx += 1;
+        }
+    } else {
+        for step in &loaded.case.finally {
+            finally_reports.push(skipped_step_report(&step.action));
+            next_step_idx += 1;
+        }
+    }
+
+    // 4. Reverse per-case teardown: `file.after_each` (only if file-case scope
+    //    was entered), then `project.after_each` (always entered).
+    let mut after_each_reports =
+        Vec::with_capacity(hooks.file_after_each.len() + hooks.project_after_each.len());
+    let mut no_obs_after = Vec::new();
+    if entered_file_each {
+        for step in hooks.file_after_each {
+            let (report, problem) = run_one_step(
+                &cleanup_ctx,
+                next_step_idx,
+                step,
+                &mut vars,
+                &mut no_obs_after,
+                &mut sessions,
+                None,
+            );
+            if cleanup_error.is_none()
+                && let Some(problem) = problem
+            {
+                cleanup_error = Some(problem);
+            }
+            after_each_reports.push(report);
+            next_step_idx += 1;
+        }
+    } else {
+        for step in hooks.file_after_each {
+            after_each_reports.push(skipped_step_report(&step.action));
+            next_step_idx += 1;
+        }
+    }
+    for step in hooks.project_after_each {
         let (report, problem) = run_one_step(
-            &finally_ctx,
-            loaded.case.steps.len() + position,
+            &cleanup_ctx,
+            next_step_idx,
             step,
             &mut vars,
-            &mut observations,
+            &mut no_obs_after,
             &mut sessions,
             None,
         );
-        if collect_step_evidence {
-            let captured = sessions.collect_step_evidence();
-            if !captured.is_empty() {
-                step_traces.push(StepTrace {
-                    phase: StepPhase::Finally,
-                    index: position,
-                    evidence: captured,
-                });
-            }
-        }
-        if finally_error.is_none()
+        if cleanup_error.is_none()
             && let Some(problem) = problem
         {
-            finally_error = Some(problem);
+            cleanup_error = Some(problem);
         }
-        finally_reports.push(report);
+        after_each_reports.push(report);
+        next_step_idx += 1;
     }
 
-    // When main `steps` passed, evidence could not be captured before `finally`;
-    // collect it after `finally` if a `finally` step failed or `--record` asks
-    // for every case, right before sessions close.
-    let mut error = stopped.or(finally_error);
+    // When main `steps` passed, evidence could not be captured before teardown;
+    // collect it after `finally`/`after_each` if a cleanup step failed or
+    // `--record` asks for every case, right before sessions close.
+    let mut error = stopped.or(cleanup_error);
     let status_before_close = match error.as_ref().map(|problem| problem.kind) {
         None => CaseStatus::Passed,
         Some(ProblemKind::Assertion) => CaseStatus::Failed,
@@ -1094,8 +2117,10 @@ fn run_case(
             overridden_vars: loaded.overridden_vars.clone(),
             status,
             duration: started.elapsed(),
+            before_each: before_each_reports,
             steps,
             finally: finally_reports,
+            after_each: after_each_reports,
             error,
             close_errors,
             bundle: None,
@@ -1115,14 +2140,15 @@ struct StepContext<'a, 'b> {
     case_name: &'a str,
     total_steps: usize,
     registry: &'a Registry,
-    bus: &'a EventBus,
+    bus: Option<&'a EventBus>,
     secrets: &'a Mutex<&'b mut Secrets>,
     cancel: Option<&'a CancelToken>,
     failure_handler: Option<&'a dyn FailureHandler>,
 }
 
-/// Runs one step from `steps` or `finally`, emitting events and returning its
-/// report plus any non-skipped problem that should affect the case verdict.
+/// Runs one step from a hook, `steps`, or `finally`, emitting events when inside
+/// a case and returning its report plus any non-skipped problem that should
+/// affect the scope verdict.
 #[allow(
     clippy::too_many_arguments,
     reason = "optional reactive overlay state is threaded only for main steps, never finally or nested overlay handlers"
@@ -1136,11 +2162,13 @@ fn run_one_step(
     sessions: &mut Sessions,
     mut overlays: Option<(&[OverlayRule], &mut [usize])>,
 ) -> (StepReport, Option<Problem>) {
-    ctx.bus.emit(Event::StepStarted {
-        case: ctx.case_index,
-        step: step_index,
-        name: step.action.clone(),
-    });
+    if let Some(bus) = ctx.bus {
+        bus.emit(Event::StepStarted {
+            case: ctx.case_index,
+            step: step_index,
+            name: step.action.clone(),
+        });
+    }
     let step_started = Instant::now();
     let _ = sessions.take_target_bounds();
     let mut report = StepReport {
@@ -1326,13 +2354,15 @@ fn run_one_step(
     let skipped = !interrupted && apply_optional_skip(&mut report, step.optional);
 
     report.duration = step_started.elapsed();
-    ctx.bus.emit(Event::StepFinished {
-        case: ctx.case_index,
-        step: step_index,
-        name: report.name.clone(),
-        status: report.status,
-        duration: report.duration,
-    });
+    if let Some(bus) = ctx.bus {
+        bus.emit(Event::StepFinished {
+            case: ctx.case_index,
+            step: step_index,
+            name: report.name.clone(),
+            status: report.status,
+            duration: report.duration,
+        });
+    }
     let problem = if skipped { None } else { report.error.clone() };
     (report, problem)
 }
@@ -2026,7 +3056,7 @@ impl<'a> CaseStepRunner<'a> {
             case_name: "",
             total_steps: step_index + 1,
             registry: self.registry,
-            bus: &self.bus,
+            bus: Some(&self.bus),
             secrets: &secrets_mutex,
             cancel: None,
             failure_handler: None,
@@ -5589,6 +6619,311 @@ steps:
             errors[1]
                 .message
                 .contains("on_overlay `bad-rule` do step 1")
+        );
+    }
+
+    #[test]
+    fn scoped_three_tier_hooks_order_var_flow_and_cancel_reverse_teardown() {
+        use crate::core::session::Session;
+
+        struct TraceSession {
+            label: String,
+            log: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl Session for TraceSession {
+            fn close(&mut self) -> Result<(), String> {
+                self.log
+                    .lock()
+                    .expect("log lock")
+                    .push(format!("close:{}", self.label));
+                Ok(())
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cancel = CancelToken::new();
+
+        let mut registry = Registry::new();
+        {
+            let log = Arc::clone(&log);
+            let cancel_trigger = cancel.clone();
+            let _ = registry.register_dynamic(crate::core::registry::DynamicStepDefinition {
+                name: "hook.mark".to_string(),
+                description: "Record an execution marker, optional session, optional cancel/error"
+                    .to_string(),
+                args_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["label"],
+                    "properties": {
+                        "label": { "type": "string" },
+                        "open_session": { "type": "string" },
+                        "emit": { "type": "string" },
+                        "trigger_cancel": { "type": "boolean" },
+                        "fail": { "type": "boolean" }
+                    },
+                    "additionalProperties": false
+                }),
+                validate: Arc::new(|_| Ok(())),
+                validate_session: None,
+                check_retry: Arc::new(|_| Ok(())),
+                lint_warnings: Arc::new(|_| Vec::new()),
+                run: Arc::new(move |args, sessions| {
+                    let label = args["label"].as_str().unwrap_or("").to_string();
+                    log.lock().expect("log lock").push(label);
+                    if let Some(sess_name) = args.get("open_session").and_then(Value::as_str) {
+                        let s_log = Arc::clone(&log);
+                        let s_label = sess_name.to_string();
+                        let _ = sessions.get_or_create(
+                            sess_name,
+                            || -> Result<TraceSession, String> {
+                                Ok(TraceSession {
+                                    label: s_label,
+                                    log: s_log,
+                                })
+                            },
+                        );
+                    }
+                    if args
+                        .get("trigger_cancel")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        cancel_trigger.cancel();
+                    }
+                    if args.get("fail").and_then(Value::as_bool).unwrap_or(false) {
+                        return Err(StepError::Execution("forced failure".to_string()));
+                    }
+                    let emitted = args
+                        .get("emit")
+                        .and_then(Value::as_str)
+                        .unwrap_or("ok")
+                        .to_string();
+                    Ok(serde_json::json!({ "value": emitted }))
+                }),
+            });
+        }
+
+        let parse_steps = |yaml: &str| -> Vec<Step> {
+            let suite_yaml = format!("name: helper\nsteps:\n{yaml}");
+            case::parse(&suite_yaml).expect("valid steps").steps
+        };
+
+        // 1. Happy path: verify exact 3-tier order, variable propagation, and session teardown.
+        let suite_text = r#"
+before_all:
+  - hook.mark:
+      label: "file.before_all:${proj_tok}"
+      open_session: "file_sess"
+      emit: "ftok"
+    save:
+      file_tok: $.value
+before_each:
+  - hook.mark:
+      label: "file.before_each:${pe_tok}"
+after_each:
+  - hook.mark:
+      label: "file.after_each:${case_tok}"
+after_all:
+  - hook.mark:
+      label: "file.after_all:${proj_tok}:${file_tok}"
+cases:
+  - name: First
+    steps:
+      - hook.mark:
+          label: "case1.step:${proj_tok}:${file_tok}:${pe_tok}"
+          open_session: "case1_sess"
+          emit: "c1"
+        save:
+          case_tok: $.value
+    finally:
+      - hook.mark:
+          label: "case1.finally:${case_tok}"
+  - name: Second
+    steps:
+      - hook.mark:
+          label: "case2.step:${file_tok}"
+          emit: "c2"
+        save:
+          case_tok: $.value
+"#;
+        let parsed = case::parse_file(suite_text).expect("valid suite");
+        let loaded_cases: Vec<LoadedCase> = parsed
+            .cases
+            .into_iter()
+            .map(|c| {
+                let mut lc = LoadedCase::new(PathBuf::from("suites/demo.yaml"), c);
+                lc.source_yaml = Some(suite_text.to_string());
+                lc
+            })
+            .collect();
+
+        let project_hooks = LifecycleHooks {
+            before_all: parse_steps(
+                "  - hook.mark:\n      label: \"proj.before_all\"\n      open_session: \"proj_sess\"\n      emit: \"ptok\"\n    save:\n      proj_tok: $.value\n",
+            ),
+            after_all: parse_steps("  - hook.mark:\n      label: \"proj.after_all:${proj_tok}\"\n"),
+            before_each: parse_steps(
+                "  - hook.mark:\n      label: \"proj.before_each:${file_tok}\"\n      emit: \"petok\"\n    save:\n      pe_tok: $.value\n",
+            ),
+            after_each: parse_steps(
+                "  - hook.mark:\n      label: \"proj.after_each:${case_tok}\"\n",
+            ),
+        };
+        let scope = ProjectScope {
+            name: "web".to_string(),
+            source_file: PathBuf::from("da.yaml"),
+            base_dir: None,
+            vars: BTreeMap::new(),
+            hooks: project_hooks.clone(),
+            files: vec![FileScope {
+                path: PathBuf::from("suites/demo.yaml"),
+                source_yaml: Some(suite_text.to_string()),
+                vars: BTreeMap::new(),
+                hooks: parsed.hooks,
+                cases: loaded_cases,
+            }],
+        };
+
+        let outcome = run_scoped(
+            std::slice::from_ref(&scope),
+            &registry,
+            &EventBus::new(),
+            RecordWriters::default(),
+            &mut Secrets::new(),
+            &RunConfig {
+                jobs: 1,
+                ..RunConfig::default()
+            },
+        );
+        assert!(outcome.is_ok(), "unexpected outcome: {outcome:?}");
+        let events = log.lock().expect("log lock").clone();
+        assert_eq!(
+            events,
+            vec![
+                "proj.before_all",
+                "file.before_all:ptok",
+                "proj.before_each:ftok",
+                "file.before_each:petok",
+                "case1.step:ptok:ftok:petok",
+                "case1.finally:c1",
+                "file.after_each:c1",
+                "proj.after_each:c1",
+                "close:case1_sess",
+                "proj.before_each:ftok",
+                "file.before_each:petok",
+                "case2.step:ftok",
+                "file.after_each:c2",
+                "proj.after_each:c2",
+                "file.after_all:ptok:ftok",
+                "close:file_sess",
+                "proj.after_all:ptok",
+                "close:proj_sess",
+            ]
+        );
+
+        // 2. Cooperative cancellation mid-case unwinds all entered scopes in reverse order
+        //    and skips remaining cases without entering them.
+        log.lock().expect("log lock").clear();
+        let cancel_suite_text = r#"
+before_all:
+  - hook.mark:
+      label: "file.before_all"
+      open_session: "file_sess"
+before_each:
+  - hook.mark:
+      label: "file.before_each"
+after_each:
+  - hook.mark:
+      label: "file.after_each"
+after_all:
+  - hook.mark:
+      label: "file.after_all"
+cases:
+  - name: Trigger cancel
+    steps:
+      - hook.mark:
+          label: "case1.step1"
+          open_session: "case1_sess"
+          trigger_cancel: true
+      - hook.mark:
+          label: "case1.step2.never"
+    finally:
+      - hook.mark:
+          label: "case1.finally"
+  - name: Never started
+    steps:
+      - hook.mark:
+          label: "case2.never"
+"#;
+        let parsed_cancel = case::parse_file(cancel_suite_text).expect("valid cancel suite");
+        let cancel_cases: Vec<LoadedCase> = parsed_cancel
+            .cases
+            .into_iter()
+            .map(|c| {
+                let mut lc = LoadedCase::new(PathBuf::from("suites/cancel.yaml"), c);
+                lc.source_yaml = Some(cancel_suite_text.to_string());
+                lc
+            })
+            .collect();
+        let cancel_scope = ProjectScope {
+            name: "web".to_string(),
+            source_file: PathBuf::from("da.yaml"),
+            base_dir: None,
+            vars: BTreeMap::new(),
+            hooks: LifecycleHooks {
+                before_all: parse_steps(
+                    "  - hook.mark:\n      label: \"proj.before_all\"\n      open_session: \"proj_sess\"\n",
+                ),
+                after_all: parse_steps("  - hook.mark:\n      label: \"proj.after_all\"\n"),
+                before_each: parse_steps("  - hook.mark:\n      label: \"proj.before_each\"\n"),
+                after_each: parse_steps("  - hook.mark:\n      label: \"proj.after_each\"\n"),
+            },
+            files: vec![FileScope {
+                path: PathBuf::from("suites/cancel.yaml"),
+                source_yaml: Some(cancel_suite_text.to_string()),
+                vars: BTreeMap::new(),
+                hooks: parsed_cancel.hooks,
+                cases: cancel_cases,
+            }],
+        };
+
+        let outcome = run_scoped(
+            &[cancel_scope],
+            &registry,
+            &EventBus::new(),
+            RecordWriters::default(),
+            &mut Secrets::new(),
+            &RunConfig {
+                jobs: 1,
+                cancel: Some(cancel),
+                ..RunConfig::default()
+            },
+        );
+        assert_eq!(outcome.exit_code(), crate::exit::ExitCode::Interrupted);
+        let RunOutcome::Completed(report) = outcome else {
+            panic!("expected completed report");
+        };
+        assert!(report.interrupted);
+        assert_eq!(report.cases.len(), 1);
+        assert_eq!(report.not_run, 1);
+        assert_eq!(
+            *log.lock().expect("log lock"),
+            vec![
+                "proj.before_all",
+                "file.before_all",
+                "proj.before_each",
+                "file.before_each",
+                "case1.step1",
+                "case1.finally",
+                "file.after_each",
+                "proj.after_each",
+                "close:case1_sess",
+                "file.after_all",
+                "close:file_sess",
+                "proj.after_all",
+                "close:proj_sess",
+            ]
         );
     }
 }

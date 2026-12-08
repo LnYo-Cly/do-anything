@@ -1005,16 +1005,47 @@ fn browser_dialog_schema_agrees_with_validate() {
     feature = "desktop",
     all(feature = "http", feature = "cli")
 ))]
-fn describes_steps(schema: &Value, instance: &Value) -> bool {
-    instance["steps"].as_array().is_none_or(|steps| {
+fn describes_step_list(schema: &Value, steps: Option<&Vec<Value>>) -> bool {
+    steps.is_none_or(|steps| {
         steps.iter().all(|step| {
             step.as_object().is_none_or(|fields| {
                 fields
                     .keys()
+                    .filter(|name| name.as_str() != "optional")
                     .all(|name| schema["$defs"].get(name).is_some())
             })
         })
     })
+}
+
+#[cfg(any(
+    feature = "browser",
+    feature = "desktop",
+    all(feature = "http", feature = "cli")
+))]
+fn describes_steps(schema: &Value, instance: &Value) -> bool {
+    for key in [
+        "steps",
+        "finally",
+        "before_all",
+        "after_all",
+        "before_each",
+        "after_each",
+    ] {
+        if !describes_step_list(schema, instance.get(key).and_then(Value::as_array)) {
+            return false;
+        }
+    }
+    if let Some(cases) = instance.get("cases").and_then(Value::as_array) {
+        for case in cases {
+            if !describes_step_list(schema, case.get("steps").and_then(Value::as_array))
+                || !describes_step_list(schema, case.get("finally").and_then(Value::as_array))
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[cfg(any(
@@ -1031,8 +1062,8 @@ fn the_schema_accepts_every_case_example_in_the_docs() {
         let text = fs::read_to_string(root.join(doc)).expect("the document must be readable");
         for example in case_examples(&text) {
             assert!(
-                do_anything::core::case::parse(example).is_ok(),
-                "an example in {doc} must parse as a case:
+                do_anything::core::case::parse_file(example).is_ok(),
+                "an example in {doc} must parse as a case or suite:
 {example}"
             );
             let instance: Value =
@@ -2113,6 +2144,86 @@ fn on_overlay_schema_agrees_with_parser() {
         assert!(
             !validator.is_valid(&bad),
             "schema must reject invalid on_overlay case: {bad}"
+        );
+    }
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn suite_file_and_lifecycle_hooks_schema_agrees_with_parser() {
+    let validator = validator(schema());
+
+    let valid_suite = json!({
+        "name": "Orders suite",
+        "suite": "orders",
+        "vars": {"ENV": "test"},
+        "before_all": [{"cli.run": {"command": "da", "args": ["--version"]}}],
+        "before_each": [{"cli.run": {"command": "da", "args": ["--help"]}}],
+        "after_each": [{"cli.run": {"command": "da", "args": ["--version"]}}],
+        "after_all": [{"cli.run": {"command": "da", "args": ["--version"]}}],
+        "cases": [
+            {
+                "name": "First case",
+                "steps": [{"cli.run": {"command": "da", "args": ["--version"]}}],
+                "finally": [{"cli.run": {"command": "da", "args": ["--version"]}}]
+            },
+            {
+                "name": "Second case",
+                "tags": ["smoke"],
+                "steps": [{"cli.run": {"command": "da", "args": ["--help"]}}]
+            }
+        ]
+    });
+    assert!(
+        validator.is_valid(&valid_suite),
+        "valid multi-case suite with hooks must pass schema"
+    );
+
+    let unnamed_suite = json!({
+        "cases": [
+            {
+                "name": "Only case",
+                "steps": [{"cli.run": {"command": "da"}}]
+            }
+        ]
+    });
+    assert!(
+        validator.is_valid(&unnamed_suite),
+        "multi-case suite without top-level name must pass schema"
+    );
+
+    let invalid_instances = [
+        json!({
+            "name": "Mixed steps and cases",
+            "steps": [{"cli.run": {"command": "da"}}],
+            "cases": [{"name": "A", "steps": [{"cli.run": {"command": "da"}}]}]
+        }),
+        json!({
+            "name": "Hooks on single case",
+            "before_all": [{"cli.run": {"command": "da"}}],
+            "steps": [{"cli.run": {"command": "da"}}]
+        }),
+        json!({
+            "name": "Top-level finally on suite",
+            "finally": [{"cli.run": {"command": "da"}}],
+            "cases": [{"name": "A", "steps": [{"cli.run": {"command": "da"}}]}]
+        }),
+        json!({
+            "cases": []
+        }),
+        json!({
+            "before_all": [],
+            "cases": [{"name": "A", "steps": [{"cli.run": {"command": "da"}}]}]
+        }),
+        json!({
+            "after_each": [],
+            "cases": [{"name": "A", "steps": [{"cli.run": {"command": "da"}}]}]
+        }),
+    ];
+    for bad in invalid_instances {
+        assert!(
+            !validator.is_valid(&bad),
+            "schema must reject invalid suite/hook document: {bad}"
         );
     }
 }

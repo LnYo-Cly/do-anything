@@ -299,6 +299,7 @@ mod tests {
             overridden_vars: Vec::new(),
             status,
             duration: Duration::from_millis(2),
+            before_each: Vec::new(),
             steps: vec![StepReport {
                 name: "sample.step".to_string(),
                 status: match status {
@@ -317,6 +318,7 @@ mod tests {
                 error: error.clone(),
             }],
             finally: Vec::new(),
+            after_each: Vec::new(),
             error,
             close_errors: Vec::new(),
             bundle: None,
@@ -335,6 +337,7 @@ mod tests {
                 sample_case("flaky", CaseStatus::Passed, None),
                 sample_case("fail", CaseStatus::Failed, Some(ProblemKind::Assertion)),
             ],
+            hooks: Vec::new(),
             filtered: 1,
             duration: Duration::from_millis(6),
             bundle_errors: Vec::new(),
@@ -349,6 +352,7 @@ mod tests {
                 sample_case("flaky", CaseStatus::Failed, Some(ProblemKind::Assertion)),
                 sample_case("fail", CaseStatus::Failed, Some(ProblemKind::Assertion)),
             ],
+            hooks: Vec::new(),
             filtered: 1,
             duration: Duration::from_millis(6),
             bundle_errors: Vec::new(),
@@ -388,6 +392,7 @@ mod tests {
     fn preserves_worst_failure_exit_code_across_attempts() {
         let attempt_1 = RunReport {
             cases: vec![sample_case("flaky", CaseStatus::Passed, None)],
+            hooks: Vec::new(),
             filtered: 0,
             duration: Duration::from_millis(2),
             bundle_errors: Vec::new(),
@@ -402,6 +407,7 @@ mod tests {
                 CaseStatus::Error,
                 Some(ProblemKind::Timeout),
             )],
+            hooks: Vec::new(),
             filtered: 0,
             duration: Duration::from_millis(2),
             bundle_errors: Vec::new(),
