@@ -9,12 +9,15 @@
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
-pub(crate) mod ocr;
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod unsupported;
-mod vision;
 #[cfg(windows)]
 mod windows;
+
+use crate::drivers::vision::{self, ocr};
+pub use crate::drivers::vision::{
+    ImageLocator, OcrLocator, VisionOffset as DesktopOffset, VisionRegion as DesktopRegion,
+};
 
 #[cfg(target_os = "linux")]
 use linux as backend;
@@ -60,9 +63,7 @@ pub fn maybe_run_internal_uia_invoke() -> Option<u8> {
 const DEFAULT_LAUNCH_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_ATTACH_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_STEP_TIMEOUT_MS: u64 = 5_000;
-const DEFAULT_IMAGE_THRESHOLD: f64 = 0.85;
 const VISUAL_POLL_INTERVAL: Duration = Duration::from_millis(100);
-const MAX_IMAGE_SCALES: usize = 16;
 
 fn default_launch_timeout_ms() -> u64 {
     DEFAULT_LAUNCH_TIMEOUT_MS
@@ -74,10 +75,6 @@ fn default_attach_timeout_ms() -> u64 {
 
 fn default_step_timeout_ms() -> u64 {
     DEFAULT_STEP_TIMEOUT_MS
-}
-
-fn default_image_threshold() -> f64 {
-    DEFAULT_IMAGE_THRESHOLD
 }
 
 fn default_true() -> bool {
@@ -337,93 +334,6 @@ pub struct DesktopPoint {
     /// Recorded target window size; replay refuses if the live window differs.
     #[serde(default)]
     pub window: Option<WindowSize>,
-}
-
-/// Window-relative rectangular search region (ROI) in pixels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(inline)]
-pub struct DesktopRegion {
-    /// Left edge of the search region in window-relative pixels.
-    #[schemars(extend("minimum" = 0))]
-    pub x: u32,
-    /// Top edge of the search region in window-relative pixels.
-    #[schemars(extend("minimum" = 0))]
-    pub y: u32,
-    /// Width of the search region in pixels.
-    #[schemars(extend("minimum" = 1))]
-    pub width: u32,
-    /// Height of the search region in pixels.
-    #[schemars(extend("minimum" = 1))]
-    pub height: u32,
-}
-
-/// Pixel offset relative to the center of a matched image template or OCR text box.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(inline)]
-pub struct DesktopOffset {
-    /// Horizontal offset in pixels (positive moves right, negative moves left).
-    #[serde(default)]
-    pub x: i32,
-    /// Vertical offset in pixels (positive moves down, negative moves up).
-    #[serde(default)]
-    pub y: i32,
-}
-
-/// Local zero-token PNG template anchor locator for custom-drawn surfaces.
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(inline)]
-pub struct ImageLocator {
-    /// Path to a PNG template image; relative paths resolve against the case directory.
-    #[schemars(extend("minLength" = 1))]
-    pub path: String,
-    /// Minimum ZNCC similarity score in `(0.0, 1.0]`. Defaults to `0.85`.
-    #[schemars(extend("exclusiveMinimum" = 0.0, "maximum" = 1.0))]
-    #[serde(default = "default_image_threshold")]
-    pub threshold: f64,
-    /// Optional window-relative search region (ROI) to narrow template search.
-    #[serde(default)]
-    pub region: Option<DesktopRegion>,
-    /// Optional pixel offset from the matched template center (for example clicking an input beside a label image).
-    #[serde(default)]
-    pub offset: Option<DesktopOffset>,
-    /// Optional template scales to search (for example `[0.8, 1.0, 1.25]` for DPI scaling). Defaults to `[1.0]`.
-    #[serde(default)]
-    pub scales: Option<Vec<f64>>,
-    /// Zero-based match index ordered by similarity score descending (ties broken top-to-bottom, left-to-right).
-    #[schemars(extend("minimum" = 0))]
-    #[serde(default)]
-    pub nth: Option<usize>,
-}
-
-/// Local zero-token OCR text locator for custom-drawn surfaces lacking accessibility text nodes.
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(inline)]
-pub struct OcrLocator {
-    /// Text to locate (case-insensitive substring match by default; optional in `desktop.read` to extract all text).
-    #[schemars(extend("minLength" = 1))]
-    #[serde(default)]
-    pub text: Option<String>,
-    /// Require an exact normalized text match instead of substring match. Defaults to false.
-    #[serde(default)]
-    pub exact: bool,
-    /// Optional language tag (BCP-47 such as `zh-Hans-CN`/`en-US`, or Tesseract code such as `chi_sim+eng`).
-    #[schemars(extend("minLength" = 1))]
-    #[serde(default)]
-    pub lang: Option<String>,
-    /// Optional window-relative search region (ROI) to crop before running OCR.
-    #[serde(default)]
-    pub region: Option<DesktopRegion>,
-    /// Optional pixel offset from the matched text box center.
-    #[serde(default)]
-    pub offset: Option<DesktopOffset>,
-    /// Zero-based match index in reading order (top-to-bottom, left-to-right). Defaults to `0`.
-    #[schemars(extend("minimum" = 0))]
-    #[serde(default)]
-    pub nth: Option<usize>,
 }
 
 /// Scope container locator for narrowing descendant control matches.
@@ -1193,58 +1103,12 @@ fn check_at_point(at: &DesktopPoint) -> Result<(), String> {
     Ok(())
 }
 
-fn check_region(field: &str, region: &DesktopRegion) -> Result<(), String> {
-    if region.width == 0 || region.height == 0 {
-        return Err(format!(
-            "invalid arguments: `{field}.width` and `{field}.height` must be at least 1"
-        ));
-    }
-    Ok(())
-}
-
 fn check_image_locator(image: &ImageLocator) -> Result<(), String> {
-    if image.path.trim().is_empty() {
-        return Err("invalid arguments: `image.path` must not be empty".to_string());
-    }
-    if !image.threshold.is_finite() || image.threshold <= 0.0 || image.threshold > 1.0 {
-        return Err(
-            "invalid arguments: `image.threshold` must be a finite number in (0.0, 1.0]"
-                .to_string(),
-        );
-    }
-    if let Some(region) = &image.region {
-        check_region("image.region", region)?;
-    }
-    if let Some(scales) = &image.scales {
-        if scales.is_empty() {
-            return Err("invalid arguments: `image.scales` must not be empty".to_string());
-        }
-        if scales.len() > MAX_IMAGE_SCALES {
-            return Err(format!(
-                "invalid arguments: `image.scales` may specify at most {MAX_IMAGE_SCALES} scales"
-            ));
-        }
-        for &s in scales {
-            if !s.is_finite() || !(0.25..=4.0).contains(&s) {
-                return Err(format!(
-                    "invalid arguments: `image.scales` entry `{s}` must be finite and within [0.25, 4.0]"
-                ));
-            }
-        }
-    }
-    Ok(())
+    vision::validate_image_locator(image)
 }
 
 fn check_ocr_locator(ocr: &OcrLocator, require_text: bool) -> Result<(), String> {
-    check_non_empty("ocr.text", &ocr.text)?;
-    check_non_empty("ocr.lang", &ocr.lang)?;
-    if require_text && ocr.text.is_none() {
-        return Err("invalid arguments: `ocr.text` is required".to_string());
-    }
-    if let Some(region) = &ocr.region {
-        check_region("ocr.region", region)?;
-    }
-    Ok(())
+    vision::validate_ocr_locator(ocr, require_text)
 }
 
 fn has_any_locator_parts(

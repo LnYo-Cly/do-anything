@@ -3622,6 +3622,24 @@ steps:
       clear: true
 ```
 
+#### Local zero-token visual locators (`image:` and `ocr:`)
+
+For `<canvas>`, WebGL, maps, or custom-rendered controls that expose no DOM or
+accessibility nodes, `browser.click`, `browser.wait`, and `browser.read` also
+accept the shared local zero-token `image:` (pure-Rust ZNCC template matching)
+and `ocr:` (Windows `Windows.Media.Ocr`, macOS Apple Vision, or `tesseract` CLI)
+locators:
+
+- `image: { path, threshold?, region?, offset?, scales?, nth? }` — matches a PNG
+  template (relative paths resolve against the case file directory) over the
+  masked viewport capture. On HiDPI pages (`device_scale_factor > 1`), matched
+  physical pixel bounds are automatically divided back into CSS coordinates for
+  clicking and `target_bounds`, and default `scales` search `[1.0, dpr]` so both
+  1x assets and screenshot crops match out of the box.
+- `ocr: { text?, exact?, lang?, region?, offset?, nth? }` — matches normalized
+  local OCR text (`text` required on `click`/`wait`; omit `text` on
+  `browser.read` to extract all visible text in the viewport or `region`).
+
 ### Android steps
 
 The `android.*` steps drive one Android device through the `adb` binary that is
@@ -3898,6 +3916,11 @@ a device are gated on `DA_TEST_ANDROID`, including the one that forces a failure
 and asserts the screenshot and the UI tree it wrote. With the variable unset
 those tests print why they skip; with `DA_TEST_ANDROID=1` a missing device fails
 the suite instead.
+
+`android.tap_on`, `android.wait` (supporting both `state: present` and
+`state: gone`), and `android.read` also accept the shared local zero-token
+`image:` and `ocr:` locators evaluated directly on `adb exec-out screencap -p`
+captures without invoking `uiautomator dump`.
 
 ### Desktop steps
 

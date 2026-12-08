@@ -58,6 +58,7 @@ use crate::core::session::{
     Evidence, MaskedSomCapture, MaskedSomMark, MaskedViewportCapture, Session, Sessions,
     SynthesizedTarget,
 };
+use crate::drivers::vision::{self, ImageLocator, OcrLocator, VisionOffset, ocr};
 
 /// Session kind the browser steps share.
 pub const SESSION_KIND: &str = "browser";
@@ -509,6 +510,7 @@ fn click_step() -> Result<StepDefinition, String> {
         &mut definition.args_schema,
         at_branch(&[json!({ "required": ["text"] })]),
     );
+    apply_vision_schema(&mut definition.args_schema, true, &["at"]);
     apply_dialog_schema(&mut definition.args_schema);
     definition.lint_warnings = coordinate_lint_warnings;
     Ok(definition)
@@ -626,10 +628,11 @@ fn press_step() -> Result<StepDefinition, String> {
 fn read_step() -> Result<StepDefinition, String> {
     let mut definition = locator_step::<ReadArgs>(
         STEP_NAMES[6],
-        "Returns the `text` of the element the locator names, plus its `value` when `attribute` is given.",
+        "Returns the `text` of the element the locator names (plus its `value` when `attribute` is given), or performs local zero-token `image:` template matching or `ocr:` text extraction.",
         validate_read,
         run_read,
     )?;
+    apply_vision_schema(&mut definition.args_schema, false, &["attribute"]);
     definition.check_retry = allow_retry;
     Ok(definition)
 }
@@ -709,6 +712,7 @@ fn wait_step(
             }
         }
     ]);
+    apply_vision_schema(&mut definition.args_schema, true, &["url_contains"]);
     Ok(definition)
 }
 
@@ -1074,6 +1078,72 @@ fn apply_at_schema(schema: &mut Value, at_branch: Value) {
         }
     }
     branches.push(at_branch);
+}
+
+/// Adds mutually-exclusive local zero-token `image:` and `ocr:` locator forms
+/// to a browser step schema.
+fn apply_vision_schema(schema: &mut Value, require_ocr_text: bool, extra_excluded: &[&str]) {
+    if let Value::Object(entries) = schema {
+        entries.remove("$defs");
+    }
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.insert("image".to_string(), vision::image_locator_schema());
+        properties.insert(
+            "ocr".to_string(),
+            vision::ocr_locator_schema(require_ocr_text),
+        );
+    }
+    let Some(branches) = schema.get_mut("oneOf").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for branch in branches.iter_mut() {
+        exclude_required_fields(branch, &["image", "ocr"]);
+    }
+    let mut base_excluded: Vec<&str> = vec![
+        "css", "xpath", "text", "role", "testid", "within", "nth", "name",
+    ];
+    base_excluded.extend_from_slice(extra_excluded);
+
+    let mut image_excluded: Vec<Value> = base_excluded
+        .iter()
+        .map(|f| json!({ "required": [f] }))
+        .collect();
+    image_excluded.push(json!({ "required": ["ocr"] }));
+    branches.push(json!({
+        "required": ["image"],
+        "not": { "anyOf": image_excluded }
+    }));
+
+    let mut ocr_excluded: Vec<Value> = base_excluded
+        .iter()
+        .map(|f| json!({ "required": [f] }))
+        .collect();
+    ocr_excluded.push(json!({ "required": ["image"] }));
+    branches.push(json!({
+        "required": ["ocr"],
+        "not": { "anyOf": ocr_excluded }
+    }));
+}
+
+fn exclude_required_fields(branch: &mut Value, fields: &[&str]) {
+    let Some(obj) = branch.as_object_mut() else {
+        return;
+    };
+    let mut clauses: Vec<Value> = fields.iter().map(|f| json!({ "required": [f] })).collect();
+    match obj.get_mut("not") {
+        Some(existing_not) => {
+            if let Some(any_of) = existing_not.get_mut("anyOf").and_then(Value::as_array_mut) {
+                any_of.extend(clauses);
+            } else {
+                let prev = existing_not.clone();
+                clauses.insert(0, prev);
+                *existing_not = json!({ "anyOf": clauses });
+            }
+        }
+        None => {
+            obj.insert("not".to_string(), json!({ "anyOf": clauses }));
+        }
+    }
 }
 
 /// One `oneOf` branch that accepts `at` alone, plus the extra combinations the
@@ -1492,6 +1562,12 @@ struct ClickArgs {
     /// for example a `<canvas>`. Cannot be combined with a locator.
     #[serde(default)]
     at: Option<AtArgs>,
+    /// Local zero-token PNG template anchor locator for `<canvas>` or visual targets.
+    #[serde(default)]
+    image: Option<ImageLocator>,
+    /// Local zero-token OCR text locator for `<canvas>` or visual targets.
+    #[serde(default)]
+    ocr: Option<OcrLocator>,
     /// Mouse button to click (`left`, `right`, or `middle`). Defaults to `left`.
     #[serde(default)]
     button: MouseButton,
@@ -1682,6 +1758,12 @@ struct WaitArgs {
     /// Text the current URL must contain.
     #[serde(default)]
     url_contains: Option<String>,
+    /// Local zero-token PNG template anchor locator.
+    #[serde(default)]
+    image: Option<ImageLocator>,
+    /// Local zero-token OCR text locator.
+    #[serde(default)]
+    ocr: Option<OcrLocator>,
     /// Container locator to narrow the search to a uniquely matched element.
     #[serde(default)]
     within: Option<Box<WithinArgs>>,
@@ -1749,6 +1831,12 @@ struct ReadArgs {
     #[schemars(extend("minLength" = 1))]
     #[serde(default)]
     attribute: Option<String>,
+    /// Local zero-token PNG template anchor locator.
+    #[serde(default)]
+    image: Option<ImageLocator>,
+    /// Local zero-token OCR text locator (omit `ocr.text` to extract all visible text).
+    #[serde(default)]
+    ocr: Option<OcrLocator>,
 }
 
 /// Arguments of `browser.switch_tab`.
@@ -3621,6 +3709,10 @@ enum WaitTarget {
     Element(ElementTarget),
     /// The current URL containing some text.
     Url(String),
+    /// A local zero-token PNG template match.
+    Image(ImageLocator),
+    /// A local zero-token OCR text match.
+    Ocr(OcrLocator),
 }
 
 impl WaitTarget {
@@ -3631,10 +3723,47 @@ impl WaitTarget {
             || args.text.is_some()
             || args.role.is_some()
             || args.testid.is_some();
-        if let Some(text) = args.url_contains.as_deref() {
-            if has_locator || args.name.is_some() || args.within.is_some() || args.nth.is_some() {
+        let has_modifiers = args.name.is_some() || args.within.is_some() || args.nth.is_some();
+        let modes = usize::from(has_locator || args.name.is_some())
+            + usize::from(args.url_contains.is_some())
+            + usize::from(args.image.is_some())
+            + usize::from(args.ocr.is_some());
+        if modes == 0 {
+            return Err(
+                "invalid arguments: give exactly one of `css`, `xpath`, `text`, `role`, `testid`, `url_contains`, `image` or `ocr`"
+                    .to_string(),
+            );
+        }
+        if modes > 1 {
+            return Err(
+                "invalid arguments: choose only one target mode in `browser.wait` (DOM locator, `url_contains`, `image`, or `ocr`)"
+                    .to_string(),
+            );
+        }
+        if let Some(image) = &args.image {
+            if has_modifiers {
                 return Err(
-                    "invalid arguments: `url_contains` cannot be combined with a locator or modifier (`within`, `nth`, `name`); give exactly one of `css`, `xpath`, `text`, `role`, `testid` and `url_contains`"
+                    "invalid arguments: `image` cannot be combined with `within`, `nth`, or `name`"
+                        .to_string(),
+                );
+            }
+            vision::validate_image_locator(image)?;
+            return Ok(Self::Image(image.clone()));
+        }
+        if let Some(ocr) = &args.ocr {
+            if has_modifiers {
+                return Err(
+                    "invalid arguments: `ocr` cannot be combined with `within`, `nth`, or `name`"
+                        .to_string(),
+                );
+            }
+            vision::validate_ocr_locator(ocr, true)?;
+            return Ok(Self::Ocr(ocr.clone()));
+        }
+        if let Some(text) = args.url_contains.as_deref() {
+            if has_modifiers {
+                return Err(
+                    "invalid arguments: `url_contains` cannot be combined with a locator or modifier (`within`, `nth`, `name`); give exactly one of `css`, `xpath`, `text`, `role`, `testid`, `url_contains`, `image` or `ocr`"
                         .to_string(),
                 );
             }
@@ -3642,12 +3771,6 @@ impl WaitTarget {
                 return Err("invalid arguments: `url_contains` must not be empty".to_string());
             }
             return Ok(Self::Url(text.to_string()));
-        }
-        if !has_locator && args.name.is_none() {
-            return Err(
-                "invalid arguments: give exactly one of `css`, `xpath`, `text`, `role`, `testid` and `url_contains`"
-                    .to_string(),
-            );
         }
         let locator = Locator::from_args(
             &args.css,
@@ -8941,6 +9064,9 @@ fn validate_click(args: &Value) -> Result<(), String> {
     if args.at.is_some() {
         return check_click_at(&args);
     }
+    if args.image.is_some() || args.ocr.is_some() {
+        return check_click_vision(&args);
+    }
     let locator = Locator::from_args(
         &args.css,
         &args.xpath,
@@ -8950,6 +9076,39 @@ fn validate_click(args: &Value) -> Result<(), String> {
         &args.testid,
     )?;
     ElementTarget::from_parts(locator, args.within.as_deref(), args.nth).map(|_| ())
+}
+
+fn check_click_vision(args: &ClickArgs) -> Result<(), String> {
+    if args.image.is_some() && args.ocr.is_some() {
+        return Err(
+            "invalid arguments: choose only one of `image` or `ocr` in `browser.click`".to_string(),
+        );
+    }
+    for (field, present) in [
+        ("css", args.css.is_some()),
+        ("xpath", args.xpath.is_some()),
+        ("text", args.text.is_some()),
+        ("role", args.role.is_some()),
+        ("testid", args.testid.is_some()),
+        ("name", args.name.is_some()),
+        ("within", args.within.is_some()),
+        ("nth", args.nth.is_some()),
+        ("at", args.at.is_some()),
+    ] {
+        if present {
+            let kind = if args.image.is_some() { "image" } else { "ocr" };
+            return Err(format!(
+                "invalid arguments: `{kind}` cannot be combined with `{field}` in `browser.click`"
+            ));
+        }
+    }
+    if let Some(image) = &args.image {
+        vision::validate_image_locator(image)?;
+    }
+    if let Some(ocr) = &args.ocr {
+        vision::validate_ocr_locator(ocr, true)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -9017,6 +9176,8 @@ fn check_click_at(args: &ClickArgs) -> Result<(), String> {
             ("name", args.name.is_some()),
             ("within", args.within.is_some()),
             ("nth", args.nth.is_some()),
+            ("image", args.image.is_some()),
+            ("ocr", args.ocr.is_some()),
         ],
     )
 }
@@ -9200,6 +9361,9 @@ fn validate_screenshot(args: &Value) -> Result<(), String> {
 fn validate_read(args: &Value) -> Result<(), String> {
     let args: ReadArgs = parse_for_validate(args)?;
     check_timeout(args.timeout_ms)?;
+    if args.image.is_some() || args.ocr.is_some() {
+        return check_read_vision(&args);
+    }
     let locator = Locator::from_args(
         &args.css,
         &args.xpath,
@@ -9213,6 +9377,39 @@ fn validate_read(args: &Value) -> Result<(), String> {
         && attribute.trim().is_empty()
     {
         return Err("invalid arguments: `attribute` must not be empty".to_string());
+    }
+    Ok(())
+}
+
+fn check_read_vision(args: &ReadArgs) -> Result<(), String> {
+    if args.image.is_some() && args.ocr.is_some() {
+        return Err(
+            "invalid arguments: choose only one of `image` or `ocr` in `browser.read`".to_string(),
+        );
+    }
+    for (field, present) in [
+        ("css", args.css.is_some()),
+        ("xpath", args.xpath.is_some()),
+        ("text", args.text.is_some()),
+        ("role", args.role.is_some()),
+        ("testid", args.testid.is_some()),
+        ("name", args.name.is_some()),
+        ("within", args.within.is_some()),
+        ("nth", args.nth.is_some()),
+        ("attribute", args.attribute.is_some()),
+    ] {
+        if present {
+            let kind = if args.image.is_some() { "image" } else { "ocr" };
+            return Err(format!(
+                "invalid arguments: `{kind}` cannot be combined with `{field}` in `browser.read`"
+            ));
+        }
+    }
+    if let Some(image) = &args.image {
+        vision::validate_image_locator(image)?;
+    }
+    if let Some(ocr) = &args.ocr {
+        vision::validate_ocr_locator(ocr, false)?;
     }
     Ok(())
 }
@@ -9993,6 +10190,35 @@ fn run_click(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> 
             &mut dialog,
         );
     }
+    if args.image.is_some() || args.ocr.is_some() {
+        check_click_vision(&args).map_err(StepError::InvalidArguments)?;
+        let deadline = Deadline::after(Duration::from_millis(args.timeout_ms));
+        let mut dialog = DialogContext::from_arg(args.dialog.as_ref());
+        if let Some(image) = &args.image {
+            let template_path = resolve_path(&image.path, sessions);
+            let session = session(sessions)?;
+            return click_visual_image(
+                session,
+                &template_path,
+                image,
+                args.button,
+                args.count,
+                deadline,
+                &mut dialog,
+            );
+        }
+        if let Some(ocr_loc) = &args.ocr {
+            let session = session(sessions)?;
+            return click_visual_ocr(
+                session,
+                ocr_loc,
+                args.button,
+                args.count,
+                deadline,
+                &mut dialog,
+            );
+        }
+    }
     let locator = Locator::from_args(
         &args.css,
         &args.xpath,
@@ -10764,6 +10990,429 @@ fn click_at(
     Ok(attach_dialog(coordinate_result(at, width, height), dialog))
 }
 
+struct BrowserVisualFrame {
+    scene: vision::RgbaImage,
+    css_width: u32,
+    css_height: u32,
+    scale_x: f64,
+    scale_y: f64,
+}
+
+fn capture_browser_visual_frame(
+    session: &mut BrowserSession,
+    deadline: Deadline,
+    dialog: &mut DialogContext,
+) -> Result<BrowserVisualFrame, StepError> {
+    let clip = session.viewport_capture_clip(deadline, dialog)?;
+    let png = session.capture_masked_png(deadline)?;
+    let scene = vision::decode_png(&png).map_err(|err| {
+        StepError::Execution(format!(
+            "failed to decode captured browser viewport PNG: {err}"
+        ))
+    })?;
+    let scale_x = (f64::from(scene.width) / f64::from(clip.width.max(1))).max(0.01);
+    let scale_y = (f64::from(scene.height) / f64::from(clip.height.max(1))).max(0.01);
+    Ok(BrowserVisualFrame {
+        scene,
+        css_width: clip.width,
+        css_height: clip.height,
+        scale_x,
+        scale_y,
+    })
+}
+
+fn browser_image_scales(locator: &ImageLocator, dpr: f64) -> Vec<f64> {
+    if let Some(scales) = &locator.scales {
+        return scales.clone();
+    }
+    if (dpr - 1.0).abs() > 0.02 && (0.25..=4.0).contains(&dpr) {
+        vec![1.0, dpr]
+    } else {
+        vec![1.0]
+    }
+}
+
+fn poll_browser_image_match(
+    session: &mut BrowserSession,
+    template_path: &Path,
+    locator: &ImageLocator,
+    deadline: Deadline,
+    dialog: &mut DialogContext,
+) -> Result<(vision::ImageMatch, usize, BrowserVisualFrame), StepError> {
+    let template = vision::load_template_image(template_path)?;
+    let display_path = paths::display(template_path);
+    let nth = locator.nth.unwrap_or(0);
+    loop {
+        let frame = capture_browser_visual_frame(session, deadline, dialog)?;
+        let pixel_region = locator.region.map(|r| {
+            vision::scale_region_to_pixels(
+                r,
+                frame.scale_x,
+                frame.scale_y,
+                frame.scene.width,
+                frame.scene.height,
+            )
+        });
+        let scales = browser_image_scales(locator, frame.scale_x);
+        let res = vision::match_template_rgba(
+            &frame.scene,
+            &template,
+            locator.threshold,
+            pixel_region,
+            &scales,
+        )
+        .map_err(StepError::Execution)?;
+        if let Some(chosen) = res.matches.get(nth).cloned() {
+            return Ok((chosen, res.matches.len(), frame));
+        }
+        if deadline.passed() {
+            if !res.any_scale_fit {
+                return Err(StepError::Timeout(format!(
+                    "timed out after {}ms matching image template `{display_path}`: template ({}x{}) is larger than the searched viewport/region ({}x{})",
+                    deadline.timeout_ms(),
+                    template.width,
+                    template.height,
+                    frame.scene.width,
+                    frame.scene.height
+                )));
+            }
+            if !res.matches.is_empty() {
+                return Err(StepError::Timeout(format!(
+                    "timed out after {}ms matching image template `{display_path}` at nth={nth}: only {} match(es) met threshold {:.2} (best_score={:.3})",
+                    deadline.timeout_ms(),
+                    res.matches.len(),
+                    locator.threshold,
+                    res.best_score
+                )));
+            }
+            return Err(StepError::Timeout(format!(
+                "timed out after {}ms matching image template `{display_path}` (threshold={:.2}, best_score={:.3})",
+                deadline.timeout_ms(),
+                locator.threshold,
+                res.best_score
+            )));
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn poll_browser_ocr_match(
+    session: &mut BrowserSession,
+    locator: &OcrLocator,
+    query: &str,
+    deadline: Deadline,
+    dialog: &mut DialogContext,
+) -> Result<(ocr::OcrMatch, usize, String, BrowserVisualFrame), StepError> {
+    let nth = locator.nth.unwrap_or(0);
+    loop {
+        let frame = capture_browser_visual_frame(session, deadline, dialog)?;
+        let pixel_region = locator.region.map(|r| {
+            vision::scale_region_to_pixels(
+                r,
+                frame.scale_x,
+                frame.scale_y,
+                frame.scene.width,
+                frame.scene.height,
+            )
+        });
+        let doc = ocr::recognize_rgba(&frame.scene, pixel_region, locator.lang.as_deref())?;
+        let matches = ocr::match_ocr_document(&doc, query, locator.exact);
+        if let Some(chosen) = matches.get(nth).cloned() {
+            return Ok((chosen, matches.len(), doc.engine, frame));
+        }
+        if deadline.passed() {
+            let preview = vision::summarize_ocr_preview(&doc.text);
+            if !matches.is_empty() {
+                return Err(StepError::Timeout(format!(
+                    "timed out after {}ms locating OCR text `{query}` at nth={nth} (engine={}, found {} match(es))",
+                    deadline.timeout_ms(),
+                    doc.engine,
+                    matches.len()
+                )));
+            }
+            return Err(StepError::Timeout(format!(
+                "timed out after {}ms locating OCR text `{query}` (engine={}, recognized: {preview})",
+                deadline.timeout_ms(),
+                doc.engine
+            )));
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn css_box_and_click_point(
+    px: u32,
+    py: u32,
+    pw: u32,
+    ph: u32,
+    offset: Option<VisionOffset>,
+    frame: &BrowserVisualFrame,
+) -> Result<(f64, f64, f64, f64, f64, f64), StepError> {
+    let css_x = f64::from(px) / frame.scale_x;
+    let css_y = f64::from(py) / frame.scale_y;
+    let css_w = f64::from(pw) / frame.scale_x;
+    let css_h = f64::from(ph) / frame.scale_y;
+    let (ox, oy) = offset.map(|o| (o.x, o.y)).unwrap_or((0, 0));
+    let click_x = css_x + css_w / 2.0 + f64::from(ox);
+    let click_y = css_y + css_h / 2.0 + f64::from(oy);
+    if !click_x.is_finite()
+        || !click_y.is_finite()
+        || click_x < 0.0
+        || click_y < 0.0
+        || click_x > f64::from(frame.css_width)
+        || click_y > f64::from(frame.css_height)
+    {
+        return Err(StepError::Execution(format!(
+            "visual target point ({click_x:.1}, {click_y:.1}) after offset ({ox}, {oy}) lies outside CSS viewport ({}x{})",
+            frame.css_width, frame.css_height
+        )));
+    }
+    Ok((css_x, css_y, css_w, css_h, click_x, click_y))
+}
+
+fn browser_visual_bounds_json(
+    css_x: f64,
+    css_y: f64,
+    css_w: f64,
+    css_h: f64,
+    click_x: f64,
+    click_y: f64,
+    frame: &BrowserVisualFrame,
+) -> Value {
+    json!({
+        "x": css_x,
+        "y": css_y,
+        "width": css_w,
+        "height": css_h,
+        "point": { "x": click_x, "y": click_y },
+        "viewport": { "width": frame.css_width, "height": frame.css_height },
+    })
+}
+
+fn read_checked_url(
+    session: &mut BrowserSession,
+    deadline: Deadline,
+    dialog: &mut DialogContext,
+) -> Result<String, StepError> {
+    let scope = session.scope();
+    let connection = session.connection_mut()?;
+    let url = page_evaluate(connection, &scope, "location.href", deadline, dialog)
+        .map_err(|failure| failure.environment("could not read the current URL"))?;
+    let url_text = url.as_str().unwrap_or_default().to_string();
+    if let Err(err) = session.ensure_origin_allowed(&url_text) {
+        if url_text == "about:blank" {
+            session.snapshot_pending = false;
+        } else {
+            session.neutralize_disallowed_page();
+        }
+        return Err(err);
+    }
+    Ok(url_text)
+}
+
+fn click_visual_image(
+    session: &mut BrowserSession,
+    template_path: &Path,
+    locator: &ImageLocator,
+    button: MouseButton,
+    count: u32,
+    deadline: Deadline,
+    dialog: &mut DialogContext,
+) -> Result<Value, StepError> {
+    let (matched, match_count, frame) =
+        poll_browser_image_match(session, template_path, locator, deadline, dialog)?;
+    let (css_x, css_y, css_w, css_h, click_x, click_y) = css_box_and_click_point(
+        matched.x,
+        matched.y,
+        matched.width,
+        matched.height,
+        locator.offset,
+        &frame,
+    )?;
+    let at = AtArgs {
+        x: click_x,
+        y: click_y,
+        viewport: None,
+    };
+    dispatch_pointer_click(session, &at, button, count, deadline, dialog)?;
+    settle_post_click_frames(session, deadline, dialog)?;
+    session.ensure_current_page_origin_allowed_with_dialog(dialog)?;
+    session.last_target_bounds = Some(browser_visual_bounds_json(
+        css_x, css_y, css_w, css_h, click_x, click_y, &frame,
+    ));
+    let mut image_meta =
+        vision::image_match_json(&paths::display(template_path), &matched, match_count);
+    image_meta["css_bounds"] = json!({
+        "x": coordinate_number(css_x),
+        "y": coordinate_number(css_y),
+        "width": coordinate_number(css_w),
+        "height": coordinate_number(css_h),
+    });
+    Ok(attach_dialog(
+        json!({
+            "x": coordinate_number(click_x),
+            "y": coordinate_number(click_y),
+            "viewport": { "width": frame.css_width, "height": frame.css_height },
+            "dpr": frame.scale_x,
+            "image": image_meta,
+        }),
+        dialog,
+    ))
+}
+
+fn click_visual_ocr(
+    session: &mut BrowserSession,
+    locator: &OcrLocator,
+    button: MouseButton,
+    count: u32,
+    deadline: Deadline,
+    dialog: &mut DialogContext,
+) -> Result<Value, StepError> {
+    let query = locator.text.as_deref().ok_or_else(|| {
+        StepError::InvalidArguments("invalid arguments: `ocr.text` is required".to_string())
+    })?;
+    let (matched, match_count, engine, frame) =
+        poll_browser_ocr_match(session, locator, query, deadline, dialog)?;
+    let (css_x, css_y, css_w, css_h, click_x, click_y) = css_box_and_click_point(
+        matched.bounds.x,
+        matched.bounds.y,
+        matched.bounds.width,
+        matched.bounds.height,
+        locator.offset,
+        &frame,
+    )?;
+    let at = AtArgs {
+        x: click_x,
+        y: click_y,
+        viewport: None,
+    };
+    dispatch_pointer_click(session, &at, button, count, deadline, dialog)?;
+    settle_post_click_frames(session, deadline, dialog)?;
+    session.ensure_current_page_origin_allowed_with_dialog(dialog)?;
+    session.last_target_bounds = Some(browser_visual_bounds_json(
+        css_x, css_y, css_w, css_h, click_x, click_y, &frame,
+    ));
+    let mut ocr_meta = vision::ocr_match_json(&engine, &matched, match_count);
+    ocr_meta["css_bounds"] = json!({
+        "x": coordinate_number(css_x),
+        "y": coordinate_number(css_y),
+        "width": coordinate_number(css_w),
+        "height": coordinate_number(css_h),
+    });
+    Ok(attach_dialog(
+        json!({
+            "x": coordinate_number(click_x),
+            "y": coordinate_number(click_y),
+            "text": matched.text,
+            "viewport": { "width": frame.css_width, "height": frame.css_height },
+            "dpr": frame.scale_x,
+            "ocr": ocr_meta,
+        }),
+        dialog,
+    ))
+}
+
+fn wait_visual_image(
+    session: &mut BrowserSession,
+    template_path: &Path,
+    locator: &ImageLocator,
+    deadline: Deadline,
+    dialog: &mut DialogContext,
+) -> Result<Value, StepError> {
+    let (matched, match_count, frame) =
+        poll_browser_image_match(session, template_path, locator, deadline, dialog)?;
+    let url = read_checked_url(session, deadline, dialog)?;
+    let mut image_meta =
+        vision::image_match_json(&paths::display(template_path), &matched, match_count);
+    image_meta["css_bounds"] = json!({
+        "x": coordinate_number(f64::from(matched.x) / frame.scale_x),
+        "y": coordinate_number(f64::from(matched.y) / frame.scale_y),
+        "width": coordinate_number(f64::from(matched.width) / frame.scale_x),
+        "height": coordinate_number(f64::from(matched.height) / frame.scale_y),
+    });
+    Ok(attach_dialog(
+        json!({
+            "url": url,
+            "viewport": { "width": frame.css_width, "height": frame.css_height },
+            "dpr": frame.scale_x,
+            "image": image_meta,
+        }),
+        dialog,
+    ))
+}
+
+fn wait_visual_ocr(
+    session: &mut BrowserSession,
+    locator: &OcrLocator,
+    deadline: Deadline,
+    dialog: &mut DialogContext,
+) -> Result<Value, StepError> {
+    let query = locator.text.as_deref().ok_or_else(|| {
+        StepError::InvalidArguments("invalid arguments: `ocr.text` is required".to_string())
+    })?;
+    let (matched, match_count, engine, frame) =
+        poll_browser_ocr_match(session, locator, query, deadline, dialog)?;
+    let url = read_checked_url(session, deadline, dialog)?;
+    let mut ocr_meta = vision::ocr_match_json(&engine, &matched, match_count);
+    ocr_meta["css_bounds"] = json!({
+        "x": coordinate_number(f64::from(matched.bounds.x) / frame.scale_x),
+        "y": coordinate_number(f64::from(matched.bounds.y) / frame.scale_y),
+        "width": coordinate_number(f64::from(matched.bounds.width) / frame.scale_x),
+        "height": coordinate_number(f64::from(matched.bounds.height) / frame.scale_y),
+    });
+    Ok(attach_dialog(
+        json!({
+            "url": url,
+            "text": matched.text,
+            "viewport": { "width": frame.css_width, "height": frame.css_height },
+            "dpr": frame.scale_x,
+            "ocr": ocr_meta,
+        }),
+        dialog,
+    ))
+}
+
+fn read_visual_image(
+    session: &mut BrowserSession,
+    template_path: &Path,
+    locator: &ImageLocator,
+    deadline: Deadline,
+    dialog: &mut DialogContext,
+) -> Result<Value, StepError> {
+    wait_visual_image(session, template_path, locator, deadline, dialog)
+}
+
+fn read_visual_ocr(
+    session: &mut BrowserSession,
+    locator: &OcrLocator,
+    deadline: Deadline,
+    dialog: &mut DialogContext,
+) -> Result<Value, StepError> {
+    if locator.text.is_some() {
+        return wait_visual_ocr(session, locator, deadline, dialog);
+    }
+    let frame = capture_browser_visual_frame(session, deadline, dialog)?;
+    let pixel_region = locator.region.map(|r| {
+        vision::scale_region_to_pixels(
+            r,
+            frame.scale_x,
+            frame.scale_y,
+            frame.scene.width,
+            frame.scene.height,
+        )
+    });
+    let doc = ocr::recognize_rgba(&frame.scene, pixel_region, locator.lang.as_deref())?;
+    let url = read_checked_url(session, deadline, dialog)?;
+    Ok(json!({
+        "url": url,
+        "engine": doc.engine,
+        "text": doc.text,
+        "lines": doc.lines,
+        "viewport": { "width": frame.css_width, "height": frame.css_height },
+        "dpr": frame.scale_x,
+    }))
+}
+
 /// Clicks explicit viewport coordinates to focus the target, then types `text`.
 fn type_at(
     session: &mut BrowserSession,
@@ -10973,27 +11622,49 @@ fn run_wait(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
     let target = WaitTarget::from_args(&args).map_err(StepError::InvalidArguments)?;
     let deadline = Deadline::after(Duration::from_millis(args.timeout_ms));
     let mut dialog = DialogContext::from_arg(args.dialog.as_ref());
-    let session = session(sessions)?;
-    let url = match target {
+    match target {
+        WaitTarget::Image(image) => {
+            let template_path = resolve_path(&image.path, sessions);
+            let session = session(sessions)?;
+            wait_visual_image(session, &template_path, &image, deadline, &mut dialog)
+        }
+        WaitTarget::Ocr(ocr_loc) => {
+            let session = session(sessions)?;
+            wait_visual_ocr(session, &ocr_loc, deadline, &mut dialog)
+        }
         WaitTarget::Element(target) => {
+            let session = session(sessions)?;
             session.locate_target(&target, deadline, &mut dialog)?;
             let scope = session.scope();
             let connection = session.connection_mut()?;
-            page_evaluate(connection, &scope, "location.href", deadline, &mut dialog)
-                .map_err(|failure| failure.environment("could not read the current URL"))?
+            let url = page_evaluate(connection, &scope, "location.href", deadline, &mut dialog)
+                .map_err(|failure| failure.environment("could not read the current URL"))?;
+            let url_text = url.as_str().unwrap_or_default();
+            if let Err(err) = session.ensure_origin_allowed(url_text) {
+                if url_text == "about:blank" {
+                    session.snapshot_pending = false;
+                } else {
+                    session.neutralize_disallowed_page();
+                }
+                return Err(err);
+            }
+            Ok(attach_dialog(json!({ "url": url_text }), &mut dialog))
         }
-        WaitTarget::Url(wanted) => wait_for_url(session, &wanted, deadline, &mut dialog)?,
-    };
-    let url_text = url.as_str().unwrap_or_default();
-    if let Err(err) = session.ensure_origin_allowed(url_text) {
-        if url_text == "about:blank" {
-            session.snapshot_pending = false;
-        } else {
-            session.neutralize_disallowed_page();
+        WaitTarget::Url(wanted) => {
+            let session = session(sessions)?;
+            let url = wait_for_url(session, &wanted, deadline, &mut dialog)?;
+            let url_text = url.as_str().unwrap_or_default();
+            if let Err(err) = session.ensure_origin_allowed(url_text) {
+                if url_text == "about:blank" {
+                    session.snapshot_pending = false;
+                } else {
+                    session.neutralize_disallowed_page();
+                }
+                return Err(err);
+            }
+            Ok(attach_dialog(json!({ "url": url_text }), &mut dialog))
         }
-        return Err(err);
     }
-    Ok(attach_dialog(json!({ "url": url_text }), &mut dialog))
 }
 
 /// Waits until the page's URL contains `wanted`.
@@ -11122,6 +11793,20 @@ fn run_read(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
     }
     let args: ReadArgs = parse(args)?;
     check_timeout(args.timeout_ms).map_err(StepError::InvalidArguments)?;
+    if args.image.is_some() || args.ocr.is_some() {
+        check_read_vision(&args).map_err(StepError::InvalidArguments)?;
+        let deadline = Deadline::after(Duration::from_millis(args.timeout_ms));
+        let mut dialog = DialogContext::fail_fast();
+        if let Some(image) = &args.image {
+            let template_path = resolve_path(&image.path, sessions);
+            let session = session(sessions)?;
+            return read_visual_image(session, &template_path, image, deadline, &mut dialog);
+        }
+        if let Some(ocr_loc) = &args.ocr {
+            let session = session(sessions)?;
+            return read_visual_ocr(session, ocr_loc, deadline, &mut dialog);
+        }
+    }
     let locator = Locator::from_args(
         &args.css,
         &args.xpath,
@@ -13319,12 +14004,13 @@ mod tests {
             let branches = definition.args_schema["oneOf"]
                 .as_array()
                 .unwrap_or_else(|| panic!("`{step}` must declare oneOf"));
-            // Five locator forms, plus the `at` coordinate form where a step
-            // supports it.
+            // Five locator forms, plus `at` and local zero-token `image`/`ocr`
+            // forms where a step supports them.
             let coordinate_branches = usize::from(matches!(step, "browser.click" | "browser.type"));
+            let vision_branches = 2 * usize::from(matches!(step, "browser.click" | "browser.read"));
             assert_eq!(
                 branches.len(),
-                5 + coordinate_branches,
+                5 + coordinate_branches + vision_branches,
                 "`{step}`: {branches:?}"
             );
             for property in ["css", "xpath", "text", "role", "name", "testid"] {
@@ -13573,7 +14259,7 @@ mod tests {
         let branches = definition.args_schema["oneOf"]
             .as_array()
             .expect("`browser.wait` must declare oneOf");
-        assert_eq!(branches.len(), 6, "{branches:?}");
+        assert_eq!(branches.len(), 8, "{branches:?}");
 
         for args in [
             json!({"css": "#late"}),
@@ -13582,6 +14268,8 @@ mod tests {
             json!({"role": "button", "name": "Later"}),
             json!({"testid": "late"}),
             json!({"url_contains": "/done"}),
+            json!({"image": {"path": "btn.png"}}),
+            json!({"ocr": {"text": "Ready"}}),
         ] {
             assert!(
                 definition.validate(&args).is_ok(),
@@ -14101,7 +14789,9 @@ mod tests {
                 .as_array()
                 .unwrap_or_else(|| panic!("`{step}` must declare oneOf"));
             let expected_branches = match step {
-                "browser.wait" | "browser.click" | "browser.type" => 6,
+                "browser.wait" | "browser.click" => 8,
+                "browser.read" => 7,
+                "browser.type" => 6,
                 _ => 5,
             };
             assert_eq!(branches.len(), expected_branches, "`{step}`: {branches:?}");
