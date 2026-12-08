@@ -1037,6 +1037,7 @@ impl CaseBuilder {
             layer: self.layer,
             tags: self.tags,
             observe,
+            on_overlay: Vec::new(),
             steps,
             finally,
         };

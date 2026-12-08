@@ -11,7 +11,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::core::case::DEFAULT_RETRY_INTERVAL_MS;
+use crate::core::case::{DEFAULT_OVERLAY_MAX_TRIGGERS, DEFAULT_RETRY_INTERVAL_MS};
 use crate::core::registry::{ObserverRef, Registry, StepRef};
 
 /// Builds a JSON Schema for one case file.
@@ -37,10 +37,12 @@ pub fn case_schema(registry: &Registry) -> Value {
     // An empty `oneOf` is not a valid schema, and a build without registered
     // steps must still produce a legal document. `false` accepts no step,
     // which is exactly what `da run` does with no driver.
-    let step_items = if branches.is_empty() {
-        Value::Bool(false)
+    let (step_items, overlay_items) = if branches.is_empty() {
+        (Value::Bool(false), Value::Bool(false))
     } else {
-        json!({ "oneOf": branches })
+        let items = json!({ "oneOf": branches });
+        definitions.insert("overlay_rule".to_string(), overlay_rule_schema(&items));
+        (items, json!({ "$ref": "#/$defs/overlay_rule" }))
     };
 
     let mut observer_branches = Vec::new();
@@ -114,6 +116,12 @@ pub fn case_schema(registry: &Registry) -> Value {
                 },
                 "additionalProperties": observation_items
             },
+            "on_overlay": {
+                "type": "array",
+                "description": "Reactive overlay-dismissal rules evaluated only when a main step fails with an execution or timeout error.",
+                "minItems": 1,
+                "items": overlay_items
+            },
             "steps": {
                 "type": "array",
                 "description": "Steps executed in order until one fails.",
@@ -181,6 +189,65 @@ fn observation_branch(name: &str) -> Value {
         "additionalProperties": false,
         "required": [name],
         "properties": Value::Object(properties)
+    })
+}
+
+/// Schema for one reactive `on_overlay` rule.
+fn overlay_rule_schema(step_items: &Value) -> Value {
+    let when_schema = if step_items == &Value::Bool(false) {
+        Value::Bool(false)
+    } else {
+        json!({
+            "description": "Probe step checked when a main step fails with execution or timeout. Must not use `save` or `optional: true`.",
+            "allOf": [
+                step_items.clone(),
+                { "not": { "required": ["save"] } },
+                {
+                    "not": {
+                        "required": ["optional"],
+                        "properties": { "optional": { "const": true } }
+                    }
+                }
+            ]
+        })
+    };
+    let do_step_schema = if step_items == &Value::Bool(false) {
+        Value::Bool(false)
+    } else {
+        json!({
+            "description": "Dismiss step executed when `when` matches. Must not use `save`.",
+            "allOf": [
+                step_items.clone(),
+                { "not": { "required": ["save"] } }
+            ]
+        })
+    };
+
+    json!({
+        "type": "object",
+        "description": "One reactive overlay-dismissal rule: probe with `when` and dismiss with `do`.",
+        "additionalProperties": false,
+        "required": ["name", "when", "do"],
+        "properties": {
+            "name": {
+                "type": "string",
+                "pattern": "\\S",
+                "description": "Unique human-readable rule name shown in reports."
+            },
+            "when": when_schema,
+            "do": {
+                "type": "array",
+                "description": "Dismiss steps executed in order when `when` matches.",
+                "minItems": 1,
+                "items": do_step_schema
+            },
+            "max_triggers": {
+                "type": "integer",
+                "minimum": 1,
+                "default": DEFAULT_OVERLAY_MAX_TRIGGERS,
+                "description": "Maximum number of times this rule may fire within one case attempt."
+            }
+        }
     })
 }
 

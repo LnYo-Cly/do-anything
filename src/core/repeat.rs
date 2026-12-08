@@ -312,6 +312,7 @@ mod tests {
                 target_bounds: None,
                 saved: BTreeMap::new(),
                 assertions: Vec::new(),
+                overlays_dismissed: Vec::new(),
                 error: error.clone(),
             }],
             finally: Vec::new(),
