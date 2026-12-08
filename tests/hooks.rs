@@ -75,7 +75,8 @@ fn append_line(log: &str, line: &str) {
         .append(true)
         .open(log)
         .expect("open log");
-    writeln!(f, "{line}").expect("write log");
+    let buf = format!("{line}\n");
+    f.write_all(buf.as_bytes()).expect("write log");
 }
 
 fn main() {
