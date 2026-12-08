@@ -2748,6 +2748,7 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
             if uses_mobile_tap_contract(effective_registry.as_ref(), &session_kind) {
                 (
                     mobile_visual_tap_step_json(
+                        effective_registry.as_ref(),
                         &session_kind,
                         outcome.x,
                         outcome.y,
@@ -3612,11 +3613,11 @@ fn handle_extract(req: ExtractRequest, registry: &Registry) -> SessionResponse {
 
 fn uses_mobile_tap_contract(registry: &Registry, session_kind: &str) -> bool {
     !matches!(session_kind, "browser" | "desktop" | "session")
-        && registry.get(&format!("{session_kind}.tap_on")).is_some()
         && registry.get(&format!("{session_kind}.tap")).is_some()
 }
 
 fn mobile_visual_tap_step_json(
+    registry: &Registry,
     session_kind: &str,
     x: f64,
     y: f64,
@@ -3625,6 +3626,7 @@ fn mobile_visual_tap_step_json(
     let mut outer = Map::new();
     if let Some(target) = synth
         && target.locator.is_object()
+        && registry.get(&format!("{session_kind}.tap_on")).is_some()
     {
         outer.insert(format!("{session_kind}.tap_on"), target.locator.clone());
         return Value::Object(outer);
@@ -3704,7 +3706,8 @@ fn act_probe_visual_point_step(
     let (viewport, at_value, _, _) = build_at_value(session_kind, x, y, width, height);
 
     if is_mobile {
-        let tap_json = mobile_visual_tap_step_json(session_kind, x, y, synth_target.as_ref());
+        let tap_json =
+            mobile_visual_tap_step_json(registry, session_kind, x, y, synth_target.as_ref());
         let tap_step =
             case::parse_single_step(&tap_json.to_string()).map_err(HookError::Environment)?;
         let followup = match text {
