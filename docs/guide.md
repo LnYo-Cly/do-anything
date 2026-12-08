@@ -216,8 +216,11 @@ da run cases/ --bundle-dir /tmp/da-failures
 da run cases/ --no-bundle
 da run cases/ --record evidence/
 da run cases/ --record evidence/ --trace-steps
+da run cases/ --record evidence/ --summary-md summary.md
 da report evidence/
-da report evidence/ -o evidence.html --shareable
+da report evidence/ -o evidence.html --shareable --summary-md summary.md
+da doctor
+da --output json doctor --check browser --check model
 da --output json run cases/
 da lint cases/
 da lint cases/ --var token=abc
@@ -4278,6 +4281,38 @@ It writes `<directory>/report.html` by default, or the file named by
 `-o <file.html>`, and reports the path and counts on standard output. Use
 `--output json` for one JSON object. A missing directory, or a directory with no
 complete case or session, is a usage error (exit 2).
+
+The generated `report.html` supports offline URL hash deep links so CI summaries
+and teammates can jump straight to a failing step:
+
+- `report.html#step=last-error` (or `#runner-step=last-error`): selects the first
+  failing case and jumps to its last failed or errored step.
+- `report.html#case=2&step=last-error` (or `#case=failing-checkout&step=3`):
+  selects a case by 1-based position, `case-N` id, or slug and jumps to the
+  requested step.
+
+Pass `--summary-md <FILE>` (and optional `--report-link <URL_OR_PATH>`) to
+either `da run` or `da report` to emit a compact, secret-redacted Markdown
+summary table with `#case=<N>&step=last-error` links ready for GitHub Actions
+`$GITHUB_STEP_SUMMARY` or PR comments.
+
+### Preflight diagnostics (`da doctor`)
+
+`da doctor` inspects compiled drivers, local browser/device/OCR tooling, and
+model configuration:
+
+```sh
+da doctor
+da --output json doctor --check drivers --check browser
+da doctor --verify-model --model openai::gpt-4o-mini
+```
+
+By default `da doctor` runs strictly offline with zero network calls and zero
+model tokens. Pass `--verify-model` alongside `--model` or `--model-hook` to
+execute one minimal text-only connectivity probe and report latency and token
+usage. Exit codes follow the standard contract: `0` when healthy, `2` on
+invalid check names or `--verify-model` without a model, `4` when a blocking
+environment check fails, and `5` when model verification times out.
 
 UI interaction steps (`browser.click`, `browser.hover`, `browser.type`,
 `browser.drag`, coordinate `at:` steps, `desktop.click`, `desktop.type`,

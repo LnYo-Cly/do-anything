@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use crate::core::output::ReportSummary;
+use crate::core::output::{ReportSummary, SummaryCaseRow, render_report_summary_markdown};
 use crate::core::paths;
 use crate::exit::ExitCode;
 
@@ -47,6 +47,7 @@ const CONTENT_SECURITY_POLICY: &str =
 pub struct Report {
     html: String,
     summary: ReportSummary,
+    summary_rows: Vec<SummaryCaseRow>,
 }
 
 impl Report {
@@ -60,6 +61,11 @@ impl Report {
         &self.summary
     }
 
+    /// Renders a concise Markdown summary suitable for PR comments and CI job summaries.
+    pub fn summary_markdown(&self, report_link: Option<&str>) -> String {
+        render_report_summary_markdown(&self.summary, &self.summary_rows, report_link)
+    }
+
     /// Writes the document as UTF-8.
     pub fn write(&self, path: &Path) -> Result<(), ReportError> {
         fs::write(path, self.html.as_bytes()).map_err(|error| {
@@ -69,6 +75,32 @@ impl Report {
             ))
         })
     }
+}
+
+/// Derives a URL-safe ASCII slug for a case name used in `data-case-slug` deep links.
+pub fn case_slug(name: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_end_matches('-');
+    if trimmed.is_empty() {
+        "case".to_string()
+    } else {
+        trimmed.chars().take(64).collect()
+    }
+}
+
+/// Returns the URL fragment that jumps directly to the last failed step of `case_index` (0-based).
+pub fn failure_anchor(case_index: usize) -> String {
+    format!("#case={}&step=last-error", case_index + 1)
 }
 
 /// Why a report could not be read or written.
@@ -167,7 +199,64 @@ pub fn build(directory: &Path, shareable: bool) -> Result<Report, ReportError> {
         images_omitted: budget.omitted,
         bytes: html.len(),
     };
-    Ok(Report { html, summary })
+    let summary_rows: Vec<SummaryCaseRow> = cases
+        .iter()
+        .enumerate()
+        .map(|(idx, case)| SummaryCaseRow {
+            position: idx + 1,
+            name: case.name(),
+            file: case
+                .report
+                .get("file")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| paths::display(&case.directory)),
+            status: case.status(),
+            attempts: case
+                .report
+                .get("attempts")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(1),
+            flaky: case
+                .report
+                .get("flaky")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            detail: case_record_detail(case),
+        })
+        .collect();
+    Ok(Report {
+        html,
+        summary,
+        summary_rows,
+    })
+}
+
+fn case_record_detail(case: &CaseRecord) -> Option<String> {
+    for key in ["steps", "finally"] {
+        if let Some(steps) = case.report.get(key).and_then(Value::as_array) {
+            for step in steps {
+                if step.get("status").and_then(Value::as_str) == Some("skipped") {
+                    continue;
+                }
+                let step_name = step.get("name").and_then(Value::as_str).unwrap_or("step");
+                if let Some(msg) = step
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                {
+                    let line = msg.lines().next().unwrap_or("").trim();
+                    return Some(format!("{step_name}: {line}"));
+                }
+            }
+        }
+    }
+    case.report
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(Value::as_str)
+        .map(|msg| msg.lines().next().unwrap_or("").trim().to_string())
 }
 
 /// Aggregated model exploration telemetry across one case/session or the whole report.
@@ -1285,6 +1374,7 @@ fn render_case(
     let status = case.status();
     let status_class = status_class(&status);
     let case_id = format!("case-{}", index + 1);
+    let slug = case_slug(&case.name());
     let main_steps = case
         .report
         .get("steps")
@@ -1301,7 +1391,8 @@ fn render_case(
     let case_mode_cls = if total_steps > 0 { " focus-mode" } else { "" };
     let _ = write!(
         html,
-        "<section class=\"case{case_mode_cls}\" id=\"{case_id}\" data-case-id=\"{case_id}\">\n<header class=\"case-head\">\n<div class=\"status {status_class}\">{}</div>\n<div class=\"case-title\"><h2>{}</h2>\n",
+        "<section class=\"case{case_mode_cls}\" id=\"{case_id}\" data-case-id=\"{case_id}\" data-case-index=\"{index}\" data-case-slug=\"{slug}\" data-case-status=\"{}\">\n<header class=\"case-head\">\n<div class=\"status {status_class}\">{}</div>\n<div class=\"case-title\"><h2>{}</h2>\n",
+        escape_text(&status),
         escape_text(&status.to_uppercase()),
         escape_text(&case.name())
     );
@@ -1310,6 +1401,21 @@ fn render_case(
         chips.push("exploration run".to_string());
     } else {
         chips.push("deterministic da run · 0 tokens".to_string());
+    }
+    let attempts = case
+        .report
+        .get("attempts")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    let is_flaky = case
+        .report
+        .get("flaky")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if is_flaky {
+        chips.push(format!("flaky · passed on attempt {attempts}"));
+    } else if attempts > 1 {
+        chips.push(format!("{attempts} attempts"));
     }
     for field in ["project", "suite", "layer", "configured_model"] {
         if let Some(value) = case.meta_text(field) {
@@ -3802,8 +3908,25 @@ cases.forEach(function(sec){
     render(false,false);
   }
 
+  function findLastError(){
+    for(var j=steps.length-1;j>=0;j--){
+      if(steps[j].getAttribute('data-failed')==='true')return j;
+    }
+    for(var k=0;k<steps.length;k++){
+      var s=steps[k].getAttribute('data-status');
+      if(s&&s!=='passed'&&s!=='skipped')return k;
+    }
+    return steps.length-1;
+  }
+  function jumpTo(idx,scroll){
+    stopPlay();
+    st.index=Math.max(0,Math.min(steps.length-1,idx));
+    render(scroll,false);
+  }
+
   st.move=move;st.togglePlay=togglePlay;st.toggleFilter=toggleFilter;
   st.toggleOverlays=toggleOverlays;st.toggleZoom=toggleZoom;
+  st.findLastError=findLastError;st.jumpTo=jumpTo;
 
   if(filmstrip){
     filmstrip.addEventListener('mouseover',function(ev){
@@ -3860,6 +3983,81 @@ cases.forEach(function(sec){
   });
   render(false,true);
 });
+
+function parseHashParams(raw){
+  var trimmed=(raw||'').replace(/^#/,'').trim();
+  if(!trimmed)return null;
+  var out={};
+  if(trimmed.indexOf('=')===-1){
+    out.bare=trimmed;
+    return out;
+  }
+  trimmed.split('&').forEach(function(part){
+    var eq=part.indexOf('=');
+    if(eq<0)return;
+    var k=part.slice(0,eq).trim().toLowerCase();
+    var v=part.slice(eq+1).trim();
+    try{v=decodeURIComponent(v);}catch(_e){}
+    if(k)out[k]=v;
+  });
+  return out;
+}
+
+function findCaseByParam(param){
+  if(!param)return null;
+  var low=param.toLowerCase();
+  for(var i=0;i<cases.length;i++){
+    var sec=cases[i];
+    var cid=(sec.getAttribute('data-case-id')||'').toLowerCase();
+    var slug=(sec.getAttribute('data-case-slug')||'').toLowerCase();
+    if(cid===low||cid==='case-'+low||slug===low)return sec;
+  }
+  var num=parseInt(low,10);
+  if(!isNaN(num)&&num>=1&&num<=cases.length)return cases[num-1];
+  return null;
+}
+
+function firstFailingCase(){
+  for(var i=0;i<cases.length;i++){
+    var st=stateMap.get(cases[i]);
+    if(!st)continue;
+    for(var j=0;j<st.steps.length;j++){
+      if(st.steps[j].getAttribute('data-failed')==='true')return cases[i];
+    }
+    var cs=(cases[i].getAttribute('data-case-status')||'').toLowerCase();
+    if(cs&&cs!=='passed')return cases[i];
+  }
+  return cases[0];
+}
+
+function applyHash(){
+  var params=parseHashParams(window.location.hash);
+  if(!params)return;
+  var stepParam=params.step||params['runner-step']||'';
+  var caseParam=params['case']||params.bare||'';
+  var targetSec=caseParam?findCaseByParam(caseParam):null;
+  if(!targetSec&&stepParam)targetSec=firstFailingCase();
+  if(!targetSec)return;
+  activeCase=targetSec;
+  var st=stateMap.get(targetSec);
+  if(st&&stepParam){
+    var low=stepParam.toLowerCase();
+    if(low==='last-error'||low==='error'||low==='failed'){
+      st.jumpTo(st.findLastError(),true);
+    }else{
+      var n=parseInt(low,10);
+      if(!isNaN(n)){
+        st.jumpTo(n>=1?n-1:0,true);
+      }
+    }
+  }
+  if(targetSec.scrollIntoView){
+    targetSec.scrollIntoView({block:'start',behavior:'smooth'});
+  }
+}
+
+window.addEventListener('hashchange',applyHash);
+applyHash();
 
 document.addEventListener('keydown',function(ev){
   var tag=(ev.target&&ev.target.tagName)||'';
@@ -4191,5 +4389,18 @@ mod tests {
         assert!(duration_track_weight(10_000) > duration_track_weight(100));
         assert!(duration_track_weight(100) > duration_track_weight(1));
         assert!(duration_track_weight(0) >= 12);
+    }
+
+    #[test]
+    fn case_slug_failure_anchor_and_viewer_hash_routing_are_well_formed() {
+        assert_eq!(case_slug("Login & Checkout Flow!"), "login-checkout-flow");
+        assert_eq!(case_slug("   ---   "), "case");
+        assert_eq!(failure_anchor(0), "#case=1&step=last-error");
+        assert_eq!(failure_anchor(4), "#case=5&step=last-error");
+        assert!(VIEWER_SCRIPT.contains("applyHash"));
+        assert!(VIEWER_SCRIPT.contains("hashchange"));
+        assert!(VIEWER_SCRIPT.contains("last-error"));
+        assert!(VIEWER_SCRIPT.contains("runner-step"));
+        assert!(VIEWER_SCRIPT.contains("data-case-slug"));
     }
 }
