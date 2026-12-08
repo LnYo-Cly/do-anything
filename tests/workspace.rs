@@ -15,6 +15,10 @@ fn da() -> &'static str {
     env!("CARGO_BIN_EXE_da")
 }
 
+fn da_yaml_cmd() -> String {
+    da().replace('\\', "/")
+}
+
 fn run_da(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(da());
     cmd.current_dir(cwd).args(args);
@@ -40,18 +44,21 @@ fn zero_config_single_file_run_ignores_ambient_da_yaml() {
         &dir.path().join("da.yaml"),
         "version: 999\nprojects:\n  broken:\n    paths: [missing]\n",
     );
+    let da_cmd = da_yaml_cmd();
     let case_path = dir.path().join("single.yaml");
     write_file(
         &case_path,
-        r#"name: Zero config case
+        &format!(
+            r#"name: Zero config case
 steps:
   - cli.run:
-      command: da
+      command: "{da_cmd}"
       args: ["--version"]
     expect:
       - path: $.exit_code
         equals: 0
-"#,
+"#
+        ),
     );
 
     let out = run_da(
@@ -93,10 +100,12 @@ fn workspace_config_precedence_project_grouping_filtering_and_secret_redaction()
         "CLI_FILE_VAR: from-cli-file\n",
     );
 
+    let da_cmd = da_yaml_cmd();
     // Project `api`: tests CLI > project inline > project file > defaults inline > defaults file > case vars.
     write_file(
         &ws_dir.join("cases/api/ok.yaml"),
-        r#"name: API precedence check
+        &format!(
+            r#"name: API precedence check
 tags: [smoke]
 vars:
   ORIGIN: case-default
@@ -104,58 +113,63 @@ vars:
   CLI_WIN: case-default
 steps:
   - cli.run:
-      command: da
+      command: "{da_cmd}"
       args: ["--version"]
     expect:
       - path: $.exit_code
         equals: 0
   - cli.run:
-      command: da
+      command: "{da_cmd}"
       args:
         - "--output"
         - "json"
         - "lint"
         - "--var"
-        - "A=${ORIGIN}"
+        - "A=${{ORIGIN}}"
         - "--var"
-        - "B=${TIER}"
+        - "B=${{TIER}}"
         - "--var"
-        - "C=${CLI_WIN}"
+        - "C=${{CLI_WIN}}"
         - "--var"
-        - "D=${CLI_FILE_VAR}"
+        - "D=${{CLI_FILE_VAR}}"
         - "--var"
-        - "E=${SHARED_KEY}"
+        - "E=${{SHARED_KEY}}"
         - "cases/web/home.yaml"
     expect:
       - path: $.exit_code
         equals: 0
-"#,
+"#
+        ),
     );
     // Filtered out by defaults.skip_tags: [manual].
     write_file(
         &ws_dir.join("cases/api/manual.yaml"),
-        r#"name: Manual API case
+        &format!(
+            r#"name: Manual API case
 tags: [smoke, manual]
 steps:
   - cli.run:
-      command: da
+      command: "{da_cmd}"
       args: ["--version"]
-"#,
+"#
+        ),
     );
 
     // Project `web`: runs in second project so multi-project grouping activates.
     write_file(
         &ws_dir.join("cases/web/home.yaml"),
-        r#"name: Web smoke check
+        &format!(
+            r#"name: Web smoke check
 tags: [web-smoke]
 steps:
   - cli.run:
-      command: da
+      command: "{da_cmd}"
       args: ["--version"]
     expect:
       - path: $.exit_code
         equals: 0
-"#,
+"#
+        ),
     );
 
     write_file(
