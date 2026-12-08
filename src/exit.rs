@@ -22,6 +22,8 @@ pub enum ExitCode {
     Timeout = 5,
     /// The requested feature is not implemented yet.
     NotImplemented = 9,
+    /// The run was interrupted by a termination signal (such as Ctrl+C or SIGTERM).
+    Interrupted = 130,
 }
 
 impl From<ExitCode> for std::process::ExitCode {
@@ -44,6 +46,7 @@ mod tests {
             (ExitCode::Environment, 4),
             (ExitCode::Timeout, 5),
             (ExitCode::NotImplemented, 9),
+            (ExitCode::Interrupted, 130),
         ];
 
         for (code, expected) in cases {

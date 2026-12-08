@@ -91,6 +91,10 @@ required-features = ["plugin"]
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
+# Cross-platform SIGINT/SIGTERM/Ctrl+C handler for graceful `finally` and session
+# teardown before exit (`termination` covers Unix SIGTERM/SIGHUP as well as
+# Windows CTRL_C_EVENT/CTRL_BREAK_EVENT). Dual-licensed MIT OR Apache-2.0.
+ctrlc = { version = "3.5", features = ["termination"] }
 jsonpath-rust = "1.0"
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "2.1", default-features = false, features = ["deserialize"] }

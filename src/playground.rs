@@ -1111,6 +1111,7 @@ fn write_session_response(
         ExitCode::Timeout => "504 Gateway Timeout",
         ExitCode::TestFailure | ExitCode::Environment => "409 Conflict",
         ExitCode::NotImplemented => "501 Not Implemented",
+        ExitCode::Interrupted => "503 Service Unavailable",
     };
     let redacted = redact_for_session(session_dir, &resp.payload);
     write_http_json(stream, status, &redacted);

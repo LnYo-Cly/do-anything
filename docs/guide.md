@@ -210,6 +210,8 @@ da run cases/ --vars-file envs/local.yaml --vars-file envs/ci.yaml
 da run cases/ --layer api --tag smoke
 da run cases/ --tag smoke --skip-tag slow
 da run cases/ --jobs 4
+da run cases/ --bail
+da run cases/ --retries 2
 da run cases/ --bundle-dir /tmp/da-failures
 da run cases/ --no-bundle
 da run cases/ --record evidence/
@@ -272,6 +274,26 @@ with the same values a run would use.
 
 `--bundle-dir <directory>` changes where failure bundles are written (see
 [Failure bundles](#failure-bundles)); `--no-bundle` turns them off.
+
+`--bail` stops scheduling remaining queued cases once any case fails or errors
+(after exhausting any configured `--retries`). In-flight cases under `--jobs`
+still finish cleanly and run their `finally:` steps and session teardown; the
+summary reports `not_run` and marks the run `[bailed]` (`"bailed": true` in
+JSON).
+
+`--retries N` retries a failing or errored case up to `N` additional times
+after completely closing its sessions and running `finally:` cleanup.
+`InvalidInput` errors are never retried, and `--retries` cannot be combined
+with `--repeat > 1` (exit 2). A case that fails initially and passes on a later
+attempt exits 0 but is explicitly labeled `FLAKY` (`"flaky": true`,
+`"attempts": k`, and `summary.cases_flaky` in JSON) so instability is never
+masked silently.
+
+Pressing `Ctrl+C` (or sending `SIGTERM` on Unix) triggers cooperative
+cancellation: `da` stops starting new cases and remaining main steps, still
+executes active `finally:` cleanup steps, closes every open session in reverse
+creation order, and exits `130`. Pressing `Ctrl+C` a second time exits `130`
+immediately.
 
 ### Parallel runs
 
@@ -4813,9 +4835,11 @@ Diagnostics never go to standard output.
 | 4 | Environment error (for example an unreachable target, or a log file that cannot be read) |
 | 5 | Timeout |
 | 9 | Reserved for a feature that is not implemented; no current command returns it |
+| 130 | Interrupted by a termination signal (such as `Ctrl+C` or `SIGTERM`) after graceful cleanup |
 
-When several kinds of problem occur in one run, the most fundamental one wins:
-3, then 4, then 5, then 1.
+When several kinds of problem occur in one run, interruption (130) takes
+precedence; otherwise the most fundamental failure wins: 3, then 4, then 5,
+then 1.
 
 `da report` returns 2 when the record directory is missing, is not a directory,
 or contains no complete case record. It returns 4 when the HTML file cannot be
