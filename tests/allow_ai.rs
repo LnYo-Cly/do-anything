@@ -457,6 +457,8 @@ fn allow_ai_on_failure_ai_heal_recovers_drifted_browser_selector_and_tags_report
         while !stop_flag.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
                     let mut buf = [0_u8; 1024];
                     let _ = stream.read(&mut buf);
                     let resp = format!(
@@ -465,6 +467,8 @@ fn allow_ai_on_failure_ai_heal_recovers_drifted_browser_selector_and_tags_report
                         page
                     );
                     let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(std::time::Duration::from_millis(10));
