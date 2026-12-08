@@ -298,6 +298,61 @@ executes active `finally:` cleanup steps, closes every open session in reverse
 creation order, and exits `130`. Pressing `Ctrl+C` a second time exits `130`
 immediately.
 
+### Opt-in AI execution (`da run --allow-ai`)
+
+Plain `da run` is strictly **0-token** by default. If any case uses `ai.judge`
+or `ai.extract`, or if `--on-failure ai-heal` is requested without
+`--allow-ai`, `da run` refuses before executing any step and exits `2`.
+
+`da lint` validates `ai.judge` and `ai.extract` argument schemas without
+`--allow-ai` and emits an informational warning noting that `--allow-ai` is
+required at runtime.
+
+To enable model-assisted steps or bounded failure recovery for a run, pass
+`--allow-ai` together with either `--model <MODEL>` (or `DA_MODEL`) or
+`--model-hook <EXECUTABLE>` (or `DA_MODEL_HOOK`):
+
+```sh
+# Visual/semantic assertions and structured extraction with a hard call budget
+da run cases/visual.yaml --allow-ai --model openai::gpt-4o-mini --ai-max-calls 10
+
+# Bounded failure recovery on drifted UI locators (solidify afterward with `da repair`)
+da run cases/checkout.yaml --allow-ai --model-hook ./my-hook --on-failure ai-heal --heal-max-steps 3
+```
+
+```yaml
+name: Visual verification and extraction with opt-in AI
+steps:
+  - browser.open:
+      url: http://127.0.0.1:8080/product
+  - ai.judge:
+      rubric: "Product card shows red headphones and is not marked Sold Out"
+  - ai.extract:
+      query: "Extract the numeric price and currency"
+      schema:
+        type: object
+        properties:
+          price:
+            type: number
+          currency:
+            type: string
+    save:
+      price: $.data.price
+```
+
+Safety and cost controls:
+
+- **`--ai-max-calls N`** (default `20`): hard run-level ceiling shared across
+  all `ai.judge`, `ai.extract`, and `--on-failure ai-heal` calls.
+- **`--on-failure ai-heal` + `--heal-max-steps N`** (default `3`): runs only on
+  recoverable `Execution`/`Timeout` main-step failures, tags recovered steps
+  `"healed": true`, and recommends `da repair <case>` to solidify fixes back to
+  0-token YAML.
+- **Redacted usage telemetry**: `da run --allow-ai` aggregates call and token
+  totals (`calls`, `input_tokens`, `output_tokens`, `total_tokens`) in JSON,
+  text, `--summary-md`, and offline `da report` HTML with full `Secrets`
+  redaction and input-masked screenshots.
+
 ### Parallel runs
 
 `--jobs N` runs up to N cases at the same time, with N at least 1. The default

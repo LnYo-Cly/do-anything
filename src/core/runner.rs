@@ -52,8 +52,54 @@ impl CancelToken {
     }
 }
 
-/// Execution policy options for [`run_configured`].
+/// Result returned by an injected [`FailureHandler`] after a main step fails.
 #[derive(Debug, Clone)]
+pub struct RecoveryOutcome {
+    /// Whether recovery resolved the failure so the step can succeed.
+    pub healed: bool,
+    /// Whether recovery already completed the step's intended action (`true`)
+    /// or only cleared a prerequisite so the original step should be retried (`false`).
+    pub step_completed: bool,
+    /// Optional replacement JSON result when `step_completed` is `true`.
+    pub result: Option<Value>,
+}
+
+/// Context passed to an injected [`FailureHandler`] when a main step fails
+/// with `ProblemKind::Execution` or `ProblemKind::Timeout`.
+pub struct FailureContext<'a> {
+    /// Human-readable name of the running case.
+    pub case_name: &'a str,
+    /// 0-based index of the failing step within `steps`.
+    pub step_index: usize,
+    /// Total number of main steps in the case.
+    pub total_steps: usize,
+    /// The failing step definition.
+    pub step: &'a Step,
+    /// Redacted resolved arguments of the failing step, when available.
+    pub resolved_args: Option<&'a Value>,
+    /// The execution or timeout problem reported by the step.
+    pub problem: &'a Problem,
+    /// Active registry for executing recovery steps.
+    pub registry: &'a Registry,
+    /// Current case variables.
+    pub vars: &'a BTreeMap<String, String>,
+    /// Cooperative cancellation token.
+    pub cancel: &'a CancelToken,
+}
+
+/// Domain-neutral recovery hook invoked on recoverable main-step failures.
+pub trait FailureHandler: Send + Sync {
+    /// Attempts bounded recovery for a failed main step.
+    fn recover(
+        &self,
+        ctx: &FailureContext<'_>,
+        sessions: &mut Sessions,
+        secrets: &Mutex<&mut Secrets>,
+    ) -> Result<RecoveryOutcome, Problem>;
+}
+
+/// Execution policy options for [`run_configured`].
+#[derive(Clone, Default)]
 pub struct RunConfig {
     /// Maximum number of cases executed concurrently. Values below `1` run sequentially.
     pub jobs: usize,
@@ -63,16 +109,19 @@ pub struct RunConfig {
     pub retries: usize,
     /// Optional cooperative cancellation token (such as a `Ctrl+C`/`SIGTERM` handler).
     pub cancel: Option<CancelToken>,
+    /// Optional domain-neutral recovery handler invoked on main-step `Execution`/`Timeout` failures.
+    pub failure_handler: Option<Arc<dyn FailureHandler>>,
 }
 
-impl Default for RunConfig {
-    fn default() -> Self {
-        Self {
-            jobs: 1,
-            bail: false,
-            retries: 0,
-            cancel: None,
-        }
+impl std::fmt::Debug for RunConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunConfig")
+            .field("jobs", &self.jobs)
+            .field("bail", &self.bail)
+            .field("retries", &self.retries)
+            .field("cancel", &self.cancel)
+            .field("failure_handler", &self.failure_handler.is_some())
+            .finish()
     }
 }
 
@@ -254,6 +303,7 @@ pub fn run_configured(
                         &cancel,
                         config.retries,
                         config.bail.then_some(&bailed),
+                        config.failure_handler.as_deref(),
                     );
                 }
             });
@@ -288,6 +338,7 @@ pub fn run_configured(
         interrupted,
         bailed: did_bail,
         not_run,
+        usage: None,
     };
     bus.emit(Event::RunFinished {
         summary: report.summary(),
@@ -376,6 +427,7 @@ fn run_one(
     cancel: &CancelToken,
     retries: usize,
     bail_flag: Option<&AtomicBool>,
+    failure_handler: Option<&dyn FailureHandler>,
 ) {
     bus.emit(Event::CaseStarted {
         case: index,
@@ -398,6 +450,7 @@ fn run_one(
             writers.record.is_some(),
             writers.trace_steps,
             cancel,
+            failure_handler,
         );
         let should_retry = attempt < max_attempts
             && run.report.status != CaseStatus::Passed
@@ -799,6 +852,7 @@ fn run_case(
     collect_passing_evidence: bool,
     collect_step_evidence: bool,
     cancel: &CancelToken,
+    failure_handler: Option<&dyn FailureHandler>,
 ) -> CaseRun {
     let started = Instant::now();
     let mut vars = loaded.case.vars.clone();
@@ -820,19 +874,25 @@ fn run_case(
 
     let ctx = StepContext {
         case_index: index,
+        case_name: &loaded.case.name,
+        total_steps: loaded.case.steps.len(),
         registry,
         bus,
         secrets,
         cancel: Some(cancel),
+        failure_handler,
     };
     let finally_ctx = StepContext {
         case_index: index,
+        case_name: &loaded.case.name,
+        total_steps: loaded.case.finally.len(),
         registry,
         bus,
         secrets,
         // `finally` steps must run even after the first Ctrl+C so cleanup
         // tears down external state cleanly before sessions close.
         cancel: None,
+        failure_handler: None,
     };
 
     for (position, step) in loaded.case.steps.iter().enumerate() {
@@ -849,6 +909,7 @@ fn run_case(
                 target_bounds: None,
                 saved: BTreeMap::new(),
                 assertions: Vec::new(),
+                healed: false,
                 error: None,
             });
             continue;
@@ -988,10 +1049,13 @@ fn run_case(
 /// Shared execution context passed to [`run_one_step`].
 struct StepContext<'a, 'b> {
     case_index: usize,
+    case_name: &'a str,
+    total_steps: usize,
     registry: &'a Registry,
     bus: &'a EventBus,
     secrets: &'a Mutex<&'b mut Secrets>,
     cancel: Option<&'a CancelToken>,
+    failure_handler: Option<&'a dyn FailureHandler>,
 }
 
 /// Runs one step from `steps` or `finally`, emitting events and returning its
@@ -1020,10 +1084,11 @@ fn run_one_step(
         target_bounds: None,
         saved: BTreeMap::new(),
         assertions: Vec::new(),
+        healed: false,
         error: None,
     };
 
-    match execute_step(
+    let mut outcome = execute_step(
         step,
         ctx.registry,
         vars,
@@ -1033,7 +1098,87 @@ fn run_one_step(
         ctx.cancel,
         &mut report.args,
         &mut report.saved,
-    ) {
+    );
+
+    if let Err(problem) = &outcome
+        && matches!(problem.kind, ProblemKind::Execution | ProblemKind::Timeout)
+        && !ctx.cancel.is_some_and(CancelToken::is_cancelled)
+        && let Some(handler) = ctx.failure_handler
+    {
+        let fallback_cancel = CancelToken::new();
+        let failure_ctx = FailureContext {
+            case_name: ctx.case_name,
+            step_index,
+            total_steps: ctx.total_steps,
+            step,
+            resolved_args: report.args.as_ref(),
+            problem,
+            registry: ctx.registry,
+            vars,
+            cancel: ctx.cancel.unwrap_or(&fallback_cancel),
+        };
+        match handler.recover(&failure_ctx, sessions, ctx.secrets) {
+            Ok(recovery) if recovery.healed => {
+                if recovery.step_completed && step.expect.is_empty() && step.save.is_empty() {
+                    report.healed = true;
+                    outcome = Ok((
+                        recovery
+                            .result
+                            .unwrap_or_else(|| serde_json::json!({"healed": true})),
+                        Vec::new(),
+                    ));
+                } else {
+                    let _ = sessions.take_target_bounds();
+                    report.saved.clear();
+                    let retried = execute_step(
+                        step,
+                        ctx.registry,
+                        vars,
+                        ctx.secrets,
+                        observations,
+                        sessions,
+                        ctx.cancel,
+                        &mut report.args,
+                        &mut report.saved,
+                    );
+                    match retried {
+                        Ok(retried_ok) => {
+                            report.healed = true;
+                            outcome = Ok(retried_ok);
+                        }
+                        Err(retry_err) => {
+                            if recovery.step_completed
+                                && let Some(replacement) = recovery.result
+                            {
+                                match evaluate_and_save(step, replacement, vars) {
+                                    Ok(evaluated) => {
+                                        if !evaluated.saved.is_empty() {
+                                            let secrets = lock(ctx.secrets);
+                                            report.saved =
+                                                redact_saved_map(&evaluated.saved, &secrets);
+                                        }
+                                        report.healed = true;
+                                        outcome = Ok((evaluated.result, evaluated.assertions));
+                                    }
+                                    Err(eval_err) => {
+                                        outcome = Err(eval_err);
+                                    }
+                                }
+                            } else {
+                                outcome = Err(retry_err);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(recovery_problem) => {
+                outcome = Err(recovery_problem);
+            }
+        }
+    }
+
+    match outcome {
         Ok((result, assertions)) => {
             let failed = assertions.iter().filter(|item| !item.passed).count();
             if failed == 0 {
@@ -1473,6 +1618,7 @@ fn run_interactive_step_inner(
         target_bounds: None,
         saved: BTreeMap::new(),
         assertions: Vec::new(),
+        healed: false,
         error: None,
     };
 
@@ -1650,10 +1796,13 @@ impl<'a> CaseStepRunner<'a> {
         let secrets_mutex = Mutex::new(secrets);
         let ctx = StepContext {
             case_index: 0,
+            case_name: "",
+            total_steps: step_index + 1,
             registry: self.registry,
             bus: &self.bus,
             secrets: &secrets_mutex,
             cancel: None,
+            failure_handler: None,
         };
         run_one_step(
             &ctx,
@@ -4657,6 +4806,7 @@ mod tests {
                 bail: false,
                 retries: 2,
                 cancel: Some(cancel),
+                failure_handler: None,
             },
         );
 
@@ -4725,6 +4875,7 @@ mod tests {
                 bail: false,
                 retries: 0,
                 cancel: Some(cancel),
+                failure_handler: None,
             },
         );
         let elapsed = started.elapsed();
@@ -4782,6 +4933,7 @@ mod tests {
                 bail: true,
                 retries: 0,
                 cancel: None,
+                failure_handler: None,
             },
         );
         assert_eq!(outcome.exit_code(), crate::exit::ExitCode::TestFailure);
@@ -4871,6 +5023,7 @@ mod tests {
                 bail: true,
                 retries: 2,
                 cancel: None,
+                failure_handler: None,
             },
         );
         assert_eq!(outcome.exit_code(), crate::exit::ExitCode::Success);
@@ -4909,6 +5062,7 @@ mod tests {
                 bail: false,
                 retries: 3,
                 cancel: None,
+                failure_handler: None,
             },
         );
         assert_eq!(

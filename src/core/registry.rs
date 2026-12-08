@@ -500,6 +500,22 @@ impl Registry {
         Ok(())
     }
 
+    /// Registers a runtime step, replacing any existing entry with the same name.
+    ///
+    /// Used when an explicit opt-in runtime capability (such as `--allow-ai`)
+    /// activates a schema-declared step with a live run-scoped handler.
+    pub fn register_or_replace_dynamic(
+        &mut self,
+        definition: DynamicStepDefinition,
+    ) -> Result<(), String> {
+        validate_name(&definition.name)?;
+        self.steps.insert(
+            definition.name.clone(),
+            StepEntry::Dynamic(Arc::new(definition)),
+        );
+        Ok(())
+    }
+
     /// Looks a step up by name.
     pub fn get(&self, name: &str) -> Option<StepRef<'_>> {
         self.steps.get(name).map(|entry| StepRef {

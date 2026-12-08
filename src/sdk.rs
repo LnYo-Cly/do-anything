@@ -666,6 +666,7 @@ impl Da {
                 bail: self.bail,
                 retries: self.retries,
                 cancel: self.cancel.clone(),
+                failure_handler: None,
             },
         );
         Ok(RunResult {
