@@ -355,7 +355,10 @@ impl ModelTelemetry {
 }
 
 fn is_model_diagnostic_action(action: &str) -> bool {
-    action.starts_with("model.") || action.starts_with("model/")
+    action.starts_with("model.")
+        || action.starts_with("model/")
+        || action == "ai.judge"
+        || action == "ai.extract"
 }
 
 fn model_call_count(action: &str, step: &Value) -> usize {
@@ -2084,6 +2087,22 @@ fn summarize_step(step: &Value) -> String {
             }
             name.to_string()
         }
+        "ai.judge" => {
+            if let Some(rubric) = args.and_then(|a| a.get("rubric")).and_then(Value::as_str)
+                && !rubric.trim().is_empty()
+            {
+                return format!("AI judge: {}", compact_text(rubric, 44));
+            }
+            name.to_string()
+        }
+        "ai.extract" => {
+            if let Some(query) = args.and_then(|a| a.get("query")).and_then(Value::as_str)
+                && !query.trim().is_empty()
+            {
+                return format!("AI extract: {}", compact_text(query, 44));
+            }
+            name.to_string()
+        }
         _ => compact_text(name, 64),
     }
 }
@@ -2321,6 +2340,9 @@ fn render_step(
         escape_text(&status.to_uppercase()),
         thousands(duration)
     );
+    if step.get("healed").and_then(Value::as_bool).unwrap_or(false) {
+        html.push_str("<span class=\"chip-warn\">healed</span>");
+    }
     if step
         .get("fragile")
         .and_then(Value::as_bool)

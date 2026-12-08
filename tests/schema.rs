@@ -60,6 +60,7 @@ fn schema() -> &'static Value {
 }
 
 #[cfg(any(
+    feature = "ai",
     feature = "browser",
     feature = "cli",
     feature = "desktop",
@@ -370,6 +371,7 @@ fn step_definition(name: &str) -> do_anything::core::registry::StepRef<'static> 
 
 /// Every registered step definition, keyed by name.
 #[cfg(any(
+    feature = "ai",
     feature = "browser",
     feature = "cli",
     feature = "db",
@@ -392,6 +394,7 @@ fn built_in_registry() -> do_anything::core::registry::Registry {
 /// The values only have to pass `validate`; it checks arguments without
 /// starting the program or opening a connection.
 #[cfg(any(
+    feature = "ai",
     feature = "browser",
     feature = "cli",
     feature = "db",
@@ -444,6 +447,8 @@ fn valid_arguments(step: &str) -> Value {
         "proc.wait_output" => json!({"pattern": "ok"}),
         "proc.stop" => json!({}),
         "redis.command" => json!({"url": "redis://127.0.0.1:6379/0", "command": "PING"}),
+        "ai.judge" => json!({"rubric": "Page shows confirmation banner"}),
+        "ai.extract" => json!({"query": "Extract the order total"}),
         other => panic!("add the valid arguments of `{other}` to this test"),
     }
 }
@@ -453,6 +458,7 @@ fn valid_arguments(step: &str) -> Value {
 /// A bound that the schema can express but this list cannot construct is
 /// caught by the assertion on the constructed value, which fails loudly.
 #[cfg(any(
+    feature = "ai",
     feature = "browser",
     feature = "cli",
     feature = "db",
@@ -471,6 +477,7 @@ fn declared_bounds(schema: &Value) -> Vec<(&'static str, Value)> {
 /// A value that violates one bound, and a value on the bound when one can be
 /// constructed generically.
 #[cfg(any(
+    feature = "ai",
     feature = "browser",
     feature = "cli",
     feature = "db",
@@ -515,6 +522,7 @@ fn bound_values(keyword: &str, bound: &Value) -> (Value, Option<Value>) {
 /// `validate` refuses while the schema accepts it, is covered by the two
 /// `*_timeout_of_zero_*` tests above.
 #[cfg(any(
+    feature = "ai",
     feature = "browser",
     feature = "cli",
     feature = "db",
@@ -580,7 +588,8 @@ fn every_declared_argument_bound_is_enforced_by_validate() {
         }
     }
 
-    let drivers = usize::from(cfg!(feature = "browser"))
+    let drivers = usize::from(cfg!(feature = "ai"))
+        + usize::from(cfg!(feature = "browser"))
         + usize::from(cfg!(feature = "cli"))
         + usize::from(cfg!(feature = "desktop"))
         + usize::from(cfg!(feature = "http"))
@@ -1086,6 +1095,7 @@ fn the_schema_embeds_each_registered_step_with_its_description() {
 }
 
 #[cfg(not(any(
+    feature = "ai",
     feature = "android",
     feature = "browser",
     feature = "cli",
@@ -1957,6 +1967,65 @@ fn redis_command_schema_agrees_with_validate() {
     });
     assert!(definition.validate(&zero_timeout).is_err());
     assert!(!jsonschema::is_valid(definition.args_schema, &zero_timeout));
+}
+
+#[cfg(feature = "ai")]
+#[test]
+fn ai_steps_schema_agrees_with_validate() {
+    let validator = validator(schema());
+    let valid = json!({
+        "name": "Opt-in AI steps",
+        "steps": [
+            {
+                "ai.judge": {
+                    "rubric": "Product card shows red headphones, not sold out",
+                    "screenshot": true,
+                    "assert": true,
+                    "timeout_ms": 5000
+                }
+            },
+            {
+                "ai.extract": {
+                    "query": "Extract price and currency",
+                    "schema": {
+                        "type": "object",
+                        "properties": { "price": { "type": "number" } }
+                    },
+                    "timeout_ms": 5000
+                },
+                "save": { "price": "$.data.price" }
+            }
+        ]
+    });
+    assert!(
+        validator.is_valid(&valid),
+        "valid ai.judge and ai.extract steps must pass schema"
+    );
+
+    let invalid = [
+        json!({
+            "name": "Blank rubric",
+            "steps": [{"ai.judge": {"rubric": "   "}}]
+        }),
+        json!({
+            "name": "Zero timeout judge",
+            "steps": [{"ai.judge": {"rubric": "ok", "timeout_ms": 0}}]
+        }),
+        json!({
+            "name": "Blank query",
+            "steps": [{"ai.extract": {"query": ""}}]
+        }),
+        json!({
+            "name": "Non-object schema",
+            "steps": [{"ai.extract": {"query": "price", "schema": "number"}}]
+        }),
+    ];
+    for bad in invalid {
+        assert!(
+            !validator.is_valid(&bad),
+            "invalid AI step must fail schema: {bad}"
+        );
+    }
 }
 
 #[cfg(feature = "cli")]

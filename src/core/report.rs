@@ -94,6 +94,20 @@ pub struct Problem {
     pub message: String,
 }
 
+/// Aggregated compute/token usage counters recorded across a run when opt-in
+/// assisted execution is active.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageTotals {
+    /// Number of external/model calls issued during the run.
+    pub calls: usize,
+    /// Total input/prompt tokens reported across calls.
+    pub input_tokens: u64,
+    /// Total output/completion tokens reported across calls.
+    pub output_tokens: u64,
+    /// Total tokens reported across calls.
+    pub total_tokens: u64,
+}
+
 /// One reactive `on_overlay` dismissal executed while recovering a step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayDismissal {
@@ -126,6 +140,8 @@ pub struct StepReport {
     pub saved: BTreeMap<String, String>,
     /// Every assertion evaluated for this step.
     pub assertions: Vec<AssertionReport>,
+    /// Whether this step recovered through opt-in failure healing.
+    pub healed: bool,
     /// Reactive `on_overlay` dismissals triggered during this step, in order.
     pub overlays_dismissed: Vec<OverlayDismissal>,
     /// The problem that stopped the case, if this step caused it.
@@ -362,6 +378,8 @@ pub struct RunReport {
     pub bailed: bool,
     /// Selected cases that were never started because of `--bail` or interruption.
     pub not_run: usize,
+    /// Optional aggregated usage counters when opt-in assisted execution ran.
+    pub usage: Option<UsageTotals>,
 }
 
 /// Counts derived from a [`RunReport`].
@@ -557,6 +575,7 @@ mod tests {
                     target_bounds: None,
                     saved: BTreeMap::new(),
                     assertions: Vec::new(),
+                    healed: false,
                     overlays_dismissed: Vec::new(),
                     error: Some(Problem {
                         kind,
@@ -581,6 +600,7 @@ mod tests {
             interrupted: false,
             bailed: false,
             not_run: 0,
+            usage: None,
         }
     }
 
@@ -636,6 +656,7 @@ mod tests {
             interrupted: false,
             bailed: false,
             not_run: 0,
+            usage: None,
         };
 
         assert_eq!(RunOutcome::Completed(report).exit_code(), ExitCode::Success);
@@ -669,6 +690,7 @@ mod tests {
             interrupted: false,
             bailed: false,
             not_run: 0,
+            usage: None,
         };
 
         assert_eq!(
@@ -713,6 +735,7 @@ mod tests {
                 target_bounds: None,
                 saved: BTreeMap::new(),
                 assertions: Vec::new(),
+                healed: false,
                 overlays_dismissed: Vec::new(),
                 error: None,
             },
@@ -725,6 +748,7 @@ mod tests {
                 target_bounds: None,
                 saved: BTreeMap::new(),
                 assertions: Vec::new(),
+                healed: false,
                 overlays_dismissed: Vec::new(),
                 error: Some(Problem {
                     kind: ProblemKind::Environment,
@@ -740,6 +764,7 @@ mod tests {
                 target_bounds: None,
                 saved: BTreeMap::new(),
                 assertions: Vec::new(),
+                healed: false,
                 overlays_dismissed: Vec::new(),
                 error: Some(Problem {
                     kind: ProblemKind::Execution,

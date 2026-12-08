@@ -62,7 +62,12 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
     {
         redis::register(registry)?;
     }
+    #[cfg(feature = "ai")]
+    {
+        crate::run_ai::register_schema_steps(registry)?;
+    }
     #[cfg(not(any(
+        feature = "ai",
         feature = "android",
         feature = "browser",
         feature = "cli",
