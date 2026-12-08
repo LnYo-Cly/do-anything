@@ -210,6 +210,7 @@ fn run_case(
         layer: None,
         tags: Vec::new(),
         observe,
+        on_overlay: Vec::new(),
         steps,
         finally: Vec::new(),
     };

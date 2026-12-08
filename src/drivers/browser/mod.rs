@@ -16133,6 +16133,7 @@ mod tests {
             layer: None,
             tags: Vec::new(),
             observe,
+            on_overlay: Vec::new(),
             steps: vec![
                 Step {
                     action: "browser.open".to_string(),

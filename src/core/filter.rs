@@ -162,6 +162,7 @@ mod tests {
             layer: layer.map(str::to_string),
             tags: tags.iter().map(|tag| (*tag).to_string()).collect(),
             observe: Vec::new(),
+            on_overlay: Vec::new(),
             steps: Vec::new(),
             finally: Vec::new(),
         }
