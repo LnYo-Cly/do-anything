@@ -12,15 +12,16 @@ use serde_saphyr::Location;
 use crate::core::assert::{self, AssertionReport};
 use crate::core::bundle::{FailureBundles, StepPhase, StepTrace};
 use crate::core::case::{
-    self, CaseError, CaseErrorKind, CaseWarning, Expectation, LoadedCase, Observation, SavedValue,
-    Step,
+    self, CaseError, CaseErrorKind, CaseWarning, Expectation, LoadedCase, Observation, OverlayRule,
+    SavedValue, Step,
 };
 use crate::core::events::{Event, EventBus};
 use crate::core::filter::{self, Filters};
 use crate::core::observer::{Observer, ObserverError};
 use crate::core::registry::{Registry, StepError};
 use crate::core::report::{
-    CaseReport, CaseStatus, Problem, ProblemKind, RunOutcome, RunReport, StepReport, StepStatus,
+    CaseReport, CaseStatus, OverlayDismissal, Problem, ProblemKind, RunOutcome, RunReport,
+    StepReport, StepStatus,
 };
 use crate::core::secrets::Secrets;
 use crate::core::session::{SessionEvidence, Sessions};
@@ -127,6 +128,9 @@ impl std::fmt::Debug for RunConfig {
 
 /// Bounded sleep slice used when waiting inside `retry.until` with cancellation enabled.
 const CANCEL_POLL_SLICE: Duration = Duration::from_millis(25);
+
+/// Maximum reactive `on_overlay` recovery cycles attempted for a single main step.
+pub const MAX_OVERLAY_RECOVERIES_PER_STEP: usize = 2;
 
 /// Validates every case, then runs the ones the filters select.
 ///
@@ -561,6 +565,33 @@ pub fn preflight(
                 errors.push(error);
             }
         }
+        // `on_overlay` rules may trigger on any main step (including step 1), so
+        // they validate against the case's initial variables only.
+        for rule in &loaded.case.on_overlay {
+            let mut rule_vars = vars.clone();
+            check_step(
+                loaded,
+                &format!("on_overlay `{}` when", rule.name),
+                &rule.when,
+                registry,
+                &mut rule_vars,
+                secrets,
+                &hint,
+                &mut errors,
+            );
+            for (step_index, step) in rule.do_steps.iter().enumerate() {
+                check_step(
+                    loaded,
+                    &format!("on_overlay `{}` do step {}", rule.name, step_index + 1),
+                    step,
+                    registry,
+                    &mut rule_vars,
+                    secrets,
+                    &hint,
+                    &mut errors,
+                );
+            }
+        }
         for (index, step) in loaded.case.steps.iter().enumerate() {
             let label = format!("step {}", index + 1);
             check_step(
@@ -606,6 +637,29 @@ pub fn preflight_warnings(
     let mut warnings = Vec::new();
     for loaded in cases {
         let mut vars = loaded.case.vars.clone();
+        for rule in &loaded.case.on_overlay {
+            let mut rule_vars = vars.clone();
+            check_step_warnings(
+                loaded,
+                &format!("on_overlay `{}` when", rule.name),
+                &rule.when,
+                registry,
+                &mut rule_vars,
+                secrets,
+                &mut warnings,
+            );
+            for (step_index, step) in rule.do_steps.iter().enumerate() {
+                check_step_warnings(
+                    loaded,
+                    &format!("on_overlay `{}` do step {}", rule.name, step_index + 1),
+                    step,
+                    registry,
+                    &mut rule_vars,
+                    secrets,
+                    &mut warnings,
+                );
+            }
+        }
         for (index, step) in loaded.case.steps.iter().enumerate() {
             check_step_warnings(
                 loaded,
@@ -895,6 +949,8 @@ fn run_case(
         failure_handler: None,
     };
 
+    let mut overlay_counts = vec![0usize; loaded.case.on_overlay.len()];
+
     for (position, step) in loaded.case.steps.iter().enumerate() {
         if stopped.is_none() && cancel.is_cancelled() {
             stopped = Some(interrupted_problem());
@@ -910,11 +966,16 @@ fn run_case(
                 saved: BTreeMap::new(),
                 assertions: Vec::new(),
                 healed: false,
+                overlays_dismissed: Vec::new(),
                 error: None,
             });
             continue;
         }
 
+        let overlay_state = (!loaded.case.on_overlay.is_empty()).then_some((
+            loaded.case.on_overlay.as_slice(),
+            overlay_counts.as_mut_slice(),
+        ));
         let (report, problem) = run_one_step(
             &ctx,
             position,
@@ -922,6 +983,7 @@ fn run_case(
             &mut vars,
             &mut observations,
             &mut sessions,
+            overlay_state,
         );
         if collect_step_evidence {
             let captured = sessions.collect_step_evidence();
@@ -959,6 +1021,7 @@ fn run_case(
             &mut vars,
             &mut observations,
             &mut sessions,
+            None,
         );
         if collect_step_evidence {
             let captured = sessions.collect_step_evidence();
@@ -1060,6 +1123,10 @@ struct StepContext<'a, 'b> {
 
 /// Runs one step from `steps` or `finally`, emitting events and returning its
 /// report plus any non-skipped problem that should affect the case verdict.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "optional reactive overlay state is threaded only for main steps, never finally or nested overlay handlers"
+)]
 fn run_one_step(
     ctx: &StepContext<'_, '_>,
     step_index: usize,
@@ -1067,6 +1134,7 @@ fn run_one_step(
     vars: &mut BTreeMap<String, String>,
     observations: &mut [ObservationSlot],
     sessions: &mut Sessions,
+    mut overlays: Option<(&[OverlayRule], &mut [usize])>,
 ) -> (StepReport, Option<Problem>) {
     ctx.bus.emit(Event::StepStarted {
         case: ctx.case_index,
@@ -1085,6 +1153,7 @@ fn run_one_step(
         saved: BTreeMap::new(),
         assertions: Vec::new(),
         healed: false,
+        overlays_dismissed: Vec::new(),
         error: None,
     };
 
@@ -1100,6 +1169,51 @@ fn run_one_step(
         &mut report.saved,
     );
 
+    // 1. Deterministic 0-token reactive `on_overlay` recovery runs first (zero
+    //    happy-path overhead because probes run only after a main step fails
+    //    with `Execution` or `Timeout`).
+    if let Some((rules, counts)) = overlays.as_mut() {
+        for _ in 0..MAX_OVERLAY_RECOVERIES_PER_STEP {
+            let Err(problem) = &outcome else {
+                break;
+            };
+            if ctx.cancel.is_some_and(CancelToken::is_cancelled)
+                || !matches!(problem.kind, ProblemKind::Execution | ProblemKind::Timeout)
+            {
+                break;
+            }
+            let Some(dismissal) = try_dismiss_overlay(ctx, rules, counts, vars, sessions) else {
+                break;
+            };
+            let dismissed = dismissal.dismissed;
+            report.overlays_dismissed.push(dismissal);
+            if ctx.cancel.is_some_and(CancelToken::is_cancelled) {
+                outcome = Err(interrupted_problem());
+                break;
+            }
+            if !dismissed {
+                break;
+            }
+            // Clear stale target bounds from overlay dismissal steps before retrying
+            // the obstructed main step.
+            let _ = sessions.take_target_bounds();
+            report.saved.clear();
+            outcome = execute_step(
+                step,
+                ctx.registry,
+                vars,
+                ctx.secrets,
+                observations,
+                sessions,
+                ctx.cancel,
+                &mut report.args,
+                &mut report.saved,
+            );
+        }
+    }
+
+    // 2. If the step is still failing after deterministic overlay recovery,
+    //    invoke the opt-in failure handler (`--allow-ai --on-failure ai-heal`).
     if let Err(problem) = &outcome
         && matches!(problem.kind, ProblemKind::Execution | ProblemKind::Timeout)
         && !ctx.cancel.is_some_and(CancelToken::is_cancelled)
@@ -1221,6 +1335,118 @@ fn run_one_step(
     });
     let problem = if skipped { None } else { report.error.clone() };
     (report, problem)
+}
+
+/// Probes declared `on_overlay` rules in declaration order and executes the
+/// first matching rule's `do` steps.
+///
+/// Returns `None` if no whitelisted rule matches (leaving undeclared errors
+/// untouched) or if all rules have exhausted their `max_triggers` budget.
+fn try_dismiss_overlay(
+    ctx: &StepContext<'_, '_>,
+    rules: &[OverlayRule],
+    counts: &mut [usize],
+    vars: &BTreeMap<String, String>,
+    sessions: &mut Sessions,
+) -> Option<OverlayDismissal> {
+    for (idx, rule) in rules.iter().enumerate() {
+        if ctx.cancel.is_some_and(CancelToken::is_cancelled) {
+            return None;
+        }
+        if counts.get(idx).copied().unwrap_or(0) >= rule.max_triggers {
+            continue;
+        }
+        let rule_started = Instant::now();
+        let mut probe_vars = vars.clone();
+        let mut ignored_args = None;
+        let mut ignored_saved = BTreeMap::new();
+        let matched = match execute_step(
+            &rule.when,
+            ctx.registry,
+            &mut probe_vars,
+            ctx.secrets,
+            &mut [],
+            sessions,
+            ctx.cancel,
+            &mut ignored_args,
+            &mut ignored_saved,
+        ) {
+            Ok((_, assertions)) => assertions.iter().all(|item| item.passed),
+            Err(_) => false,
+        };
+        if !matched {
+            continue;
+        }
+
+        if let Some(count) = counts.get_mut(idx) {
+            *count = count.saturating_add(1);
+        }
+
+        let mut action_vars = vars.clone();
+        for do_step in &rule.do_steps {
+            if ctx.cancel.is_some_and(CancelToken::is_cancelled) {
+                return Some(OverlayDismissal {
+                    rule: rule.name.clone(),
+                    dismissed: false,
+                    duration: rule_started.elapsed(),
+                    error: Some(interrupted_problem().message),
+                });
+            }
+            let mut do_args = None;
+            let mut do_saved = BTreeMap::new();
+            let step_problem = match execute_step(
+                do_step,
+                ctx.registry,
+                &mut action_vars,
+                ctx.secrets,
+                &mut [],
+                sessions,
+                ctx.cancel,
+                &mut do_args,
+                &mut do_saved,
+            ) {
+                Ok((_, assertions)) => {
+                    let failed = assertions.iter().filter(|item| !item.passed).count();
+                    if failed == 0 {
+                        None
+                    } else {
+                        Some(Problem {
+                            kind: ProblemKind::Assertion,
+                            message: format!(
+                                "{}: {failed} of {} assertions failed",
+                                do_step.action,
+                                assertions.len()
+                            ),
+                        })
+                    }
+                }
+                Err(problem) => Some(problem),
+            };
+            if let Some(problem) = step_problem {
+                let optional_skippable = do_step.optional
+                    && matches!(
+                        problem.kind,
+                        ProblemKind::Assertion | ProblemKind::Execution | ProblemKind::Timeout
+                    );
+                if !optional_skippable {
+                    return Some(OverlayDismissal {
+                        rule: rule.name.clone(),
+                        dismissed: false,
+                        duration: rule_started.elapsed(),
+                        error: Some(format!("{}: {}", do_step.action, problem.message)),
+                    });
+                }
+            }
+        }
+
+        return Some(OverlayDismissal {
+            rule: rule.name.clone(),
+            dismissed: true,
+            duration: rule_started.elapsed(),
+            error: None,
+        });
+    }
+    None
 }
 
 /// The one problem a case reports when its sessions could not be closed.
@@ -1619,6 +1845,7 @@ fn run_interactive_step_inner(
         saved: BTreeMap::new(),
         assertions: Vec::new(),
         healed: false,
+        overlays_dismissed: Vec::new(),
         error: None,
     };
 
@@ -1811,6 +2038,7 @@ impl<'a> CaseStepRunner<'a> {
             &mut self.vars,
             &mut self.observations,
             &mut self.sessions,
+            None,
         )
     }
 
@@ -2013,6 +2241,7 @@ mod tests {
             layer: None,
             tags: Vec::new(),
             observe: Vec::new(),
+            on_overlay: Vec::new(),
             steps,
             finally: Vec::new(),
         }
@@ -5085,5 +5314,281 @@ mod tests {
             overridden_vars: Vec::new(),
             case: parsed,
         }
+    }
+
+    #[test]
+    fn on_overlay_recovers_reactively_with_zero_happy_path_cost_and_strict_bounds() {
+        use crate::core::registry::{StepDefinition, disallow_retry};
+        use std::sync::atomic::AtomicUsize;
+
+        static PROBE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static DISMISS_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static OVERLAY_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        static UNDECLARED_BLOCKER: AtomicUsize = AtomicUsize::new(0);
+        static FAIL_DO: AtomicUsize = AtomicUsize::new(0);
+
+        let mut registry = Registry::new();
+        registry
+            .register(StepDefinition {
+                name: "ui.click",
+                description: "Clicks a target unless blocked by an overlay.",
+                args_schema: json!({"type": "object"}),
+                validate: |_| Ok(()),
+                check_retry: disallow_retry,
+                lint_warnings: |_| Vec::new(),
+                run: |args: &Value, _sessions: &mut Sessions| {
+                    if let Some(kind) = args.get("force_error").and_then(Value::as_str) {
+                        return match kind {
+                            "env" => Err(StepError::Environment("target lost".to_string())),
+                            "assertion_payload" => Ok(json!({"ok": false})),
+                            _ => Err(StepError::Execution("blocked".to_string())),
+                        };
+                    }
+                    if UNDECLARED_BLOCKER.load(Ordering::SeqCst) > 0 {
+                        return Err(StepError::Execution(
+                            "click intercepted by undeclared modal".to_string(),
+                        ));
+                    }
+                    if OVERLAY_ACTIVE.load(Ordering::SeqCst) > 0 {
+                        return Err(StepError::Timeout(
+                            "timed out: click intercepted by overlay".to_string(),
+                        ));
+                    }
+                    Ok(json!({"clicked": true}))
+                },
+            })
+            .expect("register ui.click");
+        registry
+            .register(StepDefinition {
+                name: "ui.probe",
+                description: "Checks if a declared overlay is visible.",
+                args_schema: json!({"type": "object"}),
+                validate: |_| Ok(()),
+                check_retry: disallow_retry,
+                lint_warnings: |_| Vec::new(),
+                run: |_args: &Value, _sessions: &mut Sessions| {
+                    PROBE_CALLS.fetch_add(1, Ordering::SeqCst);
+                    if OVERLAY_ACTIVE.load(Ordering::SeqCst) > 0 {
+                        Ok(json!({"visible": true}))
+                    } else {
+                        Err(StepError::Execution("overlay absent".to_string()))
+                    }
+                },
+            })
+            .expect("register ui.probe");
+        registry
+            .register(StepDefinition {
+                name: "ui.dismiss",
+                description: "Dismisses one layer of overlay.",
+                args_schema: json!({"type": "object"}),
+                validate: |_| Ok(()),
+                check_retry: disallow_retry,
+                lint_warnings: |_| Vec::new(),
+                run: |_args: &Value, _sessions: &mut Sessions| {
+                    DISMISS_CALLS.fetch_add(1, Ordering::SeqCst);
+                    if FAIL_DO.load(Ordering::SeqCst) > 0 {
+                        return Err(StepError::Execution("close button detached".to_string()));
+                    }
+                    OVERLAY_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+                    Ok(json!({"closed": true}))
+                },
+            })
+            .expect("register ui.dismiss");
+
+        let yaml = r#"
+name: Reactive overlay test
+on_overlay:
+  - name: promo
+    max_triggers: 2
+    when:
+      ui.probe: {}
+      expect:
+        - path: $.visible
+          equals: true
+    do:
+      - ui.dismiss: {}
+steps:
+  - ui.click: {}
+    expect:
+      - path: $.clicked
+        equals: true
+"#;
+        let case = load_case_text("cases/overlay.yaml", yaml);
+
+        // 1. Happy path: zero overhead (probe never called).
+        PROBE_CALLS.store(0, Ordering::SeqCst);
+        DISMISS_CALLS.store(0, Ordering::SeqCst);
+        OVERLAY_ACTIVE.store(0, Ordering::SeqCst);
+        UNDECLARED_BLOCKER.store(0, Ordering::SeqCst);
+        FAIL_DO.store(0, Ordering::SeqCst);
+        let outcome = run(
+            std::slice::from_ref(&case),
+            &registry,
+            &EventBus::new(),
+            None,
+            &Filters::default(),
+            &mut Secrets::new(),
+            1,
+        );
+        assert_eq!(outcome.exit_code(), crate::exit::ExitCode::Success);
+        assert_eq!(
+            PROBE_CALLS.load(Ordering::SeqCst),
+            0,
+            "happy path must never evaluate on_overlay probes"
+        );
+
+        // 2. Stacked 2 overlays dismissed reactively on one step (within max_triggers=2 and per-step cap=2).
+        OVERLAY_ACTIVE.store(2, Ordering::SeqCst);
+        let outcome = run(
+            std::slice::from_ref(&case),
+            &registry,
+            &EventBus::new(),
+            None,
+            &Filters::default(),
+            &mut Secrets::new(),
+            1,
+        );
+        assert_eq!(outcome.exit_code(), crate::exit::ExitCode::Success);
+        assert_eq!(DISMISS_CALLS.load(Ordering::SeqCst), 2);
+        let RunOutcome::Completed(report) = outcome else {
+            panic!("expected completed report");
+        };
+        assert_eq!(report.cases[0].steps[0].overlays_dismissed.len(), 2);
+        assert!(
+            report.cases[0].steps[0]
+                .overlays_dismissed
+                .iter()
+                .all(|d| d.rule == "promo" && d.dismissed)
+        );
+
+        // 3. 3rd stacked overlay hits bound (max_triggers=2 / per-step cap=2) and fails cleanly.
+        DISMISS_CALLS.store(0, Ordering::SeqCst);
+        OVERLAY_ACTIVE.store(3, Ordering::SeqCst);
+        let outcome = run(
+            std::slice::from_ref(&case),
+            &registry,
+            &EventBus::new(),
+            None,
+            &Filters::default(),
+            &mut Secrets::new(),
+            1,
+        );
+        assert_eq!(outcome.exit_code(), crate::exit::ExitCode::Timeout);
+        assert_eq!(DISMISS_CALLS.load(Ordering::SeqCst), 2);
+
+        // 4. Undeclared error dialog is NEVER suppressed.
+        OVERLAY_ACTIVE.store(0, Ordering::SeqCst);
+        UNDECLARED_BLOCKER.store(1, Ordering::SeqCst);
+        DISMISS_CALLS.store(0, Ordering::SeqCst);
+        let outcome = run(
+            std::slice::from_ref(&case),
+            &registry,
+            &EventBus::new(),
+            None,
+            &Filters::default(),
+            &mut Secrets::new(),
+            1,
+        );
+        assert_eq!(outcome.exit_code(), crate::exit::ExitCode::TestFailure);
+        assert_eq!(DISMISS_CALLS.load(Ordering::SeqCst), 0);
+        let RunOutcome::Completed(report) = outcome else {
+            panic!("expected completed report");
+        };
+        assert!(report.cases[0].steps[0].overlays_dismissed.is_empty());
+        assert!(
+            report.cases[0].steps[0]
+                .error
+                .as_ref()
+                .is_some_and(|e| e.message.contains("undeclared modal"))
+        );
+
+        // 5. Environment error, assertion failure, and `finally` never run probes.
+        UNDECLARED_BLOCKER.store(0, Ordering::SeqCst);
+        OVERLAY_ACTIVE.store(1, Ordering::SeqCst);
+        PROBE_CALLS.store(0, Ordering::SeqCst);
+        let non_overlay_case = load_case_text(
+            "cases/no-probe.yaml",
+            r#"
+name: Non-recoverable and finally
+on_overlay:
+  - name: promo
+    when:
+      ui.probe: {}
+    do:
+      - ui.dismiss: {}
+steps:
+  - ui.click:
+      force_error: env
+finally:
+  - ui.click: {}
+"#,
+        );
+        let outcome = run(
+            &[non_overlay_case],
+            &registry,
+            &EventBus::new(),
+            None,
+            &Filters::default(),
+            &mut Secrets::new(),
+            1,
+        );
+        assert_eq!(outcome.exit_code(), crate::exit::ExitCode::Environment);
+        assert_eq!(
+            PROBE_CALLS.load(Ordering::SeqCst),
+            0,
+            "environment errors and finally steps must never trigger on_overlay"
+        );
+
+        // 6. Failed `do` step records `dismissed: false` and preserves failure without looping.
+        OVERLAY_ACTIVE.store(1, Ordering::SeqCst);
+        FAIL_DO.store(1, Ordering::SeqCst);
+        DISMISS_CALLS.store(0, Ordering::SeqCst);
+        let outcome = run(
+            std::slice::from_ref(&case),
+            &registry,
+            &EventBus::new(),
+            None,
+            &Filters::default(),
+            &mut Secrets::new(),
+            1,
+        );
+        assert_eq!(outcome.exit_code(), crate::exit::ExitCode::Timeout);
+        assert_eq!(DISMISS_CALLS.load(Ordering::SeqCst), 1);
+        let RunOutcome::Completed(report) = outcome else {
+            panic!("expected completed report");
+        };
+        assert_eq!(report.cases[0].steps[0].overlays_dismissed.len(), 1);
+        assert!(!report.cases[0].steps[0].overlays_dismissed[0].dismissed);
+        assert!(
+            report.cases[0].steps[0].overlays_dismissed[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("close button detached"))
+        );
+
+        // 7. Preflight rejects unknown steps and unknown variables inside `on_overlay`.
+        let bad_case = load_case_text(
+            "cases/bad-overlay.yaml",
+            r#"
+name: Bad overlay
+on_overlay:
+  - name: bad-rule
+    when:
+      unknown.probe: {}
+    do:
+      - ui.dismiss:
+          label: "${missing_var}"
+steps:
+  - ui.click: {}
+"#,
+        );
+        let errors = preflight(&[bad_case], &registry, &mut Secrets::new());
+        assert_eq!(errors.len(), 2, "got: {errors:?}");
+        assert!(errors[0].message.contains("on_overlay `bad-rule` when"));
+        assert!(
+            errors[1]
+                .message
+                .contains("on_overlay `bad-rule` do step 1")
+        );
     }
 }

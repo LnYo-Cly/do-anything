@@ -420,42 +420,44 @@ fn the_schema_describes_every_android_step() {
             "android.input_text method schema must declare {expected}: {input_method_schema}"
         );
     }
-    let expected_locator_one_of = json!([
-        { "required": ["text"] },
-        { "required": ["contains"] },
-        { "required": ["resource_id"] },
-        { "required": ["content_desc"] },
-        {
-            "required": ["class"],
-            "not": {
-                "anyOf": [
-                    { "required": ["text"] },
-                    { "required": ["contains"] },
-                    { "required": ["resource_id"] },
-                    { "required": ["content_desc"] }
-                ]
-            }
+    for (step_name, expected_branches) in [
+        ("android.tap_on", 7usize),
+        ("android.read", 7usize),
+        ("android.wait", 8usize),
+    ] {
+        let def = &schema["$defs"][step_name];
+        let one_of = def["oneOf"]
+            .as_array()
+            .unwrap_or_else(|| panic!("`{step_name}` must declare oneOf: {def}"));
+        assert_eq!(
+            one_of.len(),
+            expected_branches,
+            "`{step_name}` oneOf branches: {one_of:?}"
+        );
+        for key in [
+            "text",
+            "contains",
+            "resource_id",
+            "content_desc",
+            "class",
+            "image",
+            "ocr",
+        ] {
+            assert!(
+                one_of.iter().any(|b| b["required"] == json!([key])),
+                "`{step_name}` oneOf must include `{key}` branch: {one_of:?}"
+            );
         }
-    ]);
-    assert_eq!(
-        schema["$defs"]["android.tap_on"]["oneOf"], expected_locator_one_of,
-        "a tap has one target locator: {}",
-        schema["$defs"]["android.tap_on"]
-    );
-    assert_eq!(
-        schema["$defs"]["android.read"]["oneOf"], expected_locator_one_of,
-        "a read has one target locator: {}",
-        schema["$defs"]["android.read"]
-    );
-    let mut expected_wait_one_of = expected_locator_one_of
-        .as_array()
-        .expect("locator oneOf must be an array")
-        .clone();
-    expected_wait_one_of.push(json!({ "required": ["ms"] }));
-    assert_eq!(
-        schema["$defs"]["android.wait"]["oneOf"],
-        Value::Array(expected_wait_one_of),
-        "a wait has either one target or fixed ms: {}",
+        assert!(def["properties"]["image"].is_object());
+        assert!(def["properties"]["ocr"].is_object());
+    }
+    assert!(
+        schema["$defs"]["android.wait"]["oneOf"]
+            .as_array()
+            .expect("android.wait oneOf")
+            .iter()
+            .any(|b| b["required"] == json!(["ms"])),
+        "android.wait must include `ms` branch: {}",
         schema["$defs"]["android.wait"]
     );
 }

@@ -45,14 +45,14 @@ mysql = ["db", "dep:mysql_async", "dep:tokio"]
 # Off by default so builds without Redis keep a smaller dependency tree.
 redis = ["dep:schemars", "dep:redis", "dep:rustls"]
 # The `browser.*` steps and the Chrome DevTools Protocol client they need.
-browser = ["dep:schemars", "dep:tungstenite", "dep:sysinfo"]
+browser = ["dep:schemars", "dep:tungstenite", "dep:sysinfo", "dep:png", "dep:windows"]
 # Loopback-only (`127.0.0.1`) CDP Screencast & human takeover bridge
 # (`da session preview-bridge`), single-file `da playground`, and MV3 Chrome
 # extension bridge (`da browser-bridge`). Enabled by default with zero new crates.
 live-preview = ["browser"]
 # The `android.*` steps, which drive a device by spawning `adb`. It is off by
 # default because it is only useful on a machine with an Android device.
-android = ["dep:schemars", "dep:png"]
+android = ["dep:schemars", "dep:png", "dep:windows"]
 # The `desktop.*` steps for native desktop UI automation (Windows UIA, Linux
 # AT-SPI2 + X11, macOS AXUIElement). Off by default because it drives a local
 # graphical session.

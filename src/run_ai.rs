@@ -78,7 +78,8 @@ pub fn is_ai_step(action: &str) -> bool {
     action.starts_with("ai.")
 }
 
-/// Finds the first `ai.*` step declared anywhere in `cases`.
+/// Finds the first `ai.*` step declared anywhere in `cases` (including
+/// `steps`, `finally`, and `on_overlay` `when` / `do` rules).
 ///
 /// Used by `da run` before execution when `--allow-ai` was NOT passed so cases
 /// containing `ai.*` steps are rejected immediately with exit code `2`.
@@ -87,6 +88,16 @@ pub fn find_disallowed_ai_step(cases: &[LoadedCase]) -> Option<(PathBuf, String)
         for step in loaded.case.steps.iter().chain(&loaded.case.finally) {
             if is_ai_step(&step.action) {
                 return Some((loaded.path.clone(), step.action.clone()));
+            }
+        }
+        for rule in &loaded.case.on_overlay {
+            if is_ai_step(&rule.when.action) {
+                return Some((loaded.path.clone(), rule.when.action.clone()));
+            }
+            for step in &rule.do_steps {
+                if is_ai_step(&step.action) {
+                    return Some((loaded.path.clone(), step.action.clone()));
+                }
             }
         }
     }

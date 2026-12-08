@@ -5926,6 +5926,7 @@ mod tests {
                 saved: BTreeMap::new(),
                 assertions: Vec::new(),
                 healed: false,
+                overlays_dismissed: Vec::new(),
                 error: None,
                 target_bounds: None,
             };

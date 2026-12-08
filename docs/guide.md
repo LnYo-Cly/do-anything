@@ -2084,6 +2084,52 @@ Execution and evidence guarantees:
   execution error — or add `optional: true` to that cleanup step so it is
   cleanly `skipped` while remaining `finally:` steps continue.
 
+### Reactive overlay handlers (`on_overlay`)
+
+`on_overlay:` is an optional, non-empty list of declarative, 0-token popup and
+overlay recovery rules at the top level of a case. Each rule declares a unique
+`name`, a `when` probe step, a non-empty `do` list of dismiss steps, and an
+optional positive integer `max_triggers` (default `3`).
+
+```yaml
+name: Checkout recovers from a whitelisted promo popup
+on_overlay:
+  - name: promo-modal
+    max_triggers: 2
+    when:
+      browser.wait:
+        css: "#promo-modal"
+        timeout_ms: 300
+    do:
+      - browser.click:
+          css: "#promo-close"
+steps:
+  - browser.open:
+      url: http://127.0.0.1:8080/checkout
+  - browser.click:
+      css: "#checkout"
+      timeout_ms: 1500
+```
+
+Execution and safety guarantees:
+
+- **Zero happy-path overhead.** `when` probes never run while main steps
+  succeed. A probe runs only after a main step fails with an execution or
+  timeout error (for example, a click intercepted by a modal backdrop).
+- **Explicit whitelist only.** If no rule's `when` probe succeeds (including all
+  of its `expect:` assertions), the original error stands untouched — undeclared
+  application error dialogs (such as HTTP 500 modals) are never suppressed.
+- **Strictly bounded and non-reentrant.** Each rule is capped at `max_triggers`
+  firings per case attempt, each obstructed step runs at most two recovery
+  cycles (supporting stacked overlays without infinite loops), and `on_overlay`
+  never triggers inside `finally:` or inside another overlay handler.
+- **Full audit trail.** Every triggered rule is recorded under
+  `overlays_dismissed` in `--output json` / `report.json`, printed in text
+  output, and rendered in offline `da report` HTML.
+- **Static validation.** `when` and `do` steps validate against the registry
+  and case-level `vars:` during `da lint` and preflight. Neither `when` nor
+  `do` may `save` variables, and `when` cannot set `optional: true`.
+
 ### `http.request`
 
 | Argument | Meaning |
@@ -3677,6 +3723,24 @@ steps:
       clear: true
 ```
 
+#### Local zero-token visual locators (`image:` and `ocr:`)
+
+For `<canvas>`, WebGL, maps, or custom-rendered controls that expose no DOM or
+accessibility nodes, `browser.click`, `browser.wait`, and `browser.read` also
+accept the shared local zero-token `image:` (pure-Rust ZNCC template matching)
+and `ocr:` (Windows `Windows.Media.Ocr`, macOS Apple Vision, or `tesseract` CLI)
+locators:
+
+- `image: { path, threshold?, region?, offset?, scales?, nth? }` — matches a PNG
+  template (relative paths resolve against the case file directory) over the
+  masked viewport capture. On HiDPI pages (`device_scale_factor > 1`), matched
+  physical pixel bounds are automatically divided back into CSS coordinates for
+  clicking and `target_bounds`, and default `scales` search `[1.0, dpr]` so both
+  1x assets and screenshot crops match out of the box.
+- `ocr: { text?, exact?, lang?, region?, offset?, nth? }` — matches normalized
+  local OCR text (`text` required on `click`/`wait`; omit `text` on
+  `browser.read` to extract all visible text in the viewport or `region`).
+
 ### Android steps
 
 The `android.*` steps drive one Android device through the `adb` binary that is
@@ -3953,6 +4017,11 @@ a device are gated on `DA_TEST_ANDROID`, including the one that forces a failure
 and asserts the screenshot and the UI tree it wrote. With the variable unset
 those tests print why they skip; with `DA_TEST_ANDROID=1` a missing device fails
 the suite instead.
+
+`android.tap_on`, `android.wait` (supporting both `state: present` and
+`state: gone`), and `android.read` also accept the shared local zero-token
+`image:` and `ocr:` locators evaluated directly on `adb exec-out screencap -p`
+captures without invoking `uiautomator dump`.
 
 ### Desktop steps
 
@@ -4934,3 +5003,40 @@ then 1.
 `da report` returns 2 when the record directory is missing, is not a directory,
 or contains no complete case record. It returns 4 when the HTML file cannot be
 written.
+
+## GitHub Actions
+
+The repository root ships a composite GitHub Action (`action.yml`) for Linux,
+macOS, and Windows runners:
+
+```yaml
+- name: Run do-anything suite
+  id: da
+  uses: LnYo-Cly/do-anything@v0.4.0
+  with:
+    paths: cases/
+    jobs: 4
+    retries: 1
+    bail: false
+    trace-steps: true
+    report-link: https://example.invalid/ci/report.html
+```
+
+Key behaviors:
+
+- **Zero-dependency binary install**: downloads the release archive for the
+  runner's OS and CPU architecture via `install.sh` / `install.ps1`, verifies
+  `SHA256SUMS`, caches pinned `version` binaries under `$RUNNER_TOOL_CACHE`, and
+  adds `da` to `$GITHUB_PATH`. Pass `da-binary` to run a locally built binary
+  instead.
+- **Setup-only mode**: leave `paths` empty to install `da` onto `PATH` and read
+  `steps.<id>.outputs.da-path` in later steps.
+- **Reports and Step Summaries**: by default records evidence to
+  `.da/ci-evidence`, renders `.da/ci-evidence/report.html`, writes a redacted
+  Markdown summary to `.da/ci-summary.md`, and appends it to
+  `$GITHUB_STEP_SUMMARY`. Set `record-dir: none` or `summary-md: none` to
+  disable either output.
+- **Structured outputs**: exposes `da-path`, `exit-code`, `passed`, `failed`,
+  `errors`, `flaky`, `not-run`, `record-dir`, `report-path`, and `summary-path`.
+  Set `fail-on-error: false` when a later step inspects `outputs.exit-code` or
+  uploads artifacts unconditionally.

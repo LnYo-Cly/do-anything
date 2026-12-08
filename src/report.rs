@@ -2357,7 +2357,57 @@ fn render_step(
             escape_text(ref_id)
         );
     }
+    let overlays_dismissed = step
+        .get("overlays_dismissed")
+        .and_then(Value::as_array)
+        .filter(|list| !list.is_empty());
+    if let Some(dismissals) = overlays_dismissed {
+        let chip_label = if dismissals.len() == 1 {
+            dismissals[0]
+                .get("rule")
+                .and_then(Value::as_str)
+                .map_or_else(|| "overlay".to_string(), |rule| format!("overlay: {rule}"))
+        } else {
+            format!("{} overlays", dismissals.len())
+        };
+        let _ = write!(
+            html,
+            "<span class=\"chip-meta\">{}</span>",
+            escape_text(&chip_label)
+        );
+    }
     html.push_str("\n</header>\n");
+
+    if let Some(dismissals) = overlays_dismissed {
+        html.push_str("<div class=\"card overlay-audit\"><h4>Overlays dismissed</h4><ul>");
+        for dismissal in dismissals {
+            let rule = dismissal
+                .get("rule")
+                .and_then(Value::as_str)
+                .unwrap_or("overlay");
+            let ok = dismissal
+                .get("dismissed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let dur = dismissal
+                .get("duration_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let state = if ok { "dismissed" } else { "failed" };
+            let _ = write!(
+                html,
+                "<li><code>{}</code> — {} ({} ms)",
+                escape_text(rule),
+                state,
+                thousands(dur)
+            );
+            if let Some(err) = dismissal.get("error").and_then(Value::as_str) {
+                let _ = write!(html, ": {}", escape_text(err));
+            }
+            html.push_str("</li>");
+        }
+        html.push_str("</ul></div>\n");
+    }
 
     if let Some(problem) = step.get("error").and_then(Value::as_object) {
         html.push_str("<p class=\"problem\">");

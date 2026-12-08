@@ -108,6 +108,19 @@ pub struct UsageTotals {
     pub total_tokens: u64,
 }
 
+/// One reactive `on_overlay` dismissal executed while recovering a step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayDismissal {
+    /// Declared `on_overlay` rule name that matched.
+    pub rule: String,
+    /// Whether the rule's `do` steps completed without a non-optional error.
+    pub dismissed: bool,
+    /// Elapsed time spent probing and executing this overlay rule.
+    pub duration: Duration,
+    /// Failure message if a non-optional `do` step failed.
+    pub error: Option<String>,
+}
+
 /// One step of a case report.
 #[derive(Debug, Clone)]
 pub struct StepReport {
@@ -129,6 +142,8 @@ pub struct StepReport {
     pub assertions: Vec<AssertionReport>,
     /// Whether this step recovered through opt-in failure healing.
     pub healed: bool,
+    /// Reactive `on_overlay` dismissals triggered during this step, in order.
+    pub overlays_dismissed: Vec<OverlayDismissal>,
     /// The problem that stopped the case, if this step caused it.
     pub error: Option<Problem>,
 }
@@ -561,6 +576,7 @@ mod tests {
                     saved: BTreeMap::new(),
                     assertions: Vec::new(),
                     healed: false,
+                    overlays_dismissed: Vec::new(),
                     error: Some(Problem {
                         kind,
                         message: "problem".to_string(),
@@ -720,6 +736,7 @@ mod tests {
                 saved: BTreeMap::new(),
                 assertions: Vec::new(),
                 healed: false,
+                overlays_dismissed: Vec::new(),
                 error: None,
             },
             StepReport {
@@ -732,6 +749,7 @@ mod tests {
                 saved: BTreeMap::new(),
                 assertions: Vec::new(),
                 healed: false,
+                overlays_dismissed: Vec::new(),
                 error: Some(Problem {
                     kind: ProblemKind::Environment,
                     message: "cleanup target down".to_string(),
@@ -747,6 +765,7 @@ mod tests {
                 saved: BTreeMap::new(),
                 assertions: Vec::new(),
                 healed: false,
+                overlays_dismissed: Vec::new(),
                 error: Some(Problem {
                     kind: ProblemKind::Execution,
                     message: "optional skip".to_string(),

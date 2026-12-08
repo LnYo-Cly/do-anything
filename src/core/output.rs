@@ -766,6 +766,30 @@ fn render_step_text(
     case_file: Option<&std::path::Path>,
 ) {
     let prefix = if is_finally { "finally " } else { "" };
+    for dismissal in &step.overlays_dismissed {
+        if dismissal.dismissed {
+            stdout.push_str(&format!(
+                "  {prefix}{} [overlay dismissed: {} ({} ms)]\n",
+                step.name,
+                dismissal.rule,
+                millis(dismissal.duration)
+            ));
+        } else if let Some(error) = &dismissal.error {
+            stdout.push_str(&format!(
+                "  {prefix}{} [overlay failed: {} ({} ms): {error}]\n",
+                step.name,
+                dismissal.rule,
+                millis(dismissal.duration)
+            ));
+        } else {
+            stdout.push_str(&format!(
+                "  {prefix}{} [overlay failed: {} ({} ms)]\n",
+                step.name,
+                dismissal.rule,
+                millis(dismissal.duration)
+            ));
+        }
+    }
     if step.healed {
         let repair_hint = case_file.map_or_else(
             || "run `da repair` to solidify to 0-token YAML".to_string(),
@@ -1026,6 +1050,26 @@ fn step_value(step: &StepReport) -> Value {
     );
     if step.healed {
         object.insert("healed".to_string(), Value::Bool(true));
+    }
+    if !step.overlays_dismissed.is_empty() {
+        object.insert(
+            "overlays_dismissed".to_string(),
+            Value::Array(
+                step.overlays_dismissed
+                    .iter()
+                    .map(|dismissal| {
+                        let mut item = Map::new();
+                        item.insert("rule".to_string(), json!(dismissal.rule));
+                        item.insert("dismissed".to_string(), json!(dismissal.dismissed));
+                        item.insert("duration_ms".to_string(), json!(millis(dismissal.duration)));
+                        if let Some(error) = &dismissal.error {
+                            item.insert("error".to_string(), json!(error));
+                        }
+                        Value::Object(item)
+                    })
+                    .collect(),
+            ),
+        );
     }
     object.insert(
         "error".to_string(),
@@ -1783,6 +1827,7 @@ mod tests {
                         message: None,
                     }],
                     healed: false,
+                    overlays_dismissed: Vec::new(),
                     error: Some(Problem {
                         kind: ProblemKind::Assertion,
                         message: "1 of 1 assertions failed".to_string(),
@@ -1842,6 +1887,7 @@ mod tests {
                             message: None,
                         }],
                         healed: false,
+                        overlays_dismissed: Vec::new(),
                         error: Some(Problem {
                             kind: ProblemKind::Assertion,
                             message: "1 of 1 assertions failed".to_string(),
@@ -1857,6 +1903,7 @@ mod tests {
                         saved: BTreeMap::new(),
                         assertions: Vec::new(),
                         healed: false,
+                        overlays_dismissed: Vec::new(),
                         error: None,
                     },
                 ],
@@ -1945,6 +1992,7 @@ mod tests {
             saved: BTreeMap::new(),
             assertions: Vec::new(),
             healed: false,
+            overlays_dismissed: Vec::new(),
             error: None,
         });
         let rendered = render(
@@ -2404,6 +2452,7 @@ mod tests {
                 saved: BTreeMap::new(),
                 assertions: Vec::new(),
                 healed: false,
+                overlays_dismissed: Vec::new(),
                 error: Some(Problem {
                     kind: ProblemKind::Execution,
                     message: "cleanup failed for s3cr3t-value".to_string(),
@@ -2419,6 +2468,7 @@ mod tests {
                 saved: BTreeMap::new(),
                 assertions: Vec::new(),
                 healed: false,
+                overlays_dismissed: Vec::new(),
                 error: Some(Problem {
                     kind: ProblemKind::Execution,
                     message: "missing id".to_string(),
@@ -2641,6 +2691,74 @@ mod tests {
         assert!(
             md.contains("3 calls (540 total tokens: 450 input / 90 output)"),
             "{md}"
+        );
+    }
+
+    #[test]
+    fn json_and_text_render_overlays_dismissed_only_when_present_and_redact_secrets() {
+        let RunOutcome::Completed(mut report) = failing_outcome() else {
+            panic!("fixture must be completed");
+        };
+        let without = render(
+            &RunOutcome::Completed(report.clone()),
+            Format::Json,
+            &Secrets::new(),
+        );
+        let without_json: Value = serde_json::from_str(&without.stdout).expect("valid JSON");
+        assert!(
+            without_json["cases"][0]["steps"][0]
+                .get("overlays_dismissed")
+                .is_none(),
+            "empty overlays_dismissed must stay omitted for compatibility"
+        );
+
+        report.cases[0].steps[0].overlays_dismissed = vec![
+            crate::core::report::OverlayDismissal {
+                rule: "promo-banner".to_string(),
+                dismissed: true,
+                duration: Duration::from_millis(18),
+                error: None,
+            },
+            crate::core::report::OverlayDismissal {
+                rule: "auth-sheet".to_string(),
+                dismissed: false,
+                duration: Duration::from_millis(9),
+                error: Some("failed for s3cr3t-token".to_string()),
+            },
+        ];
+        let mut secrets = Secrets::new();
+        secrets.record("s3cr3t-token");
+        let outcome = RunOutcome::Completed(report);
+
+        let json_out = render(&outcome, Format::Json, &secrets);
+        assert!(!json_out.stdout.contains("s3cr3t-token"));
+        let val: Value = serde_json::from_str(&json_out.stdout).expect("valid JSON");
+        let list = val["cases"][0]["steps"][0]["overlays_dismissed"]
+            .as_array()
+            .expect("overlays_dismissed array");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["rule"], "promo-banner");
+        assert_eq!(list[0]["dismissed"], true);
+        assert_eq!(list[0]["duration_ms"], 18);
+        assert!(list[0].get("error").is_none());
+        assert_eq!(list[1]["dismissed"], false);
+        assert_eq!(list[1]["error"], "failed for ***");
+
+        let text_out = render(&outcome, Format::Text, &secrets);
+        assert!(!text_out.stdout.contains("s3cr3t-token"));
+        assert!(
+            text_out
+                .stdout
+                .contains("[overlay dismissed: promo-banner (18 ms)]"),
+            "{}",
+            text_out.stdout
+        );
+        assert!(
+            text_out
+                .stdout
+                .contains("[overlay failed: auth-sheet (9 ms): failed for ***]"),
+            "{}",
+            text_out.stdout
         );
     }
 }

@@ -2028,6 +2028,95 @@ fn ai_steps_schema_agrees_with_validate() {
     }
 }
 
+#[cfg(feature = "cli")]
+#[test]
+fn on_overlay_schema_agrees_with_parser() {
+    let validator = validator(schema());
+    let valid = json!({
+        "name": "Overlay schema check",
+        "on_overlay": [
+            {
+                "name": "promo-banner",
+                "max_triggers": 2,
+                "when": {
+                    "cli.run": {"command": "da", "args": ["--version"]},
+                    "expect": [{"path": "$.exit_code", "equals": 0}]
+                },
+                "do": [
+                    {"cli.run": {"command": "da", "args": ["--version"]}}
+                ]
+            }
+        ],
+        "steps": [
+            {"cli.run": {"command": "da", "args": ["--version"]}}
+        ]
+    });
+    assert!(
+        validator.is_valid(&valid),
+        "valid on_overlay case must pass schema"
+    );
+
+    let invalid_instances = [
+        json!({
+            "name": "Empty rules",
+            "on_overlay": [],
+            "steps": [{"cli.run": {"command": "da"}}]
+        }),
+        json!({
+            "name": "Zero max_triggers",
+            "on_overlay": [{
+                "name": "promo",
+                "max_triggers": 0,
+                "when": {"cli.run": {"command": "da"}},
+                "do": [{"cli.run": {"command": "da"}}]
+            }],
+            "steps": [{"cli.run": {"command": "da"}}]
+        }),
+        json!({
+            "name": "Optional when",
+            "on_overlay": [{
+                "name": "promo",
+                "when": {"cli.run": {"command": "da"}, "optional": true},
+                "do": [{"cli.run": {"command": "da"}}]
+            }],
+            "steps": [{"cli.run": {"command": "da"}}]
+        }),
+        json!({
+            "name": "Save in when",
+            "on_overlay": [{
+                "name": "promo",
+                "when": {"cli.run": {"command": "da"}, "save": {"x": "$.stdout"}},
+                "do": [{"cli.run": {"command": "da"}}]
+            }],
+            "steps": [{"cli.run": {"command": "da"}}]
+        }),
+        json!({
+            "name": "Save in do",
+            "on_overlay": [{
+                "name": "promo",
+                "when": {"cli.run": {"command": "da"}},
+                "do": [{"cli.run": {"command": "da"}, "save": {"x": "$.stdout"}}]
+            }],
+            "steps": [{"cli.run": {"command": "da"}}]
+        }),
+        json!({
+            "name": "Empty do",
+            "on_overlay": [{
+                "name": "promo",
+                "when": {"cli.run": {"command": "da"}},
+                "do": []
+            }],
+            "steps": [{"cli.run": {"command": "da"}}]
+        }),
+    ];
+    for bad in invalid_instances {
+        assert!(
+            !validator.is_valid(&bad),
+            "schema must reject invalid on_overlay case: {bad}"
+        );
+    }
+}
+
 /// Every file directly inside `dir` with the given extension, sorted by path.
 #[cfg(feature = "cli")]
 fn files_with_extension(dir: PathBuf, extension: &str) -> Vec<PathBuf> {
