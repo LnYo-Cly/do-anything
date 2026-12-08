@@ -161,6 +161,23 @@ An `observe:` block watches another layer with a read-only observer: the built-i
 
 Everything is in the [guide](docs/guide.md): [case format](docs/guide.md#case-files), [output](docs/guide.md#output), [failure bundles](docs/guide.md#failure-bundles), [linting](docs/guide.md#linting), [schema](docs/guide.md#schema), [exit codes](docs/guide.md#exit-codes).
 
+## GitHub Actions
+
+Use the root composite action (`action.yml`) to install `da` (verified via `SHA256SUMS` with runner tool caching), execute YAML cases, render an offline `report.html`, and publish a redacted Markdown summary to `$GITHUB_STEP_SUMMARY`:
+
+```yaml
+- name: Run do-anything tests
+  id: da
+  uses: LnYo-Cly/do-anything@v0.4.0
+  with:
+    paths: cases/
+    jobs: 4
+    retries: 1
+    trace-steps: true
+```
+
+Leave `paths` empty for setup-only mode (adds `da` to `PATH` and exposes `outputs.da-path`). See [GitHub Actions](docs/guide.md#github-actions) for every input and output.
+
 ## Documentation
 
 - [Guide](docs/guide.md) — installation options, case format, steps, failure bundles, output, exit codes

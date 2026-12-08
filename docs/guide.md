@@ -3668,6 +3668,24 @@ steps:
       clear: true
 ```
 
+#### Local zero-token visual locators (`image:` and `ocr:`)
+
+For `<canvas>`, WebGL, maps, or custom-rendered controls that expose no DOM or
+accessibility nodes, `browser.click`, `browser.wait`, and `browser.read` also
+accept the shared local zero-token `image:` (pure-Rust ZNCC template matching)
+and `ocr:` (Windows `Windows.Media.Ocr`, macOS Apple Vision, or `tesseract` CLI)
+locators:
+
+- `image: { path, threshold?, region?, offset?, scales?, nth? }` — matches a PNG
+  template (relative paths resolve against the case file directory) over the
+  masked viewport capture. On HiDPI pages (`device_scale_factor > 1`), matched
+  physical pixel bounds are automatically divided back into CSS coordinates for
+  clicking and `target_bounds`, and default `scales` search `[1.0, dpr]` so both
+  1x assets and screenshot crops match out of the box.
+- `ocr: { text?, exact?, lang?, region?, offset?, nth? }` — matches normalized
+  local OCR text (`text` required on `click`/`wait`; omit `text` on
+  `browser.read` to extract all visible text in the viewport or `region`).
+
 ### Android steps
 
 The `android.*` steps drive one Android device through the `adb` binary that is
@@ -3944,6 +3962,11 @@ a device are gated on `DA_TEST_ANDROID`, including the one that forces a failure
 and asserts the screenshot and the UI tree it wrote. With the variable unset
 those tests print why they skip; with `DA_TEST_ANDROID=1` a missing device fails
 the suite instead.
+
+`android.tap_on`, `android.wait` (supporting both `state: present` and
+`state: gone`), and `android.read` also accept the shared local zero-token
+`image:` and `ocr:` locators evaluated directly on `adb exec-out screencap -p`
+captures without invoking `uiautomator dump`.
 
 ### Desktop steps
 
@@ -4925,3 +4948,40 @@ then 1.
 `da report` returns 2 when the record directory is missing, is not a directory,
 or contains no complete case record. It returns 4 when the HTML file cannot be
 written.
+
+## GitHub Actions
+
+The repository root ships a composite GitHub Action (`action.yml`) for Linux,
+macOS, and Windows runners:
+
+```yaml
+- name: Run do-anything suite
+  id: da
+  uses: LnYo-Cly/do-anything@v0.4.0
+  with:
+    paths: cases/
+    jobs: 4
+    retries: 1
+    bail: false
+    trace-steps: true
+    report-link: https://example.invalid/ci/report.html
+```
+
+Key behaviors:
+
+- **Zero-dependency binary install**: downloads the release archive for the
+  runner's OS and CPU architecture via `install.sh` / `install.ps1`, verifies
+  `SHA256SUMS`, caches pinned `version` binaries under `$RUNNER_TOOL_CACHE`, and
+  adds `da` to `$GITHUB_PATH`. Pass `da-binary` to run a locally built binary
+  instead.
+- **Setup-only mode**: leave `paths` empty to install `da` onto `PATH` and read
+  `steps.<id>.outputs.da-path` in later steps.
+- **Reports and Step Summaries**: by default records evidence to
+  `.da/ci-evidence`, renders `.da/ci-evidence/report.html`, writes a redacted
+  Markdown summary to `.da/ci-summary.md`, and appends it to
+  `$GITHUB_STEP_SUMMARY`. Set `record-dir: none` or `summary-md: none` to
+  disable either output.
+- **Structured outputs**: exposes `da-path`, `exit-code`, `passed`, `failed`,
+  `errors`, `flaky`, `not-run`, `record-dir`, `report-path`, and `summary-path`.
+  Set `fail-on-error: false` when a later step inspects `outputs.exit-code` or
+  uploads artifacts unconditionally.

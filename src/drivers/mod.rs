@@ -25,6 +25,8 @@ pub mod log;
 pub mod proc;
 #[cfg(feature = "redis")]
 pub mod redis;
+#[cfg(any(feature = "browser", feature = "android", feature = "desktop"))]
+pub mod vision;
 
 /// Registers every driver enabled at build time.
 pub fn register(registry: &mut Registry) -> Result<(), String> {
