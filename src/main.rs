@@ -11,8 +11,9 @@ use do_anything::compare as run_compare;
 use do_anything::core::bundle::{self, FailureBundles};
 use do_anything::core::case::{self, CaseError, LoadedCase};
 use do_anything::core::events::EventBus;
-use do_anything::core::filter::Filters;
+use do_anything::core::filter::{self, Filters};
 use do_anything::core::output::{self, Format};
+use do_anything::core::paths as core_paths;
 use do_anything::core::registry::Registry;
 use do_anything::core::repeat::{RepeatOutcome, RepeatReport};
 use do_anything::core::report::{RunOutcome, rejected_exit_code};
@@ -40,6 +41,7 @@ use do_anything::session::{
     ReplayRequest, SelectRefAction, SelectRefRequest, SessionRequest, StepInput, WaitForRequest,
 };
 use do_anything::update::{self, UpdateOptions};
+use do_anything::workspace::{CliRunOverrides, VarLayer, WorkspaceConfig};
 
 /// An agent-friendly, cross-layer testing tool.
 #[derive(Debug, Parser)]
@@ -190,9 +192,14 @@ struct ModelCallArgs {
 
 #[derive(Debug, Args)]
 struct RunArgs {
-    /// Case files or directories to run.
-    #[arg(required = true)]
+    /// Case files or directories to run (omit when using `--config` or `--project` with `./da.yaml`).
     paths: Vec<PathBuf>,
+    /// Load multi-project workspace configuration from `FILE` (typically `da.yaml`).
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
+    /// Authorize executing external plugins declared inside `--config` (`da.yaml`).
+    #[arg(long)]
+    trust_config_plugins: bool,
     #[command(flatten)]
     vars: CaseVarArgs,
     #[command(flatten)]
@@ -209,15 +216,15 @@ struct RunArgs {
     /// Capture per-step session evidence (such as screenshots and DOM snapshots) under `trace/`. Requires `--record`.
     #[arg(long)]
     trace_steps: bool,
-    /// Runs up to N cases at the same time. Defaults to 1.
-    #[arg(long, value_name = "N", default_value_t = 1, value_parser = parse_jobs)]
-    jobs: usize,
+    /// Runs up to N cases at the same time. Defaults to 1 (or workspace config value).
+    #[arg(long, value_name = "N", value_parser = parse_jobs)]
+    jobs: Option<usize>,
     /// Stop scheduling remaining queued cases after the first failure or error.
     #[arg(long)]
     bail: bool,
     /// Retry failing or errored cases up to N additional times after session teardown. Defaults to 0.
-    #[arg(long, value_name = "N", default_value_t = 0)]
-    retries: usize,
+    #[arg(long, value_name = "N")]
+    retries: Option<usize>,
     /// Executes each selected case N times to classify flaky cases. Defaults to 1.
     #[arg(long, value_name = "N", default_value_t = 1, value_parser = parse_repeat)]
     repeat: usize,
@@ -292,9 +299,14 @@ struct DoctorArgs {
 
 #[derive(Debug, Args)]
 struct LintArgs {
-    /// Case files or directories to validate.
-    #[arg(required = true)]
+    /// Case files or directories to validate (omit when using `--config` or `--project` with `./da.yaml`).
     paths: Vec<PathBuf>,
+    /// Load multi-project workspace configuration from `FILE` (typically `da.yaml`).
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
+    /// Authorize executing external plugins declared inside `--config` (`da.yaml`).
+    #[arg(long)]
+    trust_config_plugins: bool,
     #[command(flatten)]
     vars: CaseVarArgs,
     /// Baseline case file or directory to guard against Goodhart assertion weakening.
@@ -955,7 +967,7 @@ fn run_main() -> ExitCode {
     let default_output = cli.output.unwrap_or(OutputFormat::Text);
 
     match cli.command {
-        Command::Run(args) => dispatch_run(default_output, &registry, *args),
+        Command::Run(args) => dispatch_run(default_output, &mut registry, &plugin_paths, *args),
         Command::Compare(args) => compare(default_output, &args.baseline_dir, &args.candidate_dir),
         Command::Report(args) => report(
             default_output,
@@ -965,7 +977,7 @@ fn run_main() -> ExitCode {
             args.summary_md,
             args.report_link,
         ),
-        Command::Lint(args) => dispatch_lint(default_output, &registry, *args),
+        Command::Lint(args) => dispatch_lint(default_output, &mut registry, &plugin_paths, *args),
         Command::Repair(args) => dispatch_repair(default_output, &registry, *args),
         Command::Record(args) => dispatch_record(default_output, &registry, *args),
         #[cfg(feature = "live-preview")]
@@ -1171,19 +1183,29 @@ fn dispatch_update(default_output: OutputFormat, args: UpdateArgs) -> ExitCode {
     }
 }
 
-fn dispatch_run(default_output: OutputFormat, registry: &Registry, args: RunArgs) -> ExitCode {
-    let sources = match VarSources::load(&args.vars.vars_files, &args.vars.vars) {
-        Ok(sources) => sources,
+fn dispatch_run(
+    default_output: OutputFormat,
+    registry: &mut Registry,
+    cli_plugins: &[PathBuf],
+    args: RunArgs,
+) -> ExitCode {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let config_path = match WorkspaceConfig::discover(
+        args.config.as_deref(),
+        !args.paths.is_empty(),
+        !args.filters.projects.is_empty(),
+        &cwd,
+    ) {
+        Ok(path) => path,
         Err(message) => return usage_error(&message),
     };
-    if args.trace_steps && args.record.is_none() {
-        return usage_error("`--trace-steps` requires `--record <DIRECTORY>`");
-    }
-    if args.retries > 0 && args.repeat > 1 {
+
+    if args.retries.is_some_and(|n| n > 0) && args.repeat > 1 {
         return usage_error(
             "`--retries` and `--repeat > 1` cannot be combined; use `--retries` for CI recovery or `--repeat` to measure flakiness",
         );
     }
+    let filters: Filters = args.filters.into();
     let on_failure = match RunOnFailure::parse(&args.on_failure) {
         Ok(mode) => mode,
         Err(message) => return usage_error(&message),
@@ -1260,7 +1282,79 @@ fn dispatch_run(default_output: OutputFormat, registry: &Registry, args: RunArgs
         }
         None
     };
-    if let Some(directory) = &args.record
+
+    let (case_source, jobs, retries, bail, bundle_dir, no_bundle, record, trace_steps) =
+        if let Some(cfg_path) = config_path {
+            let ws = match WorkspaceConfig::load(&cfg_path) {
+                Ok(ws) => ws,
+                Err(message) => return usage_error(&message),
+            };
+            let selected_projects = match ws.select_projects(&filters.project) {
+                Ok(projects) => projects,
+                Err(message) => return usage_error(&message),
+            };
+            if let Err((code, message)) = register_workspace_plugins(
+                registry,
+                &ws,
+                &selected_projects,
+                cli_plugins,
+                args.trust_config_plugins,
+            ) {
+                let _ = write_stderr(&format!("error: {message}\n"));
+                return code.into();
+            }
+            let resolved = ws.resolve_run_settings(
+                &selected_projects,
+                &CliRunOverrides {
+                    jobs: args.jobs,
+                    retries: args.retries,
+                    bail: args.bail,
+                    bundle_dir: args.bundle_dir,
+                    no_bundle: args.no_bundle,
+                    record: args.record,
+                    trace_steps: args.trace_steps,
+                    repeat: args.repeat,
+                },
+            );
+            (
+                CaseSource::Workspace {
+                    config: Box::new(ws),
+                    selected_projects,
+                    cli_vars_files: args.vars.vars_files,
+                    cli_inline_vars: args.vars.vars,
+                },
+                resolved.jobs,
+                resolved.retries,
+                resolved.bail,
+                resolved.bundle_dir,
+                resolved.no_bundle,
+                resolved.record,
+                resolved.trace_steps,
+            )
+        } else {
+            let sources = match VarSources::load(&args.vars.vars_files, &args.vars.vars) {
+                Ok(sources) => sources,
+                Err(message) => return usage_error(&message),
+            };
+            (
+                CaseSource::Direct {
+                    paths: args.paths,
+                    sources,
+                },
+                args.jobs.unwrap_or(1),
+                args.retries.unwrap_or(0),
+                args.bail,
+                args.bundle_dir,
+                args.no_bundle,
+                args.record,
+                args.trace_steps,
+            )
+        };
+
+    if trace_steps && record.is_none() {
+        return usage_error("`--trace-steps` requires `--record <DIRECTORY>`");
+    }
+    if let Some(directory) = &record
         && let Err(message) = check_record_directory(directory)
     {
         return usage_error(&message);
@@ -1269,16 +1363,15 @@ fn dispatch_run(default_output: OutputFormat, registry: &Registry, args: RunArgs
         default_output,
         registry,
         RunOptions {
-            paths: args.paths,
-            sources,
-            filters: args.filters.into(),
-            bundle_dir: args.bundle_dir,
-            no_bundle: args.no_bundle,
-            record: args.record,
-            trace_steps: args.trace_steps,
-            jobs: args.jobs,
-            bail: args.bail,
-            retries: args.retries,
+            source: case_source,
+            filters,
+            bundle_dir,
+            no_bundle,
+            record,
+            trace_steps,
+            jobs,
+            bail,
+            retries,
             repeat: args.repeat,
             summary_md: args.summary_md,
             report_link: args.report_link,
@@ -1316,7 +1409,12 @@ fn dispatch_doctor(default_output: OutputFormat, args: DoctorArgs) -> ExitCode {
     report.exit_code.into()
 }
 
-fn dispatch_lint(default_output: OutputFormat, registry: &Registry, args: LintArgs) -> ExitCode {
+fn dispatch_lint(
+    default_output: OutputFormat,
+    registry: &mut Registry,
+    cli_plugins: &[PathBuf],
+    args: LintArgs,
+) -> ExitCode {
     if let Some(reason) = &args.allow_weaken {
         if reason.trim().is_empty() {
             return lint_usage_error(
@@ -1331,19 +1429,67 @@ fn dispatch_lint(default_output: OutputFormat, registry: &Registry, args: LintAr
             );
         }
     }
-    let sources = match VarSources::load(&args.vars.vars_files, &args.vars.vars) {
-        Ok(sources) => sources,
-        Err(message) => return usage_error(&message),
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let config_path = match WorkspaceConfig::discover(
+        args.config.as_deref(),
+        !args.paths.is_empty(),
+        !args.filters.projects.is_empty(),
+        &cwd,
+    ) {
+        Ok(path) => path,
+        Err(message) => return lint_usage_error(default_output, &message),
+    };
+    let filters: Filters = args.filters.into();
+    let case_source = if let Some(cfg_path) = config_path {
+        let ws = match WorkspaceConfig::load(&cfg_path) {
+            Ok(ws) => ws,
+            Err(message) => return lint_usage_error(default_output, &message),
+        };
+        let selected_projects = match ws.select_projects(&filters.project) {
+            Ok(projects) => projects,
+            Err(message) => return lint_usage_error(default_output, &message),
+        };
+        if let Err((code, message)) = register_workspace_plugins(
+            registry,
+            &ws,
+            &selected_projects,
+            cli_plugins,
+            args.trust_config_plugins,
+        ) {
+            if default_output == OutputFormat::Json {
+                let err = serde_json::json!({
+                    "ok": false,
+                    "error": { "kind": "usage", "message": message }
+                });
+                let _ = write_stdout(&format!("{err}\n"));
+            }
+            let _ = write_stderr(&format!("error: {message}\n"));
+            return code.into();
+        }
+        CaseSource::Workspace {
+            config: Box::new(ws),
+            selected_projects,
+            cli_vars_files: args.vars.vars_files,
+            cli_inline_vars: args.vars.vars,
+        }
+    } else {
+        let sources = match VarSources::load(&args.vars.vars_files, &args.vars.vars) {
+            Ok(sources) => sources,
+            Err(message) => return usage_error(&message),
+        };
+        CaseSource::Direct {
+            paths: args.paths,
+            sources,
+        }
     };
     lint(
         registry,
         LintOptions {
-            paths: args.paths,
+            source: case_source,
             format: default_output,
-            sources,
             against: args.against,
             allow_weaken: args.allow_weaken,
-            filters: args.filters.into(),
+            filters,
         },
     )
 }
@@ -2398,10 +2544,25 @@ fn check_record_directory(directory: &PathBuf) -> Result<(), String> {
     }
 }
 
+/// Where `da run` / `da lint` loads cases and variable overrides from.
+enum CaseSource {
+    /// Zero-config positional case files or directories.
+    Direct {
+        paths: Vec<PathBuf>,
+        sources: VarSources,
+    },
+    /// Multi-project workspace loaded from `da.yaml`.
+    Workspace {
+        config: Box<WorkspaceConfig>,
+        selected_projects: Vec<String>,
+        cli_vars_files: Vec<PathBuf>,
+        cli_inline_vars: Vec<(String, String)>,
+    },
+}
+
 /// Everything one `da run` asked for, as the command line stated it.
 struct RunOptions {
-    paths: Vec<PathBuf>,
-    sources: VarSources,
+    source: CaseSource,
     filters: Filters,
     bundle_dir: Option<PathBuf>,
     no_bundle: bool,
@@ -2443,24 +2604,21 @@ fn run(format: OutputFormat, registry: &Registry, options: RunOptions) -> ExitCo
     let cancel = install_interrupt_handler();
     if options.repeat <= 1 {
         let mut secrets = Secrets::new();
-        let LoadedCases { cases, errors, .. } =
-            load_cases(&options.paths, &options.sources, &mut secrets);
-        if errors.is_empty()
-            && options.ai_config.is_none()
-            && let Some((file, action)) = run_ai::find_disallowed_ai_step(&cases)
-        {
-            return session_usage_error(
-                format,
-                &format!(
-                    "`{}` uses `{action}`, which requires `--allow-ai` with `--model` or `--model-hook` (default `da run` is strictly 0-token)",
-                    do_anything::core::paths::display(&file)
-                ),
-            );
-        }
-        let mut outcome = if !errors.is_empty() {
-            RunOutcome::Rejected { errors }
-        } else {
-            execute_loaded(registry, &cases, &options, &mut secrets, &cancel)
+        let mut outcome = match prepare_run_cases(registry, &options, &mut secrets) {
+            PrepareOutcome::Ready(prepared) => {
+                execute_prepared(&prepared, &options, &mut secrets, &cancel)
+            }
+            PrepareOutcome::DisallowedAi { file, action } => {
+                return session_usage_error(
+                    format,
+                    &format!(
+                        "`{}` uses `{action}`, which requires `--allow-ai` with `--model` or `--model-hook` (default `da run` is strictly 0-token)",
+                        do_anything::core::paths::display(&file)
+                    ),
+                );
+            }
+            PrepareOutcome::Rejected(errors) => RunOutcome::Rejected { errors },
+            PrepareOutcome::NoMatch(message) => RunOutcome::NoMatch { message },
         };
         if let Some(summary_path) = &options.summary_md {
             let link = options
@@ -2487,27 +2645,27 @@ fn run(format: OutputFormat, registry: &Registry, options: RunOptions) -> ExitCo
     }
 
     let mut secrets = Secrets::new();
-    let LoadedCases { cases, errors, .. } =
-        load_cases(&options.paths, &options.sources, &mut secrets);
-    if errors.is_empty()
-        && options.ai_config.is_none()
-        && let Some((file, action)) = run_ai::find_disallowed_ai_step(&cases)
-    {
-        return session_usage_error(
-            format,
-            &format!(
-                "`{}` uses `{action}`, which requires `--allow-ai` with `--model` or `--model-hook` (default `da run` is strictly 0-token)",
-                do_anything::core::paths::display(&file)
-            ),
-        );
-    }
-    let mut outcome = if !errors.is_empty() {
-        RepeatOutcome::Rejected {
+    let mut outcome = match prepare_run_cases(registry, &options, &mut secrets) {
+        PrepareOutcome::Ready(prepared) => {
+            execute_repeat_prepared(&prepared, &options, &mut secrets, &cancel)
+        }
+        PrepareOutcome::DisallowedAi { file, action } => {
+            return session_usage_error(
+                format,
+                &format!(
+                    "`{}` uses `{action}`, which requires `--allow-ai` with `--model` or `--model-hook` (default `da run` is strictly 0-token)",
+                    do_anything::core::paths::display(&file)
+                ),
+            );
+        }
+        PrepareOutcome::Rejected(errors) => RepeatOutcome::Rejected {
             repeat_count: options.repeat,
             errors,
-        }
-    } else {
-        execute_repeat_loaded(registry, &cases, &options, &mut secrets, &cancel)
+        },
+        PrepareOutcome::NoMatch(message) => RepeatOutcome::NoMatch {
+            repeat_count: options.repeat,
+            message,
+        },
     };
     if let (Some(record_dir), RepeatOutcome::Completed(_)) = (&options.record, &outcome) {
         let summary_value = output::repeat_json(&outcome, &secrets);
@@ -2548,6 +2706,22 @@ fn write_repeat_summary(
     })
 }
 
+/// Prepared cases ready for execution after loading, 0-token gating, active AI
+/// registry wiring, whole-workspace static preflight, and per-project filters.
+struct PreparedRun {
+    selected: Vec<LoadedCase>,
+    filtered: usize,
+    active_registry: Registry,
+    ai_runtime: Option<Arc<RunAiRuntime>>,
+}
+
+enum PrepareOutcome {
+    Ready(PreparedRun),
+    DisallowedAi { file: PathBuf, action: String },
+    Rejected(Vec<CaseError>),
+    NoMatch(String),
+}
+
 fn prepare_run_registry(
     base: &Registry,
     cases: &[LoadedCase],
@@ -2568,17 +2742,114 @@ fn prepare_run_registry(
     (active, Some(runtime))
 }
 
-fn execute_repeat_loaded(
+fn prepare_run_cases(
     registry: &Registry,
-    cases: &[LoadedCase],
+    options: &RunOptions,
+    secrets: &mut Secrets,
+) -> PrepareOutcome {
+    match &options.source {
+        CaseSource::Direct { paths, sources } => {
+            let LoadedCases { cases, errors, .. } = load_cases(paths, sources, secrets);
+            if !errors.is_empty() {
+                return PrepareOutcome::Rejected(errors);
+            }
+            if options.ai_config.is_none()
+                && let Some((file, action)) = run_ai::find_disallowed_ai_step(&cases)
+            {
+                return PrepareOutcome::DisallowedAi { file, action };
+            }
+            let (active_registry, ai_runtime) =
+                prepare_run_registry(registry, &cases, options, secrets);
+            let preflight_errors = runner::preflight(&cases, &active_registry, secrets);
+            if !preflight_errors.is_empty() {
+                return PrepareOutcome::Rejected(preflight_errors);
+            }
+            let selected: Vec<LoadedCase> = cases
+                .iter()
+                .filter(|loaded| options.filters.matches(&loaded.case))
+                .cloned()
+                .collect();
+            if selected.is_empty() && !options.filters.is_empty() {
+                return PrepareOutcome::NoMatch(filter::no_match_message(
+                    &options.filters,
+                    &filter::Available::of(&cases),
+                ));
+            }
+            let filtered = cases.len() - selected.len();
+            PrepareOutcome::Ready(PreparedRun {
+                selected,
+                filtered,
+                active_registry,
+                ai_runtime,
+            })
+        }
+        CaseSource::Workspace {
+            config,
+            selected_projects,
+            cli_vars_files,
+            cli_inline_vars,
+        } => {
+            let LoadedWorkspaceCases {
+                entries, errors, ..
+            } = load_workspace_cases(
+                config,
+                selected_projects,
+                cli_vars_files,
+                cli_inline_vars,
+                &options.filters,
+                secrets,
+            );
+            if !errors.is_empty() {
+                return PrepareOutcome::Rejected(errors);
+            }
+            let all_cases: Vec<LoadedCase> = entries.iter().map(|e| e.loaded.clone()).collect();
+            if options.ai_config.is_none()
+                && let Some((file, action)) = run_ai::find_disallowed_ai_step(&all_cases)
+            {
+                return PrepareOutcome::DisallowedAi { file, action };
+            }
+            let (active_registry, ai_runtime) =
+                prepare_run_registry(registry, &all_cases, options, secrets);
+            let preflight_errors = runner::preflight(&all_cases, &active_registry, secrets);
+            if !preflight_errors.is_empty() {
+                return PrepareOutcome::Rejected(preflight_errors);
+            }
+            let selected: Vec<LoadedCase> = entries
+                .iter()
+                .filter(|entry| entry.filters.matches(&entry.loaded.case))
+                .map(|entry| entry.loaded.clone())
+                .collect();
+            if selected.is_empty() {
+                let effective = entries
+                    .first()
+                    .map(|e| &e.filters)
+                    .unwrap_or(&options.filters);
+                return PrepareOutcome::NoMatch(filter::no_match_message(
+                    effective,
+                    &filter::Available::of(&all_cases),
+                ));
+            }
+            let filtered = entries.len() - selected.len();
+            PrepareOutcome::Ready(PreparedRun {
+                selected,
+                filtered,
+                active_registry,
+                ai_runtime,
+            })
+        }
+    }
+}
+
+fn execute_repeat_prepared(
+    prepared: &PreparedRun,
     options: &RunOptions,
     secrets: &mut Secrets,
     cancel: &runner::CancelToken,
 ) -> RepeatOutcome {
-    let (active_registry, ai_runtime) = prepare_run_registry(registry, cases, options, secrets);
     let failure_handler: Option<Arc<dyn runner::FailureHandler>> =
         if options.on_failure == RunOnFailure::AiHeal {
-            ai_runtime
+            prepared
+                .ai_runtime
                 .as_ref()
                 .map(|rt| Arc::clone(rt) as Arc<dyn runner::FailureHandler>)
         } else {
@@ -2610,15 +2881,15 @@ fn execute_repeat_loaded(
 
         let bus = EventBus::new();
         let outcome = runner::run_configured(
-            cases,
-            &active_registry,
+            &prepared.selected,
+            &prepared.active_registry,
             &bus,
             runner::RecordWriters {
                 failures: bundles.as_mut(),
                 record: record.as_mut(),
                 trace_steps: options.trace_steps,
             },
-            &options.filters,
+            &Filters::default(),
             secrets,
             &runner::RunConfig {
                 jobs: options.jobs,
@@ -2642,7 +2913,8 @@ fn execute_repeat_loaded(
                     message,
                 };
             }
-            RunOutcome::Completed(report) => {
+            RunOutcome::Completed(mut report) => {
+                report.filtered += prepared.filtered;
                 let was_interrupted = report.interrupted;
                 if let Some(dir) = &attempt_record_dir
                     && report.cases.is_empty()
@@ -2753,17 +3025,16 @@ fn report(
     DaExitCode::Success.into()
 }
 
-fn execute_loaded(
-    registry: &Registry,
-    cases: &[LoadedCase],
+fn execute_prepared(
+    prepared: &PreparedRun,
     options: &RunOptions,
     secrets: &mut Secrets,
     cancel: &runner::CancelToken,
 ) -> RunOutcome {
-    let (active_registry, ai_runtime) = prepare_run_registry(registry, cases, options, secrets);
     let failure_handler: Option<Arc<dyn runner::FailureHandler>> =
         if options.on_failure == RunOnFailure::AiHeal {
-            ai_runtime
+            prepared
+                .ai_runtime
                 .as_ref()
                 .map(|rt| Arc::clone(rt) as Arc<dyn runner::FailureHandler>)
         } else {
@@ -2784,15 +3055,15 @@ fn execute_loaded(
 
     let bus = EventBus::new();
     let mut outcome = runner::run_configured(
-        cases,
-        &active_registry,
+        &prepared.selected,
+        &prepared.active_registry,
         &bus,
         runner::RecordWriters {
             failures: bundles.as_mut(),
             record: record.as_mut(),
             trace_steps: options.trace_steps,
         },
-        &options.filters,
+        &Filters::default(),
         secrets,
         &runner::RunConfig {
             jobs: options.jobs,
@@ -2802,19 +3073,21 @@ fn execute_loaded(
             failure_handler,
         },
     );
-    if let (RunOutcome::Completed(report), Some(rt)) = (&mut outcome, &ai_runtime) {
-        let usage = rt.usage_totals();
-        if usage.calls > 0 {
-            report.usage = Some(usage);
+    if let RunOutcome::Completed(ref mut report) = outcome {
+        report.filtered += prepared.filtered;
+        if let Some(rt) = &prepared.ai_runtime {
+            let usage = rt.usage_totals();
+            if usage.calls > 0 {
+                report.usage = Some(usage);
+            }
         }
     }
     outcome
 }
 
 struct LintOptions {
-    paths: Vec<PathBuf>,
+    source: CaseSource,
     format: OutputFormat,
-    sources: VarSources,
     against: Option<PathBuf>,
     allow_weaken: Option<String>,
     filters: Filters,
@@ -2839,11 +3112,53 @@ fn lint_usage_error(format: OutputFormat, message: &str) -> ExitCode {
 /// keeps going after the first bad file and reports every problem at once.
 fn lint(registry: &Registry, options: LintOptions) -> ExitCode {
     let mut secrets = Secrets::new();
-    let LoadedCases {
-        files,
-        cases,
-        mut errors,
-    } = load_cases(&options.paths, &options.sources, &mut secrets);
+    let (files, cases, mut errors, candidate_inputs, baseline_sources) = match &options.source {
+        CaseSource::Direct { paths, sources } => {
+            let LoadedCases {
+                files,
+                cases,
+                errors,
+            } = load_cases(paths, sources, &mut secrets);
+            (
+                files,
+                cases,
+                errors,
+                paths.clone(),
+                VarSources {
+                    files: sources.files.clone(),
+                    inline: sources.inline.clone(),
+                },
+            )
+        }
+        CaseSource::Workspace {
+            config,
+            selected_projects,
+            cli_vars_files,
+            cli_inline_vars,
+        } => {
+            let LoadedWorkspaceCases {
+                files,
+                entries,
+                errors,
+            } = load_workspace_cases(
+                config,
+                selected_projects,
+                cli_vars_files,
+                cli_inline_vars,
+                &options.filters,
+                &mut secrets,
+            );
+            let cases: Vec<LoadedCase> = entries.into_iter().map(|e| e.loaded).collect();
+            let candidate_inputs: Vec<PathBuf> = selected_projects
+                .iter()
+                .filter_map(|name| config.projects.get(name))
+                .flat_map(|p| p.paths.iter().cloned())
+                .collect();
+            let baseline_sources =
+                VarSources::load(cli_vars_files, cli_inline_vars).unwrap_or_default();
+            (files, cases, errors, candidate_inputs, baseline_sources)
+        }
+    };
     errors.extend(runner::preflight(&cases, registry, &mut secrets));
     let warnings = runner::preflight_warnings(&cases, registry, &mut secrets);
 
@@ -2854,7 +3169,7 @@ fn lint(registry: &Registry, options: LintOptions) -> ExitCode {
             cases: baseline_cases,
             errors: baseline_errors,
             ..
-        } = load_cases(baseline_inputs, &options.sources, &mut secrets);
+        } = load_cases(baseline_inputs, &baseline_sources, &mut secrets);
         errors.extend(baseline_errors);
         errors.extend(runner::preflight(&baseline_cases, registry, &mut secrets));
 
@@ -2863,7 +3178,7 @@ fn lint(registry: &Registry, options: LintOptions) -> ExitCode {
                 &StrengthCheck {
                     baseline_inputs,
                     baseline_cases: &baseline_cases,
-                    candidate_inputs: &options.paths,
+                    candidate_inputs: &candidate_inputs,
                     candidate_cases: &cases,
                     registry,
                     filters: &options.filters,
@@ -2983,6 +3298,180 @@ fn load_cases(paths: &[PathBuf], sources: &VarSources, secrets: &mut Secrets) ->
     LoadedCases {
         files,
         cases,
+        errors,
+    }
+}
+
+/// Authorizes and registers external plugins declared inside a workspace config
+/// (`da.yaml`), enforcing `--trust-config-plugins` and emitting an audit line
+/// on stderr for every workspace plugin executable that gets loaded.
+fn register_workspace_plugins(
+    registry: &mut Registry,
+    workspace: &WorkspaceConfig,
+    selected_projects: &[String],
+    cli_plugins: &[PathBuf],
+    trust_config_plugins: bool,
+) -> Result<(), (DaExitCode, String)> {
+    let requested = workspace.selected_plugins(selected_projects);
+    if requested.is_empty() {
+        return Ok(());
+    }
+    let already_loaded: BTreeSet<PathBuf> = cli_plugins
+        .iter()
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    let pending: Vec<PathBuf> = requested
+        .into_iter()
+        .filter(|path| {
+            let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            !already_loaded.contains(&key)
+        })
+        .collect();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    if !trust_config_plugins {
+        let names: Vec<String> = pending.iter().map(|p| core_paths::display(p)).collect();
+        return Err((
+            DaExitCode::Usage,
+            format!(
+                "workspace config `{}` declares external plugin(s): {}; pass `--trust-config-plugins` to authorize executing them, or load them explicitly via `--plugin <EXECUTABLE>`",
+                core_paths::display(&workspace.path),
+                names.join(", ")
+            ),
+        ));
+    }
+    for plugin in &pending {
+        let _ = write_stderr(&format!(
+            "da: loading trusted workspace plugin from {}: {}\n",
+            core_paths::display(&workspace.path),
+            core_paths::display(plugin),
+        ));
+    }
+    register_plugins(registry, &pending).map(|_| ())
+}
+
+struct WorkspaceCaseEntry {
+    loaded: LoadedCase,
+    filters: Filters,
+}
+
+struct LoadedWorkspaceCases {
+    files: Vec<PathBuf>,
+    entries: Vec<WorkspaceCaseEntry>,
+    errors: Vec<CaseError>,
+}
+
+/// Loads every selected workspace project's cases with strict
+/// `CLI > project > defaults > case vars` precedence and per-project filters.
+fn load_workspace_cases(
+    config: &WorkspaceConfig,
+    selected_projects: &[String],
+    cli_vars_files: &[PathBuf],
+    cli_inline_vars: &[(String, String)],
+    cli_filters: &Filters,
+    secrets: &mut Secrets,
+) -> LoadedWorkspaceCases {
+    let mut all_files = Vec::new();
+    let mut entries = Vec::new();
+    let mut errors = Vec::new();
+
+    for project_name in selected_projects {
+        let Some(project) = config.projects.get(project_name) else {
+            continue;
+        };
+        let files = match case::discover(&project.paths) {
+            Ok(files) => files,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
+        if files.is_empty() {
+            errors.push(CaseError::invalid(
+                project.paths.first().cloned().unwrap_or_default(),
+                format!(
+                    "project `{project_name}`: no `.yaml` or `.yml` case files found; check `projects.{project_name}.paths` in `{}`",
+                    core_paths::display(&config.path)
+                ),
+            ));
+            continue;
+        }
+
+        let layers = config.var_layers_for(project_name, cli_vars_files, cli_inline_vars);
+        let mut overrides: Vec<(String, String)> = Vec::new();
+        let mut overridden_names = BTreeSet::new();
+        for layer in layers {
+            match layer {
+                VarLayer::File(path) => match case::load_vars_file(&path) {
+                    Ok(pairs) => {
+                        for (name, value) in pairs {
+                            overridden_names.insert(name.clone());
+                            match case::expand_env(&value, secrets) {
+                                Ok(expanded) => overrides.push((name, expanded)),
+                                Err(message) => errors.push(CaseError::invalid(
+                                    path.clone(),
+                                    format!("variable `{name}`: {message}"),
+                                )),
+                            }
+                        }
+                    }
+                    Err(message) => errors.push(CaseError::invalid(path, message)),
+                },
+                VarLayer::Inline {
+                    source,
+                    entries: inline_entries,
+                } => {
+                    for (name, value) in inline_entries {
+                        overridden_names.insert(name.clone());
+                        match case::expand_env(&value, secrets) {
+                            Ok(expanded) => overrides.push((name, expanded)),
+                            Err(message) => errors.push(CaseError::invalid(
+                                source.clone(),
+                                format!("variable `{name}`: {message}"),
+                            )),
+                        }
+                    }
+                }
+                VarLayer::CliLiteral(inline_entries) => {
+                    for (name, value) in inline_entries {
+                        overridden_names.insert(name.clone());
+                        overrides.push((name, value));
+                    }
+                }
+            }
+        }
+        let overridden_vars: Vec<String> = overridden_names.into_iter().collect();
+        let project_filters = config.filters_for(project_name, cli_filters);
+
+        for file in files {
+            all_files.push(file.clone());
+            match case::load_file(&file) {
+                Ok(mut loaded_case) => {
+                    if let Err(message) = case::expand_vars(&mut loaded_case.case.vars, secrets) {
+                        errors.push(CaseError::invalid(loaded_case.path.clone(), message));
+                        continue;
+                    }
+                    for (name, value) in &overrides {
+                        loaded_case.case.vars.insert(name.clone(), value.clone());
+                    }
+                    if loaded_case.case.project.is_none() {
+                        loaded_case.case.project = Some(project_name.clone());
+                    }
+                    loaded_case.overridden_vars = overridden_vars.clone();
+                    entries.push(WorkspaceCaseEntry {
+                        loaded: loaded_case,
+                        filters: project_filters.clone(),
+                    });
+                }
+                Err(error) => errors.push(error),
+            }
+        }
+    }
+
+    LoadedWorkspaceCases {
+        files: all_files,
+        entries,
         errors,
     }
 }

@@ -24,6 +24,7 @@ pub mod run_ai;
 pub mod sdk;
 pub mod session;
 pub mod update;
+pub mod workspace;
 
 /// Dialect identifier of the case file schema.
 ///

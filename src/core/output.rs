@@ -3,7 +3,9 @@
 //! This is the only place the JSON report is built, and the only place result
 //! text is formatted, so the two views cannot drift apart.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
@@ -139,6 +141,25 @@ pub fn render_run_summary_markdown(
                 summary.not_run,
                 millis(report.duration),
             ));
+
+            let projects = project_summaries(report);
+            if !projects.is_empty() {
+                md.push_str("\n### Projects\n\n");
+                md.push_str("| Project | Cases | Passed | Flaky | Failed | Errors | Duration |\n");
+                md.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+                for project in &projects {
+                    md.push_str(&format!(
+                        "| `{}` | {} | {} | {} | {} | {} | {} ms |\n",
+                        escape_md_cell(&project.project),
+                        project.cases,
+                        project.cases_passed,
+                        project.cases_flaky,
+                        project.cases_failed,
+                        project.cases_errored,
+                        millis(project.duration),
+                    ));
+                }
+            }
 
             let rows: Vec<SummaryCaseRow> = report
                 .cases
@@ -712,6 +733,27 @@ fn text_report(outcome: &RunOutcome, secrets: &Secrets) -> Rendered {
         }
     }
 
+    let projects = project_summaries(report);
+    if !projects.is_empty() {
+        stdout.push_str("Projects:\n");
+        for project in &projects {
+            let mut counts = format!(
+                "{} passed, {} failed, {} errors",
+                project.cases_passed, project.cases_failed, project.cases_errored
+            );
+            if project.cases_flaky > 0 {
+                counts.push_str(&format!(", {} flaky", project.cases_flaky));
+            }
+            stdout.push_str(&format!(
+                "  {}: {} {} ({counts}), {} ms\n",
+                project.project,
+                project.cases,
+                noun(project.cases, "case", "cases"),
+                millis(project.duration),
+            ));
+        }
+    }
+
     let summary = report.summary();
     let mut case_counts = format!(
         "{} passed, {} failed, {} errors, {} filtered",
@@ -904,6 +946,13 @@ fn json_report(outcome: &RunOutcome) -> Value {
             if report.interrupted {
                 object.insert("interrupted".to_string(), Value::Bool(true));
             }
+            let projects = project_summaries(report);
+            if !projects.is_empty() {
+                object.insert(
+                    "projects".to_string(),
+                    Value::Array(projects.iter().map(project_summary_value).collect()),
+                );
+            }
             if let Some(usage) = &report.usage
                 && usage.calls > 0
             {
@@ -950,6 +999,72 @@ fn json_report(outcome: &RunOutcome) -> Value {
         }
     }
 
+    Value::Object(object)
+}
+
+/// Per-project totals emitted when a run executes cases across two or more
+/// project groups.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProjectSummary {
+    project: String,
+    cases: usize,
+    cases_passed: usize,
+    cases_flaky: usize,
+    cases_failed: usize,
+    cases_errored: usize,
+    duration: Duration,
+}
+
+fn project_summaries(report: &crate::core::report::RunReport) -> Vec<ProjectSummary> {
+    let has_named = report.cases.iter().any(|case| case.project.is_some());
+    if !has_named {
+        return Vec::new();
+    }
+    let mut groups: BTreeMap<String, ProjectSummary> = BTreeMap::new();
+    for case in &report.cases {
+        let key = case
+            .project
+            .clone()
+            .unwrap_or_else(|| "(unassigned)".to_string());
+        let entry = groups.entry(key.clone()).or_insert_with(|| ProjectSummary {
+            project: key,
+            cases: 0,
+            cases_passed: 0,
+            cases_flaky: 0,
+            cases_failed: 0,
+            cases_errored: 0,
+            duration: Duration::ZERO,
+        });
+        entry.cases += 1;
+        entry.duration += case.duration;
+        match case.status {
+            CaseStatus::Passed => {
+                entry.cases_passed += 1;
+                if case.flaky {
+                    entry.cases_flaky += 1;
+                }
+            }
+            CaseStatus::Failed => entry.cases_failed += 1,
+            CaseStatus::Error => entry.cases_errored += 1,
+        }
+    }
+    if groups.len() < 2 {
+        return Vec::new();
+    }
+    groups.into_values().collect()
+}
+
+fn project_summary_value(summary: &ProjectSummary) -> Value {
+    let mut object = Map::new();
+    object.insert("project".to_string(), json!(summary.project));
+    object.insert("cases".to_string(), json!(summary.cases));
+    object.insert("cases_passed".to_string(), json!(summary.cases_passed));
+    if summary.cases_flaky > 0 {
+        object.insert("cases_flaky".to_string(), json!(summary.cases_flaky));
+    }
+    object.insert("cases_failed".to_string(), json!(summary.cases_failed));
+    object.insert("cases_errored".to_string(), json!(summary.cases_errored));
+    object.insert("duration_ms".to_string(), json!(millis(summary.duration)));
     Value::Object(object)
 }
 
@@ -2638,6 +2753,46 @@ mod tests {
                 && flaky_md.contains("report.html#case=2&step=last-error"),
             "{flaky_md}"
         );
+    }
+
+    #[test]
+    fn multi_project_runs_emit_grouped_summaries_and_single_project_omits_them() {
+        let RunOutcome::Completed(mut report) = optional_skip_outcome() else {
+            panic!("fixture must be completed");
+        };
+        let mut second = report.cases[0].clone();
+        report.cases[0].project = Some("api".to_string());
+        second.name = "Web smoke".to_string();
+        second.project = Some("web".to_string());
+        second.status = CaseStatus::Failed;
+        report.cases.push(second);
+
+        let multi = RunOutcome::Completed(report.clone());
+        let json = render(&multi, Format::Json, &Secrets::new());
+        let value: Value = serde_json::from_str(&json.stdout).expect("valid json");
+        let projects = value["projects"].as_array().expect("projects array");
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0]["project"], "api");
+        assert_eq!(projects[0]["cases_passed"], 1);
+        assert_eq!(projects[1]["project"], "web");
+        assert_eq!(projects[1]["cases_failed"], 1);
+
+        let text = render(&multi, Format::Text, &Secrets::new());
+        assert!(text.stdout.contains("Projects:\n"), "{}", text.stdout);
+        assert!(text.stdout.contains("  api: 1 case"), "{}", text.stdout);
+        assert!(text.stdout.contains("  web: 1 case"), "{}", text.stdout);
+
+        let md = render_run_summary_markdown(&multi, &Secrets::new(), None);
+        assert!(md.contains("### Projects"), "{md}");
+        assert!(md.contains("| `api` | 1 | 1 |"), "{md}");
+        assert!(md.contains("| `web` | 1 | 0 | 0 | 1 |"), "{md}");
+
+        // Single-project run omits `projects` everywhere.
+        report.cases.pop();
+        let single = RunOutcome::Completed(report);
+        let single_json = render(&single, Format::Json, &Secrets::new());
+        let single_val: Value = serde_json::from_str(&single_json.stdout).expect("valid json");
+        assert!(single_val.get("projects").is_none());
     }
 
     #[test]

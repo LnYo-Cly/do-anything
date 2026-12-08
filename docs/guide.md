@@ -4983,6 +4983,66 @@ file, with `file`, `message` and `kind`. When the filters select no case,
 that names the filters and the available values, and the process exits 2.
 Diagnostics never go to standard output.
 
+## Multi-project workspace config (`da.yaml`)
+
+Zero-config single-file runs (`da run case.yaml` or `da run cases/`) never read
+`da.yaml`, even when one sits in the current directory. When a repository runs
+multiple suites across platforms (Web, API, Android, Desktop, or external device
+plugins), an optional `da.yaml` lets `da run` and `da lint` manage project
+paths, variables, filters, retries, concurrency, and plugins in one file:
+
+```yaml
+version: 1
+defaults:
+  jobs: 2
+  retries: 1
+  vars_file: vars/shared.yaml
+  vars:
+    ENV: staging
+  skip_tags:
+    - manual
+projects:
+  api:
+    paths:
+      - cases/api
+    layer: api
+    vars:
+      ENV: api-ci
+  web:
+    paths:
+      - cases/web
+    jobs: 4
+    tags:
+      - smoke
+  device:
+    paths:
+      - cases/device
+    jobs: 1
+    plugins:
+      - ./bin/da-plugin-http-device
+```
+
+- **Explicit activation**: pass `--config da.yaml` to `da run` or `da lint`, or
+  pass `--project <NAME>` without positional case paths when `./da.yaml` exists
+  in the current directory. Combining positional paths with `--config` is
+  rejected as ambiguous.
+- **Relative path resolution**: `paths`, `vars_file`, `vars_files`,
+  `bundle_dir`, `record`, and `plugins` resolve relative to the directory
+  containing `da.yaml`.
+- **Precedence**: `CLI (--var > --vars-file > flags) > project > defaults > case vars`.
+  When multiple projects run together without an explicit `--jobs`, `da` takes
+  the minimum declared project `jobs` so a serial hardware/device project
+  (`jobs: 1`) is never forced concurrent.
+- **Explicit plugin security**: plugins declared in `da.yaml` are never loaded
+  silently. Pass `--trust-config-plugins` to authorize executing them (each
+  loaded plugin is logged on standard error for auditability), or load them
+  explicitly with `--plugin <EXECUTABLE>`.
+- **Preflight & grouped summaries**: `da` validates every case across all
+  selected projects before executing any step, stamps unset `project` metadata
+  from the workspace project key, and adds per-project totals (`projects` in
+  JSON, `Projects:` in text output, and `### Projects` in `--summary-md`) when
+  two or more projects run together.
+
 ## Exit codes
 
 | Code | Meaning |
