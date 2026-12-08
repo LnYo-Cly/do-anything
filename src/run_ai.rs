@@ -180,16 +180,23 @@ impl RunAiRuntime {
 
     fn reserve_call(&self) -> Result<usize, StepError> {
         let max_calls = self.config.max_calls;
-        self.calls
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
-                (used < max_calls).then_some(used + 1)
-            })
-            .map(|prev| prev + 1)
-            .map_err(|_| {
-                StepError::Execution(format!(
+        let mut used = self.calls.load(Ordering::SeqCst);
+        loop {
+            if used >= max_calls {
+                return Err(StepError::Execution(format!(
                     "`--ai-max-calls` limit ({max_calls}) reached; raise `--ai-max-calls` or reduce AI steps"
-                ))
-            })
+                )));
+            }
+            match self.calls.compare_exchange_weak(
+                used,
+                used + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Ok(used + 1),
+                Err(actual) => used = actual,
+            }
+        }
     }
 
     fn record_usage(&self, usage: Option<&Value>) {
