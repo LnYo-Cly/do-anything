@@ -296,7 +296,6 @@ runs:
         record_dir=""
         if [ -n "$INPUT_RECORD_DIR" ] && [ "$INPUT_RECORD_DIR" != "none" ]; then
           record_dir="$INPUT_RECORD_DIR"
-          rm -rf "$record_dir"
           args+=(--record "$record_dir")
           if [ "$INPUT_TRACE_STEPS" = "true" ]; then args+=(--trace-steps); fi
         fi
@@ -465,7 +464,6 @@ runs:
         $recordDir = ''
         if ($env:INPUT_RECORD_DIR -and $env:INPUT_RECORD_DIR -ne 'none') {
           $recordDir = $env:INPUT_RECORD_DIR
-          if (Test-Path -LiteralPath $recordDir) { Remove-Item -LiteralPath $recordDir -Recurse -Force }
           $argsList.Add('--record')
           $argsList.Add($recordDir)
           if ($env:INPUT_TRACE_STEPS -eq 'true') { $argsList.Add('--trace-steps') }
