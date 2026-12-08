@@ -20,6 +20,7 @@ pub mod plugin;
 pub mod record;
 pub mod repair;
 pub mod report;
+pub mod run_ai;
 pub mod sdk;
 pub mod session;
 pub mod update;

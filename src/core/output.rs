@@ -177,6 +177,27 @@ pub fn render_run_summary_markdown(
                 })
                 .collect();
             append_summary_rows(&mut md, &rows, report_link);
+
+            let healed_cases: Vec<&CaseReport> = report
+                .cases
+                .iter()
+                .filter(|case| case.steps.iter().any(|step| step.healed))
+                .collect();
+            if !healed_cases.is_empty() {
+                md.push_str("\n> **Healed steps detected.** Solidify drifted locators back to 0-token YAML with `da repair <case>`.\n");
+            }
+            if let Some(usage) = &report.usage
+                && usage.calls > 0
+            {
+                md.push_str(&format!(
+                    "\n> **Model usage:** {} {} ({} total tokens: {} input / {} output)\n",
+                    usage.calls,
+                    noun(usage.calls, "call", "calls"),
+                    usage.total_tokens,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                ));
+            }
         }
     }
     secrets.redact(&md)
@@ -690,10 +711,10 @@ fn text_report(outcome: &RunOutcome, secrets: &Secrets) -> Rendered {
             millis(case.duration)
         ));
         for step in &case.steps {
-            render_step_text(&mut stdout, step, false);
+            render_step_text(&mut stdout, step, false, Some(&case.file));
         }
         for step in &case.finally {
-            render_step_text(&mut stdout, step, true);
+            render_step_text(&mut stdout, step, true, Some(&case.file));
         }
         for close_error in &case.close_errors {
             stdout.push_str(&format!("  close: {close_error}\n"));
@@ -751,8 +772,17 @@ fn text_report(outcome: &RunOutcome, secrets: &Secrets) -> Rendered {
     if report.interrupted {
         status_tags.push_str(" [interrupted]");
     }
+    let usage_suffix = match &report.usage {
+        Some(usage) if usage.calls > 0 => format!(
+            ", model: {} {} ({} tokens)",
+            usage.calls,
+            noun(usage.calls, "call", "calls"),
+            usage.total_tokens,
+        ),
+        _ => String::new(),
+    };
     stdout.push_str(&format!(
-        "Summary: {} {} ({case_counts}), {} {} ({} passed, {} failed, {} errors, {} skipped), {} ms{status_tags}\n",
+        "Summary: {} {} ({case_counts}), {} {} ({} passed, {} failed, {} errors, {} skipped), {} ms{usage_suffix}{status_tags}\n",
         summary.cases,
         noun(summary.cases, "case", "cases"),
         summary.steps,
@@ -771,12 +801,56 @@ fn text_report(outcome: &RunOutcome, secrets: &Secrets) -> Rendered {
 }
 
 /// Renders one step's diagnostic lines (its problem and any failed assertions).
-fn render_step_text(stdout: &mut String, step: &StepReport, is_finally: bool) {
+fn render_step_text(
+    stdout: &mut String,
+    step: &StepReport,
+    is_finally: bool,
+    case_file: Option<&std::path::Path>,
+) {
+    let prefix = if is_finally { "finally " } else { "" };
+    for dismissal in &step.overlays_dismissed {
+        if dismissal.dismissed {
+            stdout.push_str(&format!(
+                "  {prefix}{} [overlay dismissed: {} ({} ms)]\n",
+                step.name,
+                dismissal.rule,
+                millis(dismissal.duration)
+            ));
+        } else if let Some(error) = &dismissal.error {
+            stdout.push_str(&format!(
+                "  {prefix}{} [overlay failed: {} ({} ms): {error}]\n",
+                step.name,
+                dismissal.rule,
+                millis(dismissal.duration)
+            ));
+        } else {
+            stdout.push_str(&format!(
+                "  {prefix}{} [overlay failed: {} ({} ms)]\n",
+                step.name,
+                dismissal.rule,
+                millis(dismissal.duration)
+            ));
+        }
+    }
+    if step.healed {
+        let repair_hint = case_file.map_or_else(
+            || "run `da repair` to solidify to 0-token YAML".to_string(),
+            |file| {
+                format!(
+                    "run `da repair {}` to solidify to 0-token YAML",
+                    paths::display(file)
+                )
+            },
+        );
+        stdout.push_str(&format!(
+            "  {prefix}{} [healed — {repair_hint}]\n",
+            step.name
+        ));
+    }
     if let Some(problem) = &step.error {
         // A skipped step keeps the problem that skipped it. The note says the
         // case went on, so a reader does not take the line for a failure of the
         // run. A step that never ran has no problem and still prints nothing.
-        let prefix = if is_finally { "finally " } else { "" };
         let note = if step.status == StepStatus::Skipped {
             " (optional)"
         } else {
@@ -877,6 +951,19 @@ fn json_report(outcome: &RunOutcome) -> Value {
                 object.insert(
                     "projects".to_string(),
                     Value::Array(projects.iter().map(project_summary_value).collect()),
+                );
+            }
+            if let Some(usage) = &report.usage
+                && usage.calls > 0
+            {
+                object.insert(
+                    "usage".to_string(),
+                    json!({
+                        "calls": usage.calls,
+                        "input_tokens": usage.input_tokens,
+                        "output_tokens": usage.output_tokens,
+                        "total_tokens": usage.total_tokens,
+                    }),
                 );
             }
             object.insert(
@@ -1076,6 +1163,29 @@ fn step_value(step: &StepReport) -> Value {
                 .collect::<Vec<Value>>()
         ),
     );
+    if step.healed {
+        object.insert("healed".to_string(), Value::Bool(true));
+    }
+    if !step.overlays_dismissed.is_empty() {
+        object.insert(
+            "overlays_dismissed".to_string(),
+            Value::Array(
+                step.overlays_dismissed
+                    .iter()
+                    .map(|dismissal| {
+                        let mut item = Map::new();
+                        item.insert("rule".to_string(), json!(dismissal.rule));
+                        item.insert("dismissed".to_string(), json!(dismissal.dismissed));
+                        item.insert("duration_ms".to_string(), json!(millis(dismissal.duration)));
+                        if let Some(error) = &dismissal.error {
+                            item.insert("error".to_string(), json!(error));
+                        }
+                        Value::Object(item)
+                    })
+                    .collect(),
+            ),
+        );
+    }
     object.insert(
         "error".to_string(),
         json!(step.error.as_ref().map(problem_value)),
@@ -1831,6 +1941,8 @@ mod tests {
                         passed: false,
                         message: None,
                     }],
+                    healed: false,
+                    overlays_dismissed: Vec::new(),
                     error: Some(Problem {
                         kind: ProblemKind::Assertion,
                         message: "1 of 1 assertions failed".to_string(),
@@ -1854,6 +1966,7 @@ mod tests {
             interrupted: false,
             bailed: false,
             not_run: 0,
+            usage: None,
         })
     }
 
@@ -1888,6 +2001,8 @@ mod tests {
                             passed: false,
                             message: None,
                         }],
+                        healed: false,
+                        overlays_dismissed: Vec::new(),
                         error: Some(Problem {
                             kind: ProblemKind::Assertion,
                             message: "1 of 1 assertions failed".to_string(),
@@ -1902,6 +2017,8 @@ mod tests {
                         target_bounds: None,
                         saved: BTreeMap::new(),
                         assertions: Vec::new(),
+                        healed: false,
+                        overlays_dismissed: Vec::new(),
                         error: None,
                     },
                 ],
@@ -1920,6 +2037,7 @@ mod tests {
             interrupted: false,
             bailed: false,
             not_run: 0,
+            usage: None,
         })
     }
 
@@ -1988,6 +2106,8 @@ mod tests {
             target_bounds: None,
             saved: BTreeMap::new(),
             assertions: Vec::new(),
+            healed: false,
+            overlays_dismissed: Vec::new(),
             error: None,
         });
         let rendered = render(
@@ -2446,6 +2566,8 @@ mod tests {
                 target_bounds: None,
                 saved: BTreeMap::new(),
                 assertions: Vec::new(),
+                healed: false,
+                overlays_dismissed: Vec::new(),
                 error: Some(Problem {
                     kind: ProblemKind::Execution,
                     message: "cleanup failed for s3cr3t-value".to_string(),
@@ -2460,6 +2582,8 @@ mod tests {
                 target_bounds: None,
                 saved: BTreeMap::new(),
                 assertions: Vec::new(),
+                healed: false,
+                overlays_dismissed: Vec::new(),
                 error: Some(Problem {
                     kind: ProblemKind::Execution,
                     message: "missing id".to_string(),
@@ -2669,5 +2793,127 @@ mod tests {
         let single_json = render(&single, Format::Json, &Secrets::new());
         let single_val: Value = serde_json::from_str(&single_json.stdout).expect("valid json");
         assert!(single_val.get("projects").is_none());
+    }
+
+    #[test]
+    fn json_text_and_summary_md_render_healed_and_usage_only_when_present() {
+        let RunOutcome::Completed(mut report) = optional_skip_outcome() else {
+            panic!("fixture must be completed");
+        };
+        let baseline_json: Value = serde_json::from_str(
+            &render(
+                &RunOutcome::Completed(report.clone()),
+                Format::Json,
+                &Secrets::new(),
+            )
+            .stdout,
+        )
+        .expect("valid JSON");
+        assert!(baseline_json.get("usage").is_none());
+        assert!(
+            baseline_json["cases"][0]["steps"][0]
+                .get("healed")
+                .is_none()
+        );
+
+        report.cases[0].steps[1].healed = true;
+        report.usage = Some(crate::core::report::UsageTotals {
+            calls: 3,
+            input_tokens: 450,
+            output_tokens: 90,
+            total_tokens: 540,
+        });
+        let outcome = RunOutcome::Completed(report);
+
+        let json_val: Value =
+            serde_json::from_str(&render(&outcome, Format::Json, &Secrets::new()).stdout)
+                .expect("valid JSON");
+        assert_eq!(json_val["cases"][0]["steps"][1]["healed"], true);
+        assert_eq!(json_val["usage"]["calls"], 3);
+        assert_eq!(json_val["usage"]["input_tokens"], 450);
+        assert_eq!(json_val["usage"]["output_tokens"], 90);
+        assert_eq!(json_val["usage"]["total_tokens"], 540);
+
+        let text = render(&outcome, Format::Text, &Secrets::new()).stdout;
+        assert!(
+            text.contains("[healed — run `da repair cases/banner.yaml`"),
+            "{text}"
+        );
+        assert!(text.contains("model: 3 calls (540 tokens)"), "{text}");
+
+        let md = render_run_summary_markdown(&outcome, &Secrets::new(), None);
+        assert!(md.contains("Healed steps detected"), "{md}");
+        assert!(
+            md.contains("3 calls (540 total tokens: 450 input / 90 output)"),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn json_and_text_render_overlays_dismissed_only_when_present_and_redact_secrets() {
+        let RunOutcome::Completed(mut report) = failing_outcome() else {
+            panic!("fixture must be completed");
+        };
+        let without = render(
+            &RunOutcome::Completed(report.clone()),
+            Format::Json,
+            &Secrets::new(),
+        );
+        let without_json: Value = serde_json::from_str(&without.stdout).expect("valid JSON");
+        assert!(
+            without_json["cases"][0]["steps"][0]
+                .get("overlays_dismissed")
+                .is_none(),
+            "empty overlays_dismissed must stay omitted for compatibility"
+        );
+
+        report.cases[0].steps[0].overlays_dismissed = vec![
+            crate::core::report::OverlayDismissal {
+                rule: "promo-banner".to_string(),
+                dismissed: true,
+                duration: Duration::from_millis(18),
+                error: None,
+            },
+            crate::core::report::OverlayDismissal {
+                rule: "auth-sheet".to_string(),
+                dismissed: false,
+                duration: Duration::from_millis(9),
+                error: Some("failed for s3cr3t-token".to_string()),
+            },
+        ];
+        let mut secrets = Secrets::new();
+        secrets.record("s3cr3t-token");
+        let outcome = RunOutcome::Completed(report);
+
+        let json_out = render(&outcome, Format::Json, &secrets);
+        assert!(!json_out.stdout.contains("s3cr3t-token"));
+        let val: Value = serde_json::from_str(&json_out.stdout).expect("valid JSON");
+        let list = val["cases"][0]["steps"][0]["overlays_dismissed"]
+            .as_array()
+            .expect("overlays_dismissed array");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["rule"], "promo-banner");
+        assert_eq!(list[0]["dismissed"], true);
+        assert_eq!(list[0]["duration_ms"], 18);
+        assert!(list[0].get("error").is_none());
+        assert_eq!(list[1]["dismissed"], false);
+        assert_eq!(list[1]["error"], "failed for ***");
+
+        let text_out = render(&outcome, Format::Text, &secrets);
+        assert!(!text_out.stdout.contains("s3cr3t-token"));
+        assert!(
+            text_out
+                .stdout
+                .contains("[overlay dismissed: promo-banner (18 ms)]"),
+            "{}",
+            text_out.stdout
+        );
+        assert!(
+            text_out
+                .stdout
+                .contains("[overlay failed: auth-sheet (9 ms): failed for ***]"),
+            "{}",
+            text_out.stdout
+        );
     }
 }

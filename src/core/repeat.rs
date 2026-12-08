@@ -312,6 +312,8 @@ mod tests {
                 target_bounds: None,
                 saved: BTreeMap::new(),
                 assertions: Vec::new(),
+                healed: false,
+                overlays_dismissed: Vec::new(),
                 error: error.clone(),
             }],
             finally: Vec::new(),
@@ -339,6 +341,7 @@ mod tests {
             interrupted: false,
             bailed: false,
             not_run: 0,
+            usage: None,
         };
         let attempt_2 = RunReport {
             cases: vec![
@@ -352,6 +355,7 @@ mod tests {
             interrupted: false,
             bailed: false,
             not_run: 0,
+            usage: None,
         };
         let attempt_3 = attempt_2.clone();
 
@@ -390,6 +394,7 @@ mod tests {
             interrupted: false,
             bailed: false,
             not_run: 0,
+            usage: None,
         };
         let attempt_2 = RunReport {
             cases: vec![sample_case(
@@ -403,6 +408,7 @@ mod tests {
             interrupted: false,
             bailed: false,
             not_run: 0,
+            usage: None,
         };
         let report = RepeatReport::from_attempts(
             2,

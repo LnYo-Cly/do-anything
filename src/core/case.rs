@@ -29,10 +29,36 @@ pub struct Case {
     pub tags: Vec<String>,
     /// Observations collected around every step, in declaration order.
     pub observe: Vec<Observation>,
+    /// Reactive overlay-dismissal rules checked only when a main step fails
+    /// with an execution or timeout error.
+    pub on_overlay: Vec<OverlayRule>,
     /// Steps, executed in order until one fails.
     pub steps: Vec<Step>,
     /// Cleanup steps executed in order after `steps`, before sessions close.
     pub finally: Vec<Step>,
+}
+
+/// Default per-rule trigger cap for `on_overlay` rules within one case attempt.
+pub const DEFAULT_OVERLAY_MAX_TRIGGERS: usize = 3;
+
+/// One reactive overlay-dismissal rule declared by a case.
+///
+/// Rules never run while main steps succeed. When a main step fails with an
+/// execution or timeout error, the runner probes each rule whose remaining
+/// budget allows it by executing `when`; on match, it executes `do_steps` in
+/// order, records the dismissal, and retries the obstructed step.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayRule {
+    /// Human-readable unique name of this overlay rule, shown in reports.
+    pub name: String,
+    /// Probe step that detects whether this whitelisted overlay is present.
+    pub when: Step,
+    /// Dismiss steps executed in order when `when` succeeds.
+    pub do_steps: Vec<Step>,
+    /// Maximum number of times this rule may fire within one case attempt.
+    pub max_triggers: usize,
+    /// Where the rule starts in the case file.
+    pub location: Location,
 }
 
 /// One observation declared by a case.
@@ -299,9 +325,390 @@ struct RawCase {
     tags: Vec<String>,
     #[serde(default)]
     observe: RawObservations,
+    #[serde(default)]
+    on_overlay: RawOnOverlay,
     steps: Vec<Spanned<RawStep>>,
     #[serde(default)]
     finally: RawFinally,
+}
+
+/// The optional `on_overlay:` rule list as written.
+///
+/// Kept distinct from `Option<Vec<...>>` so an explicit `on_overlay:` with
+/// `null`, an empty list or a non-list value is rejected instead of silently
+/// treated as omitted.
+#[derive(Debug, Default)]
+struct RawOnOverlay {
+    rules: Vec<Spanned<RawOverlayRule>>,
+}
+
+impl<'de> Deserialize<'de> for RawOnOverlay {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct OnOverlayVisitor;
+
+        impl<'de> Visitor<'de> for OnOverlayVisitor {
+            type Value = RawOnOverlay;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a non-empty list of overlay rules")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<RawOnOverlay, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut rules = Vec::new();
+                while let Some(rule) = seq.next_element::<Spanned<RawOverlayRule>>()? {
+                    rules.push(rule);
+                }
+                if rules.is_empty() {
+                    return Err(A::Error::custom(
+                        "the `on_overlay` block has no rules; add at least one rule or remove `on_overlay`",
+                    ));
+                }
+                Ok(RawOnOverlay { rules })
+            }
+
+            fn visit_map<A>(self, _: A) -> Result<RawOnOverlay, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                Err(A::Error::custom(on_overlay_expects("a mapping")))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<RawOnOverlay, E>
+            where
+                E: serde::de::Error,
+            {
+                Err(E::custom(on_overlay_expects("a string")))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<RawOnOverlay, E>
+            where
+                E: serde::de::Error,
+            {
+                Err(E::custom(on_overlay_expects("a number")))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<RawOnOverlay, E>
+            where
+                E: serde::de::Error,
+            {
+                Err(E::custom(on_overlay_expects("a number")))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<RawOnOverlay, E>
+            where
+                E: serde::de::Error,
+            {
+                Err(E::custom(on_overlay_expects("a number")))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<RawOnOverlay, E>
+            where
+                E: serde::de::Error,
+            {
+                Err(E::custom(on_overlay_expects("a boolean")))
+            }
+
+            fn visit_unit<E>(self) -> Result<RawOnOverlay, E>
+            where
+                E: serde::de::Error,
+            {
+                Err(E::custom(on_overlay_expects("null")))
+            }
+
+            fn visit_none<E>(self) -> Result<RawOnOverlay, E>
+            where
+                E: serde::de::Error,
+            {
+                Err(E::custom(on_overlay_expects("null")))
+            }
+        }
+
+        deserializer.deserialize_any(OnOverlayVisitor)
+    }
+}
+
+fn on_overlay_expects(found: &str) -> String {
+    format!("`on_overlay` must be a list of overlay rules, found {found}")
+}
+
+#[derive(Debug)]
+enum RawOverlayStep {
+    Step(Box<RawStep>),
+    Other(&'static str),
+}
+
+impl<'de> Deserialize<'de> for RawOverlayStep {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct OverlayStepVisitor;
+
+        impl<'de> Visitor<'de> for OverlayStepVisitor {
+            type Value = RawOverlayStep;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a step mapping")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<RawOverlayStep, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut fields = Vec::new();
+                let mut optional = None;
+                let mut retry = None;
+                let mut expect = None;
+                let mut save = None;
+                while let Some(key) = map.next_key::<Spanned<String>>()? {
+                    let name = key.value;
+                    if name == "optional" {
+                        optional = Some(map.next_value()?);
+                    } else if name == "retry" {
+                        retry = Some((key.referenced, map.next_value()?));
+                    } else if name == "expect" {
+                        expect = Some(map.next_value()?);
+                    } else if name == "save" {
+                        save = Some((key.referenced, map.next_value()?));
+                    } else {
+                        fields.push((name, key.referenced, map.next_value()?));
+                    }
+                }
+                Ok(RawOverlayStep::Step(Box::new(RawStep {
+                    fields,
+                    optional,
+                    retry,
+                    expect,
+                    save,
+                })))
+            }
+
+            fn visit_seq<A>(self, _: A) -> Result<RawOverlayStep, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                Ok(RawOverlayStep::Other("a list"))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<RawOverlayStep, E> {
+                Ok(RawOverlayStep::Other("a boolean"))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<RawOverlayStep, E> {
+                Ok(RawOverlayStep::Other("a number"))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<RawOverlayStep, E> {
+                Ok(RawOverlayStep::Other("a number"))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<RawOverlayStep, E> {
+                Ok(RawOverlayStep::Other("a number"))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<RawOverlayStep, E> {
+                Ok(RawOverlayStep::Other("a string"))
+            }
+
+            fn visit_string<E>(self, _: String) -> Result<RawOverlayStep, E> {
+                Ok(RawOverlayStep::Other("a string"))
+            }
+
+            fn visit_unit<E>(self) -> Result<RawOverlayStep, E> {
+                Ok(RawOverlayStep::Other("null"))
+            }
+
+            fn visit_none<E>(self) -> Result<RawOverlayStep, E> {
+                Ok(RawOverlayStep::Other("null"))
+            }
+        }
+
+        deserializer.deserialize_any(OverlayStepVisitor)
+    }
+}
+
+#[derive(Debug)]
+enum RawOverlayDo {
+    Steps(Vec<Spanned<RawStep>>),
+    Other(&'static str),
+}
+
+impl<'de> Deserialize<'de> for RawOverlayDo {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct OverlayDoVisitor;
+
+        impl<'de> Visitor<'de> for OverlayDoVisitor {
+            type Value = RawOverlayDo;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a non-empty list of dismiss steps")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<RawOverlayDo, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut steps = Vec::new();
+                while let Some(step) = seq.next_element::<Spanned<RawStep>>()? {
+                    steps.push(step);
+                }
+                Ok(RawOverlayDo::Steps(steps))
+            }
+
+            fn visit_map<A>(self, _: A) -> Result<RawOverlayDo, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                Ok(RawOverlayDo::Other("a mapping"))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<RawOverlayDo, E> {
+                Ok(RawOverlayDo::Other("a boolean"))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<RawOverlayDo, E> {
+                Ok(RawOverlayDo::Other("a number"))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<RawOverlayDo, E> {
+                Ok(RawOverlayDo::Other("a number"))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<RawOverlayDo, E> {
+                Ok(RawOverlayDo::Other("a number"))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<RawOverlayDo, E> {
+                Ok(RawOverlayDo::Other("a string"))
+            }
+
+            fn visit_string<E>(self, _: String) -> Result<RawOverlayDo, E> {
+                Ok(RawOverlayDo::Other("a string"))
+            }
+
+            fn visit_unit<E>(self) -> Result<RawOverlayDo, E> {
+                Ok(RawOverlayDo::Other("null"))
+            }
+
+            fn visit_none<E>(self) -> Result<RawOverlayDo, E> {
+                Ok(RawOverlayDo::Other("null"))
+            }
+        }
+
+        deserializer.deserialize_any(OverlayDoVisitor)
+    }
+}
+
+#[derive(Debug)]
+struct RawOverlayRuleMap {
+    name: Option<Spanned<Value>>,
+    when: Option<Spanned<RawOverlayStep>>,
+    do_steps: Option<Spanned<RawOverlayDo>>,
+    max_triggers: Option<Spanned<Value>>,
+    unknown: Vec<(String, Location)>,
+}
+
+#[derive(Debug)]
+enum RawOverlayRule {
+    Map(Box<RawOverlayRuleMap>),
+    Other(&'static str),
+}
+
+impl<'de> Deserialize<'de> for RawOverlayRule {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct OverlayRuleVisitor;
+
+        impl<'de> Visitor<'de> for OverlayRuleVisitor {
+            type Value = RawOverlayRule;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an overlay rule mapping with `name`, `when` and `do`")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<RawOverlayRule, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut name = None;
+                let mut when = None;
+                let mut do_steps = None;
+                let mut max_triggers = None;
+                let mut unknown = Vec::new();
+                while let Some(key) = map.next_key::<Spanned<String>>()? {
+                    match key.value.as_str() {
+                        "name" => name = Some(map.next_value()?),
+                        "when" => when = Some(map.next_value()?),
+                        "do" => do_steps = Some(map.next_value()?),
+                        "max_triggers" => max_triggers = Some(map.next_value()?),
+                        other => {
+                            let _: Value = map.next_value()?;
+                            unknown.push((other.to_string(), key.referenced));
+                        }
+                    }
+                }
+                Ok(RawOverlayRule::Map(Box::new(RawOverlayRuleMap {
+                    name,
+                    when,
+                    do_steps,
+                    max_triggers,
+                    unknown,
+                })))
+            }
+
+            fn visit_seq<A>(self, _: A) -> Result<RawOverlayRule, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                Ok(RawOverlayRule::Other("a list"))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<RawOverlayRule, E> {
+                Ok(RawOverlayRule::Other("a boolean"))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<RawOverlayRule, E> {
+                Ok(RawOverlayRule::Other("a number"))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<RawOverlayRule, E> {
+                Ok(RawOverlayRule::Other("a number"))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<RawOverlayRule, E> {
+                Ok(RawOverlayRule::Other("a number"))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<RawOverlayRule, E> {
+                Ok(RawOverlayRule::Other("a string"))
+            }
+
+            fn visit_string<E>(self, _: String) -> Result<RawOverlayRule, E> {
+                Ok(RawOverlayRule::Other("a string"))
+            }
+
+            fn visit_unit<E>(self) -> Result<RawOverlayRule, E> {
+                Ok(RawOverlayRule::Other("null"))
+            }
+
+            fn visit_none<E>(self) -> Result<RawOverlayRule, E> {
+                Ok(RawOverlayRule::Other("null"))
+            }
+        }
+
+        deserializer.deserialize_any(OverlayRuleVisitor)
+    }
 }
 
 /// The optional `finally:` step list as written.
@@ -1203,6 +1610,7 @@ fn build_case(raw: Spanned<RawCase>) -> Result<Case, Problem> {
         layer,
         tags,
         observe,
+        on_overlay: raw_on_overlay,
         steps: raw_steps,
         finally: raw_finally,
     } = raw.value;
@@ -1250,6 +1658,8 @@ fn build_case(raw: Spanned<RawCase>) -> Result<Case, Problem> {
         finally.push(parse_step(&label, step)?);
     }
 
+    let on_overlay = parse_on_overlay(raw_on_overlay)?;
+
     Ok(Case {
         name,
         vars: expanded,
@@ -1258,9 +1668,208 @@ fn build_case(raw: Spanned<RawCase>) -> Result<Case, Problem> {
         layer: classification(layer, "layer", document)?,
         tags: classification_tags(tags, document)?,
         observe: parse_observations(observe)?,
+        on_overlay,
         steps,
         finally,
     })
+}
+
+/// Parses `on_overlay:` rules, checking rule names, `when` probes, `do` steps
+/// and `max_triggers` bounds.
+fn parse_on_overlay(raw: RawOnOverlay) -> Result<Vec<OverlayRule>, Problem> {
+    let mut rules = Vec::with_capacity(raw.rules.len());
+    let mut seen_names = BTreeSet::new();
+
+    for (index, item) in raw.rules.into_iter().enumerate() {
+        let rule_location = item.referenced;
+        let position_label = format!("on_overlay rule {}", index + 1);
+        let RawOverlayRule::Map(map) = item.value else {
+            let found = match item.value {
+                RawOverlayRule::Other(kind) => kind,
+                RawOverlayRule::Map(_) => unreachable!(),
+            };
+            return Err(Problem {
+                location: rule_location,
+                message: format!(
+                    "{position_label}: expected an overlay rule mapping with `name`, `when` and `do`, found {found}"
+                ),
+            });
+        };
+
+        if let Some((field, location)) = map.unknown.into_iter().next() {
+            return Err(Problem {
+                location,
+                message: format!(
+                    "{position_label}: unknown field `{field}` in `on_overlay` rule; expected `name`, `when`, `do` or `max_triggers`"
+                ),
+            });
+        }
+
+        let name_node = map.name.ok_or_else(|| Problem {
+            location: rule_location,
+            message: format!("{position_label}: missing required field `name`"),
+        })?;
+        let name_location = name_node.referenced;
+        let name = match name_node.value {
+            Value::String(text) if !text.trim().is_empty() => text,
+            Value::String(_) => {
+                return Err(Problem {
+                    location: name_location,
+                    message: format!(
+                        "{position_label}: `name` is empty; give the overlay rule a non-empty name"
+                    ),
+                });
+            }
+            other => {
+                return Err(Problem {
+                    location: name_location,
+                    message: format!(
+                        "{position_label}: `name` must be a non-empty string, found {}",
+                        kind_name(&other)
+                    ),
+                });
+            }
+        };
+        if !seen_names.insert(name.clone()) {
+            return Err(Problem {
+                location: name_location,
+                message: format!(
+                    "on_overlay rule `{name}` is declared twice; give each overlay rule a unique `name`"
+                ),
+            });
+        }
+
+        let rule_label = format!("on_overlay `{name}`");
+        let when_node = map.when.ok_or_else(|| Problem {
+            location: rule_location,
+            message: format!("{rule_label}: missing required field `when`"),
+        })?;
+        let when_location = when_node.referenced;
+        let when_defined = when_node.defined;
+        let RawOverlayStep::Step(raw_when) = when_node.value else {
+            let found = match when_node.value {
+                RawOverlayStep::Other(kind) => kind,
+                RawOverlayStep::Step(_) => unreachable!(),
+            };
+            return Err(Problem {
+                location: when_location,
+                message: format!("{rule_label}: `when` must be a step mapping, found {found}"),
+            });
+        };
+        let when_save_location = raw_when.save.as_ref().map(|(loc, _)| *loc);
+        let when_optional_location = raw_when.optional.as_ref().map(|node| node.referenced);
+        let when = parse_step(
+            &format!("{rule_label} `when`"),
+            Spanned {
+                value: *raw_when,
+                referenced: when_location,
+                defined: when_defined,
+            },
+        )?;
+        if let Some(save_loc) = when_save_location {
+            return Err(Problem {
+                location: save_loc,
+                message: format!(
+                    "{rule_label} `when`: `save` is not allowed in an overlay probe; remove `save`"
+                ),
+            });
+        }
+        if when.optional {
+            return Err(Problem {
+                location: when_optional_location.unwrap_or(when_location),
+                message: format!(
+                    "{rule_label} `when`: `optional: true` is not allowed in an overlay probe; a failing probe already means the overlay is absent"
+                ),
+            });
+        }
+
+        let do_node = map.do_steps.ok_or_else(|| Problem {
+            location: rule_location,
+            message: format!("{rule_label}: missing required field `do`"),
+        })?;
+        let do_location = do_node.referenced;
+        let raw_do_steps = match do_node.value {
+            RawOverlayDo::Steps(steps) => steps,
+            RawOverlayDo::Other(kind) => {
+                return Err(Problem {
+                    location: do_location,
+                    message: format!("{rule_label}: `do` must be a list of steps, found {kind}"),
+                });
+            }
+        };
+        if raw_do_steps.is_empty() {
+            return Err(Problem {
+                location: do_location,
+                message: format!("{rule_label}: `do` has no steps; add at least one dismiss step"),
+            });
+        }
+
+        let mut do_steps = Vec::with_capacity(raw_do_steps.len());
+        for (step_index, raw_step) in raw_do_steps.into_iter().enumerate() {
+            let step_label = format!("{rule_label} `do` step {}", step_index + 1);
+            let save_loc = raw_step.value.save.as_ref().map(|(loc, _)| *loc);
+            let step = parse_step(&step_label, raw_step)?;
+            if let Some(save_loc) = save_loc {
+                return Err(Problem {
+                    location: save_loc,
+                    message: format!(
+                        "{step_label}: `save` is not allowed inside `on_overlay`; an overlay handler runs opportunistically and cannot define variables for later steps"
+                    ),
+                });
+            }
+            do_steps.push(step);
+        }
+
+        let max_triggers = match map.max_triggers {
+            None => DEFAULT_OVERLAY_MAX_TRIGGERS,
+            Some(node) => {
+                let loc = node.referenced;
+                match node.value {
+                    Value::Number(num) => match num.as_u64() {
+                        Some(0) => {
+                            return Err(Problem {
+                                location: loc,
+                                message: format!(
+                                    "{rule_label}: `max_triggers` must be at least 1, found 0"
+                                ),
+                            });
+                        }
+                        Some(value) => usize::try_from(value).map_err(|_| Problem {
+                            location: loc,
+                            message: format!("{rule_label}: `max_triggers` is too large"),
+                        })?,
+                        None => {
+                            return Err(Problem {
+                                location: loc,
+                                message: format!(
+                                    "{rule_label}: `max_triggers` must be a positive integer, found {num}"
+                                ),
+                            });
+                        }
+                    },
+                    other => {
+                        return Err(Problem {
+                            location: loc,
+                            message: format!(
+                                "{rule_label}: `max_triggers` must be a positive integer, found {}",
+                                kind_name(&other)
+                            ),
+                        });
+                    }
+                }
+            }
+        };
+
+        rules.push(OverlayRule {
+            name,
+            when,
+            do_steps,
+            max_triggers,
+            location: rule_location,
+        });
+    }
+
+    Ok(rules)
 }
 
 /// Turns the raw `observe:` mapping into observations.
@@ -3193,6 +3802,114 @@ steps:
             assert!(
                 err.contains(expected_fragment),
                 "{line}: expected {expected_fragment:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_on_overlay_rules_with_default_and_custom_max_triggers() {
+        let yaml = r#"
+name: Checkout with overlays
+on_overlay:
+  - name: promo-banner
+    when:
+      sample.check:
+        target: promo
+    do:
+      - sample.dismiss:
+          target: promo-close
+  - name: cookie-sheet
+    max_triggers: 1
+    when:
+      sample.check:
+        target: cookie
+      expect:
+        - path: $.visible
+          equals: true
+    do:
+      - sample.dismiss:
+          target: cookie-accept
+      - sample.wait:
+          target: cookie
+        optional: true
+steps:
+  - sample.act:
+      target: submit
+"#;
+        let case = parse(yaml).expect("valid on_overlay case must parse");
+        assert_eq!(case.on_overlay.len(), 2);
+        assert_eq!(case.on_overlay[0].name, "promo-banner");
+        assert_eq!(case.on_overlay[0].when.action, "sample.check");
+        assert_eq!(case.on_overlay[0].do_steps.len(), 1);
+        assert_eq!(
+            case.on_overlay[0].max_triggers,
+            DEFAULT_OVERLAY_MAX_TRIGGERS
+        );
+        assert_eq!(case.on_overlay[1].name, "cookie-sheet");
+        assert_eq!(case.on_overlay[1].max_triggers, 1);
+        assert_eq!(case.on_overlay[1].when.expect.len(), 1);
+        assert_eq!(case.on_overlay[1].do_steps.len(), 2);
+        assert!(case.on_overlay[1].do_steps[1].optional);
+    }
+
+    #[test]
+    fn rejects_invalid_on_overlay_shapes_and_constraints() {
+        let cases = [
+            (
+                "name: Empty\non_overlay: []\nsteps:\n  - sample.act: {}\n",
+                "has no rules",
+            ),
+            (
+                "name: NullOverlay\non_overlay:\nsteps:\n  - sample.act: {}\n",
+                "must be a list of overlay rules",
+            ),
+            (
+                "name: Map\non_overlay:\n  promo: {}\nsteps:\n  - sample.act: {}\n",
+                "must be a list of overlay rules",
+            ),
+            (
+                "name: MissingName\non_overlay:\n  - when:\n      sample.check: {}\n    do:\n      - sample.dismiss: {}\nsteps:\n  - sample.act: {}\n",
+                "missing required field `name`",
+            ),
+            (
+                "name: BlankName\non_overlay:\n  - name: \"   \"\n    when:\n      sample.check: {}\n    do:\n      - sample.dismiss: {}\nsteps:\n  - sample.act: {}\n",
+                "`name` is empty",
+            ),
+            (
+                "name: DuplicateName\non_overlay:\n  - name: promo\n    when:\n      sample.check: {}\n    do:\n      - sample.dismiss: {}\n  - name: promo\n    when:\n      sample.check: {}\n    do:\n      - sample.dismiss: {}\nsteps:\n  - sample.act: {}\n",
+                "declared twice",
+            ),
+            (
+                "name: UnknownField\non_overlay:\n  - name: promo\n    extra: 1\n    when:\n      sample.check: {}\n    do:\n      - sample.dismiss: {}\nsteps:\n  - sample.act: {}\n",
+                "unknown field `extra`",
+            ),
+            (
+                "name: OptionalWhen\non_overlay:\n  - name: promo\n    when:\n      sample.check: {}\n      optional: true\n    do:\n      - sample.dismiss: {}\nsteps:\n  - sample.act: {}\n",
+                "`optional: true` is not allowed in an overlay probe",
+            ),
+            (
+                "name: SaveInWhen\non_overlay:\n  - name: promo\n    when:\n      sample.check: {}\n      save:\n        x: $.id\n    do:\n      - sample.dismiss: {}\nsteps:\n  - sample.act: {}\n",
+                "`save` is not allowed in an overlay probe",
+            ),
+            (
+                "name: SaveInDo\non_overlay:\n  - name: promo\n    when:\n      sample.check: {}\n    do:\n      - sample.dismiss: {}\n        save:\n          x: $.id\nsteps:\n  - sample.act: {}\n",
+                "`save` is not allowed inside `on_overlay`",
+            ),
+            (
+                "name: EmptyDo\non_overlay:\n  - name: promo\n    when:\n      sample.check: {}\n    do: []\nsteps:\n  - sample.act: {}\n",
+                "`do` has no steps",
+            ),
+            (
+                "name: ZeroMax\non_overlay:\n  - name: promo\n    max_triggers: 0\n    when:\n      sample.check: {}\n    do:\n      - sample.dismiss: {}\nsteps:\n  - sample.act: {}\n",
+                "`max_triggers` must be at least 1",
+            ),
+        ];
+
+        for (yaml, fragment) in cases {
+            let err = parse(yaml).expect_err(&format!("must reject: {yaml}"));
+            assert!(
+                err.contains(fragment),
+                "expected {fragment:?} in error for:\n{yaml}\ngot: {err:?}"
             );
         }
     }

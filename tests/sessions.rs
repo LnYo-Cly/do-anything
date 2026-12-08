@@ -450,6 +450,7 @@ fn case(name: &str, steps: Vec<Step>) -> Case {
         layer: None,
         tags: Vec::new(),
         observe: Vec::new(),
+        on_overlay: Vec::new(),
         steps,
         finally: Vec::new(),
     }

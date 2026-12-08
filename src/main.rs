@@ -27,6 +27,9 @@ use do_anything::exit::ExitCode as DaExitCode;
 use do_anything::record;
 use do_anything::repair::{self, DEFAULT_MAX_REPAIRS, RepairRequest};
 use do_anything::report as html_report;
+use do_anything::run_ai::{
+    self, DEFAULT_AI_MAX_CALLS, DEFAULT_RUN_HEAL_MAX_STEPS, RunAiConfig, RunAiRuntime, RunOnFailure,
+};
 use do_anything::session::export::ExportOptions;
 use do_anything::session::model_hook::{
     BuiltinModelSpec, CoordMode, DEFAULT_HOOK_TIMEOUT_MS, ModelHookSpec, validate_reasoning_effort,
@@ -144,7 +147,7 @@ struct ModelStartArgs {
     #[arg(long, value_name = "NAME")]
     model_api_key_env: Option<String>,
     /// Optional reasoning effort level for `--model` (`none`/`zero`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`).
-    #[arg(long, value_name = "LEVEL")]
+    #[arg(long, alias = "reasoning-effort", value_name = "LEVEL")]
     model_reasoning_effort: Option<String>,
     /// Optional default coordinate mode for visual grounding (`auto`/`pixels`/`norm1000`/`norm1`/`bbox-pixels`/`bbox-1000`).
     #[arg(long, alias = "coord-mode", value_name = "MODE")]
@@ -231,6 +234,23 @@ struct RunArgs {
     /// Optional report URL or path prefix used for `#case=<n>&step=last-error` links inside `--summary-md`.
     #[arg(long, value_name = "LINK")]
     report_link: Option<String>,
+    /// Explicitly opt in to model calls during `da run` (`ai.judge`, `ai.extract`, or `--on-failure ai-heal`). Default `da run` is strictly 0-token.
+    #[arg(long)]
+    allow_ai: bool,
+    /// Failure policy for recoverable main-step errors (`fail` or `ai-heal`). `ai-heal` requires `--allow-ai`.
+    #[arg(long, default_value = "fail", value_name = "MODE")]
+    on_failure: String,
+    /// Maximum bounded healing actions per failing step under `--on-failure ai-heal`. Defaults to 3.
+    #[arg(long, default_value_t = DEFAULT_RUN_HEAL_MAX_STEPS, value_name = "N")]
+    heal_max_steps: usize,
+    /// Hard upper bound on total model calls across one `da run --allow-ai` invocation. Defaults to 20.
+    #[arg(long, default_value_t = DEFAULT_AI_MAX_CALLS, value_name = "N")]
+    ai_max_calls: usize,
+    /// Maximum runtime per model/hook call under `--allow-ai` in milliseconds. Defaults to 30000.
+    #[arg(long, default_value_t = DEFAULT_HOOK_TIMEOUT_MS, value_name = "MS")]
+    ai_timeout_ms: u64,
+    #[command(flatten)]
+    model: ModelStartArgs,
 }
 
 #[derive(Debug, Args)]
@@ -1185,8 +1205,84 @@ fn dispatch_run(
             "`--retries` and `--repeat > 1` cannot be combined; use `--retries` for CI recovery or `--repeat` to measure flakiness",
         );
     }
-
     let filters: Filters = args.filters.into();
+    let on_failure = match RunOnFailure::parse(&args.on_failure) {
+        Ok(mode) => mode,
+        Err(message) => return usage_error(&message),
+    };
+    let resolved_models = match args.model.resolve() {
+        Ok(models) => models,
+        Err(message) => return usage_error(&message),
+    };
+    let ai_config = if args.allow_ai {
+        if args.ai_max_calls == 0 {
+            return usage_error("`--ai-max-calls` must be at least 1");
+        }
+        if args.heal_max_steps == 0 {
+            return usage_error("`--heal-max-steps` must be at least 1");
+        }
+        if args.ai_timeout_ms == 0 {
+            return usage_error("`--ai-timeout-ms` must be greater than 0");
+        }
+        let mut hook = resolved_models.hook;
+        let mut model = resolved_models.model;
+        if hook.is_none() && model.is_none() {
+            if let Ok(env_hook) = std::env::var("DA_MODEL_HOOK")
+                && !env_hook.trim().is_empty()
+            {
+                hook = Some(ModelHookSpec {
+                    command: env_hook,
+                    args: Vec::new(),
+                });
+            } else if let Ok(env_model) = std::env::var("DA_MODEL")
+                && !env_model.trim().is_empty()
+            {
+                model = Some(BuiltinModelSpec {
+                    model: env_model,
+                    adapter: None,
+                    endpoint: None,
+                    api_key_env: None,
+                    reasoning_effort: None,
+                    coord_mode: None,
+                });
+            }
+        }
+        if hook.is_none() && model.is_none() {
+            return usage_error(
+                "`--allow-ai` requires `--model <MODEL>` (or `DA_MODEL`) or `--model-hook <EXECUTABLE>` (or `DA_MODEL_HOOK`)",
+            );
+        }
+        if let Some(spec) = &model
+            && let Err(message) = session::validate_builtin_model(spec)
+        {
+            return usage_error(&message);
+        }
+        let coord_mode = model
+            .as_ref()
+            .and_then(|spec| spec.coord_mode)
+            .unwrap_or_default();
+        Some(RunAiConfig {
+            model_hook: hook,
+            model,
+            timeout_ms: args.ai_timeout_ms,
+            max_calls: args.ai_max_calls,
+            heal_max_steps: args.heal_max_steps,
+            coord_mode,
+        })
+    } else {
+        if on_failure == RunOnFailure::AiHeal {
+            return usage_error(
+                "`--on-failure ai-heal` requires `--allow-ai` with `--model` or `--model-hook` (default `da run` is 0-token)",
+            );
+        }
+        if resolved_models.model.is_some() || resolved_models.hook.is_some() {
+            return usage_error(
+                "`--model` and `--model-hook` on `da run` require `--allow-ai` (default `da run` is strictly 0-token)",
+            );
+        }
+        None
+    };
+
     let (case_source, jobs, retries, bail, bundle_dir, no_bundle, record, trace_steps) =
         if let Some(cfg_path) = config_path {
             let ws = match WorkspaceConfig::load(&cfg_path) {
@@ -1279,6 +1375,8 @@ fn dispatch_run(
             repeat: args.repeat,
             summary_md: args.summary_md,
             report_link: args.report_link,
+            on_failure,
+            ai_config,
         },
     )
 }
@@ -2476,6 +2574,8 @@ struct RunOptions {
     repeat: usize,
     summary_md: Option<PathBuf>,
     report_link: Option<String>,
+    on_failure: RunOnFailure,
+    ai_config: Option<RunAiConfig>,
 }
 
 /// Registers a cross-platform `Ctrl+C`/`SIGTERM` handler that triggers
@@ -2504,7 +2604,22 @@ fn run(format: OutputFormat, registry: &Registry, options: RunOptions) -> ExitCo
     let cancel = install_interrupt_handler();
     if options.repeat <= 1 {
         let mut secrets = Secrets::new();
-        let mut outcome = execute(registry, &options, &mut secrets, &cancel);
+        let mut outcome = match prepare_run_cases(registry, &options, &mut secrets) {
+            PrepareOutcome::Ready(prepared) => {
+                execute_prepared(&prepared, &options, &mut secrets, &cancel)
+            }
+            PrepareOutcome::DisallowedAi { file, action } => {
+                return session_usage_error(
+                    format,
+                    &format!(
+                        "`{}` uses `{action}`, which requires `--allow-ai` with `--model` or `--model-hook` (default `da run` is strictly 0-token)",
+                        do_anything::core::paths::display(&file)
+                    ),
+                );
+            }
+            PrepareOutcome::Rejected(errors) => RunOutcome::Rejected { errors },
+            PrepareOutcome::NoMatch(message) => RunOutcome::NoMatch { message },
+        };
         if let Some(summary_path) = &options.summary_md {
             let link = options
                 .report_link
@@ -2530,7 +2645,28 @@ fn run(format: OutputFormat, registry: &Registry, options: RunOptions) -> ExitCo
     }
 
     let mut secrets = Secrets::new();
-    let mut outcome = execute_repeat(registry, &options, &mut secrets, &cancel);
+    let mut outcome = match prepare_run_cases(registry, &options, &mut secrets) {
+        PrepareOutcome::Ready(prepared) => {
+            execute_repeat_prepared(&prepared, &options, &mut secrets, &cancel)
+        }
+        PrepareOutcome::DisallowedAi { file, action } => {
+            return session_usage_error(
+                format,
+                &format!(
+                    "`{}` uses `{action}`, which requires `--allow-ai` with `--model` or `--model-hook` (default `da run` is strictly 0-token)",
+                    do_anything::core::paths::display(&file)
+                ),
+            );
+        }
+        PrepareOutcome::Rejected(errors) => RepeatOutcome::Rejected {
+            repeat_count: options.repeat,
+            errors,
+        },
+        PrepareOutcome::NoMatch(message) => RepeatOutcome::NoMatch {
+            repeat_count: options.repeat,
+            message,
+        },
+    };
     if let (Some(record_dir), RepeatOutcome::Completed(_)) = (&options.record, &outcome) {
         let summary_value = output::repeat_json(&outcome, &secrets);
         if let Err(message) = write_repeat_summary(record_dir, &summary_value)
@@ -2570,48 +2706,82 @@ fn write_repeat_summary(
     })
 }
 
-/// Prepared cases ready for execution after loading, static preflight (across
-/// every discovered project/case), and per-project filter evaluation.
+/// Prepared cases ready for execution after loading, 0-token gating, active AI
+/// registry wiring, whole-workspace static preflight, and per-project filters.
 struct PreparedRun {
     selected: Vec<LoadedCase>,
     filtered: usize,
+    active_registry: Registry,
+    ai_runtime: Option<Arc<RunAiRuntime>>,
 }
 
 enum PrepareOutcome {
     Ready(PreparedRun),
+    DisallowedAi { file: PathBuf, action: String },
     Rejected(Vec<CaseError>),
     NoMatch(String),
 }
 
+fn prepare_run_registry(
+    base: &Registry,
+    cases: &[LoadedCase],
+    options: &RunOptions,
+    secrets: &mut Secrets,
+) -> (Registry, Option<Arc<RunAiRuntime>>) {
+    let Some(ai_config) = options.ai_config.clone() else {
+        return (base.clone(), None);
+    };
+    let runtime = Arc::new(RunAiRuntime::new(ai_config, secrets.clone()));
+    let mut active = base.clone();
+    let _ = run_ai::register_active_steps(&mut active, Arc::clone(&runtime));
+    // Run preflight early so any `${env:...}` references inside step arguments
+    // are recorded into `secrets` and mirrored into `runtime` before the first
+    // model call executes.
+    let _ = runner::preflight(cases, &active, secrets);
+    runtime.merge_secrets(secrets);
+    (active, Some(runtime))
+}
+
 fn prepare_run_cases(
     registry: &Registry,
-    source: &CaseSource,
-    cli_filters: &Filters,
+    options: &RunOptions,
     secrets: &mut Secrets,
 ) -> PrepareOutcome {
-    match source {
+    match &options.source {
         CaseSource::Direct { paths, sources } => {
             let LoadedCases { cases, errors, .. } = load_cases(paths, sources, secrets);
             if !errors.is_empty() {
                 return PrepareOutcome::Rejected(errors);
             }
-            let preflight_errors = runner::preflight(&cases, registry, secrets);
+            if options.ai_config.is_none()
+                && let Some((file, action)) = run_ai::find_disallowed_ai_step(&cases)
+            {
+                return PrepareOutcome::DisallowedAi { file, action };
+            }
+            let (active_registry, ai_runtime) =
+                prepare_run_registry(registry, &cases, options, secrets);
+            let preflight_errors = runner::preflight(&cases, &active_registry, secrets);
             if !preflight_errors.is_empty() {
                 return PrepareOutcome::Rejected(preflight_errors);
             }
             let selected: Vec<LoadedCase> = cases
                 .iter()
-                .filter(|loaded| cli_filters.matches(&loaded.case))
+                .filter(|loaded| options.filters.matches(&loaded.case))
                 .cloned()
                 .collect();
-            if selected.is_empty() && !cli_filters.is_empty() {
+            if selected.is_empty() && !options.filters.is_empty() {
                 return PrepareOutcome::NoMatch(filter::no_match_message(
-                    cli_filters,
+                    &options.filters,
                     &filter::Available::of(&cases),
                 ));
             }
             let filtered = cases.len() - selected.len();
-            PrepareOutcome::Ready(PreparedRun { selected, filtered })
+            PrepareOutcome::Ready(PreparedRun {
+                selected,
+                filtered,
+                active_registry,
+                ai_runtime,
+            })
         }
         CaseSource::Workspace {
             config,
@@ -2626,14 +2796,21 @@ fn prepare_run_cases(
                 selected_projects,
                 cli_vars_files,
                 cli_inline_vars,
-                cli_filters,
+                &options.filters,
                 secrets,
             );
             if !errors.is_empty() {
                 return PrepareOutcome::Rejected(errors);
             }
             let all_cases: Vec<LoadedCase> = entries.iter().map(|e| e.loaded.clone()).collect();
-            let preflight_errors = runner::preflight(&all_cases, registry, secrets);
+            if options.ai_config.is_none()
+                && let Some((file, action)) = run_ai::find_disallowed_ai_step(&all_cases)
+            {
+                return PrepareOutcome::DisallowedAi { file, action };
+            }
+            let (active_registry, ai_runtime) =
+                prepare_run_registry(registry, &all_cases, options, secrets);
+            let preflight_errors = runner::preflight(&all_cases, &active_registry, secrets);
             if !preflight_errors.is_empty() {
                 return PrepareOutcome::Rejected(preflight_errors);
             }
@@ -2643,39 +2820,41 @@ fn prepare_run_cases(
                 .map(|entry| entry.loaded.clone())
                 .collect();
             if selected.is_empty() {
-                let effective = entries.first().map(|e| &e.filters).unwrap_or(cli_filters);
+                let effective = entries
+                    .first()
+                    .map(|e| &e.filters)
+                    .unwrap_or(&options.filters);
                 return PrepareOutcome::NoMatch(filter::no_match_message(
                     effective,
                     &filter::Available::of(&all_cases),
                 ));
             }
             let filtered = entries.len() - selected.len();
-            PrepareOutcome::Ready(PreparedRun { selected, filtered })
+            PrepareOutcome::Ready(PreparedRun {
+                selected,
+                filtered,
+                active_registry,
+                ai_runtime,
+            })
         }
     }
 }
 
-fn execute_repeat(
-    registry: &Registry,
+fn execute_repeat_prepared(
+    prepared: &PreparedRun,
     options: &RunOptions,
     secrets: &mut Secrets,
     cancel: &runner::CancelToken,
 ) -> RepeatOutcome {
-    let prepared = match prepare_run_cases(registry, &options.source, &options.filters, secrets) {
-        PrepareOutcome::Ready(prepared) => prepared,
-        PrepareOutcome::Rejected(errors) => {
-            return RepeatOutcome::Rejected {
-                repeat_count: options.repeat,
-                errors,
-            };
-        }
-        PrepareOutcome::NoMatch(message) => {
-            return RepeatOutcome::NoMatch {
-                repeat_count: options.repeat,
-                message,
-            };
-        }
-    };
+    let failure_handler: Option<Arc<dyn runner::FailureHandler>> =
+        if options.on_failure == RunOnFailure::AiHeal {
+            prepared
+                .ai_runtime
+                .as_ref()
+                .map(|rt| Arc::clone(rt) as Arc<dyn runner::FailureHandler>)
+        } else {
+            None
+        };
 
     let started = Instant::now();
     let mut attempt_reports = Vec::with_capacity(options.repeat);
@@ -2703,7 +2882,7 @@ fn execute_repeat(
         let bus = EventBus::new();
         let outcome = runner::run_configured(
             &prepared.selected,
-            registry,
+            &prepared.active_registry,
             &bus,
             runner::RecordWriters {
                 failures: bundles.as_mut(),
@@ -2717,6 +2896,7 @@ fn execute_repeat(
                 bail: options.bail,
                 retries: 0,
                 cancel: Some(cancel.clone()),
+                failure_handler: failure_handler.clone(),
             },
         );
 
@@ -2845,17 +3025,21 @@ fn report(
     DaExitCode::Success.into()
 }
 
-fn execute(
-    registry: &Registry,
+fn execute_prepared(
+    prepared: &PreparedRun,
     options: &RunOptions,
     secrets: &mut Secrets,
     cancel: &runner::CancelToken,
 ) -> RunOutcome {
-    let prepared = match prepare_run_cases(registry, &options.source, &options.filters, secrets) {
-        PrepareOutcome::Ready(prepared) => prepared,
-        PrepareOutcome::Rejected(errors) => return RunOutcome::Rejected { errors },
-        PrepareOutcome::NoMatch(message) => return RunOutcome::NoMatch { message },
-    };
+    let failure_handler: Option<Arc<dyn runner::FailureHandler>> =
+        if options.on_failure == RunOnFailure::AiHeal {
+            prepared
+                .ai_runtime
+                .as_ref()
+                .map(|rt| Arc::clone(rt) as Arc<dyn runner::FailureHandler>)
+        } else {
+            None
+        };
 
     let mut bundles = if options.no_bundle {
         None
@@ -2872,7 +3056,7 @@ fn execute(
     let bus = EventBus::new();
     let mut outcome = runner::run_configured(
         &prepared.selected,
-        registry,
+        &prepared.active_registry,
         &bus,
         runner::RecordWriters {
             failures: bundles.as_mut(),
@@ -2886,10 +3070,17 @@ fn execute(
             bail: options.bail,
             retries: options.retries,
             cancel: Some(cancel.clone()),
+            failure_handler,
         },
     );
     if let RunOutcome::Completed(ref mut report) = outcome {
         report.filtered += prepared.filtered;
+        if let Some(rt) = &prepared.ai_runtime {
+            let usage = rt.usage_totals();
+            if usage.calls > 0 {
+                report.usage = Some(usage);
+            }
+        }
     }
     outcome
 }

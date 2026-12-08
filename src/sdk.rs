@@ -666,6 +666,7 @@ impl Da {
                 bail: self.bail,
                 retries: self.retries,
                 cancel: self.cancel.clone(),
+                failure_handler: None,
             },
         );
         Ok(RunResult {
@@ -1037,6 +1038,7 @@ impl CaseBuilder {
             layer: self.layer,
             tags: self.tags,
             observe,
+            on_overlay: Vec::new(),
             steps,
             finally,
         };

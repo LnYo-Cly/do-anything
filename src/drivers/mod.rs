@@ -25,6 +25,8 @@ pub mod log;
 pub mod proc;
 #[cfg(feature = "redis")]
 pub mod redis;
+#[cfg(any(feature = "browser", feature = "android", feature = "desktop"))]
+pub mod vision;
 
 /// Registers every driver enabled at build time.
 pub fn register(registry: &mut Registry) -> Result<(), String> {
@@ -60,7 +62,12 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
     {
         redis::register(registry)?;
     }
+    #[cfg(feature = "ai")]
+    {
+        crate::run_ai::register_schema_steps(registry)?;
+    }
     #[cfg(not(any(
+        feature = "ai",
         feature = "android",
         feature = "browser",
         feature = "cli",

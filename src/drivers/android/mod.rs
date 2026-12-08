@@ -53,6 +53,7 @@ use crate::core::registry::{
     no_lint_warnings,
 };
 use crate::core::session::{Evidence, MaskedViewportCapture, Session, Sessions, SynthesizedTarget};
+use crate::drivers::vision::{self, ImageLocator, OcrLocator, VisionOffset, ocr};
 use crate::report::base64_encode;
 
 /// Registered session kind for Android `adb` trace evidence and cached screen geometry.
@@ -573,11 +574,12 @@ fn dump_step() -> Result<StepDefinition, String> {
     Ok(definition)
 }
 
-/// Builds `android.tap_on`, which dumps, resolves one node and taps its centre.
+/// Builds `android.tap_on`, which dumps, resolves one node (or matches a local
+/// `image:` / `ocr:` visual locator) and taps its centre.
 fn tap_on_step() -> Result<StepDefinition, String> {
     let mut definition = step::<TapOnArgs>(
         STEP_NAMES[5],
-        "Dumps the UI hierarchy, resolves the node named by `text`, `contains`, `resource_id`, `content_desc` or `class` (with optional `nth` disambiguation) and taps its centre, returning the `target` and the `center` it tapped; it costs the two seconds of `android.dump`.",
+        "Resolves a UI node (`text`, `contains`, `resource_id`, `content_desc`, or `class`) or a local zero-token `image:` / `ocr:` visual locator and taps its centre.",
         validate_tap_on,
         run_tap_on,
     )?;
@@ -593,9 +595,7 @@ fn tap_on_step() -> Result<StepDefinition, String> {
         ],
     );
     integers(&mut definition.args_schema, &["nth"]);
-    if let Value::Object(entries) = &mut definition.args_schema {
-        entries.insert("oneOf".to_string(), locator_one_of(false));
-    }
+    apply_android_vision_schema(&mut definition.args_schema, true, false);
     Ok(definition)
 }
 
@@ -623,11 +623,11 @@ fn press_step() -> Result<StepDefinition, String> {
     Ok(definition)
 }
 
-/// Builds `android.read`, which dumps and strictly reads one node's text and metadata.
+/// Builds `android.read`, which dumps and reads one UI node, or reads via local `image:` / `ocr:`.
 fn read_step() -> Result<StepDefinition, String> {
     let mut definition = step::<ReadArgs>(
         STEP_NAMES[8],
-        "Dumps the UI hierarchy, resolves the node named by `text`, `contains`, `resource_id`, `content_desc` or `class` (with optional `nth`) and returns its `text`, `resource_id`, `content_desc`, `class`, `bounds`, `center` and `target`.",
+        "Resolves a UI node (`text`, `contains`, `resource_id`, `content_desc`, or `class`) and returns its metadata, or performs local zero-token `image:` template matching or `ocr:` text extraction over the screen.",
         validate_read,
         run_read,
     )?;
@@ -643,18 +643,16 @@ fn read_step() -> Result<StepDefinition, String> {
         ],
     );
     integers(&mut definition.args_schema, &["nth"]);
-    if let Value::Object(entries) = &mut definition.args_schema {
-        entries.insert("oneOf".to_string(), locator_one_of(false));
-    }
+    apply_android_vision_schema(&mut definition.args_schema, false, false);
     definition.check_retry = allow_retry;
     Ok(definition)
 }
 
-/// Builds `android.wait`, which polls for a UI node to appear or disappear, or sleeps `ms`.
+/// Builds `android.wait`, which polls for a UI node or visual `image:` / `ocr:` target to appear or disappear, or sleeps `ms`.
 fn wait_step() -> Result<StepDefinition, String> {
     let mut definition = step::<WaitArgs>(
         STEP_NAMES[9],
-        "Waits until a UI node matching `text`, `contains`, `resource_id`, `content_desc` or `class` (with optional `nth`) reaches `state` (`present` or `gone`), retrying across transient animation idle errors up to `timeout_ms`, or sleeps for a fixed `ms` duration.",
+        "Waits until a UI node or local zero-token `image:` / `ocr:` target reaches `state` (`present` or `gone`), or sleeps for a fixed `ms` duration.",
         validate_wait,
         run_wait,
     )?;
@@ -670,9 +668,7 @@ fn wait_step() -> Result<StepDefinition, String> {
         ],
     );
     integers(&mut definition.args_schema, &["nth", "ms"]);
-    if let Value::Object(entries) = &mut definition.args_schema {
-        entries.insert("oneOf".to_string(), locator_one_of(true));
-    }
+    apply_android_vision_schema(&mut definition.args_schema, true, true);
     definition.check_retry = allow_retry;
     Ok(definition)
 }
@@ -801,28 +797,103 @@ fn long_press_one_of() -> Value {
 /// Primary locators (`text`, `contains`, `resource_id`, `content_desc`) are
 /// mutually exclusive. `class` may be combined with any primary locator to
 /// narrow it, or used on its own (for example `class: EditText, nth: 0`).
-fn locator_one_of(include_ms: bool) -> Value {
-    let mut branches = vec![
+fn apply_android_vision_schema(schema: &mut Value, require_ocr_text: bool, include_ms: bool) {
+    if let Value::Object(entries) = schema {
+        entries.remove("$defs");
+    }
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.insert("image".to_string(), vision::image_locator_schema());
+        properties.insert(
+            "ocr".to_string(),
+            vision::ocr_locator_schema(require_ocr_text),
+        );
+    }
+    let mut branches = Vec::new();
+    let mut ui_excl = vec![
+        json!({ "required": ["image"] }),
+        json!({ "required": ["ocr"] }),
+    ];
+    if include_ms {
+        ui_excl.push(json!({ "required": ["ms"] }));
+    }
+    for primary in ["text", "contains", "resource_id", "content_desc"] {
+        branches.push(json!({
+            "required": [primary],
+            "not": { "anyOf": ui_excl.clone() }
+        }));
+    }
+    let mut class_excl = vec![
         json!({ "required": ["text"] }),
         json!({ "required": ["contains"] }),
         json!({ "required": ["resource_id"] }),
         json!({ "required": ["content_desc"] }),
-        json!({
-            "required": ["class"],
+        json!({ "required": ["image"] }),
+        json!({ "required": ["ocr"] }),
+    ];
+    if include_ms {
+        class_excl.push(json!({ "required": ["ms"] }));
+    }
+    branches.push(json!({
+        "required": ["class"],
+        "not": { "anyOf": class_excl }
+    }));
+
+    let mut image_excl = vec![
+        json!({ "required": ["text"] }),
+        json!({ "required": ["contains"] }),
+        json!({ "required": ["resource_id"] }),
+        json!({ "required": ["content_desc"] }),
+        json!({ "required": ["class"] }),
+        json!({ "required": ["nth"] }),
+        json!({ "required": ["ocr"] }),
+    ];
+    if include_ms {
+        image_excl.push(json!({ "required": ["ms"] }));
+    }
+    branches.push(json!({
+        "required": ["image"],
+        "not": { "anyOf": image_excl }
+    }));
+
+    let mut ocr_excl = vec![
+        json!({ "required": ["text"] }),
+        json!({ "required": ["contains"] }),
+        json!({ "required": ["resource_id"] }),
+        json!({ "required": ["content_desc"] }),
+        json!({ "required": ["class"] }),
+        json!({ "required": ["nth"] }),
+        json!({ "required": ["image"] }),
+    ];
+    if include_ms {
+        ocr_excl.push(json!({ "required": ["ms"] }));
+    }
+    branches.push(json!({
+        "required": ["ocr"],
+        "not": { "anyOf": ocr_excl }
+    }));
+
+    if include_ms {
+        branches.push(json!({
+            "required": ["ms"],
             "not": {
                 "anyOf": [
                     { "required": ["text"] },
                     { "required": ["contains"] },
                     { "required": ["resource_id"] },
-                    { "required": ["content_desc"] }
+                    { "required": ["content_desc"] },
+                    { "required": ["class"] },
+                    { "required": ["nth"] },
+                    { "required": ["image"] },
+                    { "required": ["ocr"] },
+                    { "required": ["state"] }
                 ]
             }
-        }),
-    ];
-    if include_ms {
-        branches.push(json!({ "required": ["ms"] }));
+        }));
     }
-    Value::Array(branches)
+
+    if let Value::Object(entries) = schema {
+        entries.insert("oneOf".to_string(), Value::Array(branches));
+    }
 }
 
 /// Builds one step from its argument type.
@@ -1065,6 +1136,12 @@ struct TapOnArgs {
     #[schemars(extend("minimum" = 0))]
     #[serde(default)]
     nth: Option<usize>,
+    /// Local zero-token PNG template anchor locator.
+    #[serde(default)]
+    image: Option<ImageLocator>,
+    /// Local zero-token OCR text locator.
+    #[serde(default)]
+    ocr: Option<OcrLocator>,
     /// Device serial for this step; overrides `DA_ANDROID_SERIAL`.
     #[schemars(extend("minLength" = 1))]
     #[serde(default)]
@@ -1149,6 +1226,12 @@ struct ReadArgs {
     #[schemars(extend("minimum" = 0))]
     #[serde(default)]
     nth: Option<usize>,
+    /// Local zero-token PNG template anchor locator.
+    #[serde(default)]
+    image: Option<ImageLocator>,
+    /// Local zero-token OCR text locator (omit `ocr.text` to extract all visible text).
+    #[serde(default)]
+    ocr: Option<OcrLocator>,
     /// Device serial for this step; overrides `DA_ANDROID_SERIAL`.
     #[schemars(extend("minLength" = 1))]
     #[serde(default)]
@@ -1208,6 +1291,12 @@ struct WaitArgs {
     #[schemars(extend("minimum" = 0))]
     #[serde(default)]
     nth: Option<usize>,
+    /// Local zero-token PNG template anchor locator.
+    #[serde(default)]
+    image: Option<ImageLocator>,
+    /// Local zero-token OCR text locator.
+    #[serde(default)]
+    ocr: Option<OcrLocator>,
     /// Whether to wait until the target is `present` (default) or `gone`.
     #[serde(default)]
     state: Option<WaitState>,
@@ -1856,22 +1945,58 @@ fn check_dump(args: &DumpArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn check_android_vision_combo(
+    step_name: &str,
+    input: &LocatorInput<'_>,
+    image: &Option<ImageLocator>,
+    ocr_loc: &Option<OcrLocator>,
+    require_ocr_text: bool,
+) -> Result<bool, String> {
+    if image.is_none() && ocr_loc.is_none() {
+        return Ok(false);
+    }
+    if image.is_some() && ocr_loc.is_some() {
+        return Err(format!(
+            "invalid arguments: choose only one of `image` or `ocr` in `{step_name}`"
+        ));
+    }
+    let has_ui = input.text.is_some()
+        || input.contains.is_some()
+        || input.resource_id.is_some()
+        || input.content_desc.is_some()
+        || input.class.is_some()
+        || input.nth.is_some();
+    if has_ui {
+        let kind = if image.is_some() { "image" } else { "ocr" };
+        return Err(format!(
+            "invalid arguments: `{kind}` cannot be combined with UI tree locator fields (`text`, `contains`, `resource_id`, `content_desc`, `class`, `nth`) in `{step_name}`"
+        ));
+    }
+    if let Some(img) = image {
+        vision::validate_image_locator(img)?;
+    }
+    if let Some(ocr) = ocr_loc {
+        vision::validate_ocr_locator(ocr, require_ocr_text)?;
+    }
+    Ok(true)
+}
+
 /// Checks the arguments of `android.tap_on`.
 fn check_tap_on(args: &TapOnArgs) -> Result<(), String> {
     check_timeout(args.timeout_ms)?;
     check_serial(args.serial.as_deref())?;
-    check_required_locator(
-        "android.tap_on",
-        &LocatorInput {
-            text: args.text.as_deref(),
-            contains: args.contains.as_deref(),
-            resource_id: args.resource_id.as_deref(),
-            content_desc: args.content_desc.as_deref(),
-            class: args.class.as_deref(),
-            nth: args.nth,
-        },
-        "tap",
-    )?;
+    let loc = LocatorInput {
+        text: args.text.as_deref(),
+        contains: args.contains.as_deref(),
+        resource_id: args.resource_id.as_deref(),
+        content_desc: args.content_desc.as_deref(),
+        class: args.class.as_deref(),
+        nth: args.nth,
+    };
+    if check_android_vision_combo("android.tap_on", &loc, &args.image, &args.ocr, true)? {
+        return Ok(());
+    }
+    check_required_locator("android.tap_on", &loc, "tap")?;
     Ok(())
 }
 
@@ -1956,18 +2081,18 @@ fn check_press(args: &PressArgs) -> Result<(), String> {
 fn check_read(args: &ReadArgs) -> Result<(), String> {
     check_timeout(args.timeout_ms)?;
     check_serial(args.serial.as_deref())?;
-    check_required_locator(
-        "android.read",
-        &LocatorInput {
-            text: args.text.as_deref(),
-            contains: args.contains.as_deref(),
-            resource_id: args.resource_id.as_deref(),
-            content_desc: args.content_desc.as_deref(),
-            class: args.class.as_deref(),
-            nth: args.nth,
-        },
-        "read",
-    )?;
+    let loc = LocatorInput {
+        text: args.text.as_deref(),
+        contains: args.contains.as_deref(),
+        resource_id: args.resource_id.as_deref(),
+        content_desc: args.content_desc.as_deref(),
+        class: args.class.as_deref(),
+        nth: args.nth,
+    };
+    if check_android_vision_combo("android.read", &loc, &args.image, &args.ocr, false)? {
+        return Ok(());
+    }
+    check_required_locator("android.read", &loc, "read")?;
     Ok(())
 }
 
@@ -1980,24 +2105,33 @@ fn check_wait(args: &WaitArgs) -> Result<(), String> {
             "invalid arguments: `poll_ms` must be between {MIN_WAIT_POLL_MS} and {MAX_WAIT_POLL_MS} ms"
         ));
     }
-    let locator = check_optional_locator(
-        &LocatorInput {
-            text: args.text.as_deref(),
-            contains: args.contains.as_deref(),
-            resource_id: args.resource_id.as_deref(),
-            content_desc: args.content_desc.as_deref(),
-            class: args.class.as_deref(),
-            nth: args.nth,
-        },
-        "a wait resolves one target",
-    )?;
+    let loc = LocatorInput {
+        text: args.text.as_deref(),
+        contains: args.contains.as_deref(),
+        resource_id: args.resource_id.as_deref(),
+        content_desc: args.content_desc.as_deref(),
+        class: args.class.as_deref(),
+        nth: args.nth,
+    };
+    let has_vision =
+        check_android_vision_combo("android.wait", &loc, &args.image, &args.ocr, true)?;
+    if has_vision {
+        if args.ms.is_some() {
+            return Err(
+                "invalid arguments: `android.wait` accepts `image`/`ocr` or `ms`, not both"
+                    .to_string(),
+            );
+        }
+        return Ok(());
+    }
+    let locator = check_optional_locator(&loc, "a wait resolves one target")?;
     match (locator, args.ms) {
         (Some(_), Some(_)) => Err(
-            "invalid arguments: `android.wait` accepts a locator (`text`, `contains`, `resource_id`, `content_desc` or `class`) or `ms`, not both"
+            "invalid arguments: `android.wait` accepts a locator (`text`, `contains`, `resource_id`, `content_desc`, `class`, `image` or `ocr`) or `ms`, not both"
                 .to_string(),
         ),
         (None, None) => Err(
-            "invalid arguments: `android.wait` needs a locator (`text`, `contains`, `resource_id`, `content_desc` or `class`) or `ms`"
+            "invalid arguments: `android.wait` needs a locator (`text`, `contains`, `resource_id`, `content_desc`, `class`, `image` or `ocr`) or `ms`"
                 .to_string(),
         ),
         (None, Some(ms)) => {
@@ -2728,6 +2862,10 @@ fn run_tap_on(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError>
     }
     let args: TapOnArgs = parse(args)?;
     check_tap_on(&args).map_err(StepError::InvalidArguments)?;
+    if args.image.is_some() || args.ocr.is_some() {
+        let adb = Adb::from_arguments(STEP_NAMES[5], args.serial.as_deref(), args.timeout_ms);
+        return run_tap_on_visual(&adb, &args, sessions);
+    }
     let Some(filter) = filter_of(LocatorInput {
         text: args.text.as_deref(),
         contains: args.contains.as_deref(),
@@ -2842,6 +2980,10 @@ fn run_read(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
     } else {
         let args: ReadArgs = parse(args)?;
         check_read(&args).map_err(StepError::InvalidArguments)?;
+        if args.image.is_some() || args.ocr.is_some() {
+            let adb = Adb::from_arguments(STEP_NAMES[8], args.serial.as_deref(), args.timeout_ms);
+            return run_read_visual(&adb, &args, sessions);
+        }
         let Some(filter) = filter_of(LocatorInput {
             text: args.text.as_deref(),
             contains: args.contains.as_deref(),
@@ -2906,6 +3048,10 @@ fn run_wait(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
     } else {
         let args: WaitArgs = parse(args)?;
         check_wait(&args).map_err(StepError::InvalidArguments)?;
+        if args.image.is_some() || args.ocr.is_some() {
+            let adb = Adb::from_arguments(STEP_NAMES[9], args.serial.as_deref(), args.timeout_ms);
+            return run_wait_visual(&adb, &args, sessions);
+        }
         if let Some(ms) = args.ms {
             let started = Instant::now();
             thread::sleep(Duration::from_millis(ms));
@@ -3583,6 +3729,338 @@ fn resolve_path(path: &str, sessions: &Sessions) -> PathBuf {
         Some(directory) => directory.join(path),
         None => path,
     }
+}
+
+fn capture_android_rgba(
+    adb: &Adb,
+    sessions: &mut Sessions,
+) -> Result<vision::RgbaImage, StepError> {
+    let raw_png = adb.exec_out(&["screencap", "-p"], "capture the Android screen")?;
+    if !raw_png.starts_with(PNG_SIGNATURE) {
+        return Err(StepError::Execution(
+            "`adb exec-out screencap -p` did not return valid PNG data".to_string(),
+        ));
+    }
+    let scene = vision::decode_png(&raw_png).map_err(|err| {
+        StepError::Execution(format!("failed to decode Android screenshot PNG: {err}"))
+    })?;
+    cache_viewport(sessions, adb, (scene.width, scene.height));
+    Ok(scene)
+}
+
+fn android_visual_point(
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    offset: Option<VisionOffset>,
+    screen_w: u32,
+    screen_h: u32,
+) -> Result<(u32, u32), StepError> {
+    let cx = i64::from(x) + i64::from(w) / 2;
+    let cy = i64::from(y) + i64::from(h) / 2;
+    let (ox, oy) = offset
+        .map(|o| (i64::from(o.x), i64::from(o.y)))
+        .unwrap_or((0, 0));
+    let px = cx + ox;
+    let py = cy + oy;
+    if px < 0 || py < 0 || px >= i64::from(screen_w) || py >= i64::from(screen_h) {
+        return Err(StepError::Execution(format!(
+            "visual target point ({px}, {py}) after offset ({ox}, {oy}) lies outside Android screen ({screen_w}x{screen_h})"
+        )));
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Ok((px as u32, py as u32))
+}
+
+fn run_tap_on_visual(
+    adb: &Adb,
+    args: &TapOnArgs,
+    sessions: &mut Sessions,
+) -> Result<Value, StepError> {
+    with_evidence(adb, STEP_NAMES[5], sessions, |sessions| {
+        if let Some(image) = &args.image {
+            let template_path = resolve_path(&image.path, sessions);
+            let display_path = paths::display(&template_path);
+            let template = vision::load_template_image(&template_path)?;
+            let scene = capture_android_rgba(adb, sessions)?;
+            let scales = image.scales.as_deref().unwrap_or(&[1.0]);
+            let nth = image.nth.unwrap_or(0);
+            let res = vision::match_template_rgba(
+                &scene,
+                &template,
+                image.threshold,
+                image.region,
+                scales,
+            )
+            .map_err(StepError::Execution)?;
+            let Some(chosen) = res.matches.get(nth) else {
+                return Err(StepError::Execution(format!(
+                    "image template `{display_path}` not found on Android screen (nth={nth}, threshold={:.2}, matches={}, best_score={:.3})",
+                    image.threshold,
+                    res.matches.len(),
+                    res.best_score
+                )));
+            };
+            let (px, py) = android_visual_point(
+                chosen.x,
+                chosen.y,
+                chosen.width,
+                chosen.height,
+                image.offset,
+                scene.width,
+                scene.height,
+            )?;
+            adb.shell(
+                &["input", "tap", &px.to_string(), &py.to_string()],
+                &format!("tap matched image `{display_path}`"),
+            )?;
+            let mut tb = json!({
+                "x": chosen.x,
+                "y": chosen.y,
+                "width": chosen.width,
+                "height": chosen.height,
+                "point": { "x": px, "y": py },
+            });
+            attach_viewport(&mut tb, Some((scene.width, scene.height)));
+            sessions.record_target_bounds(tb);
+            return Ok(json!({
+                "center": { "x": px, "y": py },
+                "image": vision::image_match_json(&display_path, chosen, res.matches.len()),
+            }));
+        }
+        if let Some(ocr_loc) = &args.ocr {
+            let query = ocr_loc.text.as_deref().ok_or_else(|| {
+                StepError::InvalidArguments("invalid arguments: `ocr.text` is required".to_string())
+            })?;
+            let scene = capture_android_rgba(adb, sessions)?;
+            let doc = ocr::recognize_rgba(&scene, ocr_loc.region, ocr_loc.lang.as_deref())?;
+            let matches = ocr::match_ocr_document(&doc, query, ocr_loc.exact);
+            let nth = ocr_loc.nth.unwrap_or(0);
+            let Some(chosen) = matches.get(nth) else {
+                let preview = vision::summarize_ocr_preview(&doc.text);
+                return Err(StepError::Execution(format!(
+                    "OCR text `{query}` not found on Android screen (nth={nth}, engine={}, matches={}, recognized: {preview})",
+                    doc.engine,
+                    matches.len()
+                )));
+            };
+            let (px, py) = android_visual_point(
+                chosen.bounds.x,
+                chosen.bounds.y,
+                chosen.bounds.width,
+                chosen.bounds.height,
+                ocr_loc.offset,
+                scene.width,
+                scene.height,
+            )?;
+            adb.shell(
+                &["input", "tap", &px.to_string(), &py.to_string()],
+                &format!("tap OCR text `{query}`"),
+            )?;
+            let mut tb = json!({
+                "x": chosen.bounds.x,
+                "y": chosen.bounds.y,
+                "width": chosen.bounds.width,
+                "height": chosen.bounds.height,
+                "point": { "x": px, "y": py },
+            });
+            attach_viewport(&mut tb, Some((scene.width, scene.height)));
+            sessions.record_target_bounds(tb);
+            return Ok(json!({
+                "text": chosen.text,
+                "center": { "x": px, "y": py },
+                "ocr": vision::ocr_match_json(&doc.engine, chosen, matches.len()),
+            }));
+        }
+        Err(StepError::InvalidArguments(
+            "invalid arguments: missing visual locator".to_string(),
+        ))
+    })
+}
+
+fn run_read_visual(
+    adb: &Adb,
+    args: &ReadArgs,
+    sessions: &mut Sessions,
+) -> Result<Value, StepError> {
+    with_evidence(adb, STEP_NAMES[8], sessions, |sessions| {
+        if let Some(image) = &args.image {
+            let template_path = resolve_path(&image.path, sessions);
+            let display_path = paths::display(&template_path);
+            let template = vision::load_template_image(&template_path)?;
+            let scene = capture_android_rgba(adb, sessions)?;
+            let scales = image.scales.as_deref().unwrap_or(&[1.0]);
+            let nth = image.nth.unwrap_or(0);
+            let res = vision::match_template_rgba(
+                &scene,
+                &template,
+                image.threshold,
+                image.region,
+                scales,
+            )
+            .map_err(StepError::Execution)?;
+            let Some(chosen) = res.matches.get(nth) else {
+                return Err(StepError::Execution(format!(
+                    "image template `{display_path}` not found on Android screen (nth={nth}, threshold={:.2}, matches={}, best_score={:.3})",
+                    image.threshold,
+                    res.matches.len(),
+                    res.best_score
+                )));
+            };
+            let meta = vision::image_match_json(&display_path, chosen, res.matches.len());
+            return Ok(json!({
+                "bounds": meta["bounds"],
+                "center": meta["center"],
+                "image": meta,
+            }));
+        }
+        if let Some(ocr_loc) = &args.ocr {
+            let scene = capture_android_rgba(adb, sessions)?;
+            let doc = ocr::recognize_rgba(&scene, ocr_loc.region, ocr_loc.lang.as_deref())?;
+            if let Some(query) = ocr_loc.text.as_deref() {
+                let matches = ocr::match_ocr_document(&doc, query, ocr_loc.exact);
+                let nth = ocr_loc.nth.unwrap_or(0);
+                let Some(chosen) = matches.get(nth) else {
+                    let preview = vision::summarize_ocr_preview(&doc.text);
+                    return Err(StepError::Execution(format!(
+                        "OCR text `{query}` not found on Android screen (nth={nth}, engine={}, matches={}, recognized: {preview})",
+                        doc.engine,
+                        matches.len()
+                    )));
+                };
+                let meta = vision::ocr_match_json(&doc.engine, chosen, matches.len());
+                return Ok(json!({
+                    "text": chosen.text,
+                    "bounds": meta["bounds"],
+                    "center": meta["center"],
+                    "ocr": meta,
+                }));
+            }
+            return Ok(json!({
+                "engine": doc.engine,
+                "text": doc.text,
+                "lines": doc.lines,
+            }));
+        }
+        Err(StepError::InvalidArguments(
+            "invalid arguments: missing visual locator".to_string(),
+        ))
+    })
+}
+
+fn run_wait_visual(
+    adb: &Adb,
+    args: &WaitArgs,
+    sessions: &mut Sessions,
+) -> Result<Value, StepError> {
+    let state = args.state.unwrap_or(WaitState::Present);
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(args.timeout_ms);
+    let poll = Duration::from_millis(args.poll_ms);
+    let mut attempts: u64 = 0;
+
+    let template_loaded = if let Some(image) = &args.image {
+        let path = resolve_path(&image.path, sessions);
+        let disp = paths::display(&path);
+        let img = vision::load_template_image(&path)?;
+        Some((disp, img))
+    } else {
+        None
+    };
+
+    with_evidence(adb, STEP_NAMES[9], sessions, |sessions| {
+        let mut last_detail = String::new();
+        loop {
+            attempts += 1;
+            let scene = capture_android_rgba(adb, sessions)?;
+            if let (Some(image), Some((display_path, template))) =
+                (&args.image, template_loaded.as_ref())
+            {
+                let scales = image.scales.as_deref().unwrap_or(&[1.0]);
+                let nth = image.nth.unwrap_or(0);
+                let res = vision::match_template_rgba(
+                    &scene,
+                    template,
+                    image.threshold,
+                    image.region,
+                    scales,
+                )
+                .map_err(StepError::Execution)?;
+                let found = res.matches.get(nth);
+                match (state, found) {
+                    (WaitState::Present, Some(chosen)) => {
+                        return Ok(json!({
+                            "state": state.as_str(),
+                            "attempts": attempts,
+                            "waited_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            "image": vision::image_match_json(display_path, chosen, res.matches.len()),
+                        }));
+                    }
+                    (WaitState::Gone, None) => {
+                        return Ok(json!({
+                            "state": state.as_str(),
+                            "attempts": attempts,
+                            "waited_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        }));
+                    }
+                    _ => {
+                        last_detail = format!(
+                            "image `{display_path}` matches={} best_score={:.3}",
+                            res.matches.len(),
+                            res.best_score
+                        );
+                    }
+                }
+            } else if let Some(ocr_loc) = &args.ocr {
+                let query = ocr_loc.text.as_deref().ok_or_else(|| {
+                    StepError::InvalidArguments(
+                        "invalid arguments: `ocr.text` is required".to_string(),
+                    )
+                })?;
+                let doc = ocr::recognize_rgba(&scene, ocr_loc.region, ocr_loc.lang.as_deref())?;
+                let matches = ocr::match_ocr_document(&doc, query, ocr_loc.exact);
+                let nth = ocr_loc.nth.unwrap_or(0);
+                let found = matches.get(nth);
+                match (state, found) {
+                    (WaitState::Present, Some(chosen)) => {
+                        return Ok(json!({
+                            "state": state.as_str(),
+                            "attempts": attempts,
+                            "waited_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            "text": chosen.text,
+                            "ocr": vision::ocr_match_json(&doc.engine, chosen, matches.len()),
+                        }));
+                    }
+                    (WaitState::Gone, None) => {
+                        return Ok(json!({
+                            "state": state.as_str(),
+                            "attempts": attempts,
+                            "waited_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        }));
+                    }
+                    _ => {
+                        last_detail = format!(
+                            "OCR `{query}` engine={} matches={} recognized={}",
+                            doc.engine,
+                            matches.len(),
+                            vision::summarize_ocr_preview(&doc.text)
+                        );
+                    }
+                }
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(StepError::Timeout(format!(
+                    "`android.wait` timed out after {} ms ({attempts} attempts) waiting for visual target to become `{}` ({last_detail})",
+                    args.timeout_ms,
+                    state.as_str()
+                )));
+            }
+            thread::sleep(poll.min(remaining));
+        }
+    })
 }
 
 /// Writes one screenshot, creating its directory when it is missing.
