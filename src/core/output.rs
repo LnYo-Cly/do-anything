@@ -14,7 +14,7 @@ use crate::core::case::{CaseError, CaseWarning, LoadedCase};
 use crate::core::paths;
 use crate::core::repeat::{RepeatOutcome, RepeatReport};
 use crate::core::report::{
-    CaseReport, CaseStatus, Problem, RunOutcome, StepReport, StepStatus, Summary,
+    CaseReport, CaseStatus, HookReport, Problem, RunOutcome, StepReport, StepStatus, Summary,
 };
 use crate::core::secrets::Secrets;
 use crate::core::strength::StrengthFinding;
@@ -178,6 +178,28 @@ pub fn render_run_summary_markdown(
                 .collect();
             append_summary_rows(&mut md, &rows, report_link);
 
+            let failing_hooks: Vec<&HookReport> = report
+                .hooks
+                .iter()
+                .filter(|hook| hook.status != CaseStatus::Passed)
+                .collect();
+            if !failing_hooks.is_empty() {
+                md.push_str("\n### Failing Lifecycle Hooks\n\n");
+                md.push_str("| Status | Scope | Target | Phase | Detail |\n");
+                md.push_str("| --- | --- | --- | --- | --- |\n");
+                for hook in failing_hooks {
+                    let detail = hook_summary_detail(hook);
+                    md.push_str(&format!(
+                        "| `{}` | `{}` | `{}` | `{}` | {} |\n",
+                        escape_md_cell(label(hook.status)),
+                        escape_md_cell(hook.scope.as_str()),
+                        escape_md_cell(&hook.target),
+                        escape_md_cell(hook.phase.as_str()),
+                        escape_md_cell(detail.as_deref().unwrap_or("-")),
+                    ));
+                }
+            }
+
             let healed_cases: Vec<&CaseReport> = report
                 .cases
                 .iter()
@@ -290,7 +312,13 @@ fn append_summary_rows(md: &mut String, rows: &[SummaryCaseRow], report_link: Op
 }
 
 fn case_summary_detail(case: &CaseReport) -> Option<String> {
-    for step in case.steps.iter().chain(&case.finally) {
+    for step in case
+        .before_each
+        .iter()
+        .chain(&case.steps)
+        .chain(&case.finally)
+        .chain(&case.after_each)
+    {
         if step.status == StepStatus::Skipped {
             continue;
         }
@@ -309,6 +337,27 @@ fn case_summary_detail(case: &CaseReport) -> Option<String> {
     }
     if case.flaky {
         return Some(format!("passed on attempt {}", case.attempts));
+    }
+    None
+}
+
+fn hook_summary_detail(hook: &HookReport) -> Option<String> {
+    for step in &hook.steps {
+        if step.status == StepStatus::Skipped {
+            continue;
+        }
+        if let Some(assertion) = step.assertions.iter().find(|a| !a.passed) {
+            return Some(format!("{}: {}", step.name, describe(assertion)));
+        }
+        if let Some(problem) = &step.error {
+            return Some(format!("{}: {}", step.name, first_line(&problem.message)));
+        }
+    }
+    if let Some(problem) = &hook.error {
+        return Some(first_line(&problem.message));
+    }
+    if let Some(close_err) = hook.close_errors.first() {
+        return Some(format!("close: {}", first_line(close_err)));
     }
     None
 }
@@ -710,11 +759,17 @@ fn text_report(outcome: &RunOutcome, secrets: &Secrets) -> Rendered {
             case.name,
             millis(case.duration)
         ));
+        for step in &case.before_each {
+            render_step_text(&mut stdout, step, "before_each ", Some(&case.file));
+        }
         for step in &case.steps {
-            render_step_text(&mut stdout, step, false, Some(&case.file));
+            render_step_text(&mut stdout, step, "", Some(&case.file));
         }
         for step in &case.finally {
-            render_step_text(&mut stdout, step, true, Some(&case.file));
+            render_step_text(&mut stdout, step, "finally ", Some(&case.file));
+        }
+        for step in &case.after_each {
+            render_step_text(&mut stdout, step, "after_each ", Some(&case.file));
         }
         for close_error in &case.close_errors {
             stdout.push_str(&format!("  close: {close_error}\n"));
@@ -730,6 +785,23 @@ fn text_report(outcome: &RunOutcome, secrets: &Secrets) -> Rendered {
             stdout.push_str(&format!(
                 "  local-only: evidence is kept local only ({reason})\n"
             ));
+        }
+    }
+
+    for hook in &report.hooks {
+        stdout.push_str(&format!(
+            "HOOK {} [{} {} {}] {} ms\n",
+            label(hook.status),
+            hook.scope.as_str(),
+            hook.target,
+            hook.phase.as_str(),
+            millis(hook.duration),
+        ));
+        for step in &hook.steps {
+            render_step_text(&mut stdout, step, "", None);
+        }
+        for close_error in &hook.close_errors {
+            stdout.push_str(&format!("  close: {close_error}\n"));
         }
     }
 
@@ -804,10 +876,9 @@ fn text_report(outcome: &RunOutcome, secrets: &Secrets) -> Rendered {
 fn render_step_text(
     stdout: &mut String,
     step: &StepReport,
-    is_finally: bool,
+    prefix: &str,
     case_file: Option<&std::path::Path>,
 ) {
-    let prefix = if is_finally { "finally " } else { "" };
     for dismissal in &step.overlays_dismissed {
         if dismissal.dismissed {
             stdout.push_str(&format!(
@@ -970,6 +1041,12 @@ fn json_report(outcome: &RunOutcome) -> Value {
                 "cases".to_string(),
                 Value::Array(report.cases.iter().map(case_json).collect()),
             );
+            if !report.hooks.is_empty() {
+                object.insert(
+                    "hooks".to_string(),
+                    Value::Array(report.hooks.iter().map(hook_json).collect()),
+                );
+            }
             object.insert("errors".to_string(), Value::Array(Vec::new()));
         }
         RunOutcome::Rejected { errors } => {
@@ -1114,6 +1191,12 @@ pub fn case_json(case: &CaseReport) -> Value {
         "bundle".to_string(),
         json!(case.bundle.as_ref().map(|path| paths::display(path))),
     );
+    if !case.before_each.is_empty() {
+        object.insert(
+            "before_each".to_string(),
+            Value::Array(case.before_each.iter().map(step_value).collect()),
+        );
+    }
     object.insert(
         "steps".to_string(),
         Value::Array(case.steps.iter().map(step_value).collect()),
@@ -1122,6 +1205,12 @@ pub fn case_json(case: &CaseReport) -> Value {
         object.insert(
             "finally".to_string(),
             Value::Array(case.finally.iter().map(step_value).collect()),
+        );
+    }
+    if !case.after_each.is_empty() {
+        object.insert(
+            "after_each".to_string(),
+            Value::Array(case.after_each.iter().map(step_value).collect()),
         );
     }
     object.insert(
@@ -1135,6 +1224,25 @@ pub fn case_json(case: &CaseReport) -> Value {
             object.insert("local_only_reason".to_string(), json!(reason));
         }
     }
+    Value::Object(object)
+}
+
+fn hook_json(hook: &HookReport) -> Value {
+    let mut object = Map::new();
+    object.insert("scope".to_string(), json!(hook.scope.as_str()));
+    object.insert("target".to_string(), json!(hook.target));
+    object.insert("phase".to_string(), json!(hook.phase.as_str()));
+    object.insert("status".to_string(), json!(hook.status.as_str()));
+    object.insert("duration_ms".to_string(), json!(millis(hook.duration)));
+    object.insert(
+        "steps".to_string(),
+        Value::Array(hook.steps.iter().map(step_value).collect()),
+    );
+    object.insert(
+        "error".to_string(),
+        json!(hook.error.as_ref().map(problem_value)),
+    );
+    object.insert("close_errors".to_string(), json!(hook.close_errors));
     Value::Object(object)
 }
 
@@ -1925,6 +2033,7 @@ mod tests {
                 overridden_vars: Vec::new(),
                 status: CaseStatus::Failed,
                 duration: Duration::from_millis(3),
+                before_each: Vec::new(),
                 steps: vec![StepReport {
                     name: "sample.call".to_string(),
                     status: StepStatus::Failed,
@@ -1949,6 +2058,7 @@ mod tests {
                     }),
                 }],
                 finally: Vec::new(),
+                after_each: Vec::new(),
                 error: Some(Problem {
                     kind: ProblemKind::Assertion,
                     message: "1 of 1 assertions failed".to_string(),
@@ -1960,6 +2070,7 @@ mod tests {
                 attempts: 1,
                 flaky: false,
             }],
+            hooks: Vec::new(),
             filtered: 2,
             duration: Duration::from_millis(4),
             bundle_errors: Vec::new(),
@@ -1984,6 +2095,7 @@ mod tests {
                 overridden_vars: Vec::new(),
                 status: CaseStatus::Passed,
                 duration: Duration::from_millis(5),
+                before_each: Vec::new(),
                 steps: vec![
                     StepReport {
                         name: "sample.click".to_string(),
@@ -2023,6 +2135,7 @@ mod tests {
                     },
                 ],
                 finally: Vec::new(),
+                after_each: Vec::new(),
                 error: None,
                 close_errors: Vec::new(),
                 bundle: None,
@@ -2031,6 +2144,7 @@ mod tests {
                 attempts: 1,
                 flaky: false,
             }],
+            hooks: Vec::new(),
             filtered: 0,
             duration: Duration::from_millis(5),
             bundle_errors: Vec::new(),
@@ -2915,5 +3029,92 @@ mod tests {
             "{}",
             text_out.stdout
         );
+    }
+
+    #[test]
+    fn json_text_and_summary_render_lifecycle_hooks_only_when_present_and_redact_secrets() {
+        let RunOutcome::Completed(mut report) = optional_skip_outcome() else {
+            panic!("fixture must be completed");
+        };
+        let without = render(
+            &RunOutcome::Completed(report.clone()),
+            Format::Json,
+            &Secrets::new(),
+        );
+        let without_json: Value = serde_json::from_str(&without.stdout).expect("valid JSON");
+        assert!(without_json.get("hooks").is_none());
+        assert!(without_json["cases"][0].get("before_each").is_none());
+        assert!(without_json["cases"][0].get("after_each").is_none());
+
+        report.cases[0].before_each = vec![StepReport {
+            name: "sample.setup".to_string(),
+            status: StepStatus::Passed,
+            duration: Duration::from_millis(4),
+            args: None,
+            result: None,
+            target_bounds: None,
+            saved: BTreeMap::new(),
+            assertions: Vec::new(),
+            healed: false,
+            overlays_dismissed: Vec::new(),
+            error: None,
+        }];
+        report.hooks = vec![HookReport {
+            scope: crate::core::report::HookScopeKind::Project,
+            target: "web".to_string(),
+            phase: crate::core::report::HookPhase::BeforeAll,
+            status: CaseStatus::Error,
+            duration: Duration::from_millis(12),
+            steps: vec![StepReport {
+                name: "sample.seed".to_string(),
+                status: StepStatus::Error,
+                duration: Duration::from_millis(12),
+                args: None,
+                result: None,
+                target_bounds: None,
+                saved: BTreeMap::new(),
+                assertions: Vec::new(),
+                healed: false,
+                overlays_dismissed: Vec::new(),
+                error: Some(Problem {
+                    kind: ProblemKind::Execution,
+                    message: "seed failed with tok_secret_42".to_string(),
+                }),
+            }],
+            error: Some(Problem {
+                kind: ProblemKind::Execution,
+                message: "seed failed with tok_secret_42".to_string(),
+            }),
+            close_errors: Vec::new(),
+        }];
+
+        let mut secrets = Secrets::new();
+        secrets.record("tok_secret_42");
+        let outcome = RunOutcome::Completed(report);
+
+        let json_out = render(&outcome, Format::Json, &secrets);
+        assert!(!json_out.stdout.contains("tok_secret_42"));
+        let val: Value = serde_json::from_str(&json_out.stdout).expect("valid JSON");
+        assert_eq!(val["ok"], false);
+        assert_eq!(val["cases"][0]["before_each"][0]["name"], "sample.setup");
+        assert_eq!(val["hooks"][0]["scope"], "project");
+        assert_eq!(val["hooks"][0]["target"], "web");
+        assert_eq!(val["hooks"][0]["phase"], "before_all");
+        assert_eq!(val["hooks"][0]["error"]["message"], "seed failed with ***");
+
+        let text_out = render(&outcome, Format::Text, &secrets);
+        assert!(!text_out.stdout.contains("tok_secret_42"));
+        assert!(
+            text_out
+                .stdout
+                .contains("HOOK ERROR [project web before_all] 12 ms"),
+            "{}",
+            text_out.stdout
+        );
+
+        let md = render_run_summary_markdown(&outcome, &secrets, None);
+        assert!(!md.contains("tok_secret_42"));
+        assert!(md.contains("### Failing Lifecycle Hooks"), "{md}");
+        assert!(md.contains("seed failed with ***"), "{md}");
     }
 }

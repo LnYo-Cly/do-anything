@@ -310,6 +310,65 @@ fn validate_point_value(value: &Value, context: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Scope level of a `before_all` / `after_all` lifecycle hook report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookScopeKind {
+    /// Project-level hook from `da.yaml` (`defaults` + `projects.<name>`).
+    Project,
+    /// File-level hook from a multi-case suite YAML file.
+    File,
+}
+
+impl HookScopeKind {
+    /// Machine-readable scope name used in reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::File => "file",
+        }
+    }
+}
+
+/// Phase of a scope-level lifecycle hook report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookPhase {
+    /// Executed once before child scopes or cases start.
+    BeforeAll,
+    /// Executed once after child scopes finish.
+    AfterAll,
+}
+
+impl HookPhase {
+    /// Machine-readable phase name used in reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BeforeAll => "before_all",
+            Self::AfterAll => "after_all",
+        }
+    }
+}
+
+/// Report for one executed `before_all` or `after_all` lifecycle hook block.
+#[derive(Debug, Clone)]
+pub struct HookReport {
+    /// Whether this hook ran at project or file scope.
+    pub scope: HookScopeKind,
+    /// Target identifier (project name or normalized file path).
+    pub target: String,
+    /// Lifecycle phase (`before_all` or `after_all`).
+    pub phase: HookPhase,
+    /// Overall hook status.
+    pub status: CaseStatus,
+    /// Elapsed time for this hook block.
+    pub duration: Duration,
+    /// Every step executed or skipped within this hook block.
+    pub steps: Vec<StepReport>,
+    /// First problem that caused this hook block to fail or error, if any.
+    pub error: Option<Problem>,
+    /// Scope sessions that failed to close after `after_all` completed.
+    pub close_errors: Vec<String>,
+}
+
 /// One case of a run.
 #[derive(Debug, Clone)]
 pub struct CaseReport {
@@ -333,10 +392,14 @@ pub struct CaseReport {
     pub status: CaseStatus,
     /// How long the case took.
     pub duration: Duration,
+    /// Per-case setup hook steps (`project.before_each`, then `file.before_each`).
+    pub before_each: Vec<StepReport>,
     /// Every step, including the ones skipped after a failure.
     pub steps: Vec<StepReport>,
     /// Cleanup steps executed after `steps`.
     pub finally: Vec<StepReport>,
+    /// Per-case teardown hook steps (`file.after_each`, then `project.after_each`).
+    pub after_each: Vec<StepReport>,
     /// The problem that made the case fail, if any.
     pub error: Option<Problem>,
     /// Sessions that could not be closed, in the order they were closed.
@@ -363,6 +426,8 @@ pub struct CaseReport {
 pub struct RunReport {
     /// Case reports in execution order.
     pub cases: Vec<CaseReport>,
+    /// Scope-level lifecycle hook reports (`before_all` / `after_all`) in execution order.
+    pub hooks: Vec<HookReport>,
     /// Cases that the filters excluded from this run.
     pub filtered: usize,
     /// How long the run took.
@@ -431,7 +496,24 @@ impl RunReport {
                 CaseStatus::Failed => summary.cases_failed += 1,
                 CaseStatus::Error => summary.cases_errored += 1,
             }
-            for step in case.steps.iter().chain(&case.finally) {
+            for step in case
+                .before_each
+                .iter()
+                .chain(&case.steps)
+                .chain(&case.finally)
+                .chain(&case.after_each)
+            {
+                summary.steps += 1;
+                match step.status {
+                    StepStatus::Passed => summary.steps_passed += 1,
+                    StepStatus::Failed => summary.steps_failed += 1,
+                    StepStatus::Error => summary.steps_errored += 1,
+                    StepStatus::Skipped => summary.steps_skipped += 1,
+                }
+            }
+        }
+        for hook in &self.hooks {
+            for step in &hook.steps {
                 summary.steps += 1;
                 match step.status {
                     StepStatus::Passed => summary.steps_passed += 1,
@@ -444,7 +526,7 @@ impl RunReport {
         summary
     }
 
-    /// Collects every non-skipped problem kind recorded across cases and steps.
+    /// Collects every non-skipped problem kind recorded across cases, hooks, and steps.
     pub(crate) fn all_problem_kinds(&self) -> Vec<ProblemKind> {
         self.problem_kinds()
     }
@@ -455,7 +537,13 @@ impl RunReport {
             if let Some(problem) = &case.error {
                 kinds.push(problem.kind);
             }
-            for step in case.steps.iter().chain(&case.finally) {
+            for step in case
+                .before_each
+                .iter()
+                .chain(&case.steps)
+                .chain(&case.finally)
+                .chain(&case.after_each)
+            {
                 // A skipped step keeps the problem that skipped it, so that the
                 // reader can see why an optional step did not run. That problem
                 // is not part of the run's verdict: the case continued past it.
@@ -465,6 +553,22 @@ impl RunReport {
                 if let Some(problem) = &step.error {
                     kinds.push(problem.kind);
                 }
+            }
+        }
+        for hook in &self.hooks {
+            if let Some(problem) = &hook.error {
+                kinds.push(problem.kind);
+            }
+            for step in &hook.steps {
+                if step.status == StepStatus::Skipped {
+                    continue;
+                }
+                if let Some(problem) = &step.error {
+                    kinds.push(problem.kind);
+                }
+            }
+            if !hook.close_errors.is_empty() && hook.error.is_none() {
+                kinds.push(ProblemKind::Environment);
             }
         }
         kinds
@@ -566,6 +670,7 @@ mod tests {
                 overridden_vars: Vec::new(),
                 status: CaseStatus::Error,
                 duration: Duration::ZERO,
+                before_each: Vec::new(),
                 steps: vec![StepReport {
                     name: "test.step".to_string(),
                     status: StepStatus::Error,
@@ -583,6 +688,7 @@ mod tests {
                     }),
                 }],
                 finally: Vec::new(),
+                after_each: Vec::new(),
                 error: Some(Problem {
                     kind,
                     message: "problem".to_string(),
@@ -594,6 +700,7 @@ mod tests {
                 attempts: 1,
                 flaky: false,
             }],
+            hooks: Vec::new(),
             filtered: 0,
             duration: Duration::ZERO,
             bundle_errors: Vec::new(),
@@ -650,6 +757,7 @@ mod tests {
     fn an_empty_report_is_a_success() {
         let report = RunReport {
             cases: Vec::new(),
+            hooks: Vec::new(),
             filtered: 0,
             duration: Duration::ZERO,
             bundle_errors: Vec::new(),
@@ -684,6 +792,7 @@ mod tests {
         case.steps[0].status = StepStatus::Skipped;
         let report = RunReport {
             cases: vec![case],
+            hooks: Vec::new(),
             filtered: 0,
             duration: Duration::ZERO,
             bundle_errors: Vec::new(),

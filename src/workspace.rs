@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::core::case::{HookSteps, LifecycleHooks};
 use crate::core::filter::Filters;
 use crate::core::paths;
 
@@ -30,7 +31,7 @@ pub const SUPPORTED_VERSION: u32 = 1;
 
 /// Parsed, validated workspace configuration with all relative paths resolved
 /// against the directory containing the config file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WorkspaceConfig {
     /// Path the workspace config was loaded from.
     pub path: PathBuf,
@@ -43,7 +44,7 @@ pub struct WorkspaceConfig {
 }
 
 /// Workspace-wide defaults shared across projects.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct WorkspaceDefaults {
     /// Default concurrent case worker count (`--jobs`).
     pub jobs: Option<usize>,
@@ -73,10 +74,12 @@ pub struct WorkspaceDefaults {
     pub skip_tags: Vec<String>,
     /// Workspace-level external plugins (resolved relative to config dir).
     pub plugins: Vec<PathBuf>,
+    /// Workspace-level default lifecycle hooks (outermost around each project).
+    pub hooks: LifecycleHooks,
 }
 
 /// One named project entry under `projects:` in `da.yaml`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProjectConfig {
     /// Case files or directories belonging to this project (resolved).
     pub paths: Vec<PathBuf>,
@@ -108,6 +111,8 @@ pub struct ProjectConfig {
     pub skip_tags: Vec<String>,
     /// Project-level external plugins (resolved relative to config dir).
     pub plugins: Vec<PathBuf>,
+    /// Project-level lifecycle hooks (run inside `defaults.hooks` and outside file hooks).
+    pub hooks: LifecycleHooks,
 }
 
 /// Explicit CLI overrides passed to `da run`, distinguishing unset flags from
@@ -201,6 +206,14 @@ struct RawWorkspaceDefaults {
     skip_tags: Vec<String>,
     #[serde(default)]
     plugins: Vec<PathBuf>,
+    #[serde(default)]
+    before_all: Option<HookSteps>,
+    #[serde(default)]
+    after_all: Option<HookSteps>,
+    #[serde(default)]
+    before_each: Option<HookSteps>,
+    #[serde(default)]
+    after_each: Option<HookSteps>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -228,6 +241,14 @@ struct RawProjectConfig {
     skip_tags: Vec<String>,
     #[serde(default)]
     plugins: Vec<PathBuf>,
+    #[serde(default)]
+    before_all: Option<HookSteps>,
+    #[serde(default)]
+    after_all: Option<HookSteps>,
+    #[serde(default)]
+    before_each: Option<HookSteps>,
+    #[serde(default)]
+    after_each: Option<HookSteps>,
 }
 
 impl WorkspaceConfig {
@@ -460,6 +481,31 @@ impl WorkspaceConfig {
         }
     }
 
+    /// Combines `defaults` hooks (outer) and `project` hooks (inner) into one
+    /// effective project-tier [`LifecycleHooks`], keeping teardown strictly in
+    /// reverse order (`project.after_*` before `defaults.after_*`).
+    pub fn hooks_for(&self, project_name: &str) -> LifecycleHooks {
+        let project = self.projects.get(project_name);
+        let mut before_all = self.defaults.hooks.before_all.clone();
+        let mut before_each = self.defaults.hooks.before_each.clone();
+        let mut after_each = Vec::new();
+        let mut after_all = Vec::new();
+        if let Some(p) = project {
+            before_all.extend(p.hooks.before_all.iter().cloned());
+            before_each.extend(p.hooks.before_each.iter().cloned());
+            after_each.extend(p.hooks.after_each.iter().cloned());
+            after_all.extend(p.hooks.after_all.iter().cloned());
+        }
+        after_each.extend(self.defaults.hooks.after_each.iter().cloned());
+        after_all.extend(self.defaults.hooks.after_all.iter().cloned());
+        LifecycleHooks {
+            before_all,
+            after_all,
+            before_each,
+            after_each,
+        }
+    }
+
     /// Resolves run-level settings (`jobs`, `retries`, `bail`, bundle/record
     /// paths) with strict `CLI > project > defaults` precedence.
     ///
@@ -581,6 +627,12 @@ fn validate_defaults(
         tags,
         skip_tags,
         plugins,
+        hooks: LifecycleHooks {
+            before_all: raw.before_all.map(|h| h.0).unwrap_or_default(),
+            after_all: raw.after_all.map(|h| h.0).unwrap_or_default(),
+            before_each: raw.before_each.map(|h| h.0).unwrap_or_default(),
+            after_each: raw.after_each.map(|h| h.0).unwrap_or_default(),
+        },
     })
 }
 
@@ -645,6 +697,12 @@ fn validate_project(
         tags,
         skip_tags,
         plugins,
+        hooks: LifecycleHooks {
+            before_all: raw.before_all.map(|h| h.0).unwrap_or_default(),
+            after_all: raw.after_all.map(|h| h.0).unwrap_or_default(),
+            before_each: raw.before_each.map(|h| h.0).unwrap_or_default(),
+            after_each: raw.after_each.map(|h| h.0).unwrap_or_default(),
+        },
     })
 }
 

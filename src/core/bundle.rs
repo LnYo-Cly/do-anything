@@ -518,6 +518,7 @@ mod tests {
             overridden_vars: Vec::new(),
             status: CaseStatus::Failed,
             duration: Duration::from_millis(3),
+            before_each: Vec::new(),
             steps: vec![StepReport {
                 name: "cli.run".to_string(),
                 status: StepStatus::Failed,
@@ -532,6 +533,7 @@ mod tests {
                 error: None,
             }],
             finally: Vec::new(),
+            after_each: Vec::new(),
             error: None,
             close_errors: Vec::new(),
             bundle: None,

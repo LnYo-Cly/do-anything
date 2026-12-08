@@ -5043,6 +5043,83 @@ projects:
   JSON, `Projects:` in text output, and `### Projects` in `--summary-md`) when
   two or more projects run together.
 
+## Multi-case suite files & 3-tier lifecycle hooks
+
+Single-case files (`name:` + `steps:` + optional `finally:`) continue to work
+unchanged. When several cases share setup or teardown, a YAML file may declare
+`cases:` together with optional file-level defaults (`vars`, `project`,
+`suite`, `layer`, `tags`, `observe`, `on_overlay`) and file-level lifecycle
+hooks (`before_all`, `after_all`, `before_each`, `after_each`):
+
+```yaml
+name: Order lifecycle suite
+suite: orders
+vars:
+  BIN: da
+before_all:
+  - cli.run:
+      command: "${BIN}"
+      args: ["--version"]
+    save:
+      cli_version: $.stdout
+before_each:
+  - cli.run:
+      command: "${BIN}"
+      args: ["--help"]
+after_each:
+  - cli.run:
+      command: "${BIN}"
+      args: ["--version"]
+after_all:
+  - cli.run:
+      command: "${BIN}"
+      args: ["--version"]
+cases:
+  - name: Check version output
+    steps:
+      - cli.run:
+          command: "${BIN}"
+          args: ["--version"]
+        expect:
+          - path: $.exit_code
+            equals: 0
+  - name: Check help output
+    steps:
+      - cli.run:
+          command: "${BIN}"
+          args: ["--help"]
+        expect:
+          - path: $.exit_code
+            equals: 0
+```
+
+Workspace `da.yaml` files accept the same four hook lists (`before_all`,
+`after_all`, `before_each`, `after_each`) under `defaults` and under each
+`projects.<name>`. Execution follows three strictly nested tiers:
+
+1. `defaults.before_all` → `project.before_all` → `file.before_all`
+2. Per case (isolated `Sessions` per worker under `--jobs`):
+   `defaults.before_each` → `project.before_each` → `file.before_each` →
+   `case.steps` → `case.finally` → `file.after_each` → `project.after_each` →
+   `defaults.after_each` → `case_sessions.close_all()`
+3. `file.after_all` → `file_sessions.close_all()` → `project.after_all` →
+   `defaults.after_all` → `project_sessions.close_all()`
+
+Key guarantees:
+
+- **Variable propagation & secret redaction**: values `save:`d in `before_all`
+  flow downstream to child scopes and matching `after_all`; values `save:`d in
+  `before_each` flow to `case.steps`, `case.finally`, and `after_each`. All
+  `${env:...}` secrets referenced in hooks are collected during static
+  preflight and redacted across JSON, text, and `--summary-md` outputs.
+- **Strict reverse teardown**: on step failure, timeout, `--bail`, or `Ctrl+C`,
+  every entered scope runs its cleanup hooks (`finally`, `after_each`,
+  `after_all`) and closes its `Sessions` in reverse entry order; scopes that
+  were never entered are skipped cleanly.
+- **Preflight & 0-token gate**: `da lint` and `da run` validate all hook steps
+  and variable references before execution and reject `ai.*` steps in any hook
+  unless `--allow-ai` is explicitly passed.
+
 ## Exit codes
 
 | Code | Meaning |
