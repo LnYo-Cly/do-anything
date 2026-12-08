@@ -16,8 +16,8 @@ use serde::Serialize;
 
 use crate::core::registry::StepError;
 
-use super::DesktopRegion;
-use super::vision::{RgbaImage, crop_rgba, encode_png};
+use super::VisionRegion;
+use super::template::{RgbaImage, crop_rgba, encode_png};
 
 /// Axis-aligned bounding rectangle in window-relative pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -56,7 +56,7 @@ pub struct OcrLine {
 }
 
 /// Probes local zero-token OCR engine availability without executing a full OCR pass.
-pub(crate) fn probe_local_ocr() -> (bool, String) {
+pub fn probe_local_ocr() -> (bool, String) {
     #[cfg(windows)]
     {
         use windows::Media::Ocr::OcrEngine;
@@ -120,7 +120,7 @@ pub struct OcrMatch {
 /// Runs local OCR on `scene` (optionally cropped to `region`) and returns window-relative boxes.
 pub fn recognize_rgba(
     scene: &RgbaImage,
-    region: Option<DesktopRegion>,
+    region: Option<VisionRegion>,
     lang: Option<&str>,
 ) -> Result<OcrDocument, StepError> {
     let (cropped, origin_x, origin_y) = match region {

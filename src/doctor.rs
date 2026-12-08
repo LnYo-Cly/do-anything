@@ -9,6 +9,10 @@
 
 use std::collections::BTreeSet;
 #[cfg(any(feature = "android", not(feature = "desktop")))]
+#[cfg(any(
+    feature = "android",
+    not(any(feature = "browser", feature = "android", feature = "desktop"))
+))]
 use std::process::Command;
 use std::time::Instant;
 
@@ -565,9 +569,9 @@ fn check_desktop(explicit: bool) -> DoctorCheck {
 }
 
 fn check_ocr() -> DoctorCheck {
-    #[cfg(feature = "desktop")]
+    #[cfg(any(feature = "browser", feature = "android", feature = "desktop"))]
     {
-        let (available, summary) = crate::drivers::desktop::ocr::probe_local_ocr();
+        let (available, summary) = crate::drivers::vision::ocr::probe_local_ocr();
         DoctorCheck {
             name: DoctorCheckName::Ocr.as_str(),
             status: if available {
@@ -585,7 +589,7 @@ fn check_ocr() -> DoctorCheck {
             usage: None,
         }
     }
-    #[cfg(not(feature = "desktop"))]
+    #[cfg(not(any(feature = "browser", feature = "android", feature = "desktop")))]
     {
         match Command::new("tesseract").arg("--version").output() {
             Ok(out) if out.status.success() => {
@@ -608,8 +612,9 @@ fn check_ocr() -> DoctorCheck {
             _ => DoctorCheck {
                 name: DoctorCheckName::Ocr.as_str(),
                 status: DoctorStatus::Skipped,
-                summary: "local OCR check skipped (`desktop` feature not compiled; `tesseract` not on PATH)"
-                    .to_string(),
+                summary:
+                    "local OCR check skipped (no visual driver compiled; `tesseract` not on PATH)"
+                        .to_string(),
                 detail: None,
                 hint: None,
                 latency_ms: None,

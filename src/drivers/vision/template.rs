@@ -10,7 +10,7 @@ use std::io::{BufWriter, Cursor};
 
 use serde::Serialize;
 
-use super::DesktopRegion;
+use super::VisionRegion;
 
 const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 const MAX_MATCHES: usize = 64;
@@ -186,10 +186,7 @@ pub fn encode_png(image: &RgbaImage) -> Result<Vec<u8>, String> {
 ///
 /// The right and bottom edges are clamped to the image bounds if the region
 /// partially overhangs; a region whose top-left lies outside the image fails.
-pub fn crop_rgba(
-    image: &RgbaImage,
-    region: DesktopRegion,
-) -> Result<(RgbaImage, u32, u32), String> {
+pub fn crop_rgba(image: &RgbaImage, region: VisionRegion) -> Result<(RgbaImage, u32, u32), String> {
     if region.x >= image.width || region.y >= image.height {
         return Err(format!(
             "search region ({}, {}, {}x{}) lies outside the captured window ({}x{})",
@@ -281,7 +278,7 @@ pub fn match_template_rgba(
     scene: &RgbaImage,
     template: &RgbaImage,
     threshold: f64,
-    region: Option<DesktopRegion>,
+    region: Option<VisionRegion>,
     scales: &[f64],
 ) -> Result<TemplateMatchResult, String> {
     let (cropped, origin_x, origin_y) = match region {
@@ -983,7 +980,7 @@ mod tests {
         let all = match_template_rgba(&scene, &tpl, 0.95, None, &[1.0]).expect("all matches");
         assert_eq!(all.matches.len(), 2);
 
-        let roi = DesktopRegion {
+        let roi = VisionRegion {
             x: 150,
             y: 90,
             width: 100,
@@ -1092,7 +1089,7 @@ mod tests {
         // Out-of-bounds ROI fails cleanly.
         let err = crop_rgba(
             &img,
-            DesktopRegion {
+            VisionRegion {
                 x: 20,
                 y: 0,
                 width: 4,
