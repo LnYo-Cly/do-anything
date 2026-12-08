@@ -3736,7 +3736,7 @@ impl WaitTarget {
         }
         if modes > 1 {
             return Err(
-                "invalid arguments: choose only one target mode in `browser.wait` (DOM locator, `url_contains`, `image`, or `ocr`)"
+                "invalid arguments: target modes cannot be combined in `browser.wait`; give exactly one of `css`, `xpath`, `text`, `role`, `testid`, `url_contains`, `image` or `ocr`"
                     .to_string(),
             );
         }
