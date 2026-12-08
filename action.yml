@@ -1,0 +1,570 @@
+name: "do-anything (da)"
+description: "Install the static `da` binary and run declarative cross-layer YAML tests with offline HTML reports and GitHub Step Summaries."
+author: "LnYo-Cly"
+
+branding:
+  icon: "check-circle"
+  color: "blue"
+
+inputs:
+  paths:
+    description: "Case files or directories to run (newline-separated, or space-separated on one line). Leave empty for setup-only mode."
+    required: false
+    default: ""
+  version:
+    description: "Release tag to install (for example `v0.4.0`). Defaults to the latest release when `da-binary` is not set."
+    required: false
+    default: ""
+  da-binary:
+    description: "Optional path to an existing `da` executable (skips release download; useful for local or monorepo builds)."
+    required: false
+    default: ""
+  download-url:
+    description: "Optional mirror base URL holding release archives and `SHA256SUMS`."
+    required: false
+    default: ""
+  working-directory:
+    description: "Working directory for running `da`."
+    required: false
+    default: "."
+  project:
+    description: "Project filter(s), one per line (`--project`)."
+    required: false
+    default: ""
+  suite:
+    description: "Suite filter(s), one per line (`--suite`)."
+    required: false
+    default: ""
+  layer:
+    description: "Layer filter(s), one per line (`--layer`)."
+    required: false
+    default: ""
+  tag:
+    description: "Tag filter(s), one per line (`--tag`)."
+    required: false
+    default: ""
+  skip-tag:
+    description: "Skip-tag filter(s), one per line (`--skip-tag`)."
+    required: false
+    default: ""
+  vars:
+    description: "Case variable overrides (`NAME=VALUE`), one per line (`--var`)."
+    required: false
+    default: ""
+  vars-file:
+    description: "YAML variable file(s), one per line (`--vars-file`)."
+    required: false
+    default: ""
+  jobs:
+    description: "Maximum concurrent cases (`--jobs`). Defaults to `1`."
+    required: false
+    default: "1"
+  retries:
+    description: "Additional retry attempts for failing cases after session teardown (`--retries`). Defaults to `0`."
+    required: false
+    default: "0"
+  bail:
+    description: "Stop scheduling remaining queued cases after the first failure (`--bail`)."
+    required: false
+    default: "false"
+  no-bundle:
+    description: "Disable `.da/failures` bundle writing (`--no-bundle`)."
+    required: false
+    default: "false"
+  record-dir:
+    description: "Directory to record every executed case (`--record`). Defaults to `.da/ci-evidence` when `paths` is non-empty; set to `none` to disable."
+    required: false
+    default: ".da/ci-evidence"
+  trace-steps:
+    description: "Capture per-step session evidence under `trace/` (`--trace-steps`). Requires `record-dir`."
+    required: false
+    default: "false"
+  report-path:
+    description: "Output path for `da report` HTML. Defaults to `<record-dir>/report.html` when recording is enabled."
+    required: false
+    default: ""
+  report-link:
+    description: "Optional report URL or path prefix used for `#case=<N>&step=last-error` links in the Markdown summary."
+    required: false
+    default: ""
+  shareable-report:
+    description: "Omit embedded screenshots when rendering `report.html` (`--shareable`)."
+    required: false
+    default: "false"
+  summary-md:
+    description: "Path for the redacted Markdown summary (`--summary-md`). Defaults to `.da/ci-summary.md`."
+    required: false
+    default: ".da/ci-summary.md"
+  write-step-summary:
+    description: "Append the generated Markdown summary to `$GITHUB_STEP_SUMMARY`."
+    required: false
+    default: "true"
+  fail-on-error:
+    description: "Propagate a non-zero `da run` exit code to fail the step. Set to `false` to inspect `outputs.exit-code` in later steps."
+    required: false
+    default: "true"
+
+outputs:
+  da-path:
+    description: "Absolute path to the installed or configured `da` binary."
+    value: ${{ steps.setup-unix.outputs.da-path || steps.setup-windows.outputs.da-path }}
+  exit-code:
+    description: "Exact exit code returned by `da run` (empty in setup-only mode)."
+    value: ${{ steps.run-unix.outputs.exit-code || steps.run-windows.outputs.exit-code }}
+  passed:
+    description: "Number of passing cases."
+    value: ${{ steps.run-unix.outputs.passed || steps.run-windows.outputs.passed }}
+  failed:
+    description: "Number of failed cases."
+    value: ${{ steps.run-unix.outputs.failed || steps.run-windows.outputs.failed }}
+  errors:
+    description: "Number of errored cases."
+    value: ${{ steps.run-unix.outputs.errors || steps.run-windows.outputs.errors }}
+  flaky:
+    description: "Number of cases that passed on a retry."
+    value: ${{ steps.run-unix.outputs.flaky || steps.run-windows.outputs.flaky }}
+  not-run:
+    description: "Number of selected cases not started due to `--bail` or interruption."
+    value: ${{ steps.run-unix.outputs.not-run || steps.run-windows.outputs.not-run }}
+  record-dir:
+    description: "Recorded evidence directory, if enabled."
+    value: ${{ steps.run-unix.outputs.record-dir || steps.run-windows.outputs.record-dir }}
+  report-path:
+    description: "Generated offline HTML report path, if rendered."
+    value: ${{ steps.run-unix.outputs.report-path || steps.run-windows.outputs.report-path }}
+  summary-path:
+    description: "Generated Markdown summary path, if written."
+    value: ${{ steps.run-unix.outputs.summary-path || steps.run-windows.outputs.summary-path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup da (Linux / macOS)
+      id: setup-unix
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        INPUT_DA_BINARY: ${{ inputs.da-binary }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_DOWNLOAD_URL: ${{ inputs.download-url }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        if [ -n "$INPUT_DA_BINARY" ]; then
+          if [ ! -f "$INPUT_DA_BINARY" ]; then
+            echo "::error::da-binary not found: $INPUT_DA_BINARY"
+            exit 2
+          fi
+          bin_dir="$(cd "$(dirname "$INPUT_DA_BINARY")" && pwd)"
+          bin_path="${bin_dir}/$(basename "$INPUT_DA_BINARY")"
+          chmod +x "$bin_path" || true
+        else
+          if [ -n "$INPUT_VERSION" ] && [ -n "${RUNNER_TOOL_CACHE:-}" ]; then
+            bin_dir="${RUNNER_TOOL_CACHE}/da/${INPUT_VERSION}"
+            bin_path="${bin_dir}/da"
+            if [ ! -x "$bin_path" ]; then
+              mkdir -p "$bin_dir"
+              DA_INSTALL_DIR="$bin_dir" DA_VERSION="$INPUT_VERSION" DA_DOWNLOAD_URL="$INPUT_DOWNLOAD_URL" sh "${ACTION_PATH}/install.sh"
+            fi
+          else
+            bin_dir="${RUNNER_TEMP}/da-bin"
+            mkdir -p "$bin_dir"
+            DA_INSTALL_DIR="$bin_dir" DA_VERSION="$INPUT_VERSION" DA_DOWNLOAD_URL="$INPUT_DOWNLOAD_URL" sh "${ACTION_PATH}/install.sh"
+            bin_path="${bin_dir}/da"
+          fi
+        fi
+        echo "$bin_dir" >> "$GITHUB_PATH"
+        echo "da-path=$bin_path" >> "$GITHUB_OUTPUT"
+
+    - name: Setup da (Windows)
+      id: setup-windows
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        INPUT_DA_BINARY: ${{ inputs.da-binary }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_DOWNLOAD_URL: ${{ inputs.download-url }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        if ($env:INPUT_DA_BINARY) {
+          if (-not (Test-Path -LiteralPath $env:INPUT_DA_BINARY -PathType Leaf)) {
+            Write-Error "da-binary not found: $($env:INPUT_DA_BINARY)"
+            exit 2
+          }
+          $binPath = (Resolve-Path -LiteralPath $env:INPUT_DA_BINARY).Path
+          $binDir = Split-Path -Parent $binPath
+        } else {
+          if ($env:INPUT_VERSION -and $env:RUNNER_TOOL_CACHE) {
+            $binDir = Join-Path (Join-Path $env:RUNNER_TOOL_CACHE 'da') $env:INPUT_VERSION
+            $binPath = Join-Path $binDir 'da.exe'
+            if (-not (Test-Path -LiteralPath $binPath -PathType Leaf)) {
+              New-Item -ItemType Directory -Path $binDir -Force | Out-Null
+              $env:DA_INSTALL_DIR = $binDir
+              $env:DA_NO_MODIFY_PATH = '1'
+              $env:DA_VERSION = $env:INPUT_VERSION
+              if ($env:INPUT_DOWNLOAD_URL) { $env:DA_DOWNLOAD_URL = $env:INPUT_DOWNLOAD_URL }
+              & (Join-Path $env:ACTION_PATH 'install.ps1')
+            }
+          } else {
+            $binDir = Join-Path $env:RUNNER_TEMP 'da-bin'
+            New-Item -ItemType Directory -Path $binDir -Force | Out-Null
+            $env:DA_INSTALL_DIR = $binDir
+            $env:DA_NO_MODIFY_PATH = '1'
+            if ($env:INPUT_VERSION) { $env:DA_VERSION = $env:INPUT_VERSION }
+            if ($env:INPUT_DOWNLOAD_URL) { $env:DA_DOWNLOAD_URL = $env:INPUT_DOWNLOAD_URL }
+            & (Join-Path $env:ACTION_PATH 'install.ps1')
+            $binPath = Join-Path $binDir 'da.exe'
+          }
+        }
+        Add-Content -Path $env:GITHUB_PATH -Value $binDir -Encoding utf8
+        Add-Content -Path $env:GITHUB_OUTPUT -Value "da-path=$binPath" -Encoding utf8
+
+    - name: Run da cases (Linux / macOS)
+      id: run-unix
+      if: runner.os != 'Windows' && inputs.paths != ''
+      shell: bash
+      env:
+        DA_BIN: ${{ steps.setup-unix.outputs.da-path }}
+        INPUT_PATHS: ${{ inputs.paths }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_PROJECT: ${{ inputs.project }}
+        INPUT_SUITE: ${{ inputs.suite }}
+        INPUT_LAYER: ${{ inputs.layer }}
+        INPUT_TAG: ${{ inputs.tag }}
+        INPUT_SKIP_TAG: ${{ inputs.skip-tag }}
+        INPUT_VARS: ${{ inputs.vars }}
+        INPUT_VARS_FILE: ${{ inputs.vars-file }}
+        INPUT_JOBS: ${{ inputs.jobs }}
+        INPUT_RETRIES: ${{ inputs.retries }}
+        INPUT_BAIL: ${{ inputs.bail }}
+        INPUT_NO_BUNDLE: ${{ inputs.no-bundle }}
+        INPUT_RECORD_DIR: ${{ inputs.record-dir }}
+        INPUT_TRACE_STEPS: ${{ inputs.trace-steps }}
+        INPUT_REPORT_PATH: ${{ inputs.report-path }}
+        INPUT_REPORT_LINK: ${{ inputs.report-link }}
+        INPUT_SHAREABLE_REPORT: ${{ inputs.shareable-report }}
+        INPUT_SUMMARY_MD: ${{ inputs.summary-md }}
+        INPUT_WRITE_STEP_SUMMARY: ${{ inputs.write-step-summary }}
+        INPUT_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
+      run: |
+        set -euo pipefail
+        cd "$INPUT_WORKING_DIRECTORY"
+
+        args=(--output json run)
+
+        path_lines=()
+        while IFS= read -r line; do
+          trimmed="$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          if [ -n "$trimmed" ]; then
+            path_lines+=("$trimmed")
+          fi
+        done <<< "$INPUT_PATHS"
+
+        if [ "${#path_lines[@]}" -eq 1 ] && [ ! -e "${path_lines[0]}" ]; then
+          read -r -a split_paths <<< "${path_lines[0]}"
+          args+=("${split_paths[@]}")
+        else
+          args+=("${path_lines[@]}")
+        fi
+
+        add_lines_flag() {
+          local flag="$1"
+          local raw="$2"
+          while IFS= read -r line; do
+            local trimmed
+            trimmed="$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            if [ -n "$trimmed" ]; then
+              args+=("$flag" "$trimmed")
+            fi
+          done <<< "$raw"
+        }
+
+        add_lines_flag --project "$INPUT_PROJECT"
+        add_lines_flag --suite "$INPUT_SUITE"
+        add_lines_flag --layer "$INPUT_LAYER"
+        add_lines_flag --tag "$INPUT_TAG"
+        add_lines_flag --skip-tag "$INPUT_SKIP_TAG"
+        add_lines_flag --vars-file "$INPUT_VARS_FILE"
+        add_lines_flag --var "$INPUT_VARS"
+
+        if [ -n "$INPUT_JOBS" ]; then args+=(--jobs "$INPUT_JOBS"); fi
+        if [ -n "$INPUT_RETRIES" ]; then args+=(--retries "$INPUT_RETRIES"); fi
+        if [ "$INPUT_BAIL" = "true" ]; then args+=(--bail); fi
+        if [ "$INPUT_NO_BUNDLE" = "true" ]; then args+=(--no-bundle); fi
+
+        record_dir=""
+        if [ -n "$INPUT_RECORD_DIR" ] && [ "$INPUT_RECORD_DIR" != "none" ]; then
+          record_dir="$INPUT_RECORD_DIR"
+          rm -rf "$record_dir"
+          args+=(--record "$record_dir")
+          if [ "$INPUT_TRACE_STEPS" = "true" ]; then args+=(--trace-steps); fi
+        fi
+
+        summary_path=""
+        if [ -n "$INPUT_SUMMARY_MD" ] && [ "$INPUT_SUMMARY_MD" != "none" ]; then
+          summary_path="$INPUT_SUMMARY_MD"
+          args+=(--summary-md "$summary_path")
+        fi
+        if [ -n "$INPUT_REPORT_LINK" ]; then
+          args+=(--report-link "$INPUT_REPORT_LINK")
+        fi
+
+        json_file="${RUNNER_TEMP}/da-run-result.json"
+        set +e
+        "$DA_BIN" "${args[@]}" > "$json_file"
+        rc=$?
+        set -e
+
+        passed=0
+        failed=0
+        errors=0
+        flaky=0
+        not_run=0
+        if [ -s "$json_file" ]; then
+          if command -v jq >/dev/null 2>&1; then
+            passed="$(jq -r '.summary.cases_passed // 0' "$json_file" 2>/dev/null || echo 0)"
+            failed="$(jq -r '.summary.cases_failed // 0' "$json_file" 2>/dev/null || echo 0)"
+            errors="$(jq -r '.summary.cases_errored // 0' "$json_file" 2>/dev/null || echo 0)"
+            flaky="$(jq -r '.summary.cases_flaky // 0' "$json_file" 2>/dev/null || echo 0)"
+            not_run="$(jq -r '.summary.not_run // 0' "$json_file" 2>/dev/null || echo 0)"
+          elif command -v python3 >/dev/null 2>&1; then
+            read -r passed failed errors flaky not_run < <(python3 -c '
+import json, sys
+try:
+    s = json.load(open(sys.argv[1], encoding="utf-8")).get("summary") or {}
+    print(s.get("cases_passed", 0), s.get("cases_failed", 0), s.get("cases_errored", 0), s.get("cases_flaky", 0), s.get("not_run", 0))
+except Exception:
+    print(0, 0, 0, 0, 0)
+' "$json_file")
+          fi
+        fi
+
+        report_out=""
+        if [ -n "$record_dir" ] && [ -d "$record_dir" ] && [ -n "$(ls -A "$record_dir" 2>/dev/null || true)" ]; then
+          report_args=(report "$record_dir")
+          if [ -n "$INPUT_REPORT_PATH" ]; then
+            candidate_report="$INPUT_REPORT_PATH"
+            report_args+=(-o "$candidate_report")
+          else
+            candidate_report="${record_dir}/report.html"
+          fi
+          if [ "$INPUT_SHAREABLE_REPORT" = "true" ]; then
+            report_args+=(--shareable)
+          fi
+          if "$DA_BIN" "${report_args[@]}" >/dev/null && [ -f "$candidate_report" ]; then
+            report_out="$candidate_report"
+          fi
+        fi
+
+        summary_out=""
+        if [ -n "$summary_path" ] && [ -f "$summary_path" ]; then
+          summary_out="$summary_path"
+          if [ "$INPUT_WRITE_STEP_SUMMARY" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            cat "$summary_out" >> "$GITHUB_STEP_SUMMARY"
+          fi
+        fi
+
+        resolve_output_path() {
+          local p="$1"
+          if [ -z "$p" ]; then
+            printf ''
+            return
+          fi
+          case "$p" in
+            /*) printf '%s' "$p" ;;
+            *)
+              if [ "$INPUT_WORKING_DIRECTORY" = "." ] || [ "$INPUT_WORKING_DIRECTORY" = "./" ]; then
+                printf '%s' "$p"
+              else
+                printf '%s/%s' "${INPUT_WORKING_DIRECTORY%/}" "$p"
+              fi
+              ;;
+          esac
+        }
+
+        {
+          echo "exit-code=$rc"
+          echo "passed=$passed"
+          echo "failed=$failed"
+          echo "errors=$errors"
+          echo "flaky=$flaky"
+          echo "not-run=$not_run"
+          echo "record-dir=$(resolve_output_path "$record_dir")"
+          echo "report-path=$(resolve_output_path "$report_out")"
+          echo "summary-path=$(resolve_output_path "$summary_out")"
+        } >> "$GITHUB_OUTPUT"
+
+        echo "da finished with exit code $rc (passed=$passed, flaky=$flaky, failed=$failed, errors=$errors, not_run=$not_run)"
+        if [ "$INPUT_FAIL_ON_ERROR" = "true" ] && [ "$rc" -ne 0 ]; then
+          exit "$rc"
+        fi
+
+    - name: Run da cases (Windows)
+      id: run-windows
+      if: runner.os == 'Windows' && inputs.paths != ''
+      shell: pwsh
+      env:
+        DA_BIN: ${{ steps.setup-windows.outputs.da-path }}
+        INPUT_PATHS: ${{ inputs.paths }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_PROJECT: ${{ inputs.project }}
+        INPUT_SUITE: ${{ inputs.suite }}
+        INPUT_LAYER: ${{ inputs.layer }}
+        INPUT_TAG: ${{ inputs.tag }}
+        INPUT_SKIP_TAG: ${{ inputs.skip-tag }}
+        INPUT_VARS: ${{ inputs.vars }}
+        INPUT_VARS_FILE: ${{ inputs.vars-file }}
+        INPUT_JOBS: ${{ inputs.jobs }}
+        INPUT_RETRIES: ${{ inputs.retries }}
+        INPUT_BAIL: ${{ inputs.bail }}
+        INPUT_NO_BUNDLE: ${{ inputs.no-bundle }}
+        INPUT_RECORD_DIR: ${{ inputs.record-dir }}
+        INPUT_TRACE_STEPS: ${{ inputs.trace-steps }}
+        INPUT_REPORT_PATH: ${{ inputs.report-path }}
+        INPUT_REPORT_LINK: ${{ inputs.report-link }}
+        INPUT_SHAREABLE_REPORT: ${{ inputs.shareable-report }}
+        INPUT_SUMMARY_MD: ${{ inputs.summary-md }}
+        INPUT_WRITE_STEP_SUMMARY: ${{ inputs.write-step-summary }}
+        INPUT_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        Set-Location -LiteralPath $env:INPUT_WORKING_DIRECTORY
+
+        $argsList = [System.Collections.Generic.List[string]]::new()
+        $argsList.Add('--output')
+        $argsList.Add('json')
+        $argsList.Add('run')
+
+        $pathLines = @($env:INPUT_PATHS -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+        if ($pathLines.Count -eq 1 -and -not (Test-Path -LiteralPath $pathLines[0])) {
+          foreach ($tok in ($pathLines[0] -split '\s+' | Where-Object { $_ -ne '' })) {
+            $argsList.Add($tok)
+          }
+        } else {
+          foreach ($line in $pathLines) { $argsList.Add($line) }
+        }
+
+        function Add-LineFlag([string]$Flag, [string]$Raw) {
+          if (-not $Raw) { return }
+          foreach ($line in ($Raw -split "`r?`n")) {
+            $trimmed = $line.Trim()
+            if ($trimmed -ne '') {
+              $argsList.Add($Flag)
+              $argsList.Add($trimmed)
+            }
+          }
+        }
+
+        Add-LineFlag '--project' $env:INPUT_PROJECT
+        Add-LineFlag '--suite' $env:INPUT_SUITE
+        Add-LineFlag '--layer' $env:INPUT_LAYER
+        Add-LineFlag '--tag' $env:INPUT_TAG
+        Add-LineFlag '--skip-tag' $env:INPUT_SKIP_TAG
+        Add-LineFlag '--vars-file' $env:INPUT_VARS_FILE
+        Add-LineFlag '--var' $env:INPUT_VARS
+
+        if ($env:INPUT_JOBS) { $argsList.Add('--jobs'); $argsList.Add($env:INPUT_JOBS) }
+        if ($env:INPUT_RETRIES) { $argsList.Add('--retries'); $argsList.Add($env:INPUT_RETRIES) }
+        if ($env:INPUT_BAIL -eq 'true') { $argsList.Add('--bail') }
+        if ($env:INPUT_NO_BUNDLE -eq 'true') { $argsList.Add('--no-bundle') }
+
+        $recordDir = ''
+        if ($env:INPUT_RECORD_DIR -and $env:INPUT_RECORD_DIR -ne 'none') {
+          $recordDir = $env:INPUT_RECORD_DIR
+          if (Test-Path -LiteralPath $recordDir) { Remove-Item -LiteralPath $recordDir -Recurse -Force }
+          $argsList.Add('--record')
+          $argsList.Add($recordDir)
+          if ($env:INPUT_TRACE_STEPS -eq 'true') { $argsList.Add('--trace-steps') }
+        }
+
+        $summaryPath = ''
+        if ($env:INPUT_SUMMARY_MD -and $env:INPUT_SUMMARY_MD -ne 'none') {
+          $summaryPath = $env:INPUT_SUMMARY_MD
+          $argsList.Add('--summary-md')
+          $argsList.Add($summaryPath)
+        }
+        if ($env:INPUT_REPORT_LINK) {
+          $argsList.Add('--report-link')
+          $argsList.Add($env:INPUT_REPORT_LINK)
+        }
+
+        $jsonFile = Join-Path $env:RUNNER_TEMP 'da-run-result.json'
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $stdoutLines = & $env:DA_BIN @argsList
+        $rc = $LASTEXITCODE
+        $ErrorActionPreference = $prevPref
+        $jsonText = ($stdoutLines -join "`n")
+        [System.IO.File]::WriteAllText($jsonFile, $jsonText, [System.Text.UTF8Encoding]::new($false))
+
+        $passed = 0; $failed = 0; $errors = 0; $flaky = 0; $notRun = 0
+        if ($jsonText.Trim().StartsWith('{')) {
+          try {
+            $parsed = $jsonText | ConvertFrom-Json
+            if ($null -ne $parsed.summary) {
+              $s = $parsed.summary
+              if ($s.PSObject.Properties['cases_passed']) { $passed = [int]$s.cases_passed }
+              if ($s.PSObject.Properties['cases_failed']) { $failed = [int]$s.cases_failed }
+              if ($s.PSObject.Properties['cases_errored']) { $errors = [int]$s.cases_errored }
+              if ($s.PSObject.Properties['cases_flaky']) { $flaky = [int]$s.cases_flaky }
+              if ($s.PSObject.Properties['not_run']) { $notRun = [int]$s.not_run }
+            }
+          } catch {}
+        }
+
+        $reportOut = ''
+        if ($recordDir -and (Test-Path -LiteralPath $recordDir -PathType Container) -and (@(Get-ChildItem -LiteralPath $recordDir).Count -gt 0)) {
+          $reportArgs = [System.Collections.Generic.List[string]]::new()
+          $reportArgs.Add('report')
+          $reportArgs.Add($recordDir)
+          if ($env:INPUT_REPORT_PATH) {
+            $candidateReport = $env:INPUT_REPORT_PATH
+            $reportArgs.Add('-o')
+            $reportArgs.Add($candidateReport)
+          } else {
+            $candidateReport = (Join-Path $recordDir 'report.html').Replace('\', '/')
+          }
+          if ($env:INPUT_SHAREABLE_REPORT -eq 'true') { $reportArgs.Add('--shareable') }
+          $ErrorActionPreference = 'Continue'
+          & $env:DA_BIN @reportArgs | Out-Null
+          $reportRc = $LASTEXITCODE
+          $ErrorActionPreference = $prevPref
+          if ($reportRc -eq 0 -and (Test-Path -LiteralPath $candidateReport -PathType Leaf)) {
+            $reportOut = $candidateReport
+          }
+        }
+
+        $summaryOut = ''
+        if ($summaryPath -and (Test-Path -LiteralPath $summaryPath -PathType Leaf)) {
+          $summaryOut = $summaryPath
+          if ($env:INPUT_WRITE_STEP_SUMMARY -eq 'true' -and $env:GITHUB_STEP_SUMMARY) {
+            Get-Content -LiteralPath $summaryOut -Raw | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          }
+        }
+
+        function Resolve-OutputPath([string]$P) {
+          if (-not $P) { return '' }
+          $norm = $P.Replace('\', '/')
+          if ([System.IO.Path]::IsPathRooted($P)) { return $norm }
+          $wd = $env:INPUT_WORKING_DIRECTORY.Replace('\', '/').TrimEnd('/')
+          if ($wd -eq '.' -or $wd -eq '') { return $norm }
+          return "$wd/$norm"
+        }
+
+        @(
+          "exit-code=$rc"
+          "passed=$passed"
+          "failed=$failed"
+          "errors=$errors"
+          "flaky=$flaky"
+          "not-run=$notRun"
+          "record-dir=$(Resolve-OutputPath $recordDir)"
+          "report-path=$(Resolve-OutputPath $reportOut)"
+          "summary-path=$(Resolve-OutputPath $summaryOut)"
+        ) | Add-Content -Path $env:GITHUB_OUTPUT -Encoding utf8
+
+        Write-Host "da finished with exit code $rc (passed=$passed, flaky=$flaky, failed=$failed, errors=$errors, not_run=$notRun)"
+        if ($env:INPUT_FAIL_ON_ERROR -eq 'true' -and $rc -ne 0) {
+          exit $rc
+        }

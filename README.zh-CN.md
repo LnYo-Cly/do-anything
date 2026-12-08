@@ -173,6 +173,23 @@ HTML 是自包含的，离线可打开。`--shareable` 不嵌入任何截图，`
 
 完整说明见[使用指南](docs/guide.md)：[用例格式](docs/guide.md#case-files)、[输出](docs/guide.md#output)、[失败包](docs/guide.md#failure-bundles)、[用例检查](docs/guide.md#linting)、[Schema](docs/guide.md#schema)、[退出码](docs/guide.md#exit-codes)。使用指南目前只有英文版。
 
+## GitHub Actions 集成
+
+直接使用仓库根目录的组合 Action（`action.yml`）即可自动下载并按 `SHA256SUMS` 校验安装 `da`（支持 Runner 工具缓存）、运行 YAML 用例、生成离线 `report.html` 并把脱敏 Markdown 摘要写入 `$GITHUB_STEP_SUMMARY`：
+
+```yaml
+- name: Run do-anything tests
+  id: da
+  uses: LnYo-Cly/do-anything@v0.4.0
+  with:
+    paths: cases/
+    jobs: 4
+    retries: 1
+    trace-steps: true
+```
+
+省略 `paths` 时仅安装 `da` 并加入 `PATH`（输出 `outputs.da-path`）。完整输入与输出说明见 [GitHub Actions](docs/guide.md#github-actions)。
+
 ## 文档
 
 - [使用指南](docs/guide.md)——安装选项、用例格式、步骤、失败包、输出、退出码（英文）

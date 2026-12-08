@@ -4879,3 +4879,40 @@ then 1.
 `da report` returns 2 when the record directory is missing, is not a directory,
 or contains no complete case record. It returns 4 when the HTML file cannot be
 written.
+
+## GitHub Actions
+
+The repository root ships a composite GitHub Action (`action.yml`) for Linux,
+macOS, and Windows runners:
+
+```yaml
+- name: Run do-anything suite
+  id: da
+  uses: LnYo-Cly/do-anything@v0.4.0
+  with:
+    paths: cases/
+    jobs: 4
+    retries: 1
+    bail: false
+    trace-steps: true
+    report-link: https://example.invalid/ci/report.html
+```
+
+Key behaviors:
+
+- **Zero-dependency binary install**: downloads the release archive for the
+  runner's OS and CPU architecture via `install.sh` / `install.ps1`, verifies
+  `SHA256SUMS`, caches pinned `version` binaries under `$RUNNER_TOOL_CACHE`, and
+  adds `da` to `$GITHUB_PATH`. Pass `da-binary` to run a locally built binary
+  instead.
+- **Setup-only mode**: leave `paths` empty to install `da` onto `PATH` and read
+  `steps.<id>.outputs.da-path` in later steps.
+- **Reports and Step Summaries**: by default records evidence to
+  `.da/ci-evidence`, renders `.da/ci-evidence/report.html`, writes a redacted
+  Markdown summary to `.da/ci-summary.md`, and appends it to
+  `$GITHUB_STEP_SUMMARY`. Set `record-dir: none` or `summary-md: none` to
+  disable either output.
+- **Structured outputs**: exposes `da-path`, `exit-code`, `passed`, `failed`,
+  `errors`, `flaky`, `not-run`, `record-dir`, `report-path`, and `summary-path`.
+  Set `fail-on-error: false` when a later step inspects `outputs.exit-code` or
+  uploads artifacts unconditionally.
