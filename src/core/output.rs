@@ -423,9 +423,20 @@ fn text_report(outcome: &RunOutcome, secrets: &Secrets) -> Rendered {
 
     let mut stdout = String::new();
     for case in &report.cases {
+        let status_label = if case.flaky {
+            "FLAKY"
+        } else {
+            label(case.status)
+        };
+        let attempt_suffix = if case.flaky {
+            format!(" (passed on attempt {})", case.attempts)
+        } else if case.attempts > 1 {
+            format!(" ({} attempts)", case.attempts)
+        } else {
+            String::new()
+        };
         stdout.push_str(&format!(
-            "{} {} [{}] {} ms\n",
-            label(case.status),
+            "{status_label} {} [{}] {} ms{attempt_suffix}\n",
             paths::display(&case.file),
             case.name,
             millis(case.duration)
@@ -454,14 +465,27 @@ fn text_report(outcome: &RunOutcome, secrets: &Secrets) -> Rendered {
     }
 
     let summary = report.summary();
+    let mut case_counts = format!(
+        "{} passed, {} failed, {} errors, {} filtered",
+        summary.cases_passed, summary.cases_failed, summary.cases_errored, summary.filtered,
+    );
+    if summary.cases_flaky > 0 {
+        case_counts.push_str(&format!(", {} flaky", summary.cases_flaky));
+    }
+    if summary.not_run > 0 {
+        case_counts.push_str(&format!(", {} not run", summary.not_run));
+    }
+    let mut status_tags = String::new();
+    if report.bailed {
+        status_tags.push_str(" [bailed]");
+    }
+    if report.interrupted {
+        status_tags.push_str(" [interrupted]");
+    }
     stdout.push_str(&format!(
-        "Summary: {} {} ({} passed, {} failed, {} errors, {} filtered), {} {} ({} passed, {} failed, {} errors, {} skipped), {} ms\n",
+        "Summary: {} {} ({case_counts}), {} {} ({} passed, {} failed, {} errors, {} skipped), {} ms{status_tags}\n",
         summary.cases,
         noun(summary.cases, "case", "cases"),
-        summary.cases_passed,
-        summary.cases_failed,
-        summary.cases_errored,
-        summary.filtered,
         summary.steps,
         noun(summary.steps, "step", "steps"),
         summary.steps_passed,
@@ -573,6 +597,12 @@ fn json_report(outcome: &RunOutcome) -> Value {
 
     match outcome {
         RunOutcome::Completed(report) => {
+            if report.bailed {
+                object.insert("bailed".to_string(), Value::Bool(true));
+            }
+            if report.interrupted {
+                object.insert("interrupted".to_string(), Value::Bool(true));
+            }
             object.insert(
                 "cases".to_string(),
                 Value::Array(report.cases.iter().map(case_json).collect()),
@@ -610,19 +640,25 @@ fn json_report(outcome: &RunOutcome) -> Value {
 }
 
 fn summary_value(summary: &Summary, duration: std::time::Duration) -> Value {
-    json!({
-        "cases": summary.cases,
-        "filtered": summary.filtered,
-        "cases_passed": summary.cases_passed,
-        "cases_failed": summary.cases_failed,
-        "cases_errored": summary.cases_errored,
-        "steps": summary.steps,
-        "steps_passed": summary.steps_passed,
-        "steps_failed": summary.steps_failed,
-        "steps_errored": summary.steps_errored,
-        "steps_skipped": summary.steps_skipped,
-        "duration_ms": millis(duration),
-    })
+    let mut object = Map::new();
+    object.insert("cases".to_string(), json!(summary.cases));
+    object.insert("filtered".to_string(), json!(summary.filtered));
+    object.insert("cases_passed".to_string(), json!(summary.cases_passed));
+    if summary.cases_flaky > 0 {
+        object.insert("cases_flaky".to_string(), json!(summary.cases_flaky));
+    }
+    object.insert("cases_failed".to_string(), json!(summary.cases_failed));
+    object.insert("cases_errored".to_string(), json!(summary.cases_errored));
+    if summary.not_run > 0 {
+        object.insert("not_run".to_string(), json!(summary.not_run));
+    }
+    object.insert("steps".to_string(), json!(summary.steps));
+    object.insert("steps_passed".to_string(), json!(summary.steps_passed));
+    object.insert("steps_failed".to_string(), json!(summary.steps_failed));
+    object.insert("steps_errored".to_string(), json!(summary.steps_errored));
+    object.insert("steps_skipped".to_string(), json!(summary.steps_skipped));
+    object.insert("duration_ms".to_string(), json!(millis(duration)));
+    Value::Object(object)
 }
 
 /// Renders one case the way `--output json` shows it.
@@ -638,6 +674,12 @@ pub fn case_json(case: &CaseReport) -> Value {
     object.insert("layer".to_string(), json!(case.layer));
     object.insert("tags".to_string(), json!(case.tags));
     object.insert("status".to_string(), json!(case.status.as_str()));
+    if case.attempts > 1 {
+        object.insert("attempts".to_string(), json!(case.attempts));
+    }
+    if case.flaky {
+        object.insert("flaky".to_string(), json!(true));
+    }
     object.insert("duration_ms".to_string(), json!(millis(case.duration)));
     object.insert(
         "bundle".to_string(),
@@ -1242,8 +1284,13 @@ fn text_repeat(outcome: &RepeatOutcome, secrets: &Secrets) -> Rendered {
     }
 
     let s = report.summary();
+    let interrupted_tag = if report.interrupted {
+        " [interrupted]"
+    } else {
+        ""
+    };
     stdout.push_str(&format!(
-        "Summary (repeat {}): {} {} ({} stable_pass, {} flaky, {} stable_fail, {} filtered), {}/{} attempts passed, {} ms\n",
+        "Summary (repeat {}): {} {} ({} stable_pass, {} flaky, {} stable_fail, {} filtered), {}/{} attempts passed, {} ms{interrupted_tag}\n",
         s.repeat_count,
         s.cases,
         noun(s.cases, "case", "cases"),
@@ -1270,6 +1317,9 @@ fn raw_repeat_json(outcome: &RepeatOutcome) -> Value {
         RepeatOutcome::Completed(report) => {
             let s = report.summary();
             object.insert("repeat_count".to_string(), json!(report.repeat_count));
+            if report.interrupted {
+                object.insert("interrupted".to_string(), Value::Bool(true));
+            }
             object.insert(
                 "summary".to_string(),
                 json!({
@@ -1453,10 +1503,15 @@ mod tests {
                 bundle: Some(PathBuf::from(".da/failures/17-42/0-Login")),
                 local_only: false,
                 local_only_reason: None,
+                attempts: 1,
+                flaky: false,
             }],
             filtered: 2,
             duration: Duration::from_millis(4),
             bundle_errors: Vec::new(),
+            interrupted: false,
+            bailed: false,
+            not_run: 0,
         })
     }
 
@@ -1514,10 +1569,15 @@ mod tests {
                 bundle: None,
                 local_only: false,
                 local_only_reason: None,
+                attempts: 1,
+                flaky: false,
             }],
             filtered: 0,
             duration: Duration::from_millis(5),
             bundle_errors: Vec::new(),
+            interrupted: false,
+            bailed: false,
+            not_run: 0,
         })
     }
 
@@ -2122,5 +2182,55 @@ mod tests {
             value["cases"][0]["local_only_reason"],
             "external handle *** may hold unmanaged state"
         );
+    }
+
+    #[test]
+    fn flaky_bailed_and_interrupted_fields_render_in_text_and_json() {
+        let RunOutcome::Completed(mut report) = optional_skip_outcome() else {
+            panic!("fixture must be completed");
+        };
+        report.cases[0].attempts = 2;
+        report.cases[0].flaky = true;
+        report.bailed = true;
+        report.interrupted = true;
+        report.not_run = 3;
+        let outcome = RunOutcome::Completed(report);
+
+        let text = render(&outcome, Format::Text, &Secrets::new());
+        assert!(
+            text.stdout
+                .contains("FLAKY cases/banner.yaml [Banner] 5 ms (passed on attempt 2)"),
+            "got: {}",
+            text.stdout
+        );
+        assert!(
+            text.stdout.contains("1 flaky, 3 not run")
+                && text.stdout.contains("[bailed] [interrupted]"),
+            "got: {}",
+            text.stdout
+        );
+
+        let json = render(&outcome, Format::Json, &Secrets::new());
+        let value: Value = serde_json::from_str(&json.stdout).expect("stdout must be JSON");
+        assert_eq!(value["ok"], false, "interrupted run is not ok");
+        assert_eq!(value["bailed"], true);
+        assert_eq!(value["interrupted"], true);
+        assert_eq!(value["summary"]["cases_flaky"], 1);
+        assert_eq!(value["summary"]["not_run"], 3);
+        assert_eq!(value["cases"][0]["attempts"], 2);
+        assert_eq!(value["cases"][0]["flaky"], true);
+    }
+
+    #[test]
+    fn normal_run_omits_optional_flaky_bailed_and_interrupted_json_keys() {
+        let outcome = optional_skip_outcome();
+        let json = render(&outcome, Format::Json, &Secrets::new());
+        let value: Value = serde_json::from_str(&json.stdout).expect("stdout must be JSON");
+        assert!(value.get("bailed").is_none());
+        assert!(value.get("interrupted").is_none());
+        assert!(value["summary"].get("cases_flaky").is_none());
+        assert!(value["summary"].get("not_run").is_none());
+        assert!(value["cases"][0].get("attempts").is_none());
+        assert!(value["cases"][0].get("flaky").is_none());
     }
 }

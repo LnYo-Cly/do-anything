@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -206,6 +208,12 @@ struct RunArgs {
     /// Runs up to N cases at the same time. Defaults to 1.
     #[arg(long, value_name = "N", default_value_t = 1, value_parser = parse_jobs)]
     jobs: usize,
+    /// Stop scheduling remaining queued cases after the first failure or error.
+    #[arg(long)]
+    bail: bool,
+    /// Retry failing or errored cases up to N additional times after session teardown. Defaults to 0.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    retries: usize,
     /// Executes each selected case N times to classify flaky cases. Defaults to 1.
     #[arg(long, value_name = "N", default_value_t = 1, value_parser = parse_repeat)]
     repeat: usize,
@@ -1118,6 +1126,11 @@ fn dispatch_run(default_output: OutputFormat, registry: &Registry, args: RunArgs
     if args.trace_steps && args.record.is_none() {
         return usage_error("`--trace-steps` requires `--record <DIRECTORY>`");
     }
+    if args.retries > 0 && args.repeat > 1 {
+        return usage_error(
+            "`--retries` and `--repeat > 1` cannot be combined; use `--retries` for CI recovery or `--repeat` to measure flakiness",
+        );
+    }
     if let Some(directory) = &args.record
         && let Err(message) = check_record_directory(directory)
     {
@@ -1135,6 +1148,8 @@ fn dispatch_run(default_output: OutputFormat, registry: &Registry, args: RunArgs
             record: args.record,
             trace_steps: args.trace_steps,
             jobs: args.jobs,
+            bail: args.bail,
+            retries: args.retries,
             repeat: args.repeat,
         },
     )
@@ -2232,13 +2247,38 @@ struct RunOptions {
     record: Option<PathBuf>,
     trace_steps: bool,
     jobs: usize,
+    bail: bool,
+    retries: usize,
     repeat: usize,
 }
 
+/// Registers a cross-platform `Ctrl+C`/`SIGTERM` handler that triggers
+/// cooperative cancellation on the first signal (letting `finally` blocks and
+/// reverse session teardown run) and forces immediate exit `130` on the second.
+fn install_interrupt_handler() -> runner::CancelToken {
+    let cancel = runner::CancelToken::new();
+    let signal_cancel = cancel.clone();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let _ = ctrlc::set_handler(move || {
+        let count = hits.fetch_add(1, Ordering::SeqCst);
+        if count == 0 {
+            signal_cancel.cancel();
+            let _ = write_stderr(
+                "da: interrupted, cleaning up open sessions (press Ctrl+C again to exit immediately)...\n",
+            );
+        } else {
+            let _ = write_stderr("da: second interrupt received, exiting immediately.\n");
+            std::process::exit(DaExitCode::Interrupted as i32);
+        }
+    });
+    cancel
+}
+
 fn run(format: OutputFormat, registry: &Registry, options: RunOptions) -> ExitCode {
+    let cancel = install_interrupt_handler();
     if options.repeat <= 1 {
         let mut secrets = Secrets::new();
-        let outcome = execute(registry, &options, &mut secrets);
+        let outcome = execute(registry, &options, &mut secrets, &cancel);
         let rendered = output::render(&outcome, format.into(), &secrets);
         // A write error must not replace the run's exit code. The common case is a
         // reader that exits early, such as `head` or `jq`; there is usually nowhere
@@ -2249,7 +2289,7 @@ fn run(format: OutputFormat, registry: &Registry, options: RunOptions) -> ExitCo
     }
 
     let mut secrets = Secrets::new();
-    let mut outcome = execute_repeat(registry, &options, &mut secrets);
+    let mut outcome = execute_repeat(registry, &options, &mut secrets, &cancel);
     if let (Some(record_dir), RepeatOutcome::Completed(_)) = (&options.record, &outcome) {
         let summary_value = output::repeat_json(&outcome, &secrets);
         if let Err(message) = write_repeat_summary(record_dir, &summary_value)
@@ -2293,6 +2333,7 @@ fn execute_repeat(
     registry: &Registry,
     options: &RunOptions,
     secrets: &mut Secrets,
+    cancel: &runner::CancelToken,
 ) -> RepeatOutcome {
     let LoadedCases { cases, errors, .. } = load_cases(&options.paths, &options.sources, secrets);
     if !errors.is_empty() {
@@ -2306,6 +2347,9 @@ fn execute_repeat(
     let mut attempt_reports = Vec::with_capacity(options.repeat);
 
     for attempt in 1..=options.repeat {
+        if cancel.is_cancelled() {
+            break;
+        }
         let mut bundles = if options.no_bundle {
             None
         } else {
@@ -2323,7 +2367,7 @@ fn execute_repeat(
         let mut record = attempt_record_dir.clone().map(FailureBundles::record);
 
         let bus = EventBus::new();
-        let outcome = runner::run_with(
+        let outcome = runner::run_configured(
             &cases,
             registry,
             &bus,
@@ -2334,7 +2378,12 @@ fn execute_repeat(
             },
             &options.filters,
             secrets,
-            options.jobs,
+            &runner::RunConfig {
+                jobs: options.jobs,
+                bail: options.bail,
+                retries: 0,
+                cancel: Some(cancel.clone()),
+            },
         );
 
         match outcome {
@@ -2351,22 +2400,30 @@ fn execute_repeat(
                 };
             }
             RunOutcome::Completed(report) => {
+                let was_interrupted = report.interrupted;
                 if let Some(dir) = &attempt_record_dir
                     && report.cases.is_empty()
                 {
                     let _ = std::fs::create_dir_all(dir);
                 }
                 attempt_reports.push(report);
+                if was_interrupted || cancel.is_cancelled() {
+                    break;
+                }
             }
         }
     }
 
-    RepeatOutcome::Completed(RepeatReport::from_attempts(
+    let mut report = RepeatReport::from_attempts(
         options.repeat,
         attempt_reports,
         started.elapsed(),
         Vec::new(),
-    ))
+    );
+    if cancel.is_cancelled() {
+        report.interrupted = true;
+    }
+    RepeatOutcome::Completed(report)
 }
 
 fn compare(
@@ -2420,7 +2477,12 @@ fn report(
     DaExitCode::Success.into()
 }
 
-fn execute(registry: &Registry, options: &RunOptions, secrets: &mut Secrets) -> RunOutcome {
+fn execute(
+    registry: &Registry,
+    options: &RunOptions,
+    secrets: &mut Secrets,
+    cancel: &runner::CancelToken,
+) -> RunOutcome {
     let LoadedCases { cases, errors, .. } = load_cases(&options.paths, &options.sources, secrets);
     if !errors.is_empty() {
         return RunOutcome::Rejected { errors };
@@ -2439,7 +2501,7 @@ fn execute(registry: &Registry, options: &RunOptions, secrets: &mut Secrets) -> 
     let mut record = options.record.clone().map(FailureBundles::record);
 
     let bus = EventBus::new();
-    runner::run_with(
+    runner::run_configured(
         &cases,
         registry,
         &bus,
@@ -2450,7 +2512,12 @@ fn execute(registry: &Registry, options: &RunOptions, secrets: &mut Secrets) -> 
         },
         &options.filters,
         secrets,
-        options.jobs,
+        &runner::RunConfig {
+            jobs: options.jobs,
+            bail: options.bail,
+            retries: options.retries,
+            cancel: Some(cancel.clone()),
+        },
     )
 }
 

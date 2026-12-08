@@ -108,6 +108,8 @@ pub struct RepeatReport {
     pub duration: Duration,
     /// Any bundle or summary write errors encountered across attempts.
     pub bundle_errors: Vec<String>,
+    /// Whether execution stopped early due to signal interruption.
+    pub interrupted: bool,
     /// Worst failure problem kind observed across all attempts.
     problem_kinds: Vec<ProblemKind>,
 }
@@ -122,6 +124,7 @@ impl RepeatReport {
     ) -> Self {
         let filtered = reports.first().map_or(0, |report| report.filtered);
         let case_count = reports.first().map_or(0, |report| report.cases.len());
+        let interrupted = reports.iter().any(|report| report.interrupted);
 
         let mut problem_kinds = Vec::new();
         for report in &reports {
@@ -179,6 +182,7 @@ impl RepeatReport {
             filtered,
             duration,
             bundle_errors,
+            interrupted,
             problem_kinds,
         }
     }
@@ -208,9 +212,12 @@ impl RepeatReport {
     ///
     /// Returns [`ExitCode::Success`] only when every selected case is
     /// [`RepeatClassification::StablePass`]; otherwise preserves the highest
-    /// precedence failure exit code (`InvalidCase` > `Environment` > `Timeout`
-    /// > `TestFailure`).
+    /// precedence failure exit code (`Interrupted` > `InvalidCase` >
+    /// `Environment` > `Timeout` > `TestFailure`).
     pub fn exit_code(&self) -> ExitCode {
+        if self.interrupted {
+            return ExitCode::Interrupted;
+        }
         if self.problem_kinds.contains(&ProblemKind::InvalidInput) {
             return ExitCode::InvalidCase;
         }
@@ -313,6 +320,8 @@ mod tests {
             bundle: None,
             local_only: false,
             local_only_reason: None,
+            attempts: 1,
+            flaky: false,
         }
     }
 
@@ -327,6 +336,9 @@ mod tests {
             filtered: 1,
             duration: Duration::from_millis(6),
             bundle_errors: Vec::new(),
+            interrupted: false,
+            bailed: false,
+            not_run: 0,
         };
         let attempt_2 = RunReport {
             cases: vec![
@@ -337,6 +349,9 @@ mod tests {
             filtered: 1,
             duration: Duration::from_millis(6),
             bundle_errors: Vec::new(),
+            interrupted: false,
+            bailed: false,
+            not_run: 0,
         };
         let attempt_3 = attempt_2.clone();
 
@@ -372,6 +387,9 @@ mod tests {
             filtered: 0,
             duration: Duration::from_millis(2),
             bundle_errors: Vec::new(),
+            interrupted: false,
+            bailed: false,
+            not_run: 0,
         };
         let attempt_2 = RunReport {
             cases: vec![sample_case(
@@ -382,6 +400,9 @@ mod tests {
             filtered: 0,
             duration: Duration::from_millis(2),
             bundle_errors: Vec::new(),
+            interrupted: false,
+            bailed: false,
+            not_run: 0,
         };
         let report = RepeatReport::from_attempts(
             2,

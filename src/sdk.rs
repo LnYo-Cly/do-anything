@@ -83,7 +83,7 @@ use crate::core::registry::{
     DynamicObserverDefinition, DynamicStepDefinition, Registry, StepDefinition,
 };
 use crate::core::report::{CaseReport, RunOutcome, RunReport, Summary};
-use crate::core::runner::{self, RecordWriters};
+use crate::core::runner::{self, CancelToken, RecordWriters, RunConfig};
 use crate::core::secrets::Secrets;
 use crate::drivers;
 use crate::exit::ExitCode;
@@ -191,6 +191,9 @@ pub struct Da {
     secrets: Secrets,
     filters: Filters,
     jobs: usize,
+    bail: bool,
+    retries: usize,
+    cancel: Option<CancelToken>,
     failure_bundles_dir: Option<PathBuf>,
     record_dir: Option<PathBuf>,
     trace_steps: bool,
@@ -222,6 +225,9 @@ impl Da {
             secrets: Secrets::new(),
             filters: Filters::default(),
             jobs: 1,
+            bail: false,
+            retries: 0,
+            cancel: None,
             failure_bundles_dir: None,
             record_dir: None,
             trace_steps: false,
@@ -364,6 +370,24 @@ impl Da {
     /// Sets how many cases may execute in parallel. Values below 1 run serially.
     pub fn jobs(mut self, jobs: usize) -> Self {
         self.jobs = jobs.max(1);
+        self
+    }
+
+    /// Stops scheduling remaining queued cases after any case fails or errors.
+    pub fn bail(mut self, enabled: bool) -> Self {
+        self.bail = enabled;
+        self
+    }
+
+    /// Retries failing or errored cases up to `retries` additional times after full session teardown.
+    pub fn retries(mut self, retries: usize) -> Self {
+        self.retries = retries;
+        self
+    }
+
+    /// Attaches a cooperative [`CancelToken`] to interrupt a running suite cleanly.
+    pub fn cancel_token(mut self, token: CancelToken) -> Self {
+        self.cancel = Some(token);
         self
     }
 
@@ -626,7 +650,7 @@ impl Da {
             .as_ref()
             .map(|dir| FailureBundles::record(dir.clone()));
 
-        let outcome = runner::run_with(
+        let outcome = runner::run_configured(
             &cases,
             &self.registry,
             &self.bus,
@@ -637,7 +661,12 @@ impl Da {
             },
             &self.filters,
             &mut secrets,
-            self.jobs,
+            &RunConfig {
+                jobs: self.jobs,
+                bail: self.bail,
+                retries: self.retries,
+                cancel: self.cancel.clone(),
+            },
         );
         Ok(RunResult {
             outcome,

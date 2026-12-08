@@ -535,6 +535,8 @@ mod tests {
             bundle: None,
             local_only: false,
             local_only_reason: None,
+            attempts: 1,
+            flaky: false,
         }
     }
 

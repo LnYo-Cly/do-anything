@@ -321,6 +321,10 @@ pub struct CaseReport {
     pub local_only: bool,
     /// Why evidence for this case must stay local-only, if applicable.
     pub local_only_reason: Option<String>,
+    /// Number of execution attempts performed for this case (`1` unless `--retries` retried it).
+    pub attempts: usize,
+    /// Whether the case failed initially and passed only on a subsequent retry attempt.
+    pub flaky: bool,
 }
 
 /// Every case of a run.
@@ -337,6 +341,12 @@ pub struct RunReport {
     /// A bundle is evidence for the reader, not part of the verdict, so these
     /// are reported without changing the run's exit code.
     pub bundle_errors: Vec<String>,
+    /// Whether execution stopped early because of a termination signal or cancellation token.
+    pub interrupted: bool,
+    /// Whether `--bail` stopped dispatching remaining queued cases after a failure.
+    pub bailed: bool,
+    /// Selected cases that were never started because of `--bail` or interruption.
+    pub not_run: usize,
 }
 
 /// Counts derived from a [`RunReport`].
@@ -348,10 +358,14 @@ pub struct Summary {
     pub filtered: usize,
     /// Cases that passed.
     pub cases_passed: usize,
+    /// Passed cases that succeeded only after one or more `--retries` attempts (subset of `cases_passed`).
+    pub cases_flaky: usize,
     /// Cases that failed an assertion.
     pub cases_failed: usize,
     /// Cases that could not run to completion.
     pub cases_errored: usize,
+    /// Selected cases that never started because of `--bail` or interruption.
+    pub not_run: usize,
     /// Number of steps, including skipped ones.
     pub steps: usize,
     /// Steps that passed.
@@ -370,11 +384,17 @@ impl RunReport {
         let mut summary = Summary {
             cases: self.cases.len(),
             filtered: self.filtered,
+            not_run: self.not_run,
             ..Summary::default()
         };
         for case in &self.cases {
             match case.status {
-                CaseStatus::Passed => summary.cases_passed += 1,
+                CaseStatus::Passed => {
+                    summary.cases_passed += 1;
+                    if case.flaky {
+                        summary.cases_flaky += 1;
+                    }
+                }
                 CaseStatus::Failed => summary.cases_failed += 1,
                 CaseStatus::Error => summary.cases_errored += 1,
             }
@@ -446,6 +466,9 @@ impl RunOutcome {
             Self::NoMatch { .. } => return ExitCode::Usage,
             Self::Completed(report) => report,
         };
+        if report.interrupted {
+            return ExitCode::Interrupted;
+        }
         let kinds = report.problem_kinds();
         if kinds.contains(&ProblemKind::InvalidInput) {
             return ExitCode::InvalidCase;
@@ -533,10 +556,15 @@ mod tests {
                 bundle: None,
                 local_only: false,
                 local_only_reason: None,
+                attempts: 1,
+                flaky: false,
             }],
             filtered: 0,
             duration: Duration::ZERO,
             bundle_errors: Vec::new(),
+            interrupted: false,
+            bailed: false,
+            not_run: 0,
         }
     }
 
@@ -589,9 +617,23 @@ mod tests {
             filtered: 0,
             duration: Duration::ZERO,
             bundle_errors: Vec::new(),
+            interrupted: false,
+            bailed: false,
+            not_run: 0,
         };
 
         assert_eq!(RunOutcome::Completed(report).exit_code(), ExitCode::Success);
+    }
+
+    #[test]
+    fn interrupted_report_returns_exit_code_130() {
+        let mut report = report_with(ProblemKind::Assertion);
+        report.interrupted = true;
+
+        assert_eq!(
+            RunOutcome::Completed(report).exit_code(),
+            ExitCode::Interrupted
+        );
     }
 
     #[test]
@@ -608,6 +650,9 @@ mod tests {
             filtered: 0,
             duration: Duration::ZERO,
             bundle_errors: Vec::new(),
+            interrupted: false,
+            bailed: false,
+            not_run: 0,
         };
 
         assert_eq!(

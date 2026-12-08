@@ -1,8 +1,8 @@
 //! Executes loaded cases against a registry.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use jsonpath_rust::JsonPath;
@@ -24,6 +24,60 @@ use crate::core::report::{
 };
 use crate::core::secrets::Secrets;
 use crate::core::session::{SessionEvidence, Sessions};
+
+/// Cooperative cancellation signal shared between signal handlers and the runner.
+///
+/// Checking [`Self::is_cancelled`] is lock-free and domain-neutral; when
+/// triggered, the runner stops starting new cases and main steps while still
+/// executing `finally` blocks and closing open [`Sessions`] in reverse order.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancelToken {
+    /// Creates an uncancelled token.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Signals cancellation to every worker sharing this token.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    /// Returns whether cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+/// Execution policy options for [`run_configured`].
+#[derive(Debug, Clone)]
+pub struct RunConfig {
+    /// Maximum number of cases executed concurrently. Values below `1` run sequentially.
+    pub jobs: usize,
+    /// Stop scheduling remaining queued cases after any case fails or errors.
+    pub bail: bool,
+    /// Additional retry attempts for failing/errored cases after full session teardown.
+    pub retries: usize,
+    /// Optional cooperative cancellation token (such as a `Ctrl+C`/`SIGTERM` handler).
+    pub cancel: Option<CancelToken>,
+}
+
+impl Default for RunConfig {
+    fn default() -> Self {
+        Self {
+            jobs: 1,
+            bail: false,
+            retries: 0,
+            cancel: None,
+        }
+    }
+}
+
+/// Bounded sleep slice used when waiting inside `retry.until` with cancellation enabled.
+const CANCEL_POLL_SLICE: Duration = Duration::from_millis(25);
 
 /// Validates every case, then runs the ones the filters select.
 ///
@@ -112,6 +166,31 @@ pub fn run_with(
     secrets: &mut Secrets,
     jobs: usize,
 ) -> RunOutcome {
+    run_configured(
+        cases,
+        registry,
+        bus,
+        writers,
+        filters,
+        secrets,
+        &RunConfig {
+            jobs,
+            ..RunConfig::default()
+        },
+    )
+}
+
+/// Runs the selected cases with full execution controls (`jobs`, `bail`,
+/// `retries`, and cooperative `cancel`).
+pub fn run_configured(
+    cases: &[LoadedCase],
+    registry: &Registry,
+    bus: &EventBus,
+    writers: RecordWriters<'_>,
+    filters: &Filters,
+    secrets: &mut Secrets,
+    config: &RunConfig,
+) -> RunOutcome {
     let errors = preflight(cases, registry, secrets);
     if !errors.is_empty() {
         return RunOutcome::Rejected { errors };
@@ -135,19 +214,31 @@ pub fn run_with(
 
     // One worker per job, but never more workers than cases: a worker takes the
     // next case with a single atomic increment, so no case runs twice and none
-    // is skipped. The report of a case is stored at its own position, which is
-    // what keeps the output independent of which case finishes first.
+    // is skipped unless `--bail` or cooperative cancellation stopped dispatch.
+    // The report of each executed case is stored at its own position, keeping
+    // output independent of which worker finished first.
     let next = AtomicUsize::new(0);
     let collected = Mutex::new(Collected::new(selected.len()));
     let secrets = Mutex::new(secrets);
+    let cancel = config.cancel.clone().unwrap_or_default();
+    let bailed = AtomicBool::new(false);
     let trace_steps = writers.trace_steps && writers.record.is_some();
     let bundles = writers.failures.map(Mutex::new);
     let record = writers.record.map(Mutex::new);
-    let workers = jobs.max(1).min(selected.len());
+    let workers = config.jobs.max(1).min(selected.len());
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
-                while let Some(index) = take_next(&next, selected.len()) {
+                loop {
+                    if cancel.is_cancelled() || (config.bail && bailed.load(Ordering::Acquire)) {
+                        break;
+                    }
+                    let Some(index) = take_next(&next, selected.len()) else {
+                        break;
+                    };
+                    if cancel.is_cancelled() || (config.bail && bailed.load(Ordering::Acquire)) {
+                        break;
+                    }
                     run_one(
                         index,
                         selected[index],
@@ -160,6 +251,9 @@ pub fn run_with(
                         },
                         &collected,
                         &secrets,
+                        &cancel,
+                        config.retries,
+                        config.bail.then_some(&bailed),
                     );
                 }
             });
@@ -167,7 +261,7 @@ pub fn run_with(
     });
 
     // A worker that panicked would have resumed its panic when the scope
-    // ended, so every slot is filled here.
+    // ended, so every started slot is filled here.
     let Collected {
         reports,
         mut bundle_errors,
@@ -178,14 +272,22 @@ pub fn run_with(
     // in which the workers happened to fail writing them.
     bundle_errors.sort_by_key(|(index, _)| *index);
 
+    let finished_cases: Vec<CaseReport> = reports.into_iter().flatten().collect();
+    let not_run = selected.len().saturating_sub(finished_cases.len());
+    let interrupted = cancel.is_cancelled();
+    let did_bail = config.bail && bailed.load(Ordering::Acquire) && not_run > 0;
+
     let report = RunReport {
-        cases: reports.into_iter().flatten().collect(),
+        cases: finished_cases,
         filtered,
         duration: started.elapsed(),
         bundle_errors: bundle_errors
             .into_iter()
             .map(|(_, message)| message)
             .collect(),
+        interrupted,
+        bailed: did_bail,
+        not_run,
     };
     bus.emit(Event::RunFinished {
         summary: report.summary(),
@@ -235,7 +337,34 @@ struct BundleWriters<'a> {
     trace_steps: bool,
 }
 
-/// Runs one selected case and stores its report at its own position.
+/// Returns whether a finished case error is caused by invalid input and should
+/// never be retried under `--retries`.
+fn is_non_retryable(report: &CaseReport) -> bool {
+    if report
+        .error
+        .as_ref()
+        .is_some_and(|problem| problem.kind == ProblemKind::InvalidInput)
+    {
+        return true;
+    }
+    report
+        .steps
+        .iter()
+        .chain(&report.finally)
+        .filter(|step| step.status != StepStatus::Skipped)
+        .any(|step| {
+            step.error
+                .as_ref()
+                .is_some_and(|problem| problem.kind == ProblemKind::InvalidInput)
+        })
+}
+
+/// Runs one selected case (retrying after full teardown when `retries > 0`)
+/// and stores its report at its own position.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "worker dispatch carries independent writers, shared collectors, cancellation, retry, and bail controls"
+)]
 fn run_one(
     index: usize,
     loaded: &LoadedCase,
@@ -244,25 +373,56 @@ fn run_one(
     writers: BundleWriters<'_>,
     collected: &Mutex<Collected>,
     secrets: &Mutex<&mut Secrets>,
+    cancel: &CancelToken,
+    retries: usize,
+    bail_flag: Option<&AtomicBool>,
 ) {
     bus.emit(Event::CaseStarted {
         case: index,
         name: loaded.case.name.clone(),
     });
-    let CaseRun {
+    let case_started = Instant::now();
+    let max_attempts = retries.saturating_add(1);
+    let mut attempt = 0usize;
+    let mut final_run: Option<CaseRun> = None;
+
+    while attempt < max_attempts {
+        attempt += 1;
+        let run = run_case(
+            index,
+            loaded,
+            registry,
+            bus,
+            secrets,
+            writers.failures.is_some(),
+            writers.record.is_some(),
+            writers.trace_steps,
+            cancel,
+        );
+        let should_retry = attempt < max_attempts
+            && run.report.status != CaseStatus::Passed
+            && !cancel.is_cancelled()
+            && !is_non_retryable(&run.report);
+        final_run = Some(run);
+        if !should_retry {
+            break;
+        }
+    }
+
+    let Some(CaseRun {
         mut report,
         evidence,
         step_traces,
-    } = run_case(
-        index,
-        loaded,
-        registry,
-        bus,
-        secrets,
-        writers.failures.is_some(),
-        writers.record.is_some(),
-        writers.trace_steps,
-    );
+    }) = final_run
+    else {
+        return;
+    };
+    report.attempts = attempt;
+    report.flaky = attempt > 1 && report.status == CaseStatus::Passed;
+    if attempt > 1 {
+        report.duration = case_started.elapsed();
+    }
+
     if report.status != CaseStatus::Passed
         && let Some(writer) = writers.failures
     {
@@ -298,6 +458,12 @@ fn run_one(
         ) {
             lock(collected).bundle_errors.push((index, message));
         }
+    }
+    if report.status != CaseStatus::Passed
+        && !cancel.is_cancelled()
+        && let Some(flag) = bail_flag
+    {
+        flag.store(true, Ordering::Release);
     }
     bus.emit(Event::CaseFinished {
         case: index,
@@ -612,9 +778,16 @@ struct CaseRun {
     step_traces: Vec<StepTrace>,
 }
 
+fn interrupted_problem() -> Problem {
+    Problem {
+        kind: ProblemKind::Execution,
+        message: "run interrupted by signal".to_string(),
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
-    reason = "evidence flags reflect independent failure, record, and trace options"
+    reason = "evidence flags and cancellation token reflect independent failure, record, trace, and signal options"
 )]
 fn run_case(
     index: usize,
@@ -625,6 +798,7 @@ fn run_case(
     collect_failure_evidence: bool,
     collect_passing_evidence: bool,
     collect_step_evidence: bool,
+    cancel: &CancelToken,
 ) -> CaseRun {
     let started = Instant::now();
     let mut vars = loaded.case.vars.clone();
@@ -649,9 +823,22 @@ fn run_case(
         registry,
         bus,
         secrets,
+        cancel: Some(cancel),
+    };
+    let finally_ctx = StepContext {
+        case_index: index,
+        registry,
+        bus,
+        secrets,
+        // `finally` steps must run even after the first Ctrl+C so cleanup
+        // tears down external state cleanly before sessions close.
+        cancel: None,
     };
 
     for (position, step) in loaded.case.steps.iter().enumerate() {
+        if stopped.is_none() && cancel.is_cancelled() {
+            stopped = Some(interrupted_problem());
+        }
         if stopped.is_some() {
             steps.push(StepReport {
                 name: step.action.clone(),
@@ -705,7 +892,7 @@ fn run_case(
     let mut finally_error: Option<Problem> = None;
     for (position, step) in loaded.case.finally.iter().enumerate() {
         let (report, problem) = run_one_step(
-            &ctx,
+            &finally_ctx,
             loaded.case.steps.len() + position,
             step,
             &mut vars,
@@ -790,6 +977,8 @@ fn run_case(
             bundle: None,
             local_only,
             local_only_reason,
+            attempts: 1,
+            flaky: false,
         },
         evidence,
         step_traces,
@@ -802,6 +991,7 @@ struct StepContext<'a, 'b> {
     registry: &'a Registry,
     bus: &'a EventBus,
     secrets: &'a Mutex<&'b mut Secrets>,
+    cancel: Option<&'a CancelToken>,
 }
 
 /// Runs one step from `steps` or `finally`, emitting events and returning its
@@ -840,6 +1030,7 @@ fn run_one_step(
         ctx.secrets,
         observations,
         sessions,
+        ctx.cancel,
         &mut report.args,
         &mut report.saved,
     ) {
@@ -870,8 +1061,10 @@ fn run_one_step(
     // An optional step that ran (or could not expand an un-saved variable)
     // is allowed to be absent: it becomes `skipped` and the case continues.
     // The problem stays in the report so a reader still sees why. Only an
-    // environment or input error means the case cannot go on.
-    let skipped = apply_optional_skip(&mut report, step.optional);
+    // environment or input error (or cooperative signal interruption) means
+    // the case cannot go on.
+    let interrupted = ctx.cancel.is_some_and(CancelToken::is_cancelled);
+    let skipped = !interrupted && apply_optional_skip(&mut report, step.optional);
 
     report.duration = step_started.elapsed();
     ctx.bus.emit(Event::StepFinished {
@@ -981,6 +1174,7 @@ fn execute_step(
     secrets: &Mutex<&mut Secrets>,
     observations: &mut [ObservationSlot],
     sessions: &mut Sessions,
+    cancel: Option<&CancelToken>,
     resolved_args: &mut Option<Value>,
     saved_vars: &mut BTreeMap<String, String>,
 ) -> Result<(Value, Vec<AssertionReport>), Problem> {
@@ -1026,6 +1220,9 @@ fn execute_step(
     let deadline = Instant::now().checked_add(Duration::from_millis(policy.timeout_ms));
     let interval = Duration::from_millis(policy.interval_ms);
     loop {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(interrupted_problem());
+        }
         match run_attempt(&definition, &args, observations, sessions) {
             Ok(result) => {
                 let until_assertions = evaluate_all(&policy.until, &result);
@@ -1039,19 +1236,70 @@ fn execute_step(
                     }
                     return Ok((result, assertions));
                 }
-                if !wait_before_next_attempt(deadline, interval) {
-                    return Ok((result, until_assertions));
+                match wait_before_next_attempt_cancelable(deadline, interval, cancel) {
+                    RetryWait::Continue => {}
+                    RetryWait::Expired => return Ok((result, until_assertions)),
+                    RetryWait::Cancelled => return Err(interrupted_problem()),
                 }
             }
             Err(problem) => {
-                if matches!(problem.kind, ProblemKind::Execution | ProblemKind::Timeout)
-                    && wait_before_next_attempt(deadline, interval)
-                {
-                    continue;
+                if matches!(problem.kind, ProblemKind::Execution | ProblemKind::Timeout) {
+                    match wait_before_next_attempt_cancelable(deadline, interval, cancel) {
+                        RetryWait::Continue => continue,
+                        RetryWait::Expired => return Err(problem),
+                        RetryWait::Cancelled => return Err(interrupted_problem()),
+                    }
                 }
                 return Err(problem);
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryWait {
+    Continue,
+    Expired,
+    Cancelled,
+}
+
+fn wait_before_next_attempt_cancelable(
+    deadline: Option<Instant>,
+    interval: Duration,
+    cancel: Option<&CancelToken>,
+) -> RetryWait {
+    let Some(token) = cancel else {
+        return if wait_before_next_attempt(deadline, interval) {
+            RetryWait::Continue
+        } else {
+            RetryWait::Expired
+        };
+    };
+    if token.is_cancelled() {
+        return RetryWait::Cancelled;
+    }
+    if let Some(deadline) = deadline
+        && deadline.saturating_duration_since(Instant::now()) <= interval
+    {
+        return RetryWait::Expired;
+    }
+    let wake_at = Instant::now() + interval;
+    loop {
+        if token.is_cancelled() {
+            return RetryWait::Cancelled;
+        }
+        let now = Instant::now();
+        if now >= wake_at {
+            break;
+        }
+        std::thread::sleep((wake_at - now).min(CANCEL_POLL_SLICE));
+    }
+    if token.is_cancelled() {
+        RetryWait::Cancelled
+    } else if deadline.is_none_or(|deadline| Instant::now() < deadline) {
+        RetryWait::Continue
+    } else {
+        RetryWait::Expired
     }
 }
 
@@ -1405,6 +1653,7 @@ impl<'a> CaseStepRunner<'a> {
             registry: self.registry,
             bus: &self.bus,
             secrets: &secrets_mutex,
+            cancel: None,
         };
         run_one_step(
             &ctx,
@@ -4312,5 +4561,375 @@ mod tests {
             vars.get("obs_line").map(String::as_str),
             Some("observed-ok s3cr3t-obs")
         );
+    }
+
+    #[test]
+    fn cancel_token_skips_remaining_steps_runs_finally_and_closes_sessions_in_reverse() {
+        use crate::core::session::Session;
+        use std::sync::OnceLock;
+
+        static EVENTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+        static TOKEN: OnceLock<Mutex<Option<CancelToken>>> = OnceLock::new();
+        let events = EVENTS.get_or_init(|| Mutex::new(Vec::new()));
+        lock(events).clear();
+
+        struct OrderedSession(&'static str);
+        impl Session for OrderedSession {
+            fn close(&mut self) -> Result<(), String> {
+                lock(EVENTS.get().expect("events")).push(format!("close:{}", self.0));
+                Ok(())
+            }
+        }
+
+        let cancel = CancelToken::new();
+        *lock(TOKEN.get_or_init(|| Mutex::new(None))) = Some(cancel.clone());
+
+        let mut registry = Registry::new();
+        registry
+            .register(StepDefinition {
+                name: "test.open_and_cancel",
+                description: "opens two sessions and cancels the token",
+                args_schema: json!({"type": "object"}),
+                validate: |_| Ok(()),
+                check_retry: crate::core::registry::disallow_retry,
+                lint_warnings: crate::core::registry::no_lint_warnings,
+                run: |_args, sessions| {
+                    let _ = sessions
+                        .get_or_create("first", || Ok(OrderedSession("first")))
+                        .map_err(StepError::Environment)?;
+                    let _ = sessions
+                        .get_or_create("second", || Ok(OrderedSession("second")))
+                        .map_err(StepError::Environment)?;
+                    lock(EVENTS.get().expect("events")).push("step:first".to_string());
+                    if let Some(tok) = lock(TOKEN.get().expect("token")).as_ref() {
+                        tok.cancel();
+                    }
+                    Ok(json!({ "ok": true }))
+                },
+            })
+            .expect("register open_and_cancel");
+        registry
+            .register(StepDefinition {
+                name: "test.never_runs",
+                description: "must be skipped after cancellation",
+                args_schema: json!({"type": "object"}),
+                validate: |_| Ok(()),
+                check_retry: crate::core::registry::disallow_retry,
+                lint_warnings: crate::core::registry::no_lint_warnings,
+                run: |_args, _sessions| {
+                    lock(EVENTS.get().expect("events")).push("step:never_runs".to_string());
+                    Ok(json!({ "ok": true }))
+                },
+            })
+            .expect("register never_runs");
+        registry
+            .register(StepDefinition {
+                name: "test.cleanup",
+                description: "finally cleanup step",
+                args_schema: json!({"type": "object"}),
+                validate: |_| Ok(()),
+                check_retry: crate::core::registry::disallow_retry,
+                lint_warnings: crate::core::registry::no_lint_warnings,
+                run: |_args, _sessions| {
+                    lock(EVENTS.get().expect("events")).push("finally:cleanup".to_string());
+                    Ok(json!({ "cleaned": true }))
+                },
+            })
+            .expect("register cleanup");
+
+        let case_a = load_case_text(
+            "cases/a.yaml",
+            "name: First\nsteps:\n  - test.open_and_cancel: {}\n  - test.never_runs: {}\nfinally:\n  - test.cleanup: {}\n",
+        );
+        let case_b = load_case_text(
+            "cases/b.yaml",
+            "name: Second\nsteps:\n  - test.never_runs: {}\n",
+        );
+        let outcome = run_configured(
+            &[case_a, case_b],
+            &registry,
+            &EventBus::new(),
+            RecordWriters::default(),
+            &Filters::default(),
+            &mut Secrets::new(),
+            &RunConfig {
+                jobs: 1,
+                bail: false,
+                retries: 2,
+                cancel: Some(cancel),
+            },
+        );
+
+        assert_eq!(outcome.exit_code(), crate::exit::ExitCode::Interrupted);
+        let RunOutcome::Completed(report) = outcome else {
+            panic!("expected completed interrupted report");
+        };
+        assert!(report.interrupted);
+        assert_eq!(report.cases.len(), 1, "second queued case must not start");
+        assert_eq!(report.not_run, 1);
+        assert_eq!(
+            report.cases[0].attempts, 1,
+            "interruption must not trigger retries"
+        );
+        assert_eq!(report.cases[0].status, CaseStatus::Error);
+        assert_eq!(report.cases[0].steps[0].status, StepStatus::Passed);
+        assert_eq!(report.cases[0].steps[1].status, StepStatus::Skipped);
+        assert_eq!(report.cases[0].finally[0].status, StepStatus::Passed);
+        assert_eq!(
+            *lock(events),
+            vec![
+                "step:first".to_string(),
+                "finally:cleanup".to_string(),
+                "close:second".to_string(),
+                "close:first".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn cancel_token_interrupts_retry_polling_promptly() {
+        let mut registry = Registry::new();
+        registry
+            .register(StepDefinition {
+                name: "test.poll",
+                description: "always returns pending",
+                args_schema: json!({"type": "object"}),
+                validate: |_| Ok(()),
+                check_retry: crate::core::registry::allow_retry,
+                lint_warnings: crate::core::registry::no_lint_warnings,
+                run: |_args, _sessions| Ok(json!({ "ready": false })),
+            })
+            .expect("register poll");
+
+        let case = load_case_text(
+            "cases/poll.yaml",
+            "name: Poll\nsteps:\n  - test.poll: {}\n    retry:\n      timeout_ms: 10000\n      interval_ms: 5000\n      until:\n        - path: $.ready\n          equals: true\n",
+        );
+        let cancel = CancelToken::new();
+        let bg = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            bg.cancel();
+        });
+
+        let started = Instant::now();
+        let outcome = run_configured(
+            &[case],
+            &registry,
+            &EventBus::new(),
+            RecordWriters::default(),
+            &Filters::default(),
+            &mut Secrets::new(),
+            &RunConfig {
+                jobs: 1,
+                bail: false,
+                retries: 0,
+                cancel: Some(cancel),
+            },
+        );
+        let elapsed = started.elapsed();
+        handle.join().expect("join background cancel thread");
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "cancel should wake retry polling promptly, took {elapsed:?}"
+        );
+        assert_eq!(outcome.exit_code(), crate::exit::ExitCode::Interrupted);
+        let RunOutcome::Completed(report) = outcome else {
+            panic!("expected completed report");
+        };
+        assert!(report.interrupted);
+        assert_eq!(report.cases[0].status, CaseStatus::Error);
+    }
+
+    #[test]
+    fn bail_stops_scheduling_queued_cases_and_tracks_not_run() {
+        let mut registry = Registry::new();
+        registry
+            .register(StepDefinition {
+                name: "test.check",
+                description: "returns pass argument",
+                args_schema: json!({"type": "object"}),
+                validate: |_| Ok(()),
+                check_retry: crate::core::registry::disallow_retry,
+                lint_warnings: crate::core::registry::no_lint_warnings,
+                run: |args, _sessions| Ok(json!({ "ok": args["ok"] })),
+            })
+            .expect("register check");
+
+        let c1 = load_case_text(
+            "cases/1.yaml",
+            "name: FailFirst\nsteps:\n  - test.check: { ok: false }\n    expect:\n      - path: $.ok\n        equals: true\n",
+        );
+        let c2 = load_case_text(
+            "cases/2.yaml",
+            "name: SkippedSecond\nsteps:\n  - test.check: { ok: true }\n    expect:\n      - path: $.ok\n        equals: true\n",
+        );
+        let c3 = load_case_text(
+            "cases/3.yaml",
+            "name: SkippedThird\nsteps:\n  - test.check: { ok: true }\n    expect:\n      - path: $.ok\n        equals: true\n",
+        );
+
+        let outcome = run_configured(
+            &[c1, c2, c3],
+            &registry,
+            &EventBus::new(),
+            RecordWriters::default(),
+            &Filters::default(),
+            &mut Secrets::new(),
+            &RunConfig {
+                jobs: 1,
+                bail: true,
+                retries: 0,
+                cancel: None,
+            },
+        );
+        assert_eq!(outcome.exit_code(), crate::exit::ExitCode::TestFailure);
+        let RunOutcome::Completed(report) = outcome else {
+            panic!("expected completed report");
+        };
+        assert!(report.bailed);
+        assert!(!report.interrupted);
+        assert_eq!(report.cases.len(), 1);
+        assert_eq!(report.not_run, 2);
+        assert_eq!(report.summary().not_run, 2);
+    }
+
+    #[test]
+    fn retries_recover_flaky_case_after_clean_teardown_and_skip_invalid_input() {
+        use crate::core::session::Session;
+        use std::sync::OnceLock;
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static CLOSES: AtomicUsize = AtomicUsize::new(0);
+        static INVALID_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static LOCK_GUARD: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = lock(LOCK_GUARD.get_or_init(|| Mutex::new(())));
+        CALLS.store(0, Ordering::SeqCst);
+        CLOSES.store(0, Ordering::SeqCst);
+        INVALID_CALLS.store(0, Ordering::SeqCst);
+
+        struct CountingSession;
+        impl Session for CountingSession {
+            fn close(&mut self) -> Result<(), String> {
+                CLOSES.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let mut registry = Registry::new();
+        registry
+            .register(StepDefinition {
+                name: "test.flaky",
+                description: "fails first attempt and passes second",
+                args_schema: json!({"type": "object"}),
+                validate: |_| Ok(()),
+                check_retry: crate::core::registry::disallow_retry,
+                lint_warnings: crate::core::registry::no_lint_warnings,
+                run: |_args, sessions| {
+                    let _ = sessions
+                        .get_or_create("counting", || Ok(CountingSession))
+                        .map_err(StepError::Environment)?;
+                    let attempt = CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+                    Ok(json!({ "ok": attempt >= 2 }))
+                },
+            })
+            .expect("register flaky");
+        registry
+            .register(StepDefinition {
+                name: "test.invalid_runtime",
+                description: "returns InvalidArguments at runtime",
+                args_schema: json!({"type": "object"}),
+                validate: |_| Ok(()),
+                check_retry: crate::core::registry::disallow_retry,
+                lint_warnings: crate::core::registry::no_lint_warnings,
+                run: |_args, _sessions| {
+                    INVALID_CALLS.fetch_add(1, Ordering::SeqCst);
+                    Err(StepError::InvalidArguments("bad runtime arg".to_string()))
+                },
+            })
+            .expect("register invalid_runtime");
+
+        let flaky_case = load_case_text(
+            "cases/flaky.yaml",
+            "name: Flaky\nsteps:\n  - test.flaky: {}\n    expect:\n      - path: $.ok\n        equals: true\n",
+        );
+        let follow_up = load_case_text(
+            "cases/follow.yaml",
+            "name: FollowUp\nsteps:\n  - test.flaky: {}\n    expect:\n      - path: $.ok\n        equals: true\n",
+        );
+
+        let outcome = run_configured(
+            &[flaky_case, follow_up],
+            &registry,
+            &EventBus::new(),
+            RecordWriters::default(),
+            &Filters::default(),
+            &mut Secrets::new(),
+            &RunConfig {
+                jobs: 1,
+                bail: true,
+                retries: 2,
+                cancel: None,
+            },
+        );
+        assert_eq!(outcome.exit_code(), crate::exit::ExitCode::Success);
+        let RunOutcome::Completed(report) = outcome else {
+            panic!("expected completed report");
+        };
+        assert!(!report.bailed, "recovered flaky case must not trigger bail");
+        assert_eq!(report.not_run, 0);
+        assert_eq!(report.cases[0].status, CaseStatus::Passed);
+        assert_eq!(report.cases[0].attempts, 2);
+        assert!(report.cases[0].flaky);
+        assert_eq!(report.cases[1].status, CaseStatus::Passed);
+        assert_eq!(report.cases[1].attempts, 1);
+        assert!(!report.cases[1].flaky);
+        assert_eq!(report.summary().cases_passed, 2);
+        assert_eq!(report.summary().cases_flaky, 1);
+        assert_eq!(
+            CLOSES.load(Ordering::SeqCst),
+            3,
+            "every attempt must close its own session cleanly"
+        );
+
+        let invalid_case = load_case_text(
+            "cases/invalid.yaml",
+            "name: Invalid\nsteps:\n  - test.invalid_runtime: {}\n",
+        );
+        let invalid_outcome = run_configured(
+            &[invalid_case],
+            &registry,
+            &EventBus::new(),
+            RecordWriters::default(),
+            &Filters::default(),
+            &mut Secrets::new(),
+            &RunConfig {
+                jobs: 1,
+                bail: false,
+                retries: 3,
+                cancel: None,
+            },
+        );
+        assert_eq!(
+            invalid_outcome.exit_code(),
+            crate::exit::ExitCode::InvalidCase
+        );
+        let RunOutcome::Completed(invalid_report) = invalid_outcome else {
+            panic!("expected completed report");
+        };
+        assert_eq!(invalid_report.cases[0].attempts, 1);
+        assert_eq!(INVALID_CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    fn load_case_text(path: &str, yaml: &str) -> LoadedCase {
+        let parsed = case::parse(yaml).expect("test case YAML must parse");
+        LoadedCase {
+            path: std::path::PathBuf::from(path),
+            case_sha256: None,
+            source_yaml: Some(yaml.to_string()),
+            overridden_vars: Vec::new(),
+            case: parsed,
+        }
     }
 }
