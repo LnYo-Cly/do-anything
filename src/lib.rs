@@ -8,6 +8,7 @@
 pub mod browser_bridge;
 pub mod compare;
 pub mod core;
+pub mod doctor;
 pub mod drivers;
 pub mod exit;
 #[cfg(feature = "mcp")]

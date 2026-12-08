@@ -2837,6 +2837,13 @@ fn parse_devtools_active_port(text: &str) -> Option<(u16, String)> {
 }
 
 /// The browser executable to start.
+/// Resolves the Chrome/Chromium executable path using `DA_CHROME`, standard
+/// install paths, and `PATH` without launching a browser process.
+pub(crate) fn probe_browser() -> Result<PathBuf, String> {
+    find_browser()
+}
+
+/// Finds the Chrome or Chromium binary on the machine.
 ///
 /// `DA_CHROME` wins, then the usual install locations, then the program names
 /// on `PATH`. Every failure names `DA_CHROME`, because that is the one thing the

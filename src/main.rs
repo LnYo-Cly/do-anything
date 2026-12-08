@@ -20,6 +20,7 @@ use do_anything::core::runner;
 use do_anything::core::schema;
 use do_anything::core::secrets::Secrets;
 use do_anything::core::strength::{self, StrengthCheck};
+use do_anything::doctor::{self, DoctorCheckName, DoctorOptions};
 use do_anything::drivers;
 use do_anything::exit::ExitCode as DaExitCode;
 use do_anything::record;
@@ -217,6 +218,12 @@ struct RunArgs {
     /// Executes each selected case N times to classify flaky cases. Defaults to 1.
     #[arg(long, value_name = "N", default_value_t = 1, value_parser = parse_repeat)]
     repeat: usize,
+    /// Write a compact, secret-redacted Markdown summary to `FILE`.
+    #[arg(long, value_name = "FILE")]
+    summary_md: Option<PathBuf>,
+    /// Optional report URL or path prefix used for `#case=<n>&step=last-error` links inside `--summary-md`.
+    #[arg(long, value_name = "LINK")]
+    report_link: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -240,6 +247,27 @@ struct ReportArgs {
     /// Do not embed screenshots.
     #[arg(long)]
     shareable: bool,
+    /// Write a compact, secret-redacted Markdown summary alongside the HTML report.
+    #[arg(long, value_name = "FILE")]
+    summary_md: Option<PathBuf>,
+    /// Optional report URL or path prefix used for `#case=<n>&step=last-error` links inside `--summary-md`.
+    #[arg(long, value_name = "LINK")]
+    report_link: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct DoctorArgs {
+    /// Limit diagnostics to one or more areas (`drivers`, `browser`, `android`, `desktop`, `ocr`, `model`).
+    #[arg(long = "check", value_name = "AREA")]
+    checks: Vec<String>,
+    /// Explicitly issue a minimal model/hook connectivity probe (default `da doctor` is offline and 0-token).
+    #[arg(long)]
+    verify_model: bool,
+    /// Maximum runtime for `--verify-model` in milliseconds. Defaults to 30000.
+    #[arg(long, value_name = "MS", default_value_t = DEFAULT_HOOK_TIMEOUT_MS)]
+    timeout_ms: u64,
+    #[command(flatten)]
+    model: ModelStartArgs,
 }
 
 #[derive(Debug, Args)]
@@ -439,6 +467,8 @@ enum Command {
     BrowserBridge(Box<BrowserBridgeArgs>),
     /// Print the JSON Schema for the case file format.
     Schema,
+    /// Diagnose compiled drivers, local browser/device/OCR tooling, and optional model connectivity.
+    Doctor(Box<DoctorArgs>),
     /// Check for or install a verified `da` release from GitHub Releases.
     Update(Box<UpdateArgs>),
     /// Serve the Model Context Protocol on standard input and output.
@@ -912,6 +942,8 @@ fn run_main() -> ExitCode {
             &args.directory,
             args.output_file,
             args.shareable,
+            args.summary_md,
+            args.report_link,
         ),
         Command::Lint(args) => dispatch_lint(default_output, &registry, *args),
         Command::Repair(args) => dispatch_repair(default_output, &registry, *args),
@@ -923,6 +955,7 @@ fn run_main() -> ExitCode {
         #[cfg(feature = "live-preview")]
         Command::BrowserBridge(args) => dispatch_browser_bridge(default_output, *args),
         Command::Schema => print_schema(&registry, default_output),
+        Command::Doctor(args) => dispatch_doctor(default_output, *args),
         Command::Update(args) => dispatch_update(default_output, *args),
         #[cfg(feature = "mcp")]
         Command::Mcp(args) => dispatch_mcp(&registry, &activated_plugins, *args),
@@ -1151,8 +1184,38 @@ fn dispatch_run(default_output: OutputFormat, registry: &Registry, args: RunArgs
             bail: args.bail,
             retries: args.retries,
             repeat: args.repeat,
+            summary_md: args.summary_md,
+            report_link: args.report_link,
         },
     )
+}
+
+fn dispatch_doctor(default_output: OutputFormat, args: DoctorArgs) -> ExitCode {
+    if args.timeout_ms == 0 {
+        return usage_error("`--timeout-ms` must be greater than 0");
+    }
+    let mut checks = Vec::with_capacity(args.checks.len());
+    for raw in &args.checks {
+        match DoctorCheckName::parse(raw) {
+            Ok(check) => checks.push(check),
+            Err(message) => return usage_error(&message),
+        }
+    }
+    let resolved = match args.model.resolve() {
+        Ok(models) => models,
+        Err(message) => return usage_error(&message),
+    };
+    let report = doctor::run_doctor(&DoctorOptions {
+        checks,
+        verify_model: args.verify_model,
+        timeout_ms: args.timeout_ms,
+        model: resolved.model,
+        model_hook: resolved.hook,
+    });
+    let rendered = doctor::render_doctor(&report, default_output.into());
+    let _ = write_stdout(&rendered.stdout);
+    let _ = write_stderr(&rendered.stderr);
+    report.exit_code.into()
 }
 
 fn dispatch_lint(default_output: OutputFormat, registry: &Registry, args: LintArgs) -> ExitCode {
@@ -2250,6 +2313,8 @@ struct RunOptions {
     bail: bool,
     retries: usize,
     repeat: usize,
+    summary_md: Option<PathBuf>,
+    report_link: Option<String>,
 }
 
 /// Registers a cross-platform `Ctrl+C`/`SIGTERM` handler that triggers
@@ -2278,7 +2343,22 @@ fn run(format: OutputFormat, registry: &Registry, options: RunOptions) -> ExitCo
     let cancel = install_interrupt_handler();
     if options.repeat <= 1 {
         let mut secrets = Secrets::new();
-        let outcome = execute(registry, &options, &mut secrets, &cancel);
+        let mut outcome = execute(registry, &options, &mut secrets, &cancel);
+        if let Some(summary_path) = &options.summary_md {
+            let link = options
+                .report_link
+                .as_deref()
+                .or_else(|| options.record.as_ref().map(|_| "report.html"));
+            let md = output::render_run_summary_markdown(&outcome, &secrets, link);
+            if let Err(message) = write_markdown_summary(summary_path, &md) {
+                match &mut outcome {
+                    RunOutcome::Completed(report) => report.bundle_errors.push(message),
+                    _ => {
+                        let _ = write_stderr(&format!("error: {message}\n"));
+                    }
+                }
+            }
+        }
         let rendered = output::render(&outcome, format.into(), &secrets);
         // A write error must not replace the run's exit code. The common case is a
         // reader that exits early, such as `head` or `jq`; there is usually nowhere
@@ -2452,12 +2532,33 @@ fn compare(
     }
 }
 
+fn write_markdown_summary(path: &std::path::Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "could not create summary directory `{}`: {error}",
+                do_anything::core::paths::display(parent)
+            )
+        })?;
+    }
+    std::fs::write(path, content.as_bytes()).map_err(|error| {
+        format!(
+            "could not write summary `{}`: {error}",
+            do_anything::core::paths::display(path)
+        )
+    })
+}
+
 /// Renders one recorded directory and reports where it was written.
 fn report(
     format: OutputFormat,
     directory: &std::path::Path,
     output_file: Option<PathBuf>,
     shareable: bool,
+    summary_md: Option<PathBuf>,
+    report_link: Option<String>,
 ) -> ExitCode {
     let report = match html_report::build(directory, shareable) {
         Ok(report) => report,
@@ -2470,6 +2571,18 @@ fn report(
     if let Err(error) = report.write(&path) {
         let _ = write_stderr(&format!("error: {}\n", error.message()));
         return error.exit_code().into();
+    }
+    if let Some(summary_path) = summary_md {
+        let default_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("report.html");
+        let link = report_link.as_deref().unwrap_or(default_name);
+        let md = report.summary_markdown(Some(link));
+        if let Err(message) = write_markdown_summary(&summary_path, &md) {
+            let _ = write_stderr(&format!("error: {message}\n"));
+            return DaExitCode::Environment.into();
+        }
     }
     let rendered = output::render_report(report.summary(), &path, format.into());
     let _ = write_stdout(&rendered.stdout);

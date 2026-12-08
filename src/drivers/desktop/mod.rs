@@ -9,7 +9,7 @@
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
-mod ocr;
+pub(crate) mod ocr;
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod unsupported;
 mod vision;

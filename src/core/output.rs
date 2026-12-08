@@ -58,6 +58,233 @@ pub struct ReportSummary {
     pub bytes: usize,
 }
 
+/// Compact per-case row used when rendering Markdown summaries from recorded reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryCaseRow {
+    /// 1-based position in the report, matching `#case=<position>`.
+    pub position: usize,
+    /// Case name.
+    pub name: String,
+    /// Normalized display path of the case file.
+    pub file: String,
+    /// Status string (`passed`, `failed`, `error`).
+    pub status: String,
+    /// Number of attempts executed (`1` for normal single-attempt runs).
+    pub attempts: usize,
+    /// Whether the case passed only on a subsequent retry.
+    pub flaky: bool,
+    /// Concise first failure or error message, if any.
+    pub detail: Option<String>,
+}
+
+/// Renders a compact, secret-redacted Markdown summary for a [`RunOutcome`].
+///
+/// Suitable for GitHub Actions job summaries, PR comments, and agent reads.
+pub fn render_run_summary_markdown(
+    outcome: &RunOutcome,
+    secrets: &Secrets,
+    report_link: Option<&str>,
+) -> String {
+    let mut md = String::new();
+    match outcome {
+        RunOutcome::Rejected { errors } => {
+            md.push_str("## do-anything Summary — REJECTED\n\n");
+            md.push_str(&format!(
+                "Validation rejected **{}** {} before execution.\n\n",
+                errors.len(),
+                noun(errors.len(), "error", "errors")
+            ));
+            md.push_str("| File | Kind | Message |\n| --- | --- | --- |\n");
+            for error in errors {
+                md.push_str(&format!(
+                    "| `{}` | `{}` | {} |\n",
+                    escape_md_cell(&paths::display(&error.file)),
+                    escape_md_cell(error.kind.as_str()),
+                    escape_md_cell(&first_line(&error.message)),
+                ));
+            }
+        }
+        RunOutcome::NoMatch { message } => {
+            md.push_str("## do-anything Summary — NO MATCH\n\n");
+            md.push_str(&format!("{}\n", first_line(message)));
+        }
+        RunOutcome::Completed(report) => {
+            let summary = report.summary();
+            let verdict = if report.interrupted {
+                "INTERRUPTED"
+            } else if outcome.is_ok() {
+                if summary.cases_flaky > 0 {
+                    "PASS (FLAKY)"
+                } else {
+                    "PASS"
+                }
+            } else if report.bailed {
+                "FAIL (BAILED)"
+            } else {
+                "FAIL"
+            };
+            md.push_str(&format!("## do-anything Summary — {verdict}\n\n"));
+            md.push_str(
+                "| Cases | Passed | Flaky | Failed | Errors | Filtered | Not run | Duration |\n",
+            );
+            md.push_str("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+            md.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} | {} | {} ms |\n",
+                summary.cases,
+                summary.cases_passed,
+                summary.cases_flaky,
+                summary.cases_failed,
+                summary.cases_errored,
+                summary.filtered,
+                summary.not_run,
+                millis(report.duration),
+            ));
+
+            let rows: Vec<SummaryCaseRow> = report
+                .cases
+                .iter()
+                .enumerate()
+                .filter(|(_, case)| case.status != CaseStatus::Passed || case.flaky)
+                .map(|(idx, case)| SummaryCaseRow {
+                    position: idx + 1,
+                    name: case.name.clone(),
+                    file: paths::display(&case.file),
+                    status: case.status.as_str().to_string(),
+                    attempts: case.attempts,
+                    flaky: case.flaky,
+                    detail: case_summary_detail(case),
+                })
+                .collect();
+            append_summary_rows(&mut md, &rows, report_link);
+        }
+    }
+    secrets.redact(&md)
+}
+
+/// Renders a compact Markdown summary from a rendered [`ReportSummary`] and its
+/// recorded case rows (already secret-redacted in recorded bundles).
+pub fn render_report_summary_markdown(
+    summary: &ReportSummary,
+    rows: &[SummaryCaseRow],
+    report_link: Option<&str>,
+) -> String {
+    let flaky_count = rows.iter().filter(|row| row.flaky).count();
+    let verdict = if summary.failed == 0 && summary.errored == 0 {
+        if flaky_count > 0 {
+            "PASS (FLAKY)"
+        } else {
+            "PASS"
+        }
+    } else {
+        "FAIL"
+    };
+    let mut md = String::new();
+    md.push_str(&format!("## do-anything Report Summary — {verdict}\n\n"));
+    md.push_str("| Cases | Passed | Flaky | Failed | Errors | Steps | Skipped |\n");
+    md.push_str("| ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+    md.push_str(&format!(
+        "| {} | {} | {} | {} | {} | {} | {} |\n",
+        summary.cases,
+        summary.passed,
+        flaky_count,
+        summary.failed,
+        summary.errored,
+        summary.steps,
+        summary.steps_skipped,
+    ));
+
+    let notable: Vec<SummaryCaseRow> = rows
+        .iter()
+        .filter(|row| row.status != "passed" || row.flaky)
+        .cloned()
+        .collect();
+    append_summary_rows(&mut md, &notable, report_link);
+    md
+}
+
+fn append_summary_rows(md: &mut String, rows: &[SummaryCaseRow], report_link: Option<&str>) {
+    if rows.is_empty() {
+        return;
+    }
+    let clean_link = report_link.map(str::trim).filter(|s| !s.is_empty());
+    md.push_str("\n### Failing & Flaky Cases\n\n");
+    if clean_link.is_some() {
+        md.push_str("| Status | Case | File | Detail | Report |\n");
+        md.push_str("| --- | --- | --- | --- | --- |\n");
+    } else {
+        md.push_str("| Status | Case | File | Detail |\n");
+        md.push_str("| --- | --- | --- | --- |\n");
+    }
+    for row in rows {
+        let badge = if row.flaky {
+            format!("FLAKY ({} attempts)", row.attempts)
+        } else if row.attempts > 1 {
+            format!("{} ({} attempts)", row.status.to_uppercase(), row.attempts)
+        } else {
+            row.status.to_uppercase()
+        };
+        let detail = row.detail.as_deref().unwrap_or("-");
+        if let Some(base) = clean_link {
+            let anchor = format!("#case={}&step=last-error", row.position);
+            let href = format!("{}{anchor}", base.trim_end_matches('#'));
+            md.push_str(&format!(
+                "| `{}` | {} | `{}` | {} | [Jump to failure]({}) |\n",
+                escape_md_cell(&badge),
+                escape_md_cell(&row.name),
+                escape_md_cell(&row.file),
+                escape_md_cell(detail),
+                escape_md_link(&href),
+            ));
+        } else {
+            md.push_str(&format!(
+                "| `{}` | {} | `{}` | {} |\n",
+                escape_md_cell(&badge),
+                escape_md_cell(&row.name),
+                escape_md_cell(&row.file),
+                escape_md_cell(detail),
+            ));
+        }
+    }
+}
+
+fn case_summary_detail(case: &CaseReport) -> Option<String> {
+    for step in case.steps.iter().chain(&case.finally) {
+        if step.status == StepStatus::Skipped {
+            continue;
+        }
+        if let Some(assertion) = step.assertions.iter().find(|a| !a.passed) {
+            return Some(format!("{}: {}", step.name, describe(assertion)));
+        }
+        if let Some(problem) = &step.error {
+            return Some(format!("{}: {}", step.name, first_line(&problem.message)));
+        }
+    }
+    if let Some(problem) = &case.error {
+        return Some(first_line(&problem.message));
+    }
+    if let Some(close_err) = case.close_errors.first() {
+        return Some(format!("close: {}", first_line(close_err)));
+    }
+    if case.flaky {
+        return Some(format!("passed on attempt {}", case.attempts));
+    }
+    None
+}
+
+fn first_line(text: &str) -> String {
+    text.lines().next().unwrap_or("").trim().to_string()
+}
+
+fn escape_md_cell(text: &str) -> String {
+    text.replace(['\r', '\n'], " ").replace('|', "\\|")
+}
+
+fn escape_md_link(href: &str) -> String {
+    href.replace(' ', "%20")
+        .replace('(', "%28")
+        .replace(')', "%29")
+}
+
 /// Renders the result of `da report`.
 pub fn render_report(summary: &ReportSummary, path: &std::path::Path, format: Format) -> Rendered {
     match format {
@@ -2232,5 +2459,60 @@ mod tests {
         assert!(value["summary"].get("not_run").is_none());
         assert!(value["cases"][0].get("attempts").is_none());
         assert!(value["cases"][0].get("flaky").is_none());
+    }
+
+    #[test]
+    fn run_summary_markdown_redacts_secrets_escapes_pipes_and_links_failures() {
+        let RunOutcome::Completed(mut report) = failing_outcome() else {
+            panic!("fixture must be completed");
+        };
+        report.cases[0].name = "Login | s3cr3t-token".to_string();
+        let mut secrets = Secrets::new();
+        secrets.record("s3cr3t-token");
+        let outcome = RunOutcome::Completed(report);
+
+        let md = render_run_summary_markdown(&outcome, &secrets, Some("evidence/report.html"));
+        assert!(!md.contains("s3cr3t-token"), "secret leaked in {md}");
+        assert!(md.contains("## do-anything Summary — FAIL"), "{md}");
+        assert!(md.contains("Login \\| ***"), "{md}");
+        assert!(
+            md.contains("[Jump to failure](evidence/report.html#case=1&step=last-error)"),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn report_summary_markdown_marks_flaky_and_omits_table_on_clean_pass() {
+        let clean = ReportSummary {
+            cases: 2,
+            passed: 2,
+            failed: 0,
+            errored: 0,
+            steps: 4,
+            steps_skipped: 0,
+            images_embedded: 0,
+            images_omitted: 0,
+            bytes: 1200,
+        };
+        let clean_md = render_report_summary_markdown(&clean, &[], Some("report.html"));
+        assert!(clean_md.contains("PASS"), "{clean_md}");
+        assert!(!clean_md.contains("Failing & Flaky Cases"), "{clean_md}");
+
+        let flaky_rows = vec![SummaryCaseRow {
+            position: 2,
+            name: "Checkout".to_string(),
+            file: "cases/checkout.yaml".to_string(),
+            status: "passed".to_string(),
+            attempts: 2,
+            flaky: true,
+            detail: Some("passed on attempt 2".to_string()),
+        }];
+        let flaky_md = render_report_summary_markdown(&clean, &flaky_rows, Some("report.html"));
+        assert!(flaky_md.contains("PASS (FLAKY)"), "{flaky_md}");
+        assert!(
+            flaky_md.contains("FLAKY (2 attempts)")
+                && flaky_md.contains("report.html#case=2&step=last-error"),
+            "{flaky_md}"
+        );
     }
 }

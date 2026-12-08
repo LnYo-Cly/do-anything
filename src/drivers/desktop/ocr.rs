@@ -55,6 +55,45 @@ pub struct OcrLine {
     pub words: Vec<OcrWord>,
 }
 
+/// Probes local zero-token OCR engine availability without executing a full OCR pass.
+pub(crate) fn probe_local_ocr() -> (bool, String) {
+    #[cfg(windows)]
+    {
+        use windows::Media::Ocr::OcrEngine;
+        if OcrEngine::TryCreateFromUserProfileLanguages().is_ok() {
+            let langs = available_windows_ocr_languages();
+            return (
+                true,
+                format!("Windows native WinRT OCR available (languages: [{langs}])"),
+            );
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if std::path::Path::new("/usr/bin/osascript").is_file() {
+            return (
+                true,
+                "macOS Apple Vision OCR available via /usr/bin/osascript".to_string(),
+            );
+        }
+    }
+    match Command::new("tesseract").arg("--version").output() {
+        Ok(out) if out.status.success() => {
+            let first = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("tesseract")
+                .trim()
+                .to_string();
+            (true, format!("tesseract CLI available ({first})"))
+        }
+        _ => (
+            false,
+            "no local OCR engine detected (install Windows OCR language pack, macOS Vision, or `tesseract` on PATH)".to_string(),
+        ),
+    }
+}
+
 /// Full OCR extraction result for a captured window or cropped ROI.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OcrDocument {
