@@ -6832,6 +6832,9 @@ fn unnamed_icon_hints_temporal_input_typing_and_select_click_guidance() {
   <div id="forms" style="margin-top: 12px;">
     <input id="dt" type="date" oninput="window.__dtEvents=(window.__dtEvents||0)+1" onchange="window.__dtEvents=(window.__dtEvents||0)+10" />
     <input id="tm" type="time" oninput="window.__tmEvents=(window.__tmEvents||0)+1" onchange="window.__tmEvents=(window.__tmEvents||0)+10" />
+    <input id="dtl" type="datetime-local" aria-label="Event Start" oninput="window.__dtlEvents=(window.__dtlEvents||0)+1" onchange="window.__dtlEvents=(window.__dtlEvents||0)+10" />
+    <input id="wk" type="week" aria-label="Billing Week" value="2025-W10" />
+    <input id="dt-ro" type="date" aria-label="Readonly Date" readonly value="2000-01-01" oninput="window.__dtRoEvents=(window.__dtRoEvents||0)+1" onchange="window.__dtRoEvents=(window.__dtRoEvents||0)+10" />
     <input id="plain" type="text" value="hello" />
     <input id="pw" type="password" value="s3cr3t" />
     <select id="sel" aria-label="Choice">
@@ -6840,7 +6843,7 @@ fn unnamed_icon_hints_temporal_input_typing_and_select_click_guidance() {
     </select>
   </div>
   <div id="probe-out"></div>
-  <button id="probe-btn" type="button" onclick="document.getElementById('probe-out').textContent=JSON.stringify({{dt:document.getElementById('dt').value, dtEv:window.__dtEvents||0, tm:document.getElementById('tm').value, tmEv:window.__tmEvents||0, plain:document.getElementById('plain').value}})">Probe</button>
+  <button id="probe-btn" type="button" onclick="document.getElementById('probe-out').textContent=JSON.stringify({{dt:document.getElementById('dt').value, dtEv:window.__dtEvents||0, tm:document.getElementById('tm').value, tmEv:window.__tmEvents||0, dtl:document.getElementById('dtl').value, dtlEv:window.__dtlEvents||0, wk:document.getElementById('wk').value, dtRo:document.getElementById('dt-ro').value, dtRoEv:window.__dtRoEvents||0, plain:document.getElementById('plain').value}})">Probe</button>
 </body></html>"#
     );
 
@@ -7135,6 +7138,77 @@ fn unnamed_icon_hints_temporal_input_typing_and_select_click_guidance() {
         bad_date.payload["ok"], false,
         "invalid date string must fail: {}",
         bad_date.payload
+    );
+
+    // Rework regression (F1): `datetime-local` with `:00` seconds normalizes to Chromium's
+    // canonical `YYYY-MM-DDTHH:MM` and fires both input and change events.
+    let type_dtl_zero_sec = step(
+        "browser.type",
+        json!({ "css": "#dtl", "text": "2025-07-04T09:05:00" }),
+    );
+    assert_eq!(
+        type_dtl_zero_sec.payload["ok"], true,
+        "{}",
+        type_dtl_zero_sec.payload
+    );
+    let p_dtl = read_probe();
+    assert_eq!(
+        p_dtl["dtl"], "2025-07-04T09:05",
+        "datetime-local :00 must match Chromium canonical value: {p_dtl}"
+    );
+    assert_eq!(
+        p_dtl["dtlEv"], 11,
+        "datetime-local typing must fire both input (1) and change (10): {p_dtl}"
+    );
+
+    // Non-zero seconds on `datetime-local` are preserved.
+    let type_dtl_sec = step(
+        "browser.type",
+        json!({ "css": "#dtl", "text": "2025-07-04T09:05:30" }),
+    );
+    assert_eq!(type_dtl_sec.payload["ok"], true, "{}", type_dtl_sec.payload);
+    assert_eq!(read_probe()["dtl"], "2025-07-04T09:05:30");
+
+    // Rework regression (F1): browser-rejected temporal write (e.g. nonexistent 2025-W53)
+    // must fail AND restore the prior DOM value instead of clobbering it to "".
+    let bad_week = step("browser.type", json!({ "css": "#wk", "text": "2025-W53" }));
+    assert_eq!(
+        bad_week.payload["ok"], false,
+        "browser-rejected ISO week must fail: {}",
+        bad_week.payload
+    );
+    assert_eq!(
+        read_probe()["wk"],
+        "2025-W10",
+        "rejected temporal write must restore prior value"
+    );
+
+    // Rework regression (F2): `readonly` temporal input must reject writes without
+    // mutating the value or dispatching synthetic input/change events.
+    let type_ro = step(
+        "browser.type",
+        json!({ "css": "#dt-ro", "text": "2020-05-05" }),
+    );
+    assert_eq!(
+        type_ro.payload["ok"], false,
+        "readonly date input must reject browser.type: {}",
+        type_ro.payload
+    );
+    let ro_msg = type_ro.payload["step"]["error"]["message"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        ro_msg.contains("read-only"),
+        "readonly temporal error should explain read-only state: {ro_msg}"
+    );
+    let p_ro = read_probe();
+    assert_eq!(
+        p_ro["dtRo"], "2000-01-01",
+        "readonly value must not mutate: {p_ro}"
+    );
+    assert_eq!(
+        p_ro["dtRoEv"], 0,
+        "readonly rejection must not fire events: {p_ro}"
     );
 
     // Negative control: normal text input keeps existing Input.insertText behavior.

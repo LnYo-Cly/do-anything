@@ -867,7 +867,7 @@ pub fn capture_snapshot(
         return Err(error);
     }
 
-    enrich_unnamed_icon_hints(connection, scope, &mut tree, &refs, deadline, dialog);
+    enrich_unnamed_icon_hints(connection, scope, &mut tree, &refs, deadline, dialog)?;
 
     let snapshot = json!({
         "url": url,
@@ -888,6 +888,27 @@ const MAX_DOM_HINT_ENRICHMENTS: usize = 48;
 /// Maximum length in characters for one derived static DOM `hint`.
 const MAX_DOM_HINT_LEN: usize = 48;
 
+/// Classifies how `enrich_unnamed_icon_hints` reacts to a `DOM.describeNode` failure:
+/// - `SkipNode`: non-death CDP `Method` error (e.g. detached node) -> skip that node.
+/// - `StopEnriching`: non-death `Timeout` -> preserve best-effort hints already collected.
+/// - `Fatal`: target death, abort, transport disconnect, or fail-fast JS dialog -> propagate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HintEnrichErrorAction {
+    SkipNode,
+    StopEnriching,
+    Fatal,
+}
+
+fn classify_hint_enrich_error(failure: &PageFailure) -> HintEnrichErrorAction {
+    if is_recoverable_method_error(failure) {
+        HintEnrichErrorAction::SkipNode
+    } else if !failure.is_death() && matches!(failure.error(), CdpError::Timeout { .. }) {
+        HintEnrichErrorAction::StopEnriching
+    } else {
+        HintEnrichErrorAction::Fatal
+    }
+}
+
 /// Best-effort static DOM `hint` enrichment for unnamed non-editable visual/control nodes
 /// (such as CSS-icon `<span>` controls, icon-only `<button>` elements, or empty-`alt` images).
 ///
@@ -903,27 +924,37 @@ fn enrich_unnamed_icon_hints(
     refs: &RefStore,
     deadline: Deadline,
     dialog: &mut DialogContext,
-) {
+) -> Result<(), String> {
     let mut candidate_refs = Vec::new();
     collect_dom_hint_candidates(tree, &mut candidate_refs);
     if candidate_refs.is_empty() {
-        return;
+        return Ok(());
     }
 
     let mut hints: HashMap<String, String> = HashMap::new();
     for ref_id in candidate_refs {
+        if deadline.passed() {
+            break;
+        }
         let Some(entry) = refs.refs.get(&ref_id) else {
             continue;
         };
-        let Ok(reply) = page_call(
+        let reply = match page_call(
             connection,
             scope,
             "DOM.describeNode",
             json!({ "backendNodeId": entry.backend_node_id, "depth": 0 }),
             deadline,
             dialog,
-        ) else {
-            continue;
+        ) {
+            Ok(reply) => reply,
+            Err(failure) => match classify_hint_enrich_error(&failure) {
+                HintEnrichErrorAction::SkipNode => continue,
+                HintEnrichErrorAction::StopEnriching => break,
+                HintEnrichErrorAction::Fatal => {
+                    return Err(failure.describe("could not inspect unnamed snapshot elements"));
+                }
+            },
         };
         let Some(node) = reply.get("node") else {
             continue;
@@ -941,6 +972,7 @@ fn enrich_unnamed_icon_hints(
     if !hints.is_empty() {
         apply_dom_hints(tree, &hints);
     }
+    Ok(())
 }
 
 fn is_dom_hint_eligible_role(role: &str) -> bool {
@@ -3361,5 +3393,66 @@ mod tests {
         assert_eq!(tree[2]["hint"], "close-modal");
         assert_eq!(tree[3]["hint"], "click-canvas");
         assert!(tree[4].get("hint").is_none());
+    }
+
+    #[test]
+    fn classify_hint_enrich_error_distinguishes_recoverable_timeout_and_fatal() {
+        use std::time::Duration;
+
+        use super::super::PageFailureDetail;
+        use super::super::cdp::OpenedDialog;
+
+        let make_failure = |error: CdpError| {
+            PageFailure(Box::new(PageFailureDetail {
+                error,
+                events: Vec::new(),
+                scope: PageScope {
+                    target_id: "t1".to_string(),
+                    session_id: "s1".to_string(),
+                },
+            }))
+        };
+
+        assert_eq!(
+            classify_hint_enrich_error(&make_failure(CdpError::Method {
+                method: "DOM.describeNode".to_string(),
+                message: "Could not find node with given id".to_string(),
+            })),
+            HintEnrichErrorAction::SkipNode
+        );
+        assert_eq!(
+            classify_hint_enrich_error(&make_failure(CdpError::Timeout {
+                waiting_for: "DOM.describeNode".to_string(),
+                timeout: Duration::from_millis(50),
+            })),
+            HintEnrichErrorAction::StopEnriching
+        );
+        assert_eq!(
+            classify_hint_enrich_error(&make_failure(CdpError::Dialog(OpenedDialog {
+                dialog_type: "alert".to_string(),
+                message: "boom".to_string(),
+                accepted: false,
+            }))),
+            HintEnrichErrorAction::Fatal
+        );
+        assert_eq!(
+            classify_hint_enrich_error(&make_failure(CdpError::Aborted {
+                waiting_for: "DOM.describeNode".to_string(),
+            })),
+            HintEnrichErrorAction::Fatal
+        );
+        assert_eq!(
+            classify_hint_enrich_error(&make_failure(CdpError::Transport(
+                "socket closed".to_string(),
+            ))),
+            HintEnrichErrorAction::Fatal
+        );
+        assert_eq!(
+            classify_hint_enrich_error(&make_failure(CdpError::Method {
+                method: "DOM.describeNode".to_string(),
+                message: "Target closed".to_string(),
+            })),
+            HintEnrichErrorAction::Fatal
+        );
     }
 }

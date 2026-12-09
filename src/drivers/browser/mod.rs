@@ -10836,8 +10836,8 @@ fn normalize_time_value(raw: &str) -> Option<String> {
         return None;
     }
     match second {
-        Some(sec) => Some(format!("{hour:02}:{minute:02}:{sec:02}")),
-        None => Some(format!("{hour:02}:{minute:02}")),
+        Some(sec) if sec > 0 => Some(format!("{hour:02}:{minute:02}:{sec:02}")),
+        _ => Some(format!("{hour:02}:{minute:02}")),
     }
 }
 
@@ -10900,17 +10900,35 @@ if (tag !== 'INPUT') {{
 if (!target || !target.tagName || target.tagName.toUpperCase() !== 'INPUT') {{
   return {{ ok: false, reason: 'not_input' }};
 }}
+var isDisabled = false;
+try {{
+  isDisabled = target.matches(':disabled');
+}} catch (e) {{
+  isDisabled = Boolean(target.disabled);
+}}
+if (isDisabled) {{
+  return {{ ok: false, reason: 'disabled' }};
+}}
+if (target.readOnly) {{
+  return {{ ok: false, reason: 'readonly' }};
+}}
 var wanted = {};
+var prev = String(target.value || '');
 var desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
-if (desc && typeof desc.set === 'function') {{
-  desc.set.call(target, wanted);
-}} else {{
-  target.value = wanted;
-}}
+var setValue = function (val) {{
+  if (desc && typeof desc.set === 'function') {{
+    desc.set.call(target, val);
+  }} else {{
+    target.value = val;
+  }}
+}};
+setValue(wanted);
 if (target.value !== wanted) {{
-  return {{ ok: false, reason: 'rejected', actual: String(target.value || '') }};
+  var actual = String(target.value || '');
+  setValue(prev);
+  return {{ ok: false, reason: 'rejected', actual: actual }};
 }}
-target.dispatchEvent(new Event('input', {{ bubbles: true }}));
+target.dispatchEvent(new Event('input', {{ bubbles: true, composed: true }}));
 target.dispatchEvent(new Event('change', {{ bubbles: true }}));
 return {{ ok: true, value: String(target.value) }};"#,
         json_string(normalized)
@@ -10961,13 +10979,18 @@ fn type_actionable(
                     .get("reason")
                     .and_then(Value::as_str)
                     .unwrap_or("rejected");
-                return Err(action_error(
-                    target_desc,
-                    "type into",
-                    format!(
+                let msg = match reason {
+                    "disabled" => {
+                        format!("`<input type=\"{temporal_input_type}\">` is disabled")
+                    }
+                    "readonly" => {
+                        format!("`<input type=\"{temporal_input_type}\">` is read-only")
+                    }
+                    _ => format!(
                         "the browser rejected `{normalized}` for `<input type=\"{temporal_input_type}\">` ({reason})"
                     ),
-                ));
+                };
+                return Err(action_error(target_desc, "type into", msg));
             }
             session.ensure_current_page_origin_allowed_with_dialog(dialog)?;
             return Ok(attach_dialog(json!({}), dialog));
@@ -19255,6 +19278,10 @@ mod navigation_timeout_tests {
             Some("09:05:30".to_string())
         );
         assert_eq!(
+            super::normalize_temporal_input_value("time", "9:05:00 am"),
+            Some("09:05".to_string())
+        );
+        assert_eq!(
             super::normalize_temporal_input_value("time", "13:00 PM"),
             None
         );
@@ -19263,6 +19290,14 @@ mod navigation_timeout_tests {
         assert_eq!(
             super::normalize_temporal_input_value("datetime-local", "01/26/2010 1:28 PM"),
             Some("2010-01-26T13:28".to_string())
+        );
+        assert_eq!(
+            super::normalize_temporal_input_value("datetime-local", "2025-07-04T09:05:00"),
+            Some("2025-07-04T09:05".to_string())
+        );
+        assert_eq!(
+            super::normalize_temporal_input_value("datetime-local", "2025-07-04T09:05:30"),
+            Some("2025-07-04T09:05:30".to_string())
         );
         assert_eq!(
             super::normalize_temporal_input_value("month", "2025-07"),
