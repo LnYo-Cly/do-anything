@@ -159,7 +159,7 @@ winsafe = { version = "0.0.29", default-features = false, features = ["kernel", 
 # `SoftwareBitmap`, `DataWriter`, `Language`) for zero-token `desktop.*` OCR
 # locators without external tools or temporary files. Reuses `windows` 0.62
 # already in `Cargo.lock`.
-windows = { version = "0.62", default-features = false, features = ["Media_Ocr", "Graphics_Imaging", "Storage_Streams", "Foundation", "Foundation_Collections", "Globalization"], optional = true }
+windows = { version = "0.101", default-features = false, features = ["Media_Ocr", "Graphics_Imaging", "Storage_Streams", "Foundation", "Foundation_Collections", "Globalization"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Pure-Rust synchronous D-Bus client (`async-io`, no `tokio`) for AT-SPI2.
