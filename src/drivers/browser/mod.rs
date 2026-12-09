@@ -9153,6 +9153,7 @@ fn check_click_count(count: u32) -> Result<(), String> {
 }
 
 fn validate_click(args: &Value) -> Result<(), String> {
+    reject_click_select_fields(args)?;
     let args: ClickArgs = parse_for_validate(args)?;
     check_timeout(args.timeout_ms)?;
     check_click_count(args.count)?;
@@ -10019,7 +10020,22 @@ fn check_ref_id(ref_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn reject_click_select_fields(args: &Value) -> Result<(), String> {
+    let Some(map) = args.as_object() else {
+        return Ok(());
+    };
+    for field in ["value", "label", "index"] {
+        if map.contains_key(field) {
+            return Err(format!(
+                "invalid arguments: `browser.click` does not accept `{field}`; to choose an option in a `<select>`, use `browser.select` with `{{\"ref\":\"...\",\"label\":\"...\"}}` (or `\"value\"`/`\"index\"`)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_click_session(args: &Value) -> Result<(), String> {
+    reject_click_select_fields(args)?;
     if has_ref_field(args) {
         let parsed: RefClickArgs = parse_for_validate(args)?;
         check_ref_id(&parsed.ref_id)?;
@@ -10241,6 +10257,7 @@ fn run_open(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
 }
 
 fn run_click(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    reject_click_select_fields(args).map_err(StepError::InvalidArguments)?;
     if has_ref_field(args) {
         if !sessions.is_interactive() {
             return Err(StepError::InvalidArguments(
@@ -10697,6 +10714,209 @@ fn run_type(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
     Ok(res)
 }
 
+/// Classifies whether `el` is an HTML temporal `<input>` (`date`, `time`,
+/// `datetime-local`, `month`, `week`) or a UA shadow spinbutton inside one.
+const TEMPORAL_INPUT_INSPECT_BODY: &str = r#"if (!el || el.nodeType !== 1) return { kind: 'other' };
+var temporalTypes = { date: 1, time: 1, 'datetime-local': 1, month: 1, week: 1 };
+var tag = el.tagName ? el.tagName.toUpperCase() : '';
+if (tag === 'INPUT') {
+  var ty = String(el.type || '').toLowerCase();
+  if (temporalTypes[ty]) return { kind: 'host', input_type: ty };
+  return { kind: 'other' };
+}
+var root = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
+while (root && root.nodeType === 11 && root.host) {
+  var host = root.host;
+  var hTag = host.tagName ? host.tagName.toUpperCase() : '';
+  if (hTag === 'INPUT' && !host.shadowRoot) {
+    var hTy = String(host.type || '').toLowerCase();
+    if (temporalTypes[hTy]) return { kind: 'spinbutton', input_type: hTy };
+  }
+  root = typeof host.getRootNode === 'function' ? host.getRootNode() : null;
+}
+return { kind: 'other' };"#;
+
+fn max_days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap =
+                (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+            if leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_u32_exact(s: &str, min_len: usize, max_len: usize) -> Option<u32> {
+    if s.len() < min_len || s.len() > max_len || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u32>().ok()
+}
+
+fn normalize_date_value(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let (year, month, day) = if let Some((a, rest)) = s.split_once('-') {
+        let (b, c) = rest.split_once('-')?;
+        (
+            parse_u32_exact(a, 4, 4)?,
+            parse_u32_exact(b, 1, 2)?,
+            parse_u32_exact(c, 1, 2)?,
+        )
+    } else if let Some((a, rest)) = s.split_once('/') {
+        let (b, c) = rest.split_once('/')?;
+        if a.len() == 4 {
+            (
+                parse_u32_exact(a, 4, 4)?,
+                parse_u32_exact(b, 1, 2)?,
+                parse_u32_exact(c, 1, 2)?,
+            )
+        } else {
+            (
+                parse_u32_exact(c, 4, 4)?,
+                parse_u32_exact(a, 1, 2)?,
+                parse_u32_exact(b, 1, 2)?,
+            )
+        }
+    } else {
+        return None;
+    };
+    if year == 0 || !(1..=12).contains(&month) || day == 0 || day > max_days_in_month(year, month) {
+        return None;
+    }
+    Some(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+fn normalize_time_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let (body, meridiem) = if let Some(rest) = upper
+        .strip_suffix("AM")
+        .or_else(|| upper.strip_suffix("A.M."))
+    {
+        (rest.trim_end(), Some(false))
+    } else if let Some(rest) = upper
+        .strip_suffix("PM")
+        .or_else(|| upper.strip_suffix("P.M."))
+    {
+        (rest.trim_end(), Some(true))
+    } else {
+        (upper.as_str(), None)
+    };
+    let parts: Vec<&str> = body.split(':').collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return None;
+    }
+    let mut hour = parse_u32_exact(parts[0], 1, 2)?;
+    let minute = parse_u32_exact(parts[1], 2, 2)?;
+    let second = if parts.len() == 3 {
+        Some(parse_u32_exact(parts[2], 2, 2)?)
+    } else {
+        None
+    };
+    if minute > 59 || second.is_some_and(|sec| sec > 59) {
+        return None;
+    }
+    if let Some(is_pm) = meridiem {
+        if !(1..=12).contains(&hour) {
+            return None;
+        }
+        hour = match (is_pm, hour) {
+            (false, 12) => 0,
+            (true, 12) => 12,
+            (true, h) => h + 12,
+            (false, h) => h,
+        };
+    } else if hour > 23 {
+        return None;
+    }
+    match second {
+        Some(sec) => Some(format!("{hour:02}:{minute:02}:{sec:02}")),
+        None => Some(format!("{hour:02}:{minute:02}")),
+    }
+}
+
+/// Normalizes a user-supplied temporal string into the canonical HTML `<input>` value
+/// format (`YYYY-MM-DD`, `HH:MM[:SS]`, `YYYY-MM-DDTHH:MM[:SS]`, `YYYY-MM`, `YYYY-Www`).
+fn normalize_temporal_input_value(input_type: &str, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    match input_type {
+        "date" => normalize_date_value(trimmed),
+        "time" => normalize_time_value(trimmed),
+        "datetime-local" => {
+            let (date_part, time_part) = trimmed
+                .split_once('T')
+                .or_else(|| trimmed.split_once('t'))
+                .or_else(|| trimmed.split_once(' '))?;
+            let date = normalize_date_value(date_part)?;
+            let time = normalize_time_value(time_part)?;
+            Some(format!("{date}T{time}"))
+        }
+        "month" => {
+            let (y, m) = trimmed.split_once('-')?;
+            let year = parse_u32_exact(y, 4, 4)?;
+            let month = parse_u32_exact(m, 1, 2)?;
+            if year == 0 || !(1..=12).contains(&month) {
+                return None;
+            }
+            Some(format!("{year:04}-{month:02}"))
+        }
+        "week" => {
+            let (y, w) = trimmed
+                .split_once("-W")
+                .or_else(|| trimmed.split_once("-w"))?;
+            let year = parse_u32_exact(y, 4, 4)?;
+            let week = parse_u32_exact(w, 1, 2)?;
+            if year == 0 || !(1..=53).contains(&week) {
+                return None;
+            }
+            Some(format!("{year:04}-W{week:02}"))
+        }
+        _ => None,
+    }
+}
+
+fn set_temporal_input_script(normalized: &str) -> String {
+    format!(
+        r#"if (!el || el.nodeType !== 1) return {{ ok: false, reason: 'detached' }};
+var target = el;
+var tag = target.tagName ? target.tagName.toUpperCase() : '';
+if (tag !== 'INPUT') {{
+  var root = typeof target.getRootNode === 'function' ? target.getRootNode() : null;
+  while (root && root.nodeType === 11 && root.host) {{
+    var host = root.host;
+    if (host.tagName && host.tagName.toUpperCase() === 'INPUT' && !host.shadowRoot) {{
+      target = host;
+      break;
+    }}
+    root = typeof host.getRootNode === 'function' ? host.getRootNode() : null;
+  }}
+}}
+if (!target || !target.tagName || target.tagName.toUpperCase() !== 'INPUT') {{
+  return {{ ok: false, reason: 'not_input' }};
+}}
+var wanted = {};
+var desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+if (desc && typeof desc.set === 'function') {{
+  desc.set.call(target, wanted);
+}} else {{
+  target.value = wanted;
+}}
+if (target.value !== wanted) {{
+  return {{ ok: false, reason: 'rejected', actual: String(target.value || '') }};
+}}
+target.dispatchEvent(new Event('input', {{ bubbles: true }}));
+target.dispatchEvent(new Event('change', {{ bubbles: true }}));
+return {{ ok: true, value: String(target.value) }};"#,
+        json_string(normalized)
+    )
+}
+
 fn type_actionable(
     session: &mut BrowserSession,
     target_desc: &str,
@@ -10713,6 +10933,92 @@ fn type_actionable(
             "the element did not take focus",
         ));
     }
+
+    let temporal = session.run_on(
+        target_desc,
+        located,
+        TEMPORAL_INPUT_INSPECT_BODY,
+        "inspect",
+        deadline,
+        dialog,
+    )?;
+    let temporal_kind = temporal
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("other");
+    let temporal_input_type = temporal
+        .get("input_type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    if temporal_kind == "host" || temporal_kind == "spinbutton" {
+        if let Some(normalized) = normalize_temporal_input_value(temporal_input_type, text) {
+            let script = set_temporal_input_script(&normalized);
+            let res =
+                session.run_on(target_desc, located, &script, "type into", deadline, dialog)?;
+            if res.get("ok").and_then(Value::as_bool) != Some(true) {
+                let reason = res
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("rejected");
+                return Err(action_error(
+                    target_desc,
+                    "type into",
+                    format!(
+                        "the browser rejected `{normalized}` for `<input type=\"{temporal_input_type}\">` ({reason})"
+                    ),
+                ));
+            }
+            session.ensure_current_page_origin_allowed_with_dialog(dialog)?;
+            return Ok(attach_dialog(json!({}), dialog));
+        }
+
+        if temporal_kind == "host" {
+            let expected = match temporal_input_type {
+                "date" => "YYYY-MM-DD or MM/DD/YYYY",
+                "time" => "HH:MM or H:MM AM/PM",
+                "datetime-local" => "YYYY-MM-DDTHH:MM",
+                "month" => "YYYY-MM",
+                "week" => "YYYY-Www",
+                _ => "a valid value",
+            };
+            return Err(action_error(
+                target_desc,
+                "type into",
+                format!(
+                    "`{text}` is not a valid `<input type=\"{temporal_input_type}\">` value (expected {expected})"
+                ),
+            ));
+        }
+
+        // Single-segment typing into a UA shadow spinbutton (`Month`, `Day`, `Hours`, `AM/PM`, etc.):
+        // Chromium's `DateTimeFieldElement` ignores `Input.insertText` and expects key events.
+        for ch in text.chars() {
+            let key_str = ch.to_string();
+            let Ok(key) = Key::parse(&key_str) else {
+                continue;
+            };
+            session.dispatch(
+                target_desc,
+                "Input.dispatchKeyEvent",
+                key.down_params(),
+                "type into",
+                deadline,
+                dialog,
+            )?;
+            session.dispatch(
+                target_desc,
+                "Input.dispatchKeyEvent",
+                key.up_params(),
+                "type into",
+                deadline,
+                dialog,
+            )?;
+        }
+        session.ensure_current_page_origin_allowed_with_dialog(dialog)?;
+        return Ok(attach_dialog(json!({}), dialog));
+    }
+
     session.dispatch(
         target_desc,
         "Input.insertText",
@@ -18902,5 +19208,93 @@ mod navigation_timeout_tests {
                 "expected validate_open to reject {bad_open}"
             );
         }
+    }
+
+    #[test]
+    fn normalize_temporal_input_value_handles_iso_and_common_formats() {
+        assert_eq!(
+            super::normalize_temporal_input_value("date", "2010-01-26"),
+            Some("2010-01-26".to_string())
+        );
+        assert_eq!(
+            super::normalize_temporal_input_value("date", "01/26/2010"),
+            Some("2010-01-26".to_string())
+        );
+        assert_eq!(
+            super::normalize_temporal_input_value("date", "2/29/2024"),
+            Some("2024-02-29".to_string())
+        );
+        assert_eq!(
+            super::normalize_temporal_input_value("date", "2025-02-29"),
+            None
+        );
+        assert_eq!(super::normalize_temporal_input_value("date", "06"), None);
+        assert_eq!(
+            super::normalize_temporal_input_value("date", "not-a-date"),
+            None
+        );
+
+        assert_eq!(
+            super::normalize_temporal_input_value("time", "13:28"),
+            Some("13:28".to_string())
+        );
+        assert_eq!(
+            super::normalize_temporal_input_value("time", "1:28 PM"),
+            Some("13:28".to_string())
+        );
+        assert_eq!(
+            super::normalize_temporal_input_value("time", "12:05 AM"),
+            Some("00:05".to_string())
+        );
+        assert_eq!(
+            super::normalize_temporal_input_value("time", "12:30 PM"),
+            Some("12:30".to_string())
+        );
+        assert_eq!(
+            super::normalize_temporal_input_value("time", "9:05:30 am"),
+            Some("09:05:30".to_string())
+        );
+        assert_eq!(
+            super::normalize_temporal_input_value("time", "13:00 PM"),
+            None
+        );
+        assert_eq!(super::normalize_temporal_input_value("time", "28"), None);
+
+        assert_eq!(
+            super::normalize_temporal_input_value("datetime-local", "01/26/2010 1:28 PM"),
+            Some("2010-01-26T13:28".to_string())
+        );
+        assert_eq!(
+            super::normalize_temporal_input_value("month", "2025-07"),
+            Some("2025-07".to_string())
+        );
+        assert_eq!(
+            super::normalize_temporal_input_value("week", "2025-W08"),
+            Some("2025-W08".to_string())
+        );
+    }
+
+    #[test]
+    fn browser_click_rejects_select_only_fields_with_select_guidance() {
+        use serde_json::json;
+        for bad in [
+            json!({ "ref": "e2", "value": "Chrystel" }),
+            json!({ "ref": "e2", "label": "Chrystel" }),
+            json!({ "ref": "e2", "index": 1 }),
+        ] {
+            let err = super::validate_click_session(&bad).expect_err("select field rejected");
+            assert!(
+                err.contains("browser.select"),
+                "expected browser.select guidance for {bad}: {err}"
+            );
+        }
+        let css_err = super::validate_click(&json!({ "css": "#options", "label": "Chrystel" }))
+            .expect_err("css click with label rejected");
+        assert!(css_err.contains("browser.select"), "{css_err}");
+
+        // Negative control: unrelated unknown field keeps default serde rejection without false select hint.
+        let other_err = super::validate_click_session(&json!({ "ref": "e2", "bogus": 1 }))
+            .expect_err("unknown field rejected");
+        assert!(!other_err.contains("browser.select"), "{other_err}");
     }
 }
