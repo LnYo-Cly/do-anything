@@ -1038,11 +1038,16 @@ impl<F: AxChildFetcher> TreeBuilder<'_, F> {
 
         if ignored {
             self.ensure_children_loaded(frame_idx, node_id, &child_ids, depth);
+            let child_parent_role = if role == "MenuListPopup" {
+                "MenuListPopup"
+            } else {
+                parent_role
+            };
             return self.collect_children(
                 frame_idx,
                 &child_ids,
                 depth,
-                parent_role,
+                child_parent_role,
                 parent_name,
                 frame_chain,
                 visited_frames,
@@ -1143,7 +1148,15 @@ impl<F: AxChildFetcher> TreeBuilder<'_, F> {
         self.emitted += 1;
         let mut obj = Map::new();
 
-        if let Some(backend_id) = backend_id {
+        // Native single-select `<select>` dropdown popups (`MenuListPopup`) and their
+        // `<option>` children are OS-rendered and cannot be clicked directly via CDP;
+        // keep them in the tree so callers can read option labels and `selected` state,
+        // but omit clickable `ref` handles so callers target the parent `combobox` via
+        // `browser.select`. Visible `listbox` options (`<select multiple>` / ARIA)
+        // retain their refs unchanged.
+        let omit_ref = matches!(role.as_str(), "MenuListPopup" | "MenuListOption")
+            || (role == "option" && parent_role == "MenuListPopup");
+        if !omit_ref && let Some(backend_id) = backend_id {
             let ref_id = format!("e{}", self.next_ref);
             self.next_ref += 1;
             self.refs.refs.insert(
@@ -2783,5 +2796,121 @@ mod tests {
             vec!["dialog", "banner", "main", "complementary", "contentinfo"],
             "modal portal must strictly precede primary and secondary landmarks"
         );
+    }
+
+    #[test]
+    fn native_select_menu_list_options_omit_refs_while_listbox_options_keep_refs() {
+        for popup_ignored in [false, true] {
+            let raw_nodes = vec![
+                json!({
+                    "nodeId": "root",
+                    "role": { "value": "RootWebArea" },
+                    "childIds": ["sel-combo", "aria-lb"]
+                }),
+                json!({
+                    "nodeId": "sel-combo",
+                    "role": { "value": "combobox" },
+                    "name": { "value": "Choice" },
+                    "value": { "value": "Alpha" },
+                    "backendDOMNodeId": 100,
+                    "childIds": ["sel-popup"]
+                }),
+                json!({
+                    "nodeId": "sel-popup",
+                    "ignored": popup_ignored,
+                    "role": { "value": "MenuListPopup" },
+                    "backendDOMNodeId": 101,
+                    "childIds": ["sel-opt-1", "sel-opt-2"]
+                }),
+                json!({
+                    "nodeId": "sel-opt-1",
+                    "role": { "value": "option" },
+                    "name": { "value": "Alpha" },
+                    "backendDOMNodeId": 102,
+                    "properties": [{ "name": "selected", "value": { "value": true } }]
+                }),
+                json!({
+                    "nodeId": "sel-opt-2",
+                    "role": { "value": "option" },
+                    "name": { "value": "Beta" },
+                    "backendDOMNodeId": 103
+                }),
+                json!({
+                    "nodeId": "aria-lb",
+                    "role": { "value": "listbox" },
+                    "name": { "value": "Custom List" },
+                    "backendDOMNodeId": 200,
+                    "childIds": ["aria-opt-1"]
+                }),
+                json!({
+                    "nodeId": "aria-opt-1",
+                    "role": { "value": "option" },
+                    "name": { "value": "Item 1" },
+                    "backendDOMNodeId": 201
+                }),
+            ];
+
+            let mut frames = vec![AxFrameStore::from_nodes(
+                None,
+                "loader-1".to_string(),
+                None,
+                "root".to_string(),
+                raw_nodes,
+                true,
+            )];
+            let child_frames_by_owner = HashMap::new();
+            let mut fetcher = NoopFetcher;
+            let mut builder = TreeBuilder {
+                loader_id: "loader-1",
+                frames: &mut frames,
+                child_frames_by_owner: &child_frames_by_owner,
+                fetcher: &mut fetcher,
+                max_depth: DEFAULT_MAX_DEPTH,
+                max_nodes: 50,
+                emitted: 0,
+                next_ref: 1,
+                truncated: false,
+                fatal_error: None,
+                refs: RefStore::default(),
+            };
+            let mut visited_frames = Vec::new();
+            let tree = builder.collect_node(0, "root", 0, "", "", &[], true, &mut visited_frames);
+
+            assert!(builder.fatal_error.is_none());
+            // Native <select> combobox retains its ref, while MenuListPopup and its options omit refs.
+            let combo = &tree[0];
+            assert_eq!(combo["role"], "combobox");
+            assert!(combo.get("ref").and_then(Value::as_str).is_some());
+            let opts = if popup_ignored {
+                combo["children"].as_array().expect("flattened option kids")
+            } else {
+                let popup = &combo["children"][0];
+                assert_eq!(popup["role"], "MenuListPopup");
+                assert!(
+                    popup.get("ref").is_none(),
+                    "MenuListPopup must not get a clickable ref: {popup}"
+                );
+                popup["children"].as_array().expect("popup option kids")
+            };
+            assert_eq!(opts.len(), 2);
+            assert_eq!(opts[0]["name"], "Alpha");
+            assert_eq!(opts[0]["selected"], true);
+            assert_eq!(opts[1]["name"], "Beta");
+            assert!(opts[0].get("ref").is_none());
+            assert!(opts[1].get("ref").is_none());
+
+            // ARIA / multi-select listbox options retain clickable refs.
+            let lb = &tree[1];
+            assert_eq!(lb["role"], "listbox");
+            let lb_opt = &lb["children"][0];
+            assert_eq!(lb_opt["role"], "option");
+            assert_eq!(lb_opt["name"], "Item 1");
+            assert!(
+                lb_opt.get("ref").and_then(Value::as_str).is_some(),
+                "listbox option must keep clickable ref: {lb_opt}"
+            );
+            // Ref store only holds combobox (100), listbox (200), and listbox option (201).
+            assert_eq!(builder.refs.refs.len(), 3);
+        }
     }
 }
