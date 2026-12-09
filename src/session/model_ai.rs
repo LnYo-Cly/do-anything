@@ -26,10 +26,10 @@ use crate::core::session::MaskedViewportCapture;
 use crate::report::base64_encode;
 
 use super::model_hook::{
-    ActStepOutcome, ActStepParams, BuiltinModelSpec, CoordMode, DecodedLocate, ExtractOutcome,
-    ExtractParams, HookError, JudgeOutcome, JudgeParams, LocateOutcome, LocateParams,
-    METHOD_ACT_STEP, METHOD_EXTRACT, METHOD_JUDGE, METHOD_LOCATE, METHOD_SELECT_REF, ModelAudit,
-    SelectRefOutcome, SelectRefParams, build_act_step_payload, build_extract_payload,
+    ActStepOutcome, ActStepParams, BuiltinModelSpec, CoordMode, CropAnchor, DecodedLocate,
+    ExtractOutcome, ExtractParams, HookError, JudgeOutcome, JudgeParams, LocateOutcome,
+    LocateParams, METHOD_ACT_STEP, METHOD_EXTRACT, METHOD_JUDGE, METHOD_LOCATE, METHOD_SELECT_REF,
+    ModelAudit, SelectRefOutcome, SelectRefParams, build_act_step_payload, build_extract_payload,
     build_judge_payload, decode_locate_response, extract_confidence, som_legend_json,
     validate_act_step_fields_with_mode, validate_extract_fields, validate_judge_fields,
     validate_reasoning_effort, validate_select_ref_choice,
@@ -151,6 +151,84 @@ pub(crate) fn call_select_ref(
     })
 }
 
+/// Builds the system prompt for `model/locate` with primitive-level grounding
+/// rules and calibrated `found: false` refusal guidance placed after locating
+/// instructions.
+fn build_locate_system_prompt(
+    effective_mode: CoordMode,
+    width: u32,
+    height: u32,
+    has_som: bool,
+    has_crop_hint: bool,
+    crop_anchor: Option<CropAnchor>,
+) -> String {
+    let is_normalized_crop = has_crop_hint
+        && matches!(
+            effective_mode,
+            CoordMode::Bbox1000 | CoordMode::Norm1000 | CoordMode::Norm1
+        );
+    let crop_prefix = match (has_crop_hint, crop_anchor) {
+        (true, Some(anchor)) if anchor.edge_clamped => format!(
+            "This image is a zoomed high-resolution crop near a viewport edge (edge-clamped, so the target is NOT at the crop center; the coarse Stage-1 candidate is around normalized position ({}, {}) on this crop's 0..1000 grid). Measure coordinates strictly relative to THIS cropped image's edges and tightly refine the exact target around that region without drifting toward the crop center. ",
+            anchor.rel_x_1000, anchor.rel_y_1000
+        ),
+        (true, Some(anchor)) => format!(
+            "This image is a zoomed high-resolution crop around the coarse Stage-1 candidate (near normalized position ({}, {}) on this crop's 0..1000 grid). Measure coordinates strictly relative to THIS cropped image's edges, and tightly refine the exact clickable target around that region rather than re-counting global row numbers that may have been cropped out. ",
+            anchor.rel_x_1000, anchor.rel_y_1000
+        ),
+        (true, None) => "This image is a zoomed high-resolution crop around the coarse Stage-1 candidate target. Measure coordinates strictly relative to THIS cropped image's edges, and tightly refine the exact clickable target rather than re-counting global row numbers that may have been cropped out. ".to_string(),
+        (false, _) => String::new(),
+    };
+    let screenshot_desc = if is_normalized_crop {
+        "the attached zoomed screenshot".to_string()
+    } else {
+        format!("the attached {width}x{height} screenshot")
+    };
+    let grounding_rules = "\nGrounding rules:\n\
+- First identify the exact target primitive described (icon, glyph, handle, checkbox, text cursor position, input/filter field body, or compact visible text) and return coordinates strictly on that primitive; treat surrounding labels, rows, columns, and containers as context only.\n\
+- For visible text or link targets, bound only the compact visible text (or a distinctive visible segment if wrapped); for input/select/filter fields, target the field body rather than adjacent icons or headers; for icons, checkboxes, handles, or text cursor positions, target only that exact glyph or position.\n\
+- Strictly obey described owner regions (e.g., filter bar vs table header), visual styles/colors, local ordering among adjacent similar controls, and spatial directions (left/right/above/below relative to a named label).\n\
+- For intent-based or range queries, locate the visible entry or control that fulfills the intent (for example, an event whose displayed time range covers the requested time, an option inside the requested numeric/time window, or an add/custom control when a requested custom value is not among fixed presets) rather than refusing for a non-exact literal label.";
+    let refusal_clause = "Set `found` to `true` and `reason` to `null` whenever a matching target or intent-fulfilling control is visible. Set `found` to `false`, leave coordinates `null`, and give a brief `reason` ONLY when neither the requested target nor any control/entry fulfilling the intent exists on screen, or when every visible candidate contradicts a required spatial, style, or attribute constraint.";
+    if has_som {
+        let coord_desc = match effective_mode {
+            CoordMode::Bbox1000 | CoordMode::Norm1000 => {
+                "normalized 0..1000 coordinates (`bbox`: [x1, y1, x2, y2] or `x`/`y` where 0 is left/top and 1000 is right/bottom)"
+            }
+            CoordMode::Norm1 => {
+                "normalized 0.0..1.0 coordinates (`bbox`: [x1, y1, x2, y2] or `x`/`y`)"
+            }
+            CoordMode::BboxPixels => {
+                "viewport pixel `bbox`: [x1, y1, x2, y2] within image width/height"
+            }
+            CoordMode::Auto | CoordMode::Pixels => {
+                "viewport pixel `x`, `y` within 0 <= x < width and 0 <= y < height"
+            }
+        };
+        format!(
+            "{crop_prefix}You locate UI targets on {screenshot_desc} (sensitive fields are masked in solid black). Interactive elements have red outlines and numbered yellow Set-of-Mark badges matching `som_marks`.{grounding_rules}\nIf the target matches a marked element, reply ONLY with JSON {{\"found\": true, \"som_id\": <integer id from som_marks>, \"reason\": null, \"confidence\": <0.0..=1.0 or null>}}. Otherwise (for unmarked canvas/graphics), omit `som_id` and return `found`: true with {coord_desc}, `reason`: null, and `confidence`. {refusal_clause} When absent, reply {{\"found\": false, \"reason\": \"<short reason>\", \"confidence\": <0.0..=1.0 or null>}}."
+        )
+    } else {
+        match effective_mode {
+            CoordMode::Bbox1000 => format!(
+                "{crop_prefix}You locate UI targets on {screenshot_desc} (sensitive fields are masked in solid black).{grounding_rules}\nWhen found, return the tight bounding box [x1, y1, x2, y2] of the exact target primitive on a 0 to 1000 normalized grid (0 = left/top edge, 1000 = right/bottom edge, x1 <= x2, y1 <= y2). {refusal_clause} Reply ONLY with JSON matching {{\"found\": <boolean>, \"bbox\": [x1, y1, x2, y2] or null, \"reason\": <string or null>, \"confidence\": <number 0.0..=1.0 or null>}}."
+            ),
+            CoordMode::Norm1000 => format!(
+                "{crop_prefix}You locate UI targets on {screenshot_desc} (sensitive fields are masked in solid black).{grounding_rules}\nWhen found, return the center of the exact target primitive on a 0 to 1000 normalized grid (0 = left/top edge, 1000 = right/bottom edge). {refusal_clause} Reply ONLY with JSON matching {{\"found\": <boolean>, \"x\": <0..1000 or null>, \"y\": <0..1000 or null>, \"reason\": <string or null>, \"confidence\": <number 0.0..=1.0 or null>}}."
+            ),
+            CoordMode::Norm1 => format!(
+                "{crop_prefix}You locate UI targets on {screenshot_desc} (sensitive fields are masked in solid black).{grounding_rules}\nWhen found, return the center of the exact target primitive on a 0.0 to 1.0 normalized grid (0.0 = left/top edge, 1.0 = right/bottom edge). {refusal_clause} Reply ONLY with JSON matching {{\"found\": <boolean>, \"x\": <0..1 or null>, \"y\": <0..1 or null>, \"reason\": <string or null>, \"confidence\": <number 0.0..=1.0 or null>}}."
+            ),
+            CoordMode::BboxPixels => format!(
+                "{crop_prefix}You locate UI targets on {screenshot_desc} (sensitive fields are masked in solid black).{grounding_rules}\nWhen found, return the tight bounding box [x1, y1, x2, y2] of the exact target primitive in pixel coordinates (0 <= x1 <= x2 <= {width}, 0 <= y1 <= y2 <= {height}). {refusal_clause} Reply ONLY with JSON matching {{\"found\": <boolean>, \"bbox\": [x1, y1, x2, y2] or null, \"reason\": <string or null>, \"confidence\": <number 0.0..=1.0 or null>}}."
+            ),
+            CoordMode::Auto | CoordMode::Pixels => format!(
+                "{crop_prefix}You locate UI targets on {screenshot_desc} (sensitive fields are masked in solid black).{grounding_rules}\nWhen found, return the center pixel coordinates of the exact target primitive within 0 <= x < {width} and 0 <= y < {height}. {refusal_clause} Reply ONLY with JSON matching {{\"found\": <boolean>, \"x\": <number or null>, \"y\": <number or null>, \"reason\": <string or null>, \"confidence\": <number 0.0..=1.0 or null>}}."
+            ),
+        }
+    }
+}
+
 /// Grounds a visual query on an input-masked PNG via `genai` and validates bounds.
 pub(crate) fn call_locate(
     spec: &BuiltinModelSpec,
@@ -220,167 +298,111 @@ pub(crate) fn call_locate(
     }
     let payload = secrets.redact_json(&raw_payload);
 
-    let crop_prefix = match (params.crop_hint.is_some(), params.crop_anchor) {
-        (true, Some(anchor)) if anchor.edge_clamped => format!(
-            "This image is a zoomed high-resolution crop near a viewport edge (edge-clamped, so the target is NOT at the crop center; the coarse Stage-1 candidate is around normalized position ({}, {}) on this crop's 0..1000 grid). Measure coordinates strictly relative to THIS cropped image's edges and tightly refine the exact target around that region without drifting toward the crop center. ",
-            anchor.rel_x_1000, anchor.rel_y_1000
-        ),
-        (true, Some(anchor)) => format!(
-            "This image is a zoomed high-resolution crop around the coarse Stage-1 candidate (near normalized position ({}, {}) on this crop's 0..1000 grid). Measure coordinates strictly relative to THIS cropped image's edges, and tightly refine the exact clickable target around that region rather than re-counting global row numbers that may have been cropped out. ",
-            anchor.rel_x_1000, anchor.rel_y_1000
-        ),
-        (true, None) => "This image is a zoomed high-resolution crop around the coarse Stage-1 candidate target. Measure coordinates strictly relative to THIS cropped image's edges, and tightly refine the exact clickable target rather than re-counting global row numbers that may have been cropped out. ".to_string(),
-        (false, _) => String::new(),
-    };
-    let screenshot_desc = if is_normalized_crop {
-        "the attached zoomed screenshot".to_string()
-    } else {
-        format!("the attached {}x{} screenshot", params.width, params.height)
-    };
-    let refusal_clause = "If the requested target is genuinely absent from the screenshot, set `found` to `false`, leave coordinates `null`, and give a brief `reason`. Only set `found` to `false` when the target truly does not exist on screen; otherwise set `found` to `true` and `reason` to `null`.";
-    let (system_prompt, response_format) = if has_som {
-        let coord_desc = match effective_mode {
-            CoordMode::Bbox1000 | CoordMode::Norm1000 => {
-                "normalized 0..1000 coordinates (`bbox`: [x1, y1, x2, y2] or `x`/`y` where 0 is left/top and 1000 is right/bottom)"
-            }
-            CoordMode::Norm1 => {
-                "normalized 0.0..1.0 coordinates (`bbox`: [x1, y1, x2, y2] or `x`/`y`)"
-            }
-            CoordMode::BboxPixels => {
-                "viewport pixel `bbox`: [x1, y1, x2, y2] within image width/height"
-            }
-            CoordMode::Auto | CoordMode::Pixels => {
-                "viewport pixel `x`, `y` within 0 <= x < width and 0 <= y < height"
-            }
-        };
-        (
-            format!(
-                "{crop_prefix}You locate UI targets on {screenshot_desc} (sensitive fields are masked in solid black). Interactive elements have red outlines and numbered yellow Set-of-Mark badges matching `som_marks`. {refusal_clause} If the target matches a marked element, reply ONLY with JSON {{\"found\": true, \"som_id\": <integer id from som_marks>, \"reason\": null, \"confidence\": <0.0..=1.0 or null>}}. Otherwise (for unmarked canvas/graphics), omit `som_id` and return `found`: true with {coord_desc}, `reason`: null, and `confidence`. If genuinely absent, reply {{\"found\": false, \"reason\": \"<short reason>\", \"confidence\": <0.0..=1.0 or null>}}."
-            ),
-            StructuredFormat::JsonMode,
-        )
+    let system_prompt = build_locate_system_prompt(
+        effective_mode,
+        params.width,
+        params.height,
+        has_som,
+        params.crop_hint.is_some(),
+        params.crop_anchor,
+    );
+    let response_format = if has_som {
+        StructuredFormat::JsonMode
     } else {
         match effective_mode {
-            CoordMode::Bbox1000 => (
-                format!(
-                    "{crop_prefix}You locate UI targets on {screenshot_desc} (sensitive fields are masked in solid black). {refusal_clause} When found, return the tight bounding box [x1, y1, x2, y2] of the exact clickable target on a 0 to 1000 normalized grid (0 = left/top edge, 1000 = right/bottom edge, x1 <= x2, y1 <= y2). Reply ONLY with JSON matching {{\"found\": <boolean>, \"bbox\": [x1, y1, x2, y2] or null, \"reason\": <string or null>, \"confidence\": <number 0.0..=1.0 or null>}}."
-                ),
-                StructuredFormat::JsonSpec {
-                    name: "locate_bbox_1000_outcome",
-                    schema: json!({
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["found", "bbox", "reason", "confidence"],
-                        "properties": {
-                            "found": { "type": "boolean" },
-                            "bbox": {
-                                "anyOf": [
-                                    {
-                                        "type": "array",
-                                        "minItems": 4,
-                                        "maxItems": 4,
-                                        "items": { "type": "number" }
-                                    },
-                                    { "type": "null" }
-                                ]
-                            },
-                            "reason": { "type": ["string", "null"] },
-                            "confidence": { "type": ["number", "null"] }
-                        }
-                    }),
-                },
-            ),
-            CoordMode::Norm1000 => (
-                format!(
-                    "{crop_prefix}You locate UI targets on {screenshot_desc} (sensitive fields are masked in solid black). {refusal_clause} When found, return the target center on a 0 to 1000 normalized grid (0 = left/top edge, 1000 = right/bottom edge). Reply ONLY with JSON matching {{\"found\": <boolean>, \"x\": <0..1000 or null>, \"y\": <0..1000 or null>, \"reason\": <string or null>, \"confidence\": <number 0.0..=1.0 or null>}}."
-                ),
-                StructuredFormat::JsonSpec {
-                    name: "locate_norm1000_outcome",
-                    schema: json!({
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["found", "x", "y", "reason", "confidence"],
-                        "properties": {
-                            "found": { "type": "boolean" },
-                            "x": { "type": ["number", "null"] },
-                            "y": { "type": ["number", "null"] },
-                            "reason": { "type": ["string", "null"] },
-                            "confidence": { "type": ["number", "null"] }
-                        }
-                    }),
-                },
-            ),
-            CoordMode::Norm1 => (
-                format!(
-                    "{crop_prefix}You locate UI targets on {screenshot_desc} (sensitive fields are masked in solid black). {refusal_clause} When found, return the target center on a 0.0 to 1.0 normalized grid (0.0 = left/top edge, 1.0 = right/bottom edge). Reply ONLY with JSON matching {{\"found\": <boolean>, \"x\": <0..1 or null>, \"y\": <0..1 or null>, \"reason\": <string or null>, \"confidence\": <number 0.0..=1.0 or null>}}."
-                ),
-                StructuredFormat::JsonSpec {
-                    name: "locate_norm1_outcome",
-                    schema: json!({
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["found", "x", "y", "reason", "confidence"],
-                        "properties": {
-                            "found": { "type": "boolean" },
-                            "x": { "type": ["number", "null"] },
-                            "y": { "type": ["number", "null"] },
-                            "reason": { "type": ["string", "null"] },
-                            "confidence": { "type": ["number", "null"] }
-                        }
-                    }),
-                },
-            ),
-            CoordMode::BboxPixels => (
-                format!(
-                    "{crop_prefix}You locate UI targets on the attached {}x{} screenshot (sensitive fields are masked in solid black). {refusal_clause} When found, return the tight bounding box [x1, y1, x2, y2] in pixel coordinates (0 <= x1 <= x2 <= {}, 0 <= y1 <= y2 <= {}). Reply ONLY with JSON matching {{\"found\": <boolean>, \"bbox\": [x1, y1, x2, y2] or null, \"reason\": <string or null>, \"confidence\": <number 0.0..=1.0 or null>}}.",
-                    params.width, params.height, params.width, params.height
-                ),
-                StructuredFormat::JsonSpec {
-                    name: "locate_bbox_pixels_outcome",
-                    schema: json!({
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["found", "bbox", "reason", "confidence"],
-                        "properties": {
-                            "found": { "type": "boolean" },
-                            "bbox": {
-                                "anyOf": [
-                                    {
-                                        "type": "array",
-                                        "minItems": 4,
-                                        "maxItems": 4,
-                                        "items": { "type": "number" }
-                                    },
-                                    { "type": "null" }
-                                ]
-                            },
-                            "reason": { "type": ["string", "null"] },
-                            "confidence": { "type": ["number", "null"] }
-                        }
-                    }),
-                },
-            ),
-            CoordMode::Auto | CoordMode::Pixels => (
-                format!(
-                    "{crop_prefix}You locate UI targets on the attached {}x{} screenshot (sensitive fields are masked in solid black). {refusal_clause} When found, return the target center pixel coordinates within 0 <= x < {} and 0 <= y < {}. Reply ONLY with JSON matching {{\"found\": <boolean>, \"x\": <number or null>, \"y\": <number or null>, \"reason\": <string or null>, \"confidence\": <number 0.0..=1.0 or null>}}.",
-                    params.width, params.height, params.width, params.height
-                ),
-                StructuredFormat::JsonSpec {
-                    name: "locate_outcome",
-                    schema: json!({
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["found", "x", "y", "reason", "confidence"],
-                        "properties": {
-                            "found": { "type": "boolean" },
-                            "x": { "type": ["number", "null"] },
-                            "y": { "type": ["number", "null"] },
-                            "reason": { "type": ["string", "null"] },
-                            "confidence": { "type": ["number", "null"] }
-                        }
-                    }),
-                },
-            ),
+            CoordMode::Bbox1000 => StructuredFormat::JsonSpec {
+                name: "locate_bbox_1000_outcome",
+                schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["found", "bbox", "reason", "confidence"],
+                    "properties": {
+                        "found": { "type": "boolean" },
+                        "bbox": {
+                            "anyOf": [
+                                {
+                                    "type": "array",
+                                    "minItems": 4,
+                                    "maxItems": 4,
+                                    "items": { "type": "number" }
+                                },
+                                { "type": "null" }
+                            ]
+                        },
+                        "reason": { "type": ["string", "null"] },
+                        "confidence": { "type": ["number", "null"] }
+                    }
+                }),
+            },
+            CoordMode::Norm1000 => StructuredFormat::JsonSpec {
+                name: "locate_norm1000_outcome",
+                schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["found", "x", "y", "reason", "confidence"],
+                    "properties": {
+                        "found": { "type": "boolean" },
+                        "x": { "type": ["number", "null"] },
+                        "y": { "type": ["number", "null"] },
+                        "reason": { "type": ["string", "null"] },
+                        "confidence": { "type": ["number", "null"] }
+                    }
+                }),
+            },
+            CoordMode::Norm1 => StructuredFormat::JsonSpec {
+                name: "locate_norm1_outcome",
+                schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["found", "x", "y", "reason", "confidence"],
+                    "properties": {
+                        "found": { "type": "boolean" },
+                        "x": { "type": ["number", "null"] },
+                        "y": { "type": ["number", "null"] },
+                        "reason": { "type": ["string", "null"] },
+                        "confidence": { "type": ["number", "null"] }
+                    }
+                }),
+            },
+            CoordMode::BboxPixels => StructuredFormat::JsonSpec {
+                name: "locate_bbox_pixels_outcome",
+                schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["found", "bbox", "reason", "confidence"],
+                    "properties": {
+                        "found": { "type": "boolean" },
+                        "bbox": {
+                            "anyOf": [
+                                {
+                                    "type": "array",
+                                    "minItems": 4,
+                                    "maxItems": 4,
+                                    "items": { "type": "number" }
+                                },
+                                { "type": "null" }
+                            ]
+                        },
+                        "reason": { "type": ["string", "null"] },
+                        "confidence": { "type": ["number", "null"] }
+                    }
+                }),
+            },
+            CoordMode::Auto | CoordMode::Pixels => StructuredFormat::JsonSpec {
+                name: "locate_outcome",
+                schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["found", "x", "y", "reason", "confidence"],
+                    "properties": {
+                        "found": { "type": "boolean" },
+                        "x": { "type": ["number", "null"] },
+                        "y": { "type": ["number", "null"] },
+                        "reason": { "type": ["string", "null"] },
+                        "confidence": { "type": ["number", "null"] }
+                    }
+                }),
+            },
         }
     };
 
@@ -597,8 +619,9 @@ fn build_act_step_system_prompt(
            {{\"status\":\"continue\",\"summary\":\"<short note>\",\"action\":{{\"kind\":\"locate_click\",\"x\":<number>,\"y\":<number>}},\"confidence\":<0..1 or null>}}\n\
            OR {{\"status\":\"continue\",\"summary\":\"<short note>\",\"action\":{{\"kind\":\"locate_type\",\"x\":<number>,\"y\":<number>,\"text\":\"<text>\"}},\"confidence\":<0..1 or null>}}{som_hint}\n\
          Action conventions for `step`: pass top-level `ref` from `snapshot` when available (prefer exact snapshot refs, such as a table header's inner sort button or columnheader ref, over guessing bare role/name locators that may hit non-interactive footer duplicates; e.g. `browser.click` with `{{\"ref\":\"e1\"}}` plus optional `\"button\":\"left\"|\"right\"|\"middle\"` and `\"count\":1|2`, `browser.type` with `{{\"ref\":\"e2\",\"text\":\"...\"}}`, `browser.select` with `{{\"ref\":\"e3\",\"value\":\"...\"}}` or `\"label\"`/`\"index\"`, `browser.press` with `{{\"key\":\"Enter\"}}` or chords like `\"Control+s\"`/`\"Ctrl+Shift+Z\"`, `browser.wait` with a unique locator such as `{{\"role\":\"searchbox\"}}`, `{{\"role\":\"option\",\"nth\":0}}`, `{{\"role\":\"option\",\"name\":\"...\"}}`, `{{\"text\":\"...\"}}`, `{{\"css\":\"...\"}}`, or `{{\"url_contains\":\"...\"}}` plus optional `\"timeout_ms\":5000` — never `\"timeout\"`); never nest arguments under a `target` field.\n\
-         For lazy modals or live search/autocomplete inputs, if the modal or suggestions have not appeared yet, call `browser.wait` for the expected control or option (e.g. `{{\"role\":\"searchbox\",\"timeout_ms\":5000}}` or `{{\"role\":\"option\",\"nth\":0,\"timeout_ms\":5000}}`) and prefer clicking the matching result `ref` once loaded rather than pressing `Enter` before results appear; note that masked inputs in screenshots still expose their live `value` and `focused` state in `snapshot`.\n\
-         When `goal` is complete and verified, return {{\"status\":\"done\",\"summary\":\"<what succeeded>\",\"reason\":\"<evidence>\",\"action\":null,\"confidence\":<0..1 or null>}}.\n\
+         Masked inputs and typing: text inputs appear solid black in screenshots because of secret masking, and `browser.type` appends text to the current field value. Never re-type into a field just because it looks black or blank in the screenshot — check `history` and the control's live `value` and `focused` state in `snapshot`, and once `browser.type` has succeeded or `value` matches the desired text, move immediately to the next field or Submit control.\n\
+         Native dropdowns and async widgets: for native `<select>` / `combobox` controls, call `browser.select` directly with `{{\"ref\":\"eN\",\"label\":\"...\"}}` (or `\"value\"`/`\"index\"`) instead of clicking to open the dropdown (native OS select popups do not appear in headless screenshots). For lazy modals or live search/autocomplete inputs, if the modal or suggestions have not appeared yet, call `browser.wait` for the expected control or option (e.g. `{{\"role\":\"searchbox\",\"timeout_ms\":5000}}` or `{{\"role\":\"option\",\"nth\":0,\"timeout_ms\":5000}}`) and prefer clicking the matching result `ref` once loaded rather than pressing `Enter` before results appear.\n\
+         When `goal` is complete and verified (including submitting any required form), return {{\"status\":\"done\",\"summary\":\"<what succeeded>\",\"reason\":\"<evidence>\",\"action\":null,\"confidence\":<0..1 or null>}}.\n\
          If `goal` cannot succeed, return {{\"status\":\"failed\",\"summary\":\"<what blocked progress>\",\"reason\":\"<details>\",\"action\":null,\"confidence\":<0..1 or null>}}."
         )
     } else {
@@ -1475,6 +1498,58 @@ mod tests {
     }
 
     #[test]
+    fn locate_system_prompt_documents_grounding_and_calibrated_refusal_rules() {
+        let bbox = build_locate_system_prompt(CoordMode::Bbox1000, 1280, 720, false, false, None);
+        assert!(bbox.contains("1280x720"));
+        assert!(bbox.contains("Grounding rules:"));
+        assert!(bbox.contains("exact target primitive"));
+        assert!(bbox.contains("text cursor position"));
+        assert!(bbox.contains("spatial directions"));
+        assert!(bbox.contains("intent-based or range queries"));
+        assert!(bbox.contains("displayed time range covers the requested time"));
+        assert!(bbox.contains("add/custom control"));
+        assert!(bbox.contains("contradicts a required spatial, style, or attribute constraint"));
+
+        let rules_pos = bbox.find("Grounding rules:").expect("grounding rules");
+        let refusal_pos = bbox
+            .find("Set `found` to `false`")
+            .expect("calibrated refusal clause");
+        assert!(
+            rules_pos < refusal_pos,
+            "refusal guidance must follow grounding rules"
+        );
+
+        let edge_crop = build_locate_system_prompt(
+            CoordMode::Bbox1000,
+            640,
+            400,
+            false,
+            true,
+            Some(CropAnchor {
+                rel_x_1000: 120,
+                rel_y_1000: 880,
+                edge_clamped: true,
+            }),
+        );
+        assert!(edge_crop.contains("NOT at the crop center"));
+        assert!(edge_crop.contains("(120, 880)"));
+        assert!(edge_crop.contains("the attached zoomed screenshot"));
+
+        let pixel_crop =
+            build_locate_system_prompt(CoordMode::BboxPixels, 640, 400, false, true, None);
+        assert!(pixel_crop.contains("640x400"));
+        assert!(pixel_crop.contains("0 <= x1 <= x2 <= 640"));
+
+        let som = build_locate_system_prompt(CoordMode::Bbox1000, 1280, 720, true, false, None);
+        assert!(som.contains("som_marks"));
+        assert!(som.contains("Grounding rules:"));
+        assert!(
+            som.find("Grounding rules:").expect("som grounding rules")
+                < som.find("Set `found` to `false`").expect("som refusal")
+        );
+    }
+
+    #[test]
     fn act_step_system_prompt_documents_browser_wait_and_async_modal_conventions() {
         let prompt = build_act_step_system_prompt("browser", true, "visual hint", "");
         assert!(prompt.contains("browser.wait"));
@@ -1483,6 +1558,12 @@ mod tests {
         assert!(prompt.contains("{\"role\":\"option\",\"nth\":0}"));
         assert!(prompt.contains("focused"));
         assert!(prompt.contains("footer"));
+        assert!(prompt.contains("solid black"));
+        assert!(prompt.contains("appends text"));
+        assert!(prompt.contains("Never re-type"));
+        assert!(prompt.contains("native `<select>` / `combobox`"));
+        assert!(prompt.contains("call `browser.select` directly"));
+        assert!(!prompt.contains("\"clear\""));
 
         let android_prompt = build_act_step_system_prompt("android", true, "visual hint", "");
         assert!(android_prompt.contains("android.tap_on"));
