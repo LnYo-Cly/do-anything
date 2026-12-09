@@ -2418,12 +2418,27 @@ var composedContains = function (ancestor, node) {
   }
   return false;
 };
-// Returns true when `candidateHost` is a closed / user-agent shadow host
-// enclosing `node` across a shadow boundary (for example `<input type="date">`
-// hosting internal `spinbutton` controls). Regular light-DOM ancestors are
-// excluded because `node.getRootNode()` is the document (`nodeType === 9`).
-var isClosedShadowHostOf = function (candidateHost, node) {
+// Returns true only when `candidateHost` is a built-in browser user-agent
+// shadow host (elements where author `attachShadow()` is forbidden by the DOM
+// spec, such as `<input type="date">` / `<input type="time">` hosting internal
+// `spinbutton` controls) enclosing `node` across a shadow boundary. Author
+// closed shadow roots (`attachShadow({ mode: 'closed' })` on `<div>` or custom
+// elements) remain unpierced so `da` reports them honestly.
+var isUserAgentShadowHostOf = function (candidateHost, node) {
   if (!candidateHost || !node || candidateHost.shadowRoot) return false;
+  var tag = candidateHost.tagName ? candidateHost.tagName.toUpperCase() : '';
+  if (
+    tag !== 'INPUT' &&
+    tag !== 'TEXTAREA' &&
+    tag !== 'SELECT' &&
+    tag !== 'VIDEO' &&
+    tag !== 'AUDIO' &&
+    tag !== 'DETAILS' &&
+    tag !== 'METER' &&
+    tag !== 'PROGRESS'
+  ) {
+    return false;
+  }
   var root = typeof node.getRootNode === 'function' ? node.getRootNode() : null;
   while (root && root.nodeType === 11 && root.host) {
     var host = root.host;
@@ -3207,7 +3222,7 @@ var hiddenFound = false;",
 ///
 /// `document.activeElement` reports the outermost shadow host, so the check
 /// descends each open root to find the element that really holds focus.
-const FOCUS_BODY: &str = "if (!el || !el.isConnected) return false; el.focus(); var doc = el.ownerDocument || document; var active = doc.activeElement; while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement; if (active === el) return true; if (!active || active.shadowRoot) return false; var root = typeof el.getRootNode === 'function' ? el.getRootNode() : null; while (root && root.nodeType === 11 && root.host) { if (root.host === active) return true; root = typeof root.host.getRootNode === 'function' ? root.host.getRootNode() : null; } return false;";
+const FOCUS_BODY: &str = "if (!el || !el.isConnected) return false; el.focus(); var doc = el.ownerDocument || document; var active = doc.activeElement; while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement; if (active === el) return true; if (!active || active.shadowRoot) return false; var tag = active.tagName ? active.tagName.toUpperCase() : ''; if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && tag !== 'VIDEO' && tag !== 'AUDIO' && tag !== 'DETAILS' && tag !== 'METER' && tag !== 'PROGRESS') return false; var root = typeof el.getRootNode === 'function' ? el.getRootNode() : null; while (root && root.nodeType === 11 && root.host) { if (root.host === active) return true; root = typeof root.host.getRootNode === 'function' ? root.host.getRootNode() : null; } return false;";
 
 /// The body of a text read, run with the located element as `el`.
 const TEXT_BODY: &str =
@@ -3619,7 +3634,7 @@ for (var k = 0; k < levelChecks.length; k++) {{
   }}
 }}
 var hit = deepHit(elDoc, lx, ly);
-var hitOk = hit !== null && (hit === el || composedContains(el, hit) || isClosedShadowHostOf(hit, el));
+var hitOk = hit !== null && (hit === el || composedContains(el, hit) || isUserAgentShadowHostOf(hit, el));
 var blocker = !hitOk && hit ? summarizeNode(hit) : null;
 var vpW = 0;
 var vpH = 0;
