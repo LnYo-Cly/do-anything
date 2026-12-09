@@ -29,12 +29,12 @@ use crate::session::export::{
     format_inline_or_block, format_key, format_scalar_string, write_yaml_value,
 };
 use crate::session::model_hook::{
-    self, BuiltinModelSpec, CoordMode, LocateOutcome, LocateParams, ModelAudit, ModelHookSpec,
-    SelectRefParams, merge_usage,
+    self, BuiltinModelSpec, CoordMode, LocateOutcome, LocateParams, LocatedPoint, ModelAudit,
+    ModelHookSpec, SelectRefParams, merge_usage,
 };
 use crate::session::{
     ModelBackend, build_at_value, compute_deep_think_crop, invoke_locate, invoke_select_ref,
-    map_deep_think_stage2, resolve_standalone_model_backend,
+    map_deep_think_stage2, resolve_standalone_model_backend, should_run_deep_think_stage2,
 };
 
 /// Default upper bound on repaired locator targets per `da repair` invocation.
@@ -1193,6 +1193,7 @@ fn try_visual_repair(
             coord_mode,
             som_marks: som_marks.as_deref(),
             crop_hint: None,
+            crop_anchor: None,
         },
         secrets,
     )
@@ -1201,89 +1202,118 @@ fn try_visual_repair(
         (code, kind, secrets.redact(&msg))
     })?;
 
-    let mut strategy: &'static str = if som && stage1.som_id.is_some() {
+    let mut strategy: &'static str = if som && stage1.target.is_some_and(|pt| pt.som_id.is_some()) {
         "locate_som"
     } else {
         "locate"
     };
 
-    let outcome = if deep_think && stage1.som_id.is_none() {
-        let crop = compute_deep_think_crop(
-            capture.width,
-            capture.height,
-            stage1.x,
-            stage1.y,
-            stage1.bbox,
-        );
-        match sessions
-            .collect_masked_region_capture_for(
-                &session_kind,
-                crop.x,
-                crop.y,
-                crop.width,
-                crop.height,
-                crop.scale,
-            )
-            .map_err(|msg| (ExitCode::Environment, "environment", secrets.redact(&msg)))?
+    let outcome = match stage1.target {
+        None => stage1,
+        Some(pt1)
+            if deep_think
+                && pt1.som_id.is_none()
+                && should_run_deep_think_stage2(capture.width, capture.height, pt1.bbox) =>
         {
-            Some(region) => {
-                *model_calls += 1;
-                let stage2 = invoke_locate(
-                    backend,
-                    timeout_ms,
-                    LocateParams {
-                        session_id: "repair",
-                        session_kind: &session_kind,
-                        query,
-                        masked_png: &region.png,
-                        width: region.width,
-                        height: region.height,
-                        coord_mode,
-                        som_marks: None,
-                        crop_hint: Some("zoomed_region"),
-                    },
-                    secrets,
+            let crop =
+                compute_deep_think_crop(capture.width, capture.height, pt1.x, pt1.y, pt1.bbox);
+            let anchor = crop.crop_anchor();
+            match sessions
+                .collect_masked_region_capture_for(
+                    &session_kind,
+                    crop.x,
+                    crop.y,
+                    crop.width,
+                    crop.height,
+                    crop.scale,
                 )
-                .map_err(|err| {
-                    let (code, kind, msg) = err.into_code_and_kind();
-                    (code, kind, secrets.redact(&msg))
-                })?;
-                let (final_x, final_y, final_bbox) = map_deep_think_stage2(
-                    (capture.width, capture.height),
-                    crop,
-                    (region.width, region.height),
-                    (stage2.x, stage2.y),
-                    stage2.bbox,
-                );
-                strategy = "locate_deep_think";
-                let merged_audit = ModelAudit {
-                    model: stage2.audit.model,
-                    confidence: stage2.audit.confidence.or(stage1.audit.confidence),
-                    latency_ms: stage1
-                        .audit
-                        .latency_ms
-                        .saturating_add(stage2.audit.latency_ms),
-                    usage: merge_usage(stage1.audit.usage, stage2.audit.usage.as_ref()),
-                    trace_id: stage2.audit.trace_id.or(stage1.audit.trace_id),
-                };
-                LocateOutcome {
-                    x: final_x,
-                    y: final_y,
-                    bbox: final_bbox,
-                    som_id: None,
-                    effective_coord_mode: stage2.effective_coord_mode,
-                    audit: merged_audit,
+                .map_err(|msg| (ExitCode::Environment, "environment", secrets.redact(&msg)))?
+            {
+                Some(region) => {
+                    *model_calls += 1;
+                    let stage2 = invoke_locate(
+                        backend,
+                        timeout_ms,
+                        LocateParams {
+                            session_id: "repair",
+                            session_kind: &session_kind,
+                            query,
+                            masked_png: &region.png,
+                            width: region.width,
+                            height: region.height,
+                            coord_mode,
+                            som_marks: None,
+                            crop_hint: Some("zoomed_region"),
+                            crop_anchor: Some(anchor),
+                        },
+                        secrets,
+                    )
+                    .map_err(|err| {
+                        let (code, kind, msg) = err.into_code_and_kind();
+                        (code, kind, secrets.redact(&msg))
+                    })?;
+                    strategy = "locate_deep_think";
+                    let merged_audit = ModelAudit {
+                        model: stage2.audit.model,
+                        confidence: stage2.audit.confidence.or(stage1.audit.confidence),
+                        latency_ms: stage1
+                            .audit
+                            .latency_ms
+                            .saturating_add(stage2.audit.latency_ms),
+                        usage: merge_usage(stage1.audit.usage, stage2.audit.usage.as_ref()),
+                        trace_id: stage2.audit.trace_id.or(stage1.audit.trace_id),
+                    };
+                    match stage2.target {
+                        Some(pt2) => {
+                            let (final_x, final_y, final_bbox) = map_deep_think_stage2(
+                                (capture.width, capture.height),
+                                crop,
+                                (region.width, region.height),
+                                (pt2.x, pt2.y),
+                                pt2.bbox,
+                            );
+                            LocateOutcome {
+                                target: Some(LocatedPoint {
+                                    x: final_x,
+                                    y: final_y,
+                                    bbox: final_bbox,
+                                    som_id: None,
+                                }),
+                                refusal_reason: None,
+                                effective_coord_mode: stage2.effective_coord_mode,
+                                audit: merged_audit,
+                            }
+                        }
+                        None => LocateOutcome {
+                            target: None,
+                            refusal_reason: stage2.refusal_reason,
+                            effective_coord_mode: stage2.effective_coord_mode,
+                            audit: merged_audit,
+                        },
+                    }
                 }
+                None => stage1,
             }
-            None => stage1,
         }
-    } else {
-        stage1
+        Some(_) => stage1,
+    };
+
+    let Some(target) = outcome.target else {
+        let reason = outcome
+            .refusal_reason
+            .unwrap_or_else(|| "target not found on screen".to_string());
+        return Err((
+            ExitCode::TestFailure,
+            "not_found",
+            secrets.redact(&format!(
+                "visual repair model reported target absent on screen: {reason}"
+            )),
+        ));
     };
 
     // If SoM returned a badge with a snapshot ref, prefer synthesizing that exact ref.
     let mut synthesized: Option<SynthesizedTarget> = None;
-    if let (Some(som_id), Some(marks)) = (outcome.som_id, som_marks.as_deref())
+    if let (Some(som_id), Some(marks)) = (target.som_id, som_marks.as_deref())
         && let Some(mark) = marks.iter().find(|m| m.id == som_id)
         && let Some(ref_id) = mark.ref_id.as_deref()
         && let Ok(Some((_, target))) = sessions.synthesize_ref(Some(&session_kind), ref_id)
@@ -1293,7 +1323,7 @@ fn try_visual_repair(
 
     if synthesized.is_none() {
         synthesized = sessions
-            .synthesize_at_point(Some(&session_kind), outcome.x, outcome.y)
+            .synthesize_at_point(Some(&session_kind), target.x, target.y)
             .map_err(|msg| (ExitCode::Environment, "environment", secrets.redact(&msg)))?
             .map(|(_, target)| target);
     }
@@ -1311,8 +1341,8 @@ fn try_visual_repair(
     if original_used_at {
         let (_viewport, at_value, _x, _y) = build_at_value(
             &session_kind,
-            outcome.x,
-            outcome.y,
+            target.x,
+            target.y,
             capture.width,
             capture.height,
         );

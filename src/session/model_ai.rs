@@ -26,11 +26,11 @@ use crate::core::session::MaskedViewportCapture;
 use crate::report::base64_encode;
 
 use super::model_hook::{
-    ActStepOutcome, ActStepParams, BuiltinModelSpec, CoordMode, ExtractOutcome, ExtractParams,
-    HookError, JudgeOutcome, JudgeParams, LocateOutcome, LocateParams, METHOD_ACT_STEP,
-    METHOD_EXTRACT, METHOD_JUDGE, METHOD_LOCATE, METHOD_SELECT_REF, ModelAudit, SelectRefOutcome,
-    SelectRefParams, build_act_step_payload, build_extract_payload, build_judge_payload,
-    decode_locate_response, extract_confidence, som_legend_json,
+    ActStepOutcome, ActStepParams, BuiltinModelSpec, CoordMode, DecodedLocate, ExtractOutcome,
+    ExtractParams, HookError, JudgeOutcome, JudgeParams, LocateOutcome, LocateParams,
+    METHOD_ACT_STEP, METHOD_EXTRACT, METHOD_JUDGE, METHOD_LOCATE, METHOD_SELECT_REF, ModelAudit,
+    SelectRefOutcome, SelectRefParams, build_act_step_payload, build_extract_payload,
+    build_judge_payload, decode_locate_response, extract_confidence, som_legend_json,
     validate_act_step_fields_with_mode, validate_extract_fields, validate_judge_fields,
     validate_reasoning_effort, validate_select_ref_choice,
 };
@@ -206,18 +206,38 @@ pub(crate) fn call_locate(
     {
         map.insert("crop_hint".to_string(), json!(hint));
     }
+    if let Some(anchor) = params.crop_anchor
+        && let Some(map) = raw_payload.as_object_mut()
+    {
+        map.insert(
+            "crop_anchor".to_string(),
+            json!({
+                "x_1000": anchor.rel_x_1000,
+                "y_1000": anchor.rel_y_1000,
+                "edge_clamped": anchor.edge_clamped,
+            }),
+        );
+    }
     let payload = secrets.redact_json(&raw_payload);
 
-    let crop_prefix = if params.crop_hint.is_some() {
-        "This image is a zoomed high-resolution crop centered on the coarse Stage-1 candidate target. Measure coordinates strictly relative to THIS cropped image's edges, and tightly refine the exact clickable target near the crop center rather than re-counting global row numbers that may have been cropped out. "
-    } else {
-        ""
+    let crop_prefix = match (params.crop_hint.is_some(), params.crop_anchor) {
+        (true, Some(anchor)) if anchor.edge_clamped => format!(
+            "This image is a zoomed high-resolution crop near a viewport edge (edge-clamped, so the target is NOT at the crop center; the coarse Stage-1 candidate is around normalized position ({}, {}) on this crop's 0..1000 grid). Measure coordinates strictly relative to THIS cropped image's edges and tightly refine the exact target around that region without drifting toward the crop center. ",
+            anchor.rel_x_1000, anchor.rel_y_1000
+        ),
+        (true, Some(anchor)) => format!(
+            "This image is a zoomed high-resolution crop around the coarse Stage-1 candidate (near normalized position ({}, {}) on this crop's 0..1000 grid). Measure coordinates strictly relative to THIS cropped image's edges, and tightly refine the exact clickable target around that region rather than re-counting global row numbers that may have been cropped out. ",
+            anchor.rel_x_1000, anchor.rel_y_1000
+        ),
+        (true, None) => "This image is a zoomed high-resolution crop around the coarse Stage-1 candidate target. Measure coordinates strictly relative to THIS cropped image's edges, and tightly refine the exact clickable target rather than re-counting global row numbers that may have been cropped out. ".to_string(),
+        (false, _) => String::new(),
     };
     let screenshot_desc = if is_normalized_crop {
         "the attached zoomed screenshot".to_string()
     } else {
         format!("the attached {}x{} screenshot", params.width, params.height)
     };
+    let refusal_clause = "If the requested target is genuinely absent from the screenshot, set `found` to `false`, leave coordinates `null`, and give a brief `reason`. Only set `found` to `false` when the target truly does not exist on screen; otherwise set `found` to `true` and `reason` to `null`.";
     let (system_prompt, response_format) = if has_som {
         let coord_desc = match effective_mode {
             CoordMode::Bbox1000 | CoordMode::Norm1000 => {
@@ -235,7 +255,7 @@ pub(crate) fn call_locate(
         };
         (
             format!(
-                "{crop_prefix}You locate UI targets on {screenshot_desc} (sensitive fields are masked in solid black). Interactive elements have red outlines and numbered yellow Set-of-Mark badges matching `som_marks`. If the target matches a marked element, reply ONLY with JSON {{\"som_id\": <integer id from som_marks>, \"confidence\": <0.0..=1.0 or null>}}. Otherwise (for unmarked canvas/graphics), omit `som_id` and return {coord_desc} plus `confidence`."
+                "{crop_prefix}You locate UI targets on {screenshot_desc} (sensitive fields are masked in solid black). Interactive elements have red outlines and numbered yellow Set-of-Mark badges matching `som_marks`. {refusal_clause} If the target matches a marked element, reply ONLY with JSON {{\"found\": true, \"som_id\": <integer id from som_marks>, \"reason\": null, \"confidence\": <0.0..=1.0 or null>}}. Otherwise (for unmarked canvas/graphics), omit `som_id` and return `found`: true with {coord_desc}, `reason`: null, and `confidence`. If genuinely absent, reply {{\"found\": false, \"reason\": \"<short reason>\", \"confidence\": <0.0..=1.0 or null>}}."
             ),
             StructuredFormat::JsonMode,
         )
@@ -243,21 +263,28 @@ pub(crate) fn call_locate(
         match effective_mode {
             CoordMode::Bbox1000 => (
                 format!(
-                    "{crop_prefix}You locate UI targets on {screenshot_desc} (sensitive fields are masked in solid black). Return the tight bounding box [x1, y1, x2, y2] of the exact clickable target on a 0 to 1000 normalized grid (0 = left/top edge, 1000 = right/bottom edge, x1 <= x2, y1 <= y2). Reply ONLY with JSON matching {{\"bbox\": [x1, y1, x2, y2], \"confidence\": <number 0.0..=1.0 or null>}}."
+                    "{crop_prefix}You locate UI targets on {screenshot_desc} (sensitive fields are masked in solid black). {refusal_clause} When found, return the tight bounding box [x1, y1, x2, y2] of the exact clickable target on a 0 to 1000 normalized grid (0 = left/top edge, 1000 = right/bottom edge, x1 <= x2, y1 <= y2). Reply ONLY with JSON matching {{\"found\": <boolean>, \"bbox\": [x1, y1, x2, y2] or null, \"reason\": <string or null>, \"confidence\": <number 0.0..=1.0 or null>}}."
                 ),
                 StructuredFormat::JsonSpec {
                     name: "locate_bbox_1000_outcome",
                     schema: json!({
                         "type": "object",
                         "additionalProperties": false,
-                        "required": ["bbox", "confidence"],
+                        "required": ["found", "bbox", "reason", "confidence"],
                         "properties": {
+                            "found": { "type": "boolean" },
                             "bbox": {
-                                "type": "array",
-                                "minItems": 4,
-                                "maxItems": 4,
-                                "items": { "type": "number" }
+                                "anyOf": [
+                                    {
+                                        "type": "array",
+                                        "minItems": 4,
+                                        "maxItems": 4,
+                                        "items": { "type": "number" }
+                                    },
+                                    { "type": "null" }
+                                ]
                             },
+                            "reason": { "type": ["string", "null"] },
                             "confidence": { "type": ["number", "null"] }
                         }
                     }),
@@ -265,17 +292,19 @@ pub(crate) fn call_locate(
             ),
             CoordMode::Norm1000 => (
                 format!(
-                    "{crop_prefix}You locate UI targets on {screenshot_desc} (sensitive fields are masked in solid black). Return the target center on a 0 to 1000 normalized grid (0 = left/top edge, 1000 = right/bottom edge). Reply ONLY with JSON matching {{\"x\": <0..1000>, \"y\": <0..1000>, \"confidence\": <number 0.0..=1.0 or null>}}."
+                    "{crop_prefix}You locate UI targets on {screenshot_desc} (sensitive fields are masked in solid black). {refusal_clause} When found, return the target center on a 0 to 1000 normalized grid (0 = left/top edge, 1000 = right/bottom edge). Reply ONLY with JSON matching {{\"found\": <boolean>, \"x\": <0..1000 or null>, \"y\": <0..1000 or null>, \"reason\": <string or null>, \"confidence\": <number 0.0..=1.0 or null>}}."
                 ),
                 StructuredFormat::JsonSpec {
                     name: "locate_norm1000_outcome",
                     schema: json!({
                         "type": "object",
                         "additionalProperties": false,
-                        "required": ["x", "y", "confidence"],
+                        "required": ["found", "x", "y", "reason", "confidence"],
                         "properties": {
-                            "x": { "type": "number" },
-                            "y": { "type": "number" },
+                            "found": { "type": "boolean" },
+                            "x": { "type": ["number", "null"] },
+                            "y": { "type": ["number", "null"] },
+                            "reason": { "type": ["string", "null"] },
                             "confidence": { "type": ["number", "null"] }
                         }
                     }),
@@ -283,17 +312,19 @@ pub(crate) fn call_locate(
             ),
             CoordMode::Norm1 => (
                 format!(
-                    "{crop_prefix}You locate UI targets on {screenshot_desc} (sensitive fields are masked in solid black). Return the target center on a 0.0 to 1.0 normalized grid (0.0 = left/top edge, 1.0 = right/bottom edge). Reply ONLY with JSON matching {{\"x\": <0..1>, \"y\": <0..1>, \"confidence\": <number 0.0..=1.0 or null>}}."
+                    "{crop_prefix}You locate UI targets on {screenshot_desc} (sensitive fields are masked in solid black). {refusal_clause} When found, return the target center on a 0.0 to 1.0 normalized grid (0.0 = left/top edge, 1.0 = right/bottom edge). Reply ONLY with JSON matching {{\"found\": <boolean>, \"x\": <0..1 or null>, \"y\": <0..1 or null>, \"reason\": <string or null>, \"confidence\": <number 0.0..=1.0 or null>}}."
                 ),
                 StructuredFormat::JsonSpec {
                     name: "locate_norm1_outcome",
                     schema: json!({
                         "type": "object",
                         "additionalProperties": false,
-                        "required": ["x", "y", "confidence"],
+                        "required": ["found", "x", "y", "reason", "confidence"],
                         "properties": {
-                            "x": { "type": "number" },
-                            "y": { "type": "number" },
+                            "found": { "type": "boolean" },
+                            "x": { "type": ["number", "null"] },
+                            "y": { "type": ["number", "null"] },
+                            "reason": { "type": ["string", "null"] },
                             "confidence": { "type": ["number", "null"] }
                         }
                     }),
@@ -301,7 +332,7 @@ pub(crate) fn call_locate(
             ),
             CoordMode::BboxPixels => (
                 format!(
-                    "{crop_prefix}You locate UI targets on the attached {}x{} screenshot (sensitive fields are masked in solid black). Return the tight bounding box [x1, y1, x2, y2] in pixel coordinates (0 <= x1 <= x2 <= {}, 0 <= y1 <= y2 <= {}). Reply ONLY with JSON matching {{\"bbox\": [x1, y1, x2, y2], \"confidence\": <number 0.0..=1.0 or null>}}.",
+                    "{crop_prefix}You locate UI targets on the attached {}x{} screenshot (sensitive fields are masked in solid black). {refusal_clause} When found, return the tight bounding box [x1, y1, x2, y2] in pixel coordinates (0 <= x1 <= x2 <= {}, 0 <= y1 <= y2 <= {}). Reply ONLY with JSON matching {{\"found\": <boolean>, \"bbox\": [x1, y1, x2, y2] or null, \"reason\": <string or null>, \"confidence\": <number 0.0..=1.0 or null>}}.",
                     params.width, params.height, params.width, params.height
                 ),
                 StructuredFormat::JsonSpec {
@@ -309,14 +340,21 @@ pub(crate) fn call_locate(
                     schema: json!({
                         "type": "object",
                         "additionalProperties": false,
-                        "required": ["bbox", "confidence"],
+                        "required": ["found", "bbox", "reason", "confidence"],
                         "properties": {
+                            "found": { "type": "boolean" },
                             "bbox": {
-                                "type": "array",
-                                "minItems": 4,
-                                "maxItems": 4,
-                                "items": { "type": "number" }
+                                "anyOf": [
+                                    {
+                                        "type": "array",
+                                        "minItems": 4,
+                                        "maxItems": 4,
+                                        "items": { "type": "number" }
+                                    },
+                                    { "type": "null" }
+                                ]
                             },
+                            "reason": { "type": ["string", "null"] },
                             "confidence": { "type": ["number", "null"] }
                         }
                     }),
@@ -324,7 +362,7 @@ pub(crate) fn call_locate(
             ),
             CoordMode::Auto | CoordMode::Pixels => (
                 format!(
-                    "{crop_prefix}You locate UI targets on the attached {}x{} screenshot (sensitive fields are masked in solid black). Return the target center pixel coordinates within 0 <= x < {} and 0 <= y < {}. Reply ONLY with JSON matching {{\"x\": <number>, \"y\": <number>, \"confidence\": <number 0.0..=1.0 or null>}}.",
+                    "{crop_prefix}You locate UI targets on the attached {}x{} screenshot (sensitive fields are masked in solid black). {refusal_clause} When found, return the target center pixel coordinates within 0 <= x < {} and 0 <= y < {}. Reply ONLY with JSON matching {{\"found\": <boolean>, \"x\": <number or null>, \"y\": <number or null>, \"reason\": <string or null>, \"confidence\": <number 0.0..=1.0 or null>}}.",
                     params.width, params.height, params.width, params.height
                 ),
                 StructuredFormat::JsonSpec {
@@ -332,10 +370,12 @@ pub(crate) fn call_locate(
                     schema: json!({
                         "type": "object",
                         "additionalProperties": false,
-                        "required": ["x", "y", "confidence"],
+                        "required": ["found", "x", "y", "reason", "confidence"],
                         "properties": {
-                            "x": { "type": "number" },
-                            "y": { "type": "number" },
+                            "found": { "type": "boolean" },
+                            "x": { "type": ["number", "null"] },
+                            "y": { "type": ["number", "null"] },
+                            "reason": { "type": ["string", "null"] },
                             "confidence": { "type": ["number", "null"] }
                         }
                     }),
@@ -363,12 +403,15 @@ pub(crate) fn call_locate(
         effective_mode,
         params.som_marks,
         METHOD_LOCATE,
+        secrets,
     )?;
+    let (target, refusal_reason) = match decoded {
+        DecodedLocate::Found(pt) => (Some(pt), None),
+        DecodedLocate::NotFound { reason } => (None, reason),
+    };
     Ok(LocateOutcome {
-        x: decoded.x,
-        y: decoded.y,
-        bbox: decoded.bbox,
-        som_id: decoded.som_id,
+        target,
+        refusal_reason,
         effective_coord_mode: effective_mode,
         audit,
     })
@@ -640,13 +683,19 @@ pub(crate) fn call_act_step(
         secrets,
     )?;
     let viewport = params.masked_capture.map(|c| (c.width, c.height));
-    let (status, summary, reason, action) = validate_act_step_fields_with_mode(
+    let (status, summary, reason, action) = match validate_act_step_fields_with_mode(
         &obj,
         viewport,
         effective_mode,
         params.som_marks,
         secrets,
-    )?;
+    ) {
+        Ok(fields) => fields,
+        Err(HookError::InvalidOutput { message, .. }) => {
+            return Err(HookError::invalid_output_with_audit(message, Some(audit)));
+        }
+        Err(err) => return Err(err),
+    };
     Ok(ActStepOutcome {
         status,
         summary,
@@ -825,21 +874,6 @@ fn exec_structured_op(
     };
 
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let raw_text = chat_res.first_text().ok_or_else(|| {
-        HookError::Environment(secrets.redact(&format!(
-            "model `{}` (`{method}`) returned no text content",
-            spec.model
-        )))
-    })?;
-
-    let obj = parse_json_object_text(raw_text).map_err(|reason| {
-        HookError::Environment(secrets.redact(&format!(
-            "model `{}` (`{method}`) did not return valid JSON object output: {reason}",
-            spec.model
-        )))
-    })?;
-
-    let confidence = extract_confidence(&obj, method)?;
     let reported_model = chat_res.provider_model_iden.model_name.as_str().trim();
     let model = if reported_model.is_empty() {
         secrets.redact(spec.model.trim())
@@ -847,7 +881,7 @@ fn exec_structured_op(
         secrets.redact(reported_model)
     };
 
-    let mut usage = chat_res.usage;
+    let mut usage = chat_res.usage.clone();
     usage.compact_details();
     let usage_json = serde_json::to_value(&usage)
         .ok()
@@ -861,14 +895,50 @@ fn exec_structured_op(
         .filter(|s| !s.is_empty())
         .map(|s| secrets.redact(s));
 
+    let base_audit = ModelAudit {
+        model,
+        confidence: None,
+        latency_ms: elapsed_ms,
+        usage: usage_json,
+        trace_id,
+    };
+
+    let raw_text = chat_res.first_text().ok_or_else(|| {
+        HookError::invalid_output_with_audit(
+            secrets.redact(&format!(
+                "model `{}` (`{method}`) returned no text content",
+                spec.model
+            )),
+            Some(base_audit.clone()),
+        )
+    })?;
+
+    let obj = parse_json_object_text(raw_text).map_err(|reason| {
+        HookError::invalid_output_with_audit(
+            secrets.redact(&format!(
+                "model `{}` (`{method}`) did not return valid JSON object output: {reason}",
+                spec.model
+            )),
+            Some(base_audit.clone()),
+        )
+    })?;
+
+    let confidence = match extract_confidence(&obj, method) {
+        Ok(conf) => conf,
+        Err(HookError::InvalidOutput { message, .. }) => {
+            return Err(HookError::invalid_output_with_audit(
+                message,
+                Some(base_audit),
+            ));
+        }
+        Err(err) => return Err(err),
+    };
+
     Ok((
         obj,
         ModelAudit {
-            model,
             confidence,
-            latency_ms: elapsed_ms,
-            usage: usage_json,
-            trace_id,
+            ..base_audit
         },
     ))
 }
