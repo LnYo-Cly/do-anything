@@ -38,6 +38,12 @@ pub const DEFAULT_PROFILES_DIR: &str = ".da/profiles";
 /// Optional environment variable overriding the named persistent profiles root directory.
 pub const PROFILES_DIR_ENV: &str = "DA_PROFILES_DIR";
 
+/// Optional environment variable overriding Chromium `--no-sandbox` auto-detection on Linux.
+///
+/// Truthy values (`1`, `true`, `yes`, `on`) add `--no-sandbox` (useful in unprivileged
+/// containers without user namespaces); falsy values (`0`, `false`, `no`, `off`) suppress it.
+pub const CHROME_NO_SANDBOX_ENV: &str = "DA_CHROME_NO_SANDBOX";
+
 /// How long a hung browser gets to exit after `Browser.close`.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -1063,7 +1069,73 @@ where
 /// six of ten (hardware) and three of ten (software) had failed. A visible window
 /// keeps its GPU. No switch here touches the system proxy, so a case behind a
 /// corporate proxy still reaches its pages.
-fn launch_args(headless: bool, width: u32, height: u32, profile: &Path) -> Vec<String> {
+/// Parses the effective user ID (`euid`) from Linux `/proc/self/status` contents.
+///
+/// The `Uid:` line carries `real effective saved filesystem` tab-separated IDs.
+fn parse_linux_effective_uid(proc_status: &str) -> Option<u32> {
+    for line in proc_status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut parts = rest.split_whitespace();
+            let _real = parts.next()?;
+            let effective = parts.next()?;
+            return effective.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+fn parse_env_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Decides whether to append `--no-sandbox` and `--disable-dev-shm-usage` for Chromium.
+///
+/// On non-Linux hosts both flags stay off. On Linux, running as `root` (`euid == 0`)
+/// requires `--no-sandbox` for Chromium to start at all unless the user explicitly
+/// sets `DA_CHROME_NO_SANDBOX=0`, and containers (or `root` / explicit `DA_CHROME_NO_SANDBOX=1`)
+/// enable `--disable-dev-shm-usage` to avoid small 64 MiB `/dev/shm` tab crashes.
+fn should_use_container_chrome_flags(
+    is_linux: bool,
+    is_root: bool,
+    in_container: bool,
+    env_no_sandbox: Option<&str>,
+) -> (bool, bool) {
+    if !is_linux {
+        return (false, false);
+    }
+    let env_override = env_no_sandbox.and_then(parse_env_bool);
+    let add_no_sandbox = env_override.unwrap_or(is_root);
+    let add_disable_dev_shm = is_root || in_container || env_override == Some(true);
+    (add_no_sandbox, add_disable_dev_shm)
+}
+
+fn detect_container_chrome_flags() -> (bool, bool) {
+    let is_linux = cfg!(target_os = "linux");
+    if !is_linux {
+        return (false, false);
+    }
+    let is_root = fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|text| parse_linux_effective_uid(&text))
+        .is_some_and(|euid| euid == 0);
+    let in_container =
+        Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists();
+    let env_override = std::env::var(CHROME_NO_SANDBOX_ENV).ok();
+    should_use_container_chrome_flags(true, is_root, in_container, env_override.as_deref())
+}
+
+fn launch_args_for(
+    headless: bool,
+    width: u32,
+    height: u32,
+    profile: &Path,
+    add_no_sandbox: bool,
+    add_disable_dev_shm: bool,
+) -> Vec<String> {
     let mut args = vec![
         format!("--user-data-dir={}", profile.display()),
         "--remote-debugging-port=0".to_string(),
@@ -1075,7 +1147,25 @@ fn launch_args(headless: bool, width: u32, height: u32, profile: &Path) -> Vec<S
         args.push("--headless=new".to_string());
         args.push("--disable-gpu".to_string());
     }
+    if add_no_sandbox {
+        args.push("--no-sandbox".to_string());
+    }
+    if add_disable_dev_shm {
+        args.push("--disable-dev-shm-usage".to_string());
+    }
     args
+}
+
+fn launch_args(headless: bool, width: u32, height: u32, profile: &Path) -> Vec<String> {
+    let (add_no_sandbox, add_disable_dev_shm) = detect_container_chrome_flags();
+    launch_args_for(
+        headless,
+        width,
+        height,
+        profile,
+        add_no_sandbox,
+        add_disable_dev_shm,
+    )
 }
 
 /// Metadata describing a detached Chrome process that survives across CLI calls.
@@ -2998,6 +3088,73 @@ mod tests {
         assert!(
             !visible.iter().any(|arg| arg == "--disable-gpu"),
             "a visible window must keep its GPU: {visible:?}"
+        );
+    }
+
+    #[test]
+    fn parse_linux_effective_uid_reads_effective_uid_from_proc_status() {
+        let root_status = "Name:\tda\nUmask:\t0022\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n";
+        assert_eq!(parse_linux_effective_uid(root_status), Some(0));
+
+        let user_status = "Name:\tda\nUid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(parse_linux_effective_uid(user_status), Some(1000));
+
+        // Real UID 1000 with effective UID 0 (setuid) must report effective UID 0.
+        let setuid_status = "Uid:\t1000\t0\t0\t0\n";
+        assert_eq!(parse_linux_effective_uid(setuid_status), Some(0));
+
+        assert_eq!(parse_linux_effective_uid("Name:\tda\n"), None);
+        assert_eq!(parse_linux_effective_uid("Uid:\t1000\n"), None);
+    }
+
+    #[test]
+    fn container_chrome_flags_respect_linux_root_container_and_env_override() {
+        // Non-Linux hosts never append Linux container flags.
+        assert_eq!(
+            should_use_container_chrome_flags(false, true, true, Some("1")),
+            (false, false)
+        );
+        // Linux root (e.g. Colab or root Docker container) enables both flags by default.
+        assert_eq!(
+            should_use_container_chrome_flags(true, true, true, None),
+            (true, true)
+        );
+        assert_eq!(
+            should_use_container_chrome_flags(true, true, false, None),
+            (true, true)
+        );
+        // Non-root Linux container adds `--disable-dev-shm-usage` without weakening sandbox.
+        assert_eq!(
+            should_use_container_chrome_flags(true, false, true, None),
+            (false, true)
+        );
+        // Normal non-root Linux desktop/CI adds neither flag.
+        assert_eq!(
+            should_use_container_chrome_flags(true, false, false, None),
+            (false, false)
+        );
+        // Explicit `DA_CHROME_NO_SANDBOX=1` enables both flags for unprivileged containers.
+        assert_eq!(
+            should_use_container_chrome_flags(true, false, false, Some("true")),
+            (true, true)
+        );
+        // Explicit `DA_CHROME_NO_SANDBOX=0` suppresses `--no-sandbox` even for root.
+        assert_eq!(
+            should_use_container_chrome_flags(true, true, true, Some("0")),
+            (false, true)
+        );
+
+        let profile = Path::new("profile");
+        let root_args = launch_args_for(true, 1280, 800, profile, true, true);
+        assert!(root_args.iter().any(|arg| arg == "--no-sandbox"));
+        assert!(root_args.iter().any(|arg| arg == "--disable-dev-shm-usage"));
+
+        let normal_args = launch_args_for(true, 1280, 800, profile, false, false);
+        assert!(!normal_args.iter().any(|arg| arg == "--no-sandbox"));
+        assert!(
+            !normal_args
+                .iter()
+                .any(|arg| arg == "--disable-dev-shm-usage")
         );
     }
 

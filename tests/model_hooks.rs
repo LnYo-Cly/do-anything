@@ -3616,4 +3616,510 @@ mod ai_tests {
 
         let _ = session::handle(SessionRequest::Stop { sessions_dir, id }, &registry);
     }
+
+    #[test]
+    fn builtin_ai_locate_refusal_edge_deep_think_and_act_invalid_output_recovery() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use do_anything::session::model_hook::CoordMode;
+
+        static REGION_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static CLICK_CALLS: AtomicUsize = AtomicUsize::new(0);
+        REGION_CALLS.store(0, Ordering::SeqCst);
+        CLICK_CALLS.store(0, Ordering::SeqCst);
+
+        struct FakeSession;
+
+        impl Session for FakeSession {
+            fn close(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn detach(&mut self) -> Result<Option<Value>, String> {
+                Ok(Some(json!({ "alive": true })))
+            }
+
+            fn snapshot(
+                &mut self,
+                _scope_ref: Option<&str>,
+                _max_depth: Option<usize>,
+                _max_nodes: Option<usize>,
+            ) -> Result<Option<Value>, String> {
+                Ok(Some(json!({
+                    "title": "Hardening Fixture",
+                    "tree": [
+                        { "ref": "e1", "role": "button", "name": "Submit" }
+                    ]
+                })))
+            }
+
+            fn snapshot_after_step(&mut self) -> Result<Option<Value>, String> {
+                self.snapshot(None, None, None)
+            }
+
+            fn masked_viewport_capture(&mut self) -> Result<Option<MaskedViewportCapture>, String> {
+                Ok(Some(MaskedViewportCapture {
+                    png: large_masked_png(),
+                    width: 1000,
+                    height: 800,
+                }))
+            }
+
+            fn masked_region_capture(
+                &mut self,
+                _x: f64,
+                _y: f64,
+                width: u32,
+                height: u32,
+                scale: f64,
+            ) -> Result<Option<MaskedViewportCapture>, String> {
+                REGION_CALLS.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(MaskedViewportCapture {
+                    png: large_masked_png(),
+                    width: (f64::from(width.max(1)) * scale).round().max(1.0) as u32,
+                    height: (f64::from(height.max(1)) * scale).round().max(1.0) as u32,
+                }))
+            }
+
+            fn synthesize_at_point(
+                &mut self,
+                _x: f64,
+                _y: f64,
+            ) -> Result<Option<SynthesizedTarget>, String> {
+                Ok(Some(SynthesizedTarget {
+                    locator: json!({ "testid": "corner-btn" }),
+                    fragile: false,
+                }))
+            }
+        }
+
+        let mut registry = Registry::new();
+        registry
+            .register_session(SessionDefinition {
+                kind: "browser",
+                reattach: |_handle| Ok(Box::new(FakeSession)),
+                dispose_handle: |_| Ok(()),
+            })
+            .unwrap();
+        registry
+            .register(StepDefinition {
+                name: "browser.open",
+                description: "fake open",
+                args_schema: json!({ "type": "object" }),
+                validate: |_| Ok(()),
+                check_retry: disallow_retry,
+                lint_warnings: no_lint_warnings,
+                run: |_args, sessions| {
+                    sessions
+                        .get_or_create("browser", || Ok(FakeSession))
+                        .map_err(StepError::Environment)?;
+                    Ok(json!({ "opened": true }))
+                },
+            })
+            .unwrap();
+        registry
+            .register(StepDefinition {
+                name: "browser.click",
+                description: "fake click",
+                args_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "ref": { "type": "string" },
+                        "at": { "type": "object" }
+                    }
+                }),
+                validate: |_| Ok(()),
+                check_retry: disallow_retry,
+                lint_warnings: no_lint_warnings,
+                run: |_args, _sessions| {
+                    CLICK_CALLS.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({ "clicked": true }))
+                },
+            })
+            .unwrap();
+
+        let dir = TempDir::new("hardening-fixes");
+        let sessions_dir = dir.path().join("sessions");
+        let server = MockModelServer::start();
+
+        let started = session::handle(
+            SessionRequest::Start {
+                sessions_dir: sessions_dir.clone(),
+                idle_timeout_ms: 60_000,
+                observe: Vec::new(),
+                model_hook: None,
+                model: Some(BuiltinModelSpec {
+                    model: "qwen3-vl-8b".to_string(),
+                    adapter: Some("omlx".to_string()),
+                    endpoint: Some(server.endpoint("/v1")),
+                    api_key_env: None,
+                    reasoning_effort: None,
+                    coord_mode: Some(CoordMode::Auto),
+                }),
+                plugins: Vec::new(),
+                preview_frames: false,
+            },
+            &registry,
+        );
+        assert_eq!(started.exit_code, ExitCode::Success, "{}", started.payload);
+        let id = started.payload["session_id"].as_str().unwrap().to_string();
+
+        let opened = session::handle(
+            SessionRequest::Step {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                step: StepInput::Text(r#"{"use":"browser.open","with":{}}"#.to_string()),
+            },
+            &registry,
+        );
+        assert_eq!(opened.exit_code, ExitCode::Success);
+
+        // 1a. `locate` explicit refusal (`found: false`) skips Stage-2 crop and `--click`.
+        server.push_reply(MockReply::chat_json(
+            "qwen3-vl-8b",
+            json!({
+                "found": false,
+                "bbox": null,
+                "reason": "No Delete button is visible on the page",
+                "confidence": 0.94
+            }),
+        ));
+        let refused = session::handle(
+            SessionRequest::Locate(LocateRequest {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                query: "Click the Delete button".to_string(),
+                hook_override: None,
+                model_override: None,
+                reasoning_effort_override: None,
+                coord_mode: None,
+                deep_think: true,
+                som: false,
+                timeout_ms: 5_000,
+                click: true,
+            }),
+            &registry,
+        );
+        assert_eq!(
+            refused.exit_code,
+            ExitCode::TestFailure,
+            "{}",
+            refused.payload
+        );
+        assert_eq!(refused.payload["ok"], false, "{}", refused.payload);
+        assert_eq!(refused.payload["found"], false, "{}", refused.payload);
+        assert_eq!(
+            refused.payload["reason"],
+            "No Delete button is visible on the page"
+        );
+        assert_eq!(refused.payload["deep_think"]["stages"], 1);
+        assert_eq!(refused.payload["deep_think"]["reason"], "not_found");
+        assert_eq!(REGION_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(CLICK_CALLS.load(Ordering::SeqCst), 0);
+        let _ = server.take_requests();
+
+        // 1b. Frozen-context read-only `locate` also honors `found: false`.
+        let frozen = session::handle(
+            SessionRequest::FreezeContext {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                screenshot: true,
+            },
+            &registry,
+        );
+        assert_eq!(frozen.exit_code, ExitCode::Success);
+        server.push_reply(MockReply::chat_json(
+            "qwen3-vl-8b",
+            json!({
+                "found": false,
+                "bbox": null,
+                "reason": "Absent in frozen frame",
+                "confidence": 0.9
+            }),
+        ));
+        let frozen_refused = session::handle(
+            SessionRequest::Locate(LocateRequest {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                query: "Ghost control".to_string(),
+                hook_override: None,
+                model_override: None,
+                reasoning_effort_override: None,
+                coord_mode: None,
+                deep_think: false,
+                som: false,
+                timeout_ms: 5_000,
+                click: false,
+            }),
+            &registry,
+        );
+        assert_eq!(
+            frozen_refused.exit_code,
+            ExitCode::TestFailure,
+            "{}",
+            frozen_refused.payload
+        );
+        assert_eq!(frozen_refused.payload["found"], false);
+        assert_eq!(frozen_refused.payload["from_frozen_context"], true);
+        let _ = server.take_requests();
+        let _ = session::handle(
+            SessionRequest::UnfreezeContext {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+            },
+            &registry,
+        );
+
+        // 2a. `--deep-think` skips Stage-2 when Stage-1 bbox is already viewport-large in both axes.
+        server.push_reply(MockReply::chat_json(
+            "qwen3-vl-8b",
+            json!({
+                "found": true,
+                "bbox": [100, 100, 700, 600],
+                "reason": null,
+                "confidence": 0.95
+            }),
+        ));
+        let large_dt = session::handle(
+            SessionRequest::Locate(LocateRequest {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                query: "Main hero card".to_string(),
+                hook_override: None,
+                model_override: None,
+                reasoning_effort_override: None,
+                coord_mode: None,
+                deep_think: true,
+                som: false,
+                timeout_ms: 5_000,
+                click: false,
+            }),
+            &registry,
+        );
+        assert_eq!(
+            large_dt.exit_code,
+            ExitCode::Success,
+            "{}",
+            large_dt.payload
+        );
+        assert_eq!(large_dt.payload["found"], true);
+        assert_eq!(large_dt.payload["deep_think"]["stages"], 1);
+        assert_eq!(
+            large_dt.payload["deep_think"]["reason"],
+            "target_already_large"
+        );
+        assert_eq!(REGION_CALLS.load(Ordering::SeqCst), 0);
+        let _ = server.take_requests();
+
+        // 2b. Edge-clamped Stage-2 crop communicates non-centered `crop_anchor` and supports Stage-2 refusal.
+        server.push_reply(MockReply::chat_json(
+            "qwen3-vl-8b",
+            json!({
+                "found": true,
+                "bbox": [8, 8, 28, 28],
+                "reason": null,
+                "confidence": 0.65
+            }),
+        ));
+        server.push_reply(MockReply::chat_json(
+            "qwen3-vl-8b",
+            json!({
+                "found": false,
+                "bbox": null,
+                "reason": "Corner element is a logo, not the target icon",
+                "confidence": 0.92
+            }),
+        ));
+        let edge_dt_refused = session::handle(
+            SessionRequest::Locate(LocateRequest {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                query: "Corner gear icon".to_string(),
+                hook_override: None,
+                model_override: None,
+                reasoning_effort_override: None,
+                coord_mode: None,
+                deep_think: true,
+                som: false,
+                timeout_ms: 5_000,
+                click: false,
+            }),
+            &registry,
+        );
+        assert_eq!(
+            edge_dt_refused.exit_code,
+            ExitCode::TestFailure,
+            "{}",
+            edge_dt_refused.payload
+        );
+        assert_eq!(edge_dt_refused.payload["found"], false);
+        assert_eq!(edge_dt_refused.payload["deep_think"]["stages"], 2);
+        assert_eq!(edge_dt_refused.payload["deep_think"]["edge_clamped"], true);
+        assert_eq!(
+            edge_dt_refused.payload["deep_think"]["stage2_refused"],
+            true
+        );
+        assert_eq!(REGION_CALLS.load(Ordering::SeqCst), 1);
+        let edge_reqs = server.take_requests();
+        assert_eq!(edge_reqs.len(), 2);
+        assert!(
+            edge_reqs[1].body.contains("crop_anchor"),
+            "Stage-2 payload must pass crop_anchor: {}",
+            edge_reqs[1].body
+        );
+        assert!(
+            edge_reqs[1].body.contains("NOT at the crop center"),
+            "Edge-clamped Stage-2 prompt must warn target is off-center: {}",
+            edge_reqs[1].body
+        );
+
+        // 3a. `act` self-corrects after malformed JSON (turn 1) and unavailable action (turn 2).
+        server.push_reply(MockReply::chat_text(
+            "qwen3-vl-8b",
+            "Sure, I will click the submit button now!",
+        ));
+        server.push_reply(MockReply::chat_json(
+            "qwen3-vl-8b",
+            json!({
+                "status": "continue",
+                "summary": "Try nonexistent action",
+                "action": { "kind": "step", "use": "browser.nonexistent", "with": {} },
+                "confidence": 0.5
+            }),
+        ));
+        server.push_reply(MockReply::chat_json(
+            "qwen3-vl-8b",
+            json!({
+                "status": "continue",
+                "summary": "Click submit button",
+                "action": { "kind": "step", "use": "browser.click", "with": { "ref": "e1" } },
+                "confidence": 0.9
+            }),
+        ));
+        server.push_reply(MockReply::chat_json(
+            "qwen3-vl-8b",
+            json!({
+                "status": "done",
+                "summary": "Submitted after recovering",
+                "reason": "Clicked submit",
+                "action": null,
+                "confidence": 0.98
+            }),
+        ));
+        let recovered = session::handle(
+            SessionRequest::Act(ActRequest {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                goal: "Click Submit".to_string(),
+                max_steps: 5,
+                evidence: None,
+                screenshot: false,
+                som: false,
+                coord_mode: None,
+                hook_override: None,
+                model_override: None,
+                reasoning_effort_override: None,
+                timeout_ms: 5_000,
+            }),
+            &registry,
+        );
+        assert_eq!(
+            recovered.exit_code,
+            ExitCode::Success,
+            "{}",
+            recovered.payload
+        );
+        assert_eq!(recovered.payload["status"], "done");
+        assert_eq!(recovered.payload["steps_taken"], 1);
+        assert_eq!(recovered.payload["model_calls"], 4);
+        assert_eq!(recovered.payload["usage"]["total_tokens"], 104);
+        assert_eq!(CLICK_CALLS.load(Ordering::SeqCst), 1);
+        let act_reqs = server.take_requests();
+        assert_eq!(act_reqs.len(), 4);
+        assert!(
+            act_reqs[1].body.contains("invalid_output"),
+            "Turn 2 must see turn 1 invalid_output error in history: {}",
+            act_reqs[1].body
+        );
+        assert!(
+            act_reqs[2].body.contains("browser.nonexistent"),
+            "Turn 3 must see turn 2 unavailable action error in history: {}",
+            act_reqs[2].body
+        );
+
+        // 3b. Exceeding consecutive invalid-output retry cap fails with `ExitCode::Environment`.
+        server.push_reply(MockReply::chat_text("qwen3-vl-8b", "not json 1"));
+        server.push_reply(MockReply::chat_text("qwen3-vl-8b", "not json 2"));
+        server.push_reply(MockReply::chat_text("qwen3-vl-8b", "not json 3"));
+        let too_many_bad = session::handle(
+            SessionRequest::Act(ActRequest {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                goal: "Always malformed".to_string(),
+                max_steps: 5,
+                evidence: None,
+                screenshot: false,
+                som: false,
+                coord_mode: None,
+                hook_override: None,
+                model_override: None,
+                reasoning_effort_override: None,
+                timeout_ms: 5_000,
+            }),
+            &registry,
+        );
+        assert_eq!(
+            too_many_bad.exit_code,
+            ExitCode::Environment,
+            "{}",
+            too_many_bad.payload
+        );
+        assert_eq!(server.take_requests().len(), 3);
+
+        // 3c. Transport HTTP 500 fails fast on turn 1 without consuming retry budget.
+        server.push_reply(MockReply::status_text(
+            500,
+            "Internal Server Error",
+            "upstream backend unavailable",
+        ));
+        let transport_fail = session::handle(
+            SessionRequest::Act(ActRequest {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                goal: "Fail fast on 500".to_string(),
+                max_steps: 5,
+                evidence: None,
+                screenshot: false,
+                som: false,
+                coord_mode: None,
+                hook_override: None,
+                model_override: None,
+                reasoning_effort_override: None,
+                timeout_ms: 5_000,
+            }),
+            &registry,
+        );
+        assert_eq!(
+            transport_fail.exit_code,
+            ExitCode::Environment,
+            "{}",
+            transport_fail.payload
+        );
+        assert_eq!(
+            server.take_requests().len(),
+            1,
+            "HTTP 500 transport failure must fail fast without retrying"
+        );
+
+        let _ = session::handle(SessionRequest::Stop { sessions_dir, id }, &registry);
+    }
 }

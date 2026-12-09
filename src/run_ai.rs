@@ -517,26 +517,44 @@ impl FailureHandler for RunAiRuntime {
             let snapshot = snapshot_pair.map(|(_, v)| v);
             let capture = capture_pair.map(|(_, c)| c);
 
-            let outcome = self
-                .invoke_act_step(
-                    self.config.timeout_ms,
-                    ActStepParams {
-                        session_id: "da-run-heal",
-                        session_kind: &session_kind,
-                        goal: &goal,
-                        step_index: heal_idx,
-                        max_steps: self.config.heal_max_steps,
-                        available_actions: &available_actions,
-                        history: &history,
-                        snapshot: snapshot.as_ref(),
-                        evidence: None,
-                        masked_capture: capture.as_ref(),
-                        coord_mode: self.config.coord_mode,
-                        som_marks: None,
-                    },
-                    &mut secrets,
-                )
-                .map_err(|err| step_error_to_problem(hook_error_to_step_error(err, &secrets)))?;
+            let outcome = match self.invoke_act_step(
+                self.config.timeout_ms,
+                ActStepParams {
+                    session_id: "da-run-heal",
+                    session_kind: &session_kind,
+                    goal: &goal,
+                    step_index: heal_idx,
+                    max_steps: self.config.heal_max_steps,
+                    available_actions: &available_actions,
+                    history: &history,
+                    snapshot: snapshot.as_ref(),
+                    evidence: None,
+                    masked_capture: capture.as_ref(),
+                    coord_mode: self.config.coord_mode,
+                    som_marks: None,
+                },
+                &mut secrets,
+            ) {
+                Ok(outcome) => outcome,
+                Err(HookError::InvalidOutput { message, audit })
+                    if heal_idx + 1 < self.config.heal_max_steps =>
+                {
+                    if let Some(a) = audit {
+                        self.record_usage(a.usage.as_ref());
+                    }
+                    history.push(json!({
+                        "action": "invalid_output",
+                        "ok": false,
+                        "error": secrets.redact(&message),
+                    }));
+                    continue;
+                }
+                Err(err) => {
+                    return Err(step_error_to_problem(hook_error_to_step_error(
+                        err, &secrets,
+                    )));
+                }
+            };
 
             self.record_usage(outcome.audit.usage.as_ref());
 
@@ -772,7 +790,9 @@ fn hook_error_to_step_error(error: HookError, secrets: &Secrets) -> StepError {
     match error {
         HookError::Usage(msg) => StepError::InvalidArguments(secrets.redact(&msg)),
         HookError::Timeout(msg) => StepError::Timeout(secrets.redact(&msg)),
-        HookError::Environment(msg) => StepError::Environment(secrets.redact(&msg)),
+        HookError::Environment(msg) | HookError::InvalidOutput { message: msg, .. } => {
+            StepError::Environment(secrets.redact(&msg))
+        }
     }
 }
 

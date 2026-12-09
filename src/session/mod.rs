@@ -35,11 +35,11 @@ use crate::exit::ExitCode;
 
 use self::export::ExportOptions;
 use self::model_hook::{
-    ActStepAction, ActStepParams, ActStepStatus, BuiltinModelSpec, CoordMode, ExtractParams,
-    HookError, JudgeOutcome, JudgeParams, LocateOutcome, LocateParams, ModelAudit, ModelHookSpec,
-    STEP_ACTION_ACT, STEP_ACTION_EXTRACT, STEP_ACTION_JUDGE, STEP_ACTION_LOCATE,
-    STEP_ACTION_SELECT_REF, STEP_ACTION_WAIT_FOR, SelectRefOutcome, SelectRefParams, merge_usage,
-    validate_point_in_viewport, validate_reasoning_effort,
+    ActStepAction, ActStepParams, ActStepStatus, BuiltinModelSpec, CoordMode, CropAnchor,
+    ExtractParams, HookError, JudgeOutcome, JudgeParams, LocateOutcome, LocateParams, LocatedPoint,
+    ModelAudit, ModelHookSpec, STEP_ACTION_ACT, STEP_ACTION_EXTRACT, STEP_ACTION_JUDGE,
+    STEP_ACTION_LOCATE, STEP_ACTION_SELECT_REF, STEP_ACTION_WAIT_FOR, SelectRefOutcome,
+    SelectRefParams, merge_usage, validate_point_in_viewport, validate_reasoning_effort,
 };
 pub use self::replay::{DEFAULT_REPLAY_HEAL_MAX_STEPS, ReplayOnFailure, ReplayRequest};
 use self::store::{
@@ -2186,6 +2186,42 @@ pub(crate) struct DeepThinkCrop {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) scale: f64,
+    /// Stage-1 candidate center inside this crop, normalized to `0..=1000`.
+    pub(crate) stage1_rel_x: f64,
+    pub(crate) stage1_rel_y: f64,
+    /// True when viewport boundary clamping shifted the Stage-1 target away from the crop center.
+    pub(crate) edge_clamped: bool,
+}
+
+impl DeepThinkCrop {
+    /// Builds the compact [`CropAnchor`] forwarded to Stage-2 prompting.
+    pub(crate) fn crop_anchor(&self) -> CropAnchor {
+        CropAnchor {
+            rel_x_1000: self.stage1_rel_x.round().clamp(0.0, 1000.0) as u16,
+            rel_y_1000: self.stage1_rel_y.round().clamp(0.0, 1000.0) as u16,
+            edge_clamped: self.edge_clamped,
+        }
+    }
+}
+
+/// Returns `true` when Stage-2 zoomed refinement is worthwhile for a Stage-1 target.
+///
+/// Large panels or cards that already span a substantial fraction of the viewport in both
+/// dimensions lose surrounding context when cropped without gaining meaningful detail,
+/// whereas narrow icons, text cursors, and thin full-width list rows remain eligible.
+pub(crate) fn should_run_deep_think_stage2(
+    vp_w: u32,
+    vp_h: u32,
+    stage1_bbox: Option<[f64; 4]>,
+) -> bool {
+    let Some([x1, y1, x2, y2]) = stage1_bbox else {
+        return true;
+    };
+    let w = f64::from(vp_w.max(1));
+    let h = f64::from(vp_h.max(1));
+    let frac_w = (x2 - x1).abs() / w;
+    let frac_h = (y2 - y1).abs() / h;
+    !(frac_w >= 0.30 && frac_h >= 0.25) && (frac_w * frac_h) < 0.15
 }
 
 /// Computes the Stage-2 zoomed CDP crop rectangle centered on Stage-1 `(cx, cy)`
@@ -2205,9 +2241,9 @@ pub(crate) fn compute_deep_think_crop(
             let bw = (x2 - x1).abs().max(16.0);
             let bh = (y2 - y1).abs().max(16.0);
             let min_w = (w * 0.45).clamp(320.0_f64.min(w), 640.0_f64.min(w));
-            let min_h = (h * 0.30).clamp(220.0_f64.min(h), 320.0_f64.min(h));
+            let min_h = (h * 0.38).clamp(280.0_f64.min(h), 420.0_f64.min(h));
             let max_w = (w * 0.65).max(min_w).min(w);
-            let max_h = (h * 0.50).max(min_h).min(h);
+            let max_h = (h * 0.55).max(min_h).min(h);
             (
                 (bw * 6.0).clamp(min_w, max_w),
                 (bh * 6.0).clamp(min_h, max_h),
@@ -2215,21 +2251,30 @@ pub(crate) fn compute_deep_think_crop(
         }
         None => (
             (w * 0.45).clamp(320.0_f64.min(w), 640.0_f64.min(w)),
-            (h * 0.35).clamp(220.0_f64.min(h), 360.0_f64.min(h)),
+            (h * 0.40).clamp(280.0_f64.min(h), 420.0_f64.min(h)),
         ),
     };
     let crop_w = (crop_w_f.round() as u32).clamp(1, vp_w.max(1));
     let crop_h = (crop_h_f.round() as u32).clamp(1, vp_h.max(1));
     let max_x = (w - f64::from(crop_w)).max(0.0);
     let max_y = (h - f64::from(crop_h)).max(0.0);
-    let crop_x = (cx - f64::from(crop_w) / 2.0).clamp(0.0, max_x).floor();
-    let crop_y = (cy - f64::from(crop_h) / 2.0).clamp(0.0, max_y).floor();
+    let raw_crop_x = cx - f64::from(crop_w) / 2.0;
+    let raw_crop_y = cy - f64::from(crop_h) / 2.0;
+    let edge_clamped =
+        raw_crop_x < 0.0 || raw_crop_x > max_x || raw_crop_y < 0.0 || raw_crop_y > max_y;
+    let crop_x = raw_crop_x.clamp(0.0, max_x).floor();
+    let crop_y = raw_crop_y.clamp(0.0, max_y).floor();
+    let stage1_rel_x = ((cx - crop_x) / f64::from(crop_w) * 1000.0).clamp(0.0, 1000.0);
+    let stage1_rel_y = ((cy - crop_y) / f64::from(crop_h) * 1000.0).clamp(0.0, 1000.0);
     DeepThinkCrop {
         x: crop_x,
         y: crop_y,
         width: crop_w,
         height: crop_h,
         scale: 2.0,
+        stage1_rel_x,
+        stage1_rel_y,
+        edge_clamped,
     }
 }
 
@@ -2335,6 +2380,7 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
                 coord_mode,
                 som_marks: None,
                 crop_hint: None,
+                crop_anchor: None,
             },
             &mut secrets,
         ) {
@@ -2344,15 +2390,85 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
                 return error_response(code, kind, secrets.redact(&msg));
             }
         };
+        let diag_duration_ms = store::now_ms().saturating_sub(started_at_ms);
+        let existing_steps = store::load_steps(&session_dir).unwrap_or_default();
+        let Some(target) = outcome.target else {
+            let reason = outcome
+                .refusal_reason
+                .unwrap_or_else(|| "target not found on screen".to_string());
+            let viewport = json!({ "width": capture.width, "height": capture.height });
+            let diag_result = json!({
+                "found": false,
+                "reason": reason,
+                "viewport": viewport,
+                "coord_mode": outcome.effective_coord_mode.as_str(),
+                "from_frozen_context": true,
+                "confidence": outcome.audit.confidence,
+                "model": outcome.audit.model,
+                "latency_ms": outcome.audit.latency_ms,
+                "usage": outcome.audit.usage,
+                "trace_id": outcome.audit.trace_id,
+            });
+            let diag_record = build_model_diagnostic_record(
+                ModelDiagnosticSpec {
+                    index: existing_steps.len() + 1,
+                    action: STEP_ACTION_LOCATE,
+                    raw_args: json!({ "query": secrets.redact(&req.query) }),
+                    status: "failed",
+                    error: Some(reason.clone()),
+                    used_ref: None,
+                    synthesized_locator: None,
+                    fragile: false,
+                    observed_viewport: Some(viewport.clone()),
+                    started_at_ms,
+                    duration_ms: diag_duration_ms,
+                    result: diag_result,
+                },
+                &outcome.audit,
+            );
+            state.last_active_ms = store::now_ms();
+            if let Err(err) = store::append_step(&session_dir, &diag_record, &secrets) {
+                return error_response(ExitCode::Environment, "environment", secrets.redact(&err));
+            }
+            if let Err(err) = store::save_state(&session_dir, &state, &secrets) {
+                return error_response(ExitCode::Environment, "environment", secrets.redact(&err));
+            }
+            let mut payload = json!({
+                "ok": false,
+                "found": false,
+                "reason": reason,
+                "session_id": state.id,
+                "session_kind": session_kind,
+                "paused_for_human": state.paused_for_human,
+                "from_frozen_context": true,
+                "viewport": viewport,
+                "coord_mode": outcome.effective_coord_mode.as_str(),
+                "confidence": outcome.audit.confidence,
+                "model": outcome.audit.model,
+                "latency_ms": outcome.audit.latency_ms,
+                "usage": outcome.audit.usage,
+                "trace_id": outcome.audit.trace_id,
+            });
+            if let Some(reason) = frozen.local_only_reason {
+                payload["local_only"] = json!(true);
+                payload["local_only_reason"] = json!(reason);
+            }
+            return SessionResponse {
+                exit_code: ExitCode::TestFailure,
+                payload: secrets.redact_json(&payload),
+                raw_yaml: None,
+                raw_text: None,
+            };
+        };
         let (viewport, at_value, x_val, y_val) = build_at_value(
             &session_kind,
-            outcome.x,
-            outcome.y,
+            target.x,
+            target.y,
             capture.width,
             capture.height,
         );
-        let diag_duration_ms = store::now_ms().saturating_sub(started_at_ms);
         let diag_result = json!({
+            "found": true,
             "x": x_val,
             "y": y_val,
             "viewport": viewport,
@@ -2360,7 +2476,7 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
             "synthesized_locator": Value::Null,
             "fragile": true,
             "coord_mode": outcome.effective_coord_mode.as_str(),
-            "bbox": outcome.bbox,
+            "bbox": target.bbox,
             "from_frozen_context": true,
             "confidence": outcome.audit.confidence,
             "model": outcome.audit.model,
@@ -2368,7 +2484,6 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
             "usage": outcome.audit.usage,
             "trace_id": outcome.audit.trace_id,
         });
-        let existing_steps = store::load_steps(&session_dir).unwrap_or_default();
         let diag_record = build_model_diagnostic_record(
             ModelDiagnosticSpec {
                 index: existing_steps.len() + 1,
@@ -2395,6 +2510,7 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
         }
         let mut payload = json!({
             "ok": true,
+            "found": true,
             "session_id": state.id,
             "session_kind": session_kind,
             "paused_for_human": state.paused_for_human,
@@ -2412,7 +2528,7 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
             "usage": outcome.audit.usage,
             "trace_id": outcome.audit.trace_id,
         });
-        if let Some(bbox) = outcome.bbox {
+        if let Some(bbox) = target.bbox {
             payload["bbox"] = json!(bbox);
         }
         if let Some(reason) = frozen.local_only_reason {
@@ -2516,6 +2632,7 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
             coord_mode,
             som_marks: som_marks.as_deref(),
             crop_hint: None,
+            crop_anchor: None,
         },
         &mut secrets,
     ) {
@@ -2528,171 +2645,157 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
     };
 
     let mut deep_think_meta: Option<Value> = None;
-    let outcome = if req.deep_think && stage1.som_id.is_none() {
-        let crop = compute_deep_think_crop(
-            capture.width,
-            capture.height,
-            stage1.x,
-            stage1.y,
-            stage1.bbox,
-        );
-        match sessions.collect_masked_region_capture_for(
-            &session_kind,
-            crop.x,
-            crop.y,
-            crop.width,
-            crop.height,
-            crop.scale,
-        ) {
-            Ok(Some(region)) => {
-                let stage2 = match invoke_locate(
-                    &backend,
-                    req.timeout_ms,
-                    LocateParams {
-                        session_id: &state.id,
-                        session_kind: &session_kind,
-                        query: &expanded_query,
-                        masked_png: &region.png,
-                        width: region.width,
-                        height: region.height,
-                        coord_mode,
-                        som_marks: None,
-                        crop_hint: Some("zoomed_region"),
-                    },
-                    &mut secrets,
-                ) {
-                    Ok(outcome) => outcome,
-                    Err(hook_err) => {
-                        let _ = detach_and_persist_handles(
-                            &session_dir,
-                            &mut state,
-                            sessions,
-                            &secrets,
-                        );
-                        let (code, kind, msg) = hook_err.into_code_and_kind();
-                        return error_response(code, kind, secrets.redact(&msg));
-                    }
-                };
-                let (final_x, final_y, final_bbox) = map_deep_think_stage2(
-                    (capture.width, capture.height),
-                    crop,
-                    (region.width, region.height),
-                    (stage2.x, stage2.y),
-                    stage2.bbox,
-                );
-                let merged_audit = ModelAudit {
-                    model: stage2.audit.model,
-                    confidence: stage2.audit.confidence.or(stage1.audit.confidence),
-                    latency_ms: stage1
-                        .audit
-                        .latency_ms
-                        .saturating_add(stage2.audit.latency_ms),
-                    usage: merge_usage(stage1.audit.usage, stage2.audit.usage.as_ref()),
-                    trace_id: stage2.audit.trace_id.or(stage1.audit.trace_id),
-                };
-                deep_think_meta = Some(json!({
-                    "stages": 2,
-                    "scale": crop.scale,
-                    "stage1": { "x": stage1.x, "y": stage1.y },
-                    "crop": {
-                        "x": crop.x,
-                        "y": crop.y,
-                        "width": crop.width,
-                        "height": crop.height,
-                        "image_width": region.width,
-                        "image_height": region.height,
-                    },
-                }));
-                LocateOutcome {
-                    x: final_x,
-                    y: final_y,
-                    bbox: final_bbox,
-                    som_id: None,
-                    effective_coord_mode: stage2.effective_coord_mode,
-                    audit: merged_audit,
-                }
-            }
-            Ok(None) => {
+    let outcome = match stage1.target {
+        None => {
+            if req.deep_think {
                 deep_think_meta = Some(json!({
                     "stages": 1,
-                    "fallback": "region_capture_unsupported",
+                    "reason": "not_found",
                 }));
-                stage1
             }
-            Err(message) => {
-                let _ = detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
-                return error_response(
-                    ExitCode::Environment,
-                    "environment",
-                    secrets.redact(&message),
-                );
+            stage1
+        }
+        Some(pt1)
+            if req.deep_think
+                && pt1.som_id.is_none()
+                && should_run_deep_think_stage2(capture.width, capture.height, pt1.bbox) =>
+        {
+            let crop =
+                compute_deep_think_crop(capture.width, capture.height, pt1.x, pt1.y, pt1.bbox);
+            let anchor = crop.crop_anchor();
+            match sessions.collect_masked_region_capture_for(
+                &session_kind,
+                crop.x,
+                crop.y,
+                crop.width,
+                crop.height,
+                crop.scale,
+            ) {
+                Ok(Some(region)) => {
+                    let stage2 = match invoke_locate(
+                        &backend,
+                        req.timeout_ms,
+                        LocateParams {
+                            session_id: &state.id,
+                            session_kind: &session_kind,
+                            query: &expanded_query,
+                            masked_png: &region.png,
+                            width: region.width,
+                            height: region.height,
+                            coord_mode,
+                            som_marks: None,
+                            crop_hint: Some("zoomed_region"),
+                            crop_anchor: Some(anchor),
+                        },
+                        &mut secrets,
+                    ) {
+                        Ok(outcome) => outcome,
+                        Err(hook_err) => {
+                            let _ = detach_and_persist_handles(
+                                &session_dir,
+                                &mut state,
+                                sessions,
+                                &secrets,
+                            );
+                            let (code, kind, msg) = hook_err.into_code_and_kind();
+                            return error_response(code, kind, secrets.redact(&msg));
+                        }
+                    };
+                    let merged_audit = ModelAudit {
+                        model: stage2.audit.model,
+                        confidence: stage2.audit.confidence.or(stage1.audit.confidence),
+                        latency_ms: stage1
+                            .audit
+                            .latency_ms
+                            .saturating_add(stage2.audit.latency_ms),
+                        usage: merge_usage(stage1.audit.usage, stage2.audit.usage.as_ref()),
+                        trace_id: stage2.audit.trace_id.or(stage1.audit.trace_id),
+                    };
+                    let mut dt_obj = json!({
+                        "stages": 2,
+                        "scale": crop.scale,
+                        "edge_clamped": crop.edge_clamped,
+                        "stage1": { "x": pt1.x, "y": pt1.y },
+                        "stage1_in_crop": {
+                            "x_1000": anchor.rel_x_1000,
+                            "y_1000": anchor.rel_y_1000,
+                        },
+                        "crop": {
+                            "x": crop.x,
+                            "y": crop.y,
+                            "width": crop.width,
+                            "height": crop.height,
+                            "image_width": region.width,
+                            "image_height": region.height,
+                        },
+                    });
+                    match stage2.target {
+                        Some(pt2) => {
+                            let (final_x, final_y, final_bbox) = map_deep_think_stage2(
+                                (capture.width, capture.height),
+                                crop,
+                                (region.width, region.height),
+                                (pt2.x, pt2.y),
+                                pt2.bbox,
+                            );
+                            deep_think_meta = Some(dt_obj);
+                            LocateOutcome {
+                                target: Some(LocatedPoint {
+                                    x: final_x,
+                                    y: final_y,
+                                    bbox: final_bbox,
+                                    som_id: None,
+                                }),
+                                refusal_reason: None,
+                                effective_coord_mode: stage2.effective_coord_mode,
+                                audit: merged_audit,
+                            }
+                        }
+                        None => {
+                            dt_obj["stage2_refused"] = json!(true);
+                            deep_think_meta = Some(dt_obj);
+                            LocateOutcome {
+                                target: None,
+                                refusal_reason: stage2.refusal_reason,
+                                effective_coord_mode: stage2.effective_coord_mode,
+                                audit: merged_audit,
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    deep_think_meta = Some(json!({
+                        "stages": 1,
+                        "fallback": "region_capture_unsupported",
+                    }));
+                    stage1
+                }
+                Err(message) => {
+                    let _ =
+                        detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
+                    return error_response(
+                        ExitCode::Environment,
+                        "environment",
+                        secrets.redact(&message),
+                    );
+                }
             }
         }
-    } else {
-        if req.deep_think && stage1.som_id.is_some() {
-            deep_think_meta = Some(json!({
-                "stages": 1,
-                "reason": "som_matched",
-            }));
-        }
-        stage1
-    };
-
-    let synth_target = match sessions.synthesize_at_point(Some(&session_kind), outcome.x, outcome.y)
-    {
-        Ok(Some((_, target))) => Some(target),
-        Ok(None) => None,
-        Err(message) => {
-            let _ = detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
-            return error_response(
-                ExitCode::Environment,
-                "environment",
-                secrets.redact(&message),
-            );
+        Some(pt1) => {
+            if req.deep_think {
+                let reason = if pt1.som_id.is_some() {
+                    "som_matched"
+                } else {
+                    "target_already_large"
+                };
+                deep_think_meta = Some(json!({
+                    "stages": 1,
+                    "reason": reason,
+                }));
+            }
+            stage1
         }
     };
-
-    let (viewport, at_value, x_val, y_val) = build_at_value(
-        &session_kind,
-        outcome.x,
-        outcome.y,
-        capture.width,
-        capture.height,
-    );
-
-    let synth_locator = synth_target.as_ref().map(|t| t.locator.clone());
-    let fragile = match &synth_target {
-        Some(t) => t.fragile,
-        None => true,
-    };
-    let diag_duration_ms = store::now_ms().saturating_sub(started_at_ms);
-
-    let mut diag_result = json!({
-        "x": x_val,
-        "y": y_val,
-        "viewport": viewport,
-        "at": at_value,
-        "synthesized_locator": synth_locator,
-        "fragile": fragile,
-        "coord_mode": outcome.effective_coord_mode.as_str(),
-        "confidence": outcome.audit.confidence,
-        "model": outcome.audit.model,
-        "latency_ms": outcome.audit.latency_ms,
-        "usage": outcome.audit.usage,
-        "trace_id": outcome.audit.trace_id,
-    });
-    if let Some(bbox) = outcome.bbox {
-        diag_result["bbox"] = json!(bbox);
-    }
-    if let Some(som_id) = outcome.som_id {
-        diag_result["som_id"] = json!(som_id);
-    }
-    if let Some(marks) = &som_marks {
-        diag_result["som_marks_count"] = json!(marks.len());
-    }
-    if let Some(dt) = &deep_think_meta {
-        diag_result["deep_think"] = dt.clone();
-    }
 
     let existing_steps = store::load_steps(&session_dir).unwrap_or_default();
     let mut raw_args = Map::new();
@@ -2712,6 +2815,149 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
             Value::String(mode.as_str().to_string()),
         );
     }
+
+    let Some(target) = outcome.target else {
+        let reason = outcome
+            .refusal_reason
+            .unwrap_or_else(|| "target not found on screen".to_string());
+        let viewport = json!({ "width": capture.width, "height": capture.height });
+        let diag_duration_ms = store::now_ms().saturating_sub(started_at_ms);
+        let mut diag_result = json!({
+            "found": false,
+            "reason": reason,
+            "viewport": viewport,
+            "coord_mode": outcome.effective_coord_mode.as_str(),
+            "confidence": outcome.audit.confidence,
+            "model": outcome.audit.model,
+            "latency_ms": outcome.audit.latency_ms,
+            "usage": outcome.audit.usage,
+            "trace_id": outcome.audit.trace_id,
+        });
+        if let Some(marks) = &som_marks {
+            diag_result["som_marks_count"] = json!(marks.len());
+        }
+        if let Some(dt) = &deep_think_meta {
+            diag_result["deep_think"] = dt.clone();
+        }
+        let diag_record = build_model_diagnostic_record(
+            ModelDiagnosticSpec {
+                index: existing_steps.len() + 1,
+                action: STEP_ACTION_LOCATE,
+                raw_args: Value::Object(raw_args),
+                status: "failed",
+                error: Some(reason.clone()),
+                used_ref: None,
+                synthesized_locator: None,
+                fragile: false,
+                observed_viewport: Some(viewport.clone()),
+                started_at_ms,
+                duration_ms: diag_duration_ms,
+                result: diag_result,
+            },
+            &outcome.audit,
+        );
+        let local_only_reason = sessions.local_only_reason();
+        let detached = sessions.detach_all();
+        state.handles = detached.handles;
+        state.last_active_ms = store::now_ms();
+        if let Err(err) = store::append_step(&session_dir, &diag_record, &secrets) {
+            return error_response(ExitCode::Environment, "environment", secrets.redact(&err));
+        }
+        if let Err(err) = store::save_state(&session_dir, &state, &secrets) {
+            return error_response(ExitCode::Environment, "environment", secrets.redact(&err));
+        }
+        let mut payload = json!({
+            "ok": false,
+            "found": false,
+            "reason": reason,
+            "session_id": state.id,
+            "session_kind": session_kind,
+            "paused_for_human": state.paused_for_human,
+            "viewport": viewport,
+            "coord_mode": outcome.effective_coord_mode.as_str(),
+            "confidence": outcome.audit.confidence,
+            "model": outcome.audit.model,
+            "latency_ms": outcome.audit.latency_ms,
+            "usage": outcome.audit.usage,
+            "trace_id": outcome.audit.trace_id,
+        });
+        if let Some(marks) = &som_marks {
+            payload["som_marks_count"] = json!(marks.len());
+        }
+        if let Some(dt) = deep_think_meta {
+            payload["deep_think"] = dt;
+        }
+        if !detached.errors.is_empty() {
+            payload["detach_errors"] = json!(detached.errors);
+        }
+        if let Some(reason) = local_only_reason {
+            payload["local_only"] = json!(true);
+            payload["local_only_reason"] = json!(reason);
+        }
+        return SessionResponse {
+            exit_code: ExitCode::TestFailure,
+            payload: secrets.redact_json(&payload),
+            raw_yaml: None,
+            raw_text: None,
+        };
+    };
+
+    let synth_target = match sessions.synthesize_at_point(Some(&session_kind), target.x, target.y) {
+        Ok(Some((_, target))) => Some(target),
+        Ok(None) => None,
+        Err(message) => {
+            let _ = detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
+            return error_response(
+                ExitCode::Environment,
+                "environment",
+                secrets.redact(&message),
+            );
+        }
+    };
+
+    let (viewport, at_value, x_val, y_val) = build_at_value(
+        &session_kind,
+        target.x,
+        target.y,
+        capture.width,
+        capture.height,
+    );
+
+    let synth_locator = synth_target.as_ref().map(|t| t.locator.clone());
+    let fragile = match &synth_target {
+        Some(t) => t.fragile,
+        None => true,
+    };
+    let diag_duration_ms = store::now_ms().saturating_sub(started_at_ms);
+
+    let mut diag_result = json!({
+        "found": true,
+        "x": x_val,
+        "y": y_val,
+        "viewport": viewport,
+        "at": at_value,
+        "synthesized_locator": synth_locator,
+        "fragile": fragile,
+        "coord_mode": outcome.effective_coord_mode.as_str(),
+        "confidence": outcome.audit.confidence,
+        "model": outcome.audit.model,
+        "latency_ms": outcome.audit.latency_ms,
+        "usage": outcome.audit.usage,
+        "trace_id": outcome.audit.trace_id,
+    });
+    if let Some(bbox) = target.bbox {
+        diag_result["bbox"] = json!(bbox);
+    }
+    if let Some(som_id) = target.som_id {
+        diag_result["som_id"] = json!(som_id);
+    }
+    if let Some(marks) = &som_marks {
+        diag_result["som_marks_count"] = json!(marks.len());
+    }
+    if let Some(dt) = &deep_think_meta {
+        diag_result["deep_think"] = dt.clone();
+    }
+
     let mut diag_record = build_model_diagnostic_record(
         ModelDiagnosticSpec {
             index: existing_steps.len() + 1,
@@ -2750,8 +2996,8 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
                     mobile_visual_tap_step_json(
                         effective_registry.as_ref(),
                         &session_kind,
-                        outcome.x,
-                        outcome.y,
+                        target.x,
+                        target.y,
                         synth_target.as_ref(),
                     ),
                     None,
@@ -2825,6 +3071,7 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
 
     let mut payload = json!({
         "ok": ok,
+        "found": true,
         "session_id": state.id,
         "session_kind": session_kind,
         "paused_for_human": state.paused_for_human,
@@ -2841,10 +3088,10 @@ fn handle_locate(req: LocateRequest, registry: &Registry) -> SessionResponse {
         "usage": outcome.audit.usage,
         "trace_id": outcome.audit.trace_id,
     });
-    if let Some(bbox) = outcome.bbox {
+    if let Some(bbox) = target.bbox {
         payload["bbox"] = json!(bbox);
     }
-    if let Some(som_id) = outcome.som_id {
+    if let Some(som_id) = target.som_id {
         payload["som_id"] = json!(som_id);
     }
     if let Some(marks) = &som_marks {
@@ -3869,6 +4116,8 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
     let mut total_model_latency_ms: u64 = 0;
     let mut max_model_latency_ms: u64 = 0;
     let mut usage_totals = ActUsageAccumulator::default();
+    const MAX_CONSECUTIVE_INVALID_OUTPUTS: usize = 2;
+    let mut consecutive_invalid_outputs: usize = 0;
 
     let mut last_preview = PreviewOutcome::default();
     for step_num in 1..=req.max_steps {
@@ -4010,6 +4259,35 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
             &mut secrets,
         ) {
             Ok(outcome) => outcome,
+            Err(HookError::InvalidOutput { message, audit }) => {
+                model_calls += 1;
+                if let Some(audit) = audit {
+                    total_model_latency_ms =
+                        total_model_latency_ms.saturating_add(audit.latency_ms);
+                    max_model_latency_ms = max_model_latency_ms.max(audit.latency_ms);
+                    if let Some(usage) = audit.usage.as_ref() {
+                        usage_totals.add(usage);
+                    }
+                    last_audit = Some(*audit);
+                }
+                consecutive_invalid_outputs += 1;
+                let redacted_msg = secrets.redact(&message);
+                if step_num < req.max_steps
+                    && consecutive_invalid_outputs <= MAX_CONSECUTIVE_INVALID_OUTPUTS
+                {
+                    history.push(json!({
+                        "iteration": step_num,
+                        "action_kind": "invalid_output",
+                        "use": Value::Null,
+                        "status": "failed",
+                        "summary": "model response failed schema validation",
+                        "error": format!("{redacted_msg}. Reply ONLY with a valid JSON object matching the required `act_step` schema."),
+                    }));
+                    continue;
+                }
+                let _ = detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
+                return error_response(ExitCode::Environment, "environment", redacted_msg);
+            }
             Err(hook_err) => {
                 let _ = detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
                 let (code, kind, msg) = hook_err.into_code_and_kind();
@@ -4039,13 +4317,24 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
             }
             ActStepStatus::Continue => {
                 let Some(act_action) = outcome.action else {
+                    consecutive_invalid_outputs += 1;
+                    let msg = "model `model/act_step` returned `continue` without an `action`";
+                    if step_num < req.max_steps
+                        && consecutive_invalid_outputs <= MAX_CONSECUTIVE_INVALID_OUTPUTS
+                    {
+                        history.push(json!({
+                            "iteration": step_num,
+                            "action_kind": "invalid_output",
+                            "use": Value::Null,
+                            "status": "failed",
+                            "summary": outcome.summary,
+                            "error": format!("{msg}. Include an `action` object when `status` is `continue`."),
+                        }));
+                        continue;
+                    }
                     let _ =
                         detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
-                    return error_response(
-                        ExitCode::Environment,
-                        "environment",
-                        "model `model/act_step` returned `continue` without an `action`",
-                    );
+                    return error_response(ExitCode::Environment, "environment", msg);
                 };
 
                 struct ActStepSetup {
@@ -4056,12 +4345,18 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
                     kind_label: &'static str,
                 }
 
+                let requested_action_label = match &act_action {
+                    ActStepAction::Step { use_action, .. } => Some(use_action.clone()),
+                    ActStepAction::LocateClick { .. } => Some("locate_click".to_string()),
+                    ActStepAction::LocateType { .. } => Some("locate_type".to_string()),
+                };
+
                 let step_setup: Result<ActStepSetup, HookError> = match act_action {
                     ActStepAction::Step { use_action, with } => {
                         if use_action.starts_with("model.")
                             || effective_registry.get(&use_action).is_none()
                         {
-                            Err(HookError::Environment(secrets.redact(&format!(
+                            Err(HookError::invalid_output(secrets.redact(&format!(
                                 "model `model/act_step` requested unavailable or disallowed step action `{use_action}`"
                             ))))
                         } else {
@@ -4076,7 +4371,7 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
                                     synth: None,
                                     kind_label: "step",
                                 })
-                                .map_err(|msg| HookError::Environment(secrets.redact(&msg)))
+                                .map_err(|msg| HookError::invalid_output(secrets.redact(&msg)))
                         }
                     }
                     ActStepAction::LocateClick { x, y } => act_probe_visual_point_step(
@@ -4128,7 +4423,34 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
                     synth: synth_target,
                     kind_label: action_kind_label,
                 } = match step_setup {
-                    Ok(setup) => setup,
+                    Ok(setup) => {
+                        consecutive_invalid_outputs = 0;
+                        setup
+                    }
+                    Err(HookError::InvalidOutput { message, .. }) => {
+                        consecutive_invalid_outputs += 1;
+                        let redacted_msg = secrets.redact(&message);
+                        if step_num < req.max_steps
+                            && consecutive_invalid_outputs <= MAX_CONSECUTIVE_INVALID_OUTPUTS
+                        {
+                            history.push(json!({
+                                "iteration": step_num,
+                                "action_kind": "invalid_action",
+                                "use": requested_action_label,
+                                "status": "failed",
+                                "summary": outcome.summary,
+                                "error": format!("{redacted_msg}. Choose one action from `available_actions` with valid arguments."),
+                            }));
+                            continue;
+                        }
+                        let _ = detach_and_persist_handles(
+                            &session_dir,
+                            &mut state,
+                            sessions,
+                            &secrets,
+                        );
+                        return error_response(ExitCode::Environment, "environment", redacted_msg);
+                    }
                     Err(hook_err) => {
                         let _ = detach_and_persist_handles(
                             &session_dir,
@@ -6034,12 +6356,45 @@ mod tests {
         assert_eq!(crop.x, 0.0);
         assert_eq!(crop.y, 0.0);
         assert!(crop.width >= 240 && crop.width <= 1280);
-        assert!(crop.height >= 180 && crop.height <= 800);
+        assert!(crop.height >= 280 && crop.height <= 800);
         assert_eq!(crop.scale, 2.0);
+        assert!(
+            crop.edge_clamped,
+            "top-left corner crop must mark edge_clamped"
+        );
+        assert!(crop.stage1_rel_x < 100.0 && crop.stage1_rel_y < 100.0);
+        let anchor = crop.crop_anchor();
+        assert!(anchor.edge_clamped);
+        assert!(anchor.rel_x_1000 < 100 && anchor.rel_y_1000 < 100);
+
+        let interior =
+            compute_deep_think_crop(1280, 800, 640.0, 400.0, Some([630.0, 390.0, 650.0, 410.0]));
+        assert!(!interior.edge_clamped);
+        assert!((interior.stage1_rel_x - 500.0).abs() < 10.0);
+        assert!((interior.stage1_rel_y - 500.0).abs() < 10.0);
+
+        // Large panels in both axes skip redundant Stage-2 zoom; thin wide rows and small targets keep it.
+        assert!(!should_run_deep_think_stage2(
+            1280,
+            800,
+            Some([100.0, 100.0, 700.0, 500.0])
+        ));
+        assert!(should_run_deep_think_stage2(
+            1080,
+            2400,
+            Some([168.0, 1525.0, 1038.0, 1662.0])
+        ));
+        assert!(should_run_deep_think_stage2(
+            1280,
+            800,
+            Some([480.0, 380.0, 520.0, 420.0])
+        ));
+        assert!(should_run_deep_think_stage2(1280, 800, None));
 
         let edge = compute_deep_think_crop(1280, 800, 1275.0, 795.0, None);
         assert!(edge.x + f64::from(edge.width) <= 1280.0);
         assert!(edge.y + f64::from(edge.height) <= 800.0);
+        assert!(edge.edge_clamped);
 
         // Stage-2 2x raster back-mapping (`Pixels`, `BboxPixels`, `Bbox1000`) maps identically into logical viewport space.
         let stage_crop = DeepThinkCrop {
@@ -6048,6 +6403,9 @@ mod tests {
             width: 500,
             height: 240,
             scale: 2.0,
+            stage1_rel_x: 500.0,
+            stage1_rel_y: 500.0,
+            edge_clamped: false,
         };
         let raster_w = 1000_u32;
         let raster_h = 480_u32;
