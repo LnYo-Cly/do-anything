@@ -596,9 +596,10 @@ fn build_act_step_system_prompt(
          - {visual_coord_hint}:\n\
            {{\"status\":\"continue\",\"summary\":\"<short note>\",\"action\":{{\"kind\":\"locate_click\",\"x\":<number>,\"y\":<number>}},\"confidence\":<0..1 or null>}}\n\
            OR {{\"status\":\"continue\",\"summary\":\"<short note>\",\"action\":{{\"kind\":\"locate_type\",\"x\":<number>,\"y\":<number>,\"text\":\"<text>\"}},\"confidence\":<0..1 or null>}}{som_hint}\n\
-         Action conventions for `step`: pass top-level `ref` from `snapshot` when available (prefer exact snapshot refs, such as a table header's inner sort button or columnheader ref, over guessing bare role/name locators that may hit non-interactive footer duplicates; e.g. `browser.click` with `{{\"ref\":\"e1\"}}` plus optional `\"button\":\"left\"|\"right\"|\"middle\"` and `\"count\":1|2`, `browser.type` with `{{\"ref\":\"e2\",\"text\":\"...\"}}`, `browser.select` with `{{\"ref\":\"e3\",\"value\":\"...\"}}` or `\"label\"`/`\"index\"`, `browser.press` with `{{\"key\":\"Enter\"}}` or chords like `\"Control+s\"`/`\"Ctrl+Shift+Z\"`, `browser.wait` with a unique locator such as `{{\"role\":\"searchbox\"}}`, `{{\"role\":\"option\",\"nth\":0}}`, `{{\"role\":\"option\",\"name\":\"...\"}}`, `{{\"text\":\"...\"}}`, `{{\"css\":\"...\"}}`, or `{{\"url_contains\":\"...\"}}` plus optional `\"timeout_ms\":5000` — never `\"timeout\"`); never nest arguments under a `target` field.\n\
-         For lazy modals or live search/autocomplete inputs, if the modal or suggestions have not appeared yet, call `browser.wait` for the expected control or option (e.g. `{{\"role\":\"searchbox\",\"timeout_ms\":5000}}` or `{{\"role\":\"option\",\"nth\":0,\"timeout_ms\":5000}}`) and prefer clicking the matching result `ref` once loaded rather than pressing `Enter` before results appear; note that masked inputs in screenshots still expose their live `value` and `focused` state in `snapshot`.\n\
-         When `goal` is complete and verified, return {{\"status\":\"done\",\"summary\":\"<what succeeded>\",\"reason\":\"<evidence>\",\"action\":null,\"confidence\":<0..1 or null>}}.\n\
+         Action conventions for `step`: always prefer `kind:\"step\"` with a top-level `ref` from `snapshot` whenever the target control is listed (use `locate_click` or `locate_type` only for unmarked canvas/graphics or controls missing from `snapshot`; prefer exact snapshot refs, such as a table header's inner sort button or columnheader ref, over guessing bare role/name locators that may hit non-interactive footer duplicates; e.g. `browser.click` with `{{\"ref\":\"e1\"}}` plus optional `\"button\":\"left\"|\"right\"|\"middle\"` and `\"count\":1|2`, `browser.type` with `{{\"ref\":\"e2\",\"text\":\"...\"}}`, `browser.select` with `{{\"ref\":\"e3\",\"value\":\"...\"}}` or `\"label\"`/`\"index\"`, `browser.press` with `{{\"key\":\"Enter\"}}` or chords like `\"Control+s\"`/`\"Ctrl+Shift+Z\"`, `browser.wait` with a unique locator such as `{{\"role\":\"searchbox\"}}`, `{{\"role\":\"option\",\"nth\":0}}`, `{{\"role\":\"option\",\"name\":\"...\"}}`, `{{\"text\":\"...\"}}`, `{{\"css\":\"...\"}}`, or `{{\"url_contains\":\"...\"}}` plus optional `\"timeout_ms\":5000` — never `\"timeout\"`); never nest arguments under a `target` field.\n\
+         Masked inputs and typing: text inputs appear solid black in screenshots because of secret masking, and `browser.type` appends text to the current field value. Never re-type into a field just because it looks black or blank in the screenshot — check `history` and the control's live `value` and `focused` state in `snapshot`, and once `browser.type` has succeeded or `value` matches the desired text, move immediately to the next field or Submit control.\n\
+         Native dropdowns and async widgets: for native `<select>` / `combobox` controls, return `{{\"kind\":\"step\",\"use\":\"browser.select\",\"with\":{{\"ref\":\"eN\",\"label\":\"...\"}}}}` (or `\"value\"`/`\"index\"` inside `with`) instead of clicking to open the dropdown (native OS select popups do not appear in headless screenshots; `action.kind` must stay `\"step\"`, never `\"browser.select\"`). For lazy modals or live search/autocomplete inputs, if the modal or suggestions have not appeared yet, call `browser.wait` for the expected control or option (e.g. `{{\"role\":\"searchbox\",\"timeout_ms\":5000}}` or `{{\"role\":\"option\",\"nth\":0,\"timeout_ms\":5000}}`) and prefer clicking the matching result `ref` once loaded rather than pressing `Enter` before results appear.\n\
+         When `goal` is complete and verified (including submitting any required form), return {{\"status\":\"done\",\"summary\":\"<what succeeded>\",\"reason\":\"<evidence>\",\"action\":null,\"confidence\":<0..1 or null>}}.\n\
          If `goal` cannot succeed, return {{\"status\":\"failed\",\"summary\":\"<what blocked progress>\",\"reason\":\"<details>\",\"action\":null,\"confidence\":<0..1 or null>}}."
         )
     } else {
@@ -1483,6 +1484,17 @@ mod tests {
         assert!(prompt.contains("{\"role\":\"option\",\"nth\":0}"));
         assert!(prompt.contains("focused"));
         assert!(prompt.contains("footer"));
+        assert!(prompt.contains("always prefer `kind:\"step\"`"));
+        assert!(prompt.contains("controls missing from `snapshot`"));
+        assert!(prompt.contains("solid black"));
+        assert!(prompt.contains("appends text"));
+        assert!(prompt.contains("Never re-type"));
+        assert!(prompt.contains("native `<select>` / `combobox`"));
+        assert!(prompt.contains(
+            "{\"kind\":\"step\",\"use\":\"browser.select\",\"with\":{\"ref\":\"eN\",\"label\":\"...\"}}"
+        ));
+        assert!(prompt.contains("never `\"browser.select\"`"));
+        assert!(!prompt.contains("\"clear\""));
 
         let android_prompt = build_act_step_system_prompt("android", true, "visual hint", "");
         assert!(android_prompt.contains("android.tap_on"));
