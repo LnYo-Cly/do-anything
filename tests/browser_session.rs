@@ -6477,3 +6477,327 @@ fn session_snapshot_lazy_dfs_handles_large_deep_dom_and_scoped_ref() {
         &registry,
     );
 }
+
+#[test]
+fn ua_shadow_spinbuttons_inner_scroll_clipping_and_native_select_option_refs() {
+    use do_anything::core::registry::Registry;
+    use do_anything::drivers;
+    use do_anything::session::{self, SessionRequest, StepInput};
+
+    let Some(_guard) = chrome_guard() else {
+        return;
+    };
+
+    let html = r#"<!doctype html><html><head><meta charset="utf-8"><title>Actionability Fixes</title>
+<style>
+  body { margin: 16px; font-family: sans-serif; }
+  .date-wrap { position: relative; display: inline-block; margin-left: 24px; }
+  #dt-cover { position: absolute; inset: 0; background: rgba(0,0,0,0.4); z-index: 10; }
+  #scroll-pane { width: 240px; height: 120px; overflow-y: scroll; border: 1px solid #333; margin-top: 12px; }
+  #hard-clip { width: 240px; height: 40px; overflow: hidden; border: 1px solid #900; margin-top: 12px; }
+</style></head><body>
+  <div>
+    <label>Open Date <input id="dt" type="date" value="2025-01-15" /></label>
+    <div class="date-wrap">
+      <label>Blocked Date <input id="dt-covered" type="date" value="2025-02-20" /></label>
+      <div id="dt-cover"></div>
+    </div>
+  </div>
+
+  <div id="scroll-pane">
+    <div style="height: 260px;">Top filler</div>
+    <button id="below-fold" type="button" onclick="document.getElementById('scroll-out').textContent='below-clicked'">Below Fold</button>
+  </div>
+  <div id="scroll-out">idle</div>
+
+  <div id="hard-clip">
+    <div style="height: 120px;">Clipped filler</div>
+    <button id="hard-clipped" type="button">Hard Clipped</button>
+  </div>
+
+  <div style="margin-top: 12px;">
+    <select id="single-sel" aria-label="Single Choice">
+      <option value="a">Alpha</option>
+      <option value="b">Beta</option>
+    </select>
+    <select id="multi-sel" aria-label="Multi Choice" multiple size="3">
+      <option value="x">Xray</option>
+      <option value="y">Yankee</option>
+    </select>
+    <div role="listbox" aria-label="Aria List">
+      <div role="option" id="aria-opt">Custom Item</div>
+    </div>
+  </div>
+</body></html>"#
+        .to_string();
+
+    let page_server = PageServer::start(BTreeMap::from([("/fixes".to_string(), html)]));
+    let dir = TempDir::new("browser-actionability-fixes");
+    let sessions_dir = dir.path().join("sessions");
+
+    let mut registry = Registry::new();
+    drivers::register(&mut registry).expect("register drivers");
+    drivers::register_observers(&mut registry).expect("register observers");
+
+    let start = session::handle(
+        SessionRequest::Start {
+            sessions_dir: sessions_dir.clone(),
+            idle_timeout_ms: 60_000,
+            observe: Vec::new(),
+            model_hook: None,
+            model: None,
+            plugins: Vec::new(),
+            preview_frames: false,
+        },
+        &registry,
+    );
+    let session_id = start.payload["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_string();
+
+    let step = |action: &str, with_val: Value| {
+        session::handle(
+            SessionRequest::Step {
+                sessions_dir: sessions_dir.clone(),
+                id: session_id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                step: StepInput::Flags {
+                    action: action.to_string(),
+                    with_raw: Some(with_val.to_string()),
+                    args: Vec::new(),
+                    save: Vec::new(),
+                },
+            },
+            &registry,
+        )
+    };
+
+    let open = step(
+        "browser.open",
+        json!({
+            "url": page_server.url("/fixes"),
+            "headless": true,
+            "width": 800,
+            "height": 600
+        }),
+    );
+    assert_eq!(open.payload["ok"], true, "{}", open.payload);
+
+    let snap = session::handle(
+        SessionRequest::Snapshot {
+            sessions_dir: sessions_dir.clone(),
+            id: session_id.clone(),
+            scope_ref: None,
+            max_depth: None,
+            max_nodes: Some(200),
+        },
+        &registry,
+    );
+    assert_eq!(snap.payload["ok"], true, "{}", snap.payload);
+    let tree = &snap.payload["snapshot"]["tree"];
+
+    fn find_nodes<'a>(node: &'a Value, role: &str, name: Option<&str>, out: &mut Vec<&'a Value>) {
+        if let Some(items) = node.as_array() {
+            for item in items {
+                find_nodes(item, role, name, out);
+            }
+            return;
+        }
+        let role_ok = node.get("role").and_then(Value::as_str) == Some(role);
+        let name_ok = name.is_none_or(|n| node.get("name").and_then(Value::as_str) == Some(n));
+        if role_ok && name_ok {
+            out.push(node);
+        }
+        if let Some(children) = node.get("children").and_then(Value::as_array) {
+            for child in children {
+                find_nodes(child, role, name, out);
+            }
+        }
+    }
+
+    // --- Bug 1: UA Shadow DOM spinbuttons inside <input type="date"> ---
+    let mut date_nodes = Vec::new();
+    find_nodes(tree, "Date", None, &mut date_nodes);
+    assert!(
+        date_nodes.len() >= 2,
+        "expected both date inputs in snapshot: {tree}"
+    );
+    let mut open_months = Vec::new();
+    find_nodes(date_nodes[0], "spinbutton", None, &mut open_months);
+    // Pick the 2nd spinbutton (month in YYYY/MM/DD or day in MM/DD/YYYY — any 2-digit field accepts "06").
+    let open_spin_ref = open_months[1]
+        .get("ref")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("expected spinbutton ref in first date input: {date_nodes:?}"))
+        .to_string();
+
+    let mut covered_months = Vec::new();
+    find_nodes(date_nodes[1], "spinbutton", None, &mut covered_months);
+    let covered_spin_ref = covered_months[1]
+        .get("ref")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("expected spinbutton ref in second date input: {date_nodes:?}"))
+        .to_string();
+
+    let click_spin = step(
+        "browser.click",
+        json!({ "ref": open_spin_ref, "timeout_ms": 1500 }),
+    );
+    assert_eq!(
+        click_spin.payload["ok"], true,
+        "clicking UA shadow spinbutton must succeed without false occlusion by host <input>: {}",
+        click_spin.payload
+    );
+
+    let type_spin = step(
+        "browser.type",
+        json!({ "ref": open_spin_ref, "text": "06", "timeout_ms": 1500 }),
+    );
+    assert_eq!(
+        type_spin.payload["ok"], true,
+        "typing into UA shadow spinbutton must accept closed-host focus: {}",
+        type_spin.payload
+    );
+
+    // Negative control: genuinely occluded <input type="date"> must still fail occlusion.
+    let click_covered = step(
+        "browser.click",
+        json!({ "ref": covered_spin_ref, "timeout_ms": 400 }),
+    );
+    assert_eq!(click_covered.payload["ok"], false);
+    let covered_err = click_covered.payload["step"]["error"]["message"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        covered_err.contains("was occluded by") && covered_err.contains("dt-cover"),
+        "occluded date input must report blocker #dt-cover: {covered_err} (full: {})",
+        click_covered.payload
+    );
+
+    // --- Bug 2: Element clipped inside inner scrollable container within viewport ---
+    let mut below_btns = Vec::new();
+    find_nodes(tree, "button", Some("Below Fold"), &mut below_btns);
+    let below_ref = below_btns[0]
+        .get("ref")
+        .and_then(Value::as_str)
+        .expect("Below Fold button ref")
+        .to_string();
+
+    let click_below = step(
+        "browser.click",
+        json!({ "ref": below_ref, "timeout_ms": 2000 }),
+    );
+    assert_eq!(
+        click_below.payload["ok"], true,
+        "button below inner scroll container fold must scroll into view and click cleanly: {}",
+        click_below.payload
+    );
+    let scroll_out = step("browser.read", json!({ "css": "#scroll-out" }));
+    assert_eq!(
+        scroll_out.payload["step"]["result"]["text"],
+        "below-clicked"
+    );
+
+    // Negative control: non-scrollable overflow:hidden clipped button must still fail occlusion.
+    let click_hard_clip = step(
+        "browser.click",
+        json!({ "css": "#hard-clipped", "timeout_ms": 400 }),
+    );
+    assert_eq!(click_hard_clip.payload["ok"], false);
+    let hard_clip_err = click_hard_clip.payload["step"]["error"]["message"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        hard_clip_err.contains("was occluded by"),
+        "hard-clipped non-scrollable button must still fail occlusion: {hard_clip_err} (full: {})",
+        click_hard_clip.payload
+    );
+
+    // --- Bug 3: Native <select> dropdown <option> refs + fail-fast guidance ---
+    let mut single_sels = Vec::new();
+    find_nodes(tree, "combobox", Some("Single Choice"), &mut single_sels);
+    assert_eq!(
+        single_sels.len(),
+        1,
+        "expected Single Choice combobox in snapshot: {tree}"
+    );
+    let single_sel_ref = single_sels[0]
+        .get("ref")
+        .and_then(Value::as_str)
+        .expect("Single Choice combobox must have a ref")
+        .to_string();
+
+    let mut native_opts = Vec::new();
+    find_nodes(single_sels[0], "option", None, &mut native_opts);
+    assert!(
+        native_opts.len() >= 2,
+        "native <select> option labels must remain visible in snapshot tree: {:?}",
+        single_sels[0]
+    );
+    for opt in &native_opts {
+        assert!(
+            opt.get("ref").is_none(),
+            "native single-select <option> must not expose a clickable ref: {opt}"
+        );
+    }
+
+    // Negative controls: <select multiple size=3> and ARIA listbox <option> keep clickable refs.
+    let mut multi_opts = Vec::new();
+    find_nodes(tree, "option", Some("Yankee"), &mut multi_opts);
+    assert!(
+        multi_opts
+            .first()
+            .and_then(|n| n.get("ref"))
+            .and_then(Value::as_str)
+            .is_some(),
+        "multi-select listbox <option> must retain clickable ref: {tree}"
+    );
+    let mut aria_opts = Vec::new();
+    find_nodes(tree, "option", Some("Custom Item"), &mut aria_opts);
+    assert!(
+        aria_opts
+            .first()
+            .and_then(|n| n.get("ref"))
+            .and_then(Value::as_str)
+            .is_some(),
+        "ARIA listbox option must retain clickable ref: {tree}"
+    );
+
+    // Clicking a hidden single-select <option> via CSS must fail fast and guide to browser.select.
+    let t0 = std::time::Instant::now();
+    let click_opt = step(
+        "browser.click",
+        json!({ "css": "#single-sel option[value='b']", "timeout_ms": 2000 }),
+    );
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert_eq!(click_opt.payload["ok"], false);
+    let opt_err = click_opt.payload["step"]["error"]["message"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        opt_err.contains("browser.select"),
+        "clicking native <select> <option> must guide caller to browser.select: {opt_err} (full: {})",
+        click_opt.payload
+    );
+    assert!(
+        elapsed_ms < 1500,
+        "clicking native <select> <option> should fail fast rather than polling until timeout ({elapsed_ms}ms)"
+    );
+
+    // Selecting via browser.select on the combobox ref succeeds cleanly.
+    let sel_beta = step(
+        "browser.select",
+        json!({ "ref": single_sel_ref, "label": "Beta" }),
+    );
+    assert_eq!(sel_beta.payload["ok"], true, "{}", sel_beta.payload);
+    assert_eq!(sel_beta.payload["step"]["result"]["value"], "b");
+
+    let _ = session::handle(
+        SessionRequest::Stop {
+            sessions_dir,
+            id: session_id,
+        },
+        &registry,
+    );
+}

@@ -2131,6 +2131,51 @@ var areEnclosingFramesVisible = function (frames) {
   }
   return true;
 };
+var clipVisibleRect = function (target, win, doc, scrollableOnly) {
+  var view = win || (target.ownerDocument && target.ownerDocument.defaultView) || window;
+  var d = doc || target.ownerDocument || document;
+  var r = target.getBoundingClientRect();
+  var vW = view.innerWidth || (d.documentElement && d.documentElement.clientWidth) || 0;
+  var vH = view.innerHeight || (d.documentElement && d.documentElement.clientHeight) || 0;
+  var left = Math.max(0, r.left), top = Math.max(0, r.top);
+  var right = Math.min(vW, r.right), bottom = Math.min(vH, r.bottom);
+  var tcs = view.getComputedStyle(target);
+  var isFixed = tcs && tcs.position === 'fixed';
+  var anc = target.parentElement || (target.getRootNode && target.getRootNode().host) || null;
+  while (anc && anc !== d.documentElement && anc !== d.body) {
+    var acs = view.getComputedStyle(anc);
+    var clipsFixed = acs.transform !== 'none' || acs.filter !== 'none' || acs.perspective !== 'none' || (acs.contain && acs.contain !== 'none');
+    if (isFixed && clipsFixed) isFixed = false;
+    if (!isFixed) {
+      var ox = acs.overflowX, oy = acs.overflowY;
+      var clipX = scrollableOnly
+        ? ((ox === 'auto' || ox === 'scroll' || ox === 'overlay') && anc.scrollWidth > anc.clientWidth + 1)
+        : ox !== 'visible';
+      var clipY = scrollableOnly
+        ? ((oy === 'auto' || oy === 'scroll' || oy === 'overlay') && anc.scrollHeight > anc.clientHeight + 1)
+        : oy !== 'visible';
+      if (clipX || clipY) {
+        var ar = anc.getBoundingClientRect();
+        var isSvg = anc.namespaceURI === 'http://www.w3.org/2000/svg';
+        if (clipX) {
+          var aLeft = ar.left + (isSvg ? 0 : (anc.clientLeft || 0));
+          var aW = (!isSvg && typeof anc.clientWidth === 'number') ? anc.clientWidth : ar.width;
+          left = Math.max(left, aLeft);
+          right = Math.min(right, aLeft + aW);
+        }
+        if (clipY) {
+          var aTop = ar.top + (isSvg ? 0 : (anc.clientTop || 0));
+          var aH = (!isSvg && typeof anc.clientHeight === 'number') ? anc.clientHeight : ar.height;
+          top = Math.max(top, aTop);
+          bottom = Math.min(bottom, aTop + aH);
+        }
+      }
+    }
+    if (acs.position === 'fixed') isFixed = true;
+    anc = anc.parentElement || (anc.getRootNode && anc.getRootNode().host) || null;
+  }
+  return { rect: r, left: left, top: top, right: right, bottom: bottom };
+};
 var isTopLayerElement = function (node) {
   if (!node || node.nodeType !== 1 || typeof node.matches !== 'function') return false;
   try {
@@ -2370,6 +2415,35 @@ var composedContains = function (ancestor, node) {
       continue;
     }
     cur = cur.nodeType === 11 && cur.host ? cur.host : null;
+  }
+  return false;
+};
+// Returns true only when `candidateHost` is a built-in browser user-agent
+// shadow host (elements where author `attachShadow()` is forbidden by the DOM
+// spec, such as `<input type="date">` / `<input type="time">` hosting internal
+// `spinbutton` controls) enclosing `node` across a shadow boundary. Author
+// closed shadow roots (`attachShadow({ mode: 'closed' })` on `<div>` or custom
+// elements) remain unpierced so `da` reports them honestly.
+var isUserAgentShadowHostOf = function (candidateHost, node) {
+  if (!candidateHost || !node || candidateHost.shadowRoot) return false;
+  var tag = candidateHost.tagName ? candidateHost.tagName.toUpperCase() : '';
+  if (
+    tag !== 'INPUT' &&
+    tag !== 'TEXTAREA' &&
+    tag !== 'SELECT' &&
+    tag !== 'VIDEO' &&
+    tag !== 'AUDIO' &&
+    tag !== 'DETAILS' &&
+    tag !== 'METER' &&
+    tag !== 'PROGRESS'
+  ) {
+    return false;
+  }
+  var root = typeof node.getRootNode === 'function' ? node.getRootNode() : null;
+  while (root && root.nodeType === 11 && root.host) {
+    var host = root.host;
+    if (host === candidateHost) return true;
+    root = typeof host.getRootNode === 'function' ? host.getRootNode() : null;
   }
   return false;
 };
@@ -3148,7 +3222,7 @@ var hiddenFound = false;",
 ///
 /// `document.activeElement` reports the outermost shadow host, so the check
 /// descends each open root to find the element that really holds focus.
-const FOCUS_BODY: &str = "if (!el || !el.isConnected) return false; el.focus(); var doc = el.ownerDocument || document; var active = doc.activeElement; while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement; return active === el;";
+const FOCUS_BODY: &str = "if (!el || !el.isConnected) return false; el.focus(); var doc = el.ownerDocument || document; var active = doc.activeElement; while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement; if (active === el) return true; if (!active || active.shadowRoot) return false; var tag = active.tagName ? active.tagName.toUpperCase() : ''; if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && tag !== 'VIDEO' && tag !== 'AUDIO' && tag !== 'DETAILS' && tag !== 'METER' && tag !== 'PROGRESS') return false; var root = typeof el.getRootNode === 'function' ? el.getRootNode() : null; while (root && root.nodeType === 11 && root.host) { if (root.host === active) return true; root = typeof root.host.getRootNode === 'function' ? root.host.getRootNode() : null; } return false;";
 
 /// The body of a text read, run with the located element as `el`.
 const TEXT_BODY: &str =
@@ -3442,6 +3516,12 @@ var deepHit = function (doc, x, y) {{
   return hit;
 }};
 if (!el || el.nodeType !== 1 || !el.isConnected) return {{ status: 'not_visible' }};
+if (el.tagName === 'OPTION') {{
+  var ownerSelect = typeof el.closest === 'function' ? el.closest('select') : null;
+  if (ownerSelect && !ownerSelect.multiple && !(ownerSelect.size > 1) && !isBoxVisible(el, null)) {{
+    return {{ status: 'native_select_option' }};
+  }}
+}}
 var frames = collectEnclosingFrames(el);
 if (!frames || !areEnclosingFramesVisible(frames) || !isBoxVisible(el, null)) {{
   return {{ status: 'not_visible' }};
@@ -3459,13 +3539,12 @@ if (el.disabled === true || el.hasAttribute('disabled') || inDisabledFieldset ||
 }}
 var elDoc = el.ownerDocument || document;
 var elWin = elDoc.defaultView || window;
-var rect = el.getBoundingClientRect();
-var elVw = elWin.innerWidth || (elDoc.documentElement && elDoc.documentElement.clientWidth) || 0;
-var elVh = elWin.innerHeight || (elDoc.documentElement && elDoc.documentElement.clientHeight) || 0;
+var vis0 = clipVisibleRect(el, elWin, elDoc, true);
+var rect = vis0.rect;
 var lx0 = rect.left + rect.width / 2;
 var ly0 = rect.top + rect.height / 2;
-if (lx0 < 0 || lx0 >= elVw || ly0 < 0 || ly0 >= elVh) {{
-  el.scrollIntoView({{ block: 'center', inline: 'center' }});
+if (vis0.left >= vis0.right || vis0.top >= vis0.bottom || lx0 < vis0.left || lx0 >= vis0.right || ly0 < vis0.top || ly0 >= vis0.bottom) {{
+  el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
   rect = el.getBoundingClientRect();
 }}
 var curX = rect.left + rect.width / 2;
@@ -3483,7 +3562,7 @@ for (var i = frames.length - 1; i >= 0; i--) {{
   var fVw = fWin.innerWidth || (fDoc.documentElement && fDoc.documentElement.clientWidth) || 0;
   var fVh = fWin.innerHeight || (fDoc.documentElement && fDoc.documentElement.clientHeight) || 0;
   if (px < 0 || px >= fVw || py < 0 || py >= fVh) {{
-    f.scrollIntoView({{ block: 'center', inline: 'center' }});
+    f.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
     fb = frameTransform(f);
     if (!fb.ok) {{
       return {{ status: 'unmappable_transform', reason: fb.reason }};
@@ -3503,9 +3582,14 @@ for (var i = frames.length - 1; i >= 0; i--) {{
   curX = px;
   curY = py;
 }}
-rect = el.getBoundingClientRect();
+var vis = clipVisibleRect(el, elWin, elDoc);
+rect = vis.rect;
 var lx = rect.left + rect.width / 2;
 var ly = rect.top + rect.height / 2;
+if (vis.left < vis.right && vis.top < vis.bottom && (lx < vis.left || lx >= vis.right || ly < vis.top || ly >= vis.bottom)) {{
+  lx = (vis.left + vis.right) / 2;
+  ly = (vis.top + vis.bottom) / 2;
+}}
 var accX = lx;
 var accY = ly;
 var accLeft = rect.left;
@@ -3550,7 +3634,7 @@ for (var k = 0; k < levelChecks.length; k++) {{
   }}
 }}
 var hit = deepHit(elDoc, lx, ly);
-var hitOk = hit !== null && (hit === el || composedContains(el, hit));
+var hitOk = hit !== null && (hit === el || composedContains(el, hit) || isUserAgentShadowHostOf(hit, el));
 var blocker = !hitOk && hit ? summarizeNode(hit) : null;
 var vpW = 0;
 var vpH = 0;
@@ -3598,6 +3682,7 @@ impl ElementRect {
 #[serde(tag = "status", rename_all = "snake_case")]
 enum ActionableInspect {
     NotVisible,
+    NativeSelectOption,
     Disabled,
     UnmappableTransform {
         reason: String,
@@ -5400,6 +5485,11 @@ impl BrowserSession {
             ActionablePoll::UnmappableTransform(reason) => {
                 Err(LocateError::Step(StepError::Execution(format!(
                     "could not map {target_desc} into viewport coordinates: {reason}"
+                ))))
+            }
+            ActionablePoll::NativeSelectOption => {
+                Err(LocateError::Step(StepError::Execution(format!(
+                    "{target_desc} is an `<option>` inside a native `<select>` dropdown and cannot be clicked directly; use `browser.select` on the parent `<select>` instead"
                 ))))
             }
         }
@@ -7619,6 +7709,7 @@ enum ActionablePoll {
     Ready(f64, f64),
     Pending(PendingReason),
     UnmappableTransform(String),
+    NativeSelectOption,
 }
 
 /// Evaluates one actionability snapshot against the prior poll's geometry.
@@ -7630,6 +7721,10 @@ fn evaluate_actionable_inspect(
         ActionableInspect::NotVisible => {
             *previous_rect = None;
             ActionablePoll::Pending(PendingReason::Hidden)
+        }
+        ActionableInspect::NativeSelectOption => {
+            *previous_rect = None;
+            ActionablePoll::NativeSelectOption
         }
         ActionableInspect::Disabled => {
             *previous_rect = None;
@@ -12762,45 +12857,10 @@ if (isRoot || canScrollX || canScrollY) {{
     scroll_top: Number(el.scrollTop || 0),
   }};
 }}
-var clipVisibleRect = function (target) {{
-  var r = target.getBoundingClientRect();
-  var vW = win.innerWidth || (doc.documentElement && doc.documentElement.clientWidth) || 0;
-  var vH = win.innerHeight || (doc.documentElement && doc.documentElement.clientHeight) || 0;
-  var left = Math.max(0, r.left), top = Math.max(0, r.top);
-  var right = Math.min(vW, r.right), bottom = Math.min(vH, r.bottom);
-  var isFixed = cs.position === 'fixed';
-  var anc = target.parentElement || (target.getRootNode && target.getRootNode().host) || null;
-  while (anc && anc !== doc.documentElement && anc !== doc.body) {{
-    var acs = win.getComputedStyle(anc);
-    var clipsFixed = acs.transform !== 'none' || acs.filter !== 'none' || acs.perspective !== 'none' || (acs.contain && acs.contain !== 'none');
-    if (isFixed && clipsFixed) isFixed = false;
-    if (!isFixed) {{
-      var ox = acs.overflowX, oy = acs.overflowY;
-      if (ox !== 'visible' || oy !== 'visible') {{
-        var ar = anc.getBoundingClientRect();
-        if (ox !== 'visible') {{
-          var aLeft = ar.left + (anc.clientLeft || 0);
-          var aW = typeof anc.clientWidth === 'number' ? anc.clientWidth : ar.width;
-          left = Math.max(left, aLeft);
-          right = Math.min(right, aLeft + aW);
-        }}
-        if (oy !== 'visible') {{
-          var aTop = ar.top + (anc.clientTop || 0);
-          var aH = typeof anc.clientHeight === 'number' ? anc.clientHeight : ar.height;
-          top = Math.max(top, aTop);
-          bottom = Math.min(bottom, aTop + aH);
-        }}
-      }}
-    }}
-    if (acs.position === 'fixed') isFixed = true;
-    anc = anc.parentElement || (anc.getRootNode && anc.getRootNode().host) || null;
-  }}
-  return {{ rect: r, left: left, top: top, right: right, bottom: bottom }};
-}};
-var vis = clipVisibleRect(el);
+var vis = clipVisibleRect(el, win, doc);
 if (vis.left >= vis.right || vis.top >= vis.bottom) {{
   el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
-  vis = clipVisibleRect(el);
+  vis = clipVisibleRect(el, win, doc);
 }}
 var cx = vis.left < vis.right ? (vis.left + vis.right) / 2 : vis.rect.left + vis.rect.width / 2;
 var cy = vis.top < vis.bottom ? (vis.top + vis.bottom) / 2 : vis.rect.top + vis.rect.height / 2;
@@ -15078,6 +15138,15 @@ mod tests {
             ActionablePoll::UnmappableTransform("rotated CSS transform".to_string())
         );
         assert!(fresh.is_none());
+        assert_eq!(
+            evaluate_actionable_inspect(&mut fresh, ActionableInspect::NativeSelectOption),
+            ActionablePoll::NativeSelectOption
+        );
+        assert!(fresh.is_none());
+        let native_opt: ActionableInspect =
+            serde_json::from_str(r#"{"status":"native_select_option"}"#)
+                .expect("native_select_option deserializes");
+        assert!(matches!(native_opt, ActionableInspect::NativeSelectOption));
     }
 
     fn spawn_mock_cdp<F>(handler: F) -> (String, thread::JoinHandle<()>)
