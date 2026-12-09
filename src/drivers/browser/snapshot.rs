@@ -846,7 +846,7 @@ pub fn capture_snapshot(
         refs: RefStore::default(),
     };
 
-    let tree = builder.collect_node(
+    let mut tree = builder.collect_node(
         start_frame_idx,
         &start_root_id,
         0,
@@ -857,21 +857,417 @@ pub fn capture_snapshot(
         &mut visited_frames,
     );
 
-    if let Some(error) = builder.fatal_error {
+    let (truncated, emitted, fatal_error, refs) = (
+        builder.truncated,
+        builder.emitted,
+        builder.fatal_error,
+        builder.refs,
+    );
+    if let Some(error) = fatal_error {
         return Err(error);
     }
+
+    enrich_unnamed_icon_hints(connection, scope, &mut tree, &refs, deadline, dialog)?;
 
     let snapshot = json!({
         "url": url,
         "title": title,
-        "truncated": builder.truncated,
-        "node_count": builder.emitted,
+        "truncated": truncated,
+        "node_count": emitted,
         "max_depth": max_depth,
         "max_nodes": max_nodes,
         "tree": tree,
     });
 
-    Ok((snapshot, builder.refs))
+    Ok((snapshot, refs))
+}
+
+/// Maximum unnamed icon/control nodes enriched with a static DOM `hint` per snapshot.
+const MAX_DOM_HINT_ENRICHMENTS: usize = 48;
+
+/// Maximum length in characters for one derived static DOM `hint`.
+const MAX_DOM_HINT_LEN: usize = 48;
+
+/// Classifies how `enrich_unnamed_icon_hints` reacts to a `DOM.describeNode` failure:
+/// - `SkipNode`: non-death CDP `Method` error (e.g. detached node) -> skip that node.
+/// - `StopEnriching`: non-death `Timeout` -> preserve best-effort hints already collected.
+/// - `Fatal`: target death, abort, transport disconnect, or fail-fast JS dialog -> propagate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HintEnrichErrorAction {
+    SkipNode,
+    StopEnriching,
+    Fatal,
+}
+
+fn classify_hint_enrich_error(failure: &PageFailure) -> HintEnrichErrorAction {
+    if is_recoverable_method_error(failure) {
+        HintEnrichErrorAction::SkipNode
+    } else if !failure.is_death() && matches!(failure.error(), CdpError::Timeout { .. }) {
+        HintEnrichErrorAction::StopEnriching
+    } else {
+        HintEnrichErrorAction::Fatal
+    }
+}
+
+/// Best-effort static DOM `hint` enrichment for unnamed non-editable visual/control nodes
+/// (such as CSS-icon `<span>` controls, icon-only `<button>` elements, or empty-`alt` images).
+///
+/// Security invariant: strictly limited to non-editable roles (`image`, `button`, `link`,
+/// `menuitem`, `tab`, `canvas`, `generic`) with empty AX `name` and no `value`, reading only
+/// static DOM attributes via `DOM.describeNode`—never editable inputs or live `.value`.
+/// Locator invariant: writes `"hint"` (never overwrites `"name"`), preserving WAI-ARIA
+/// accessible-name semantics.
+fn enrich_unnamed_icon_hints(
+    connection: &mut Connection,
+    scope: &PageScope,
+    tree: &mut [Value],
+    refs: &RefStore,
+    deadline: Deadline,
+    dialog: &mut DialogContext,
+) -> Result<(), String> {
+    let mut candidate_refs = Vec::new();
+    collect_dom_hint_candidates(tree, &mut candidate_refs);
+    if candidate_refs.is_empty() {
+        return Ok(());
+    }
+
+    let mut hints: HashMap<String, String> = HashMap::new();
+    for ref_id in candidate_refs {
+        if deadline.passed() {
+            break;
+        }
+        let Some(entry) = refs.refs.get(&ref_id) else {
+            continue;
+        };
+        let reply = match page_call(
+            connection,
+            scope,
+            "DOM.describeNode",
+            json!({ "backendNodeId": entry.backend_node_id, "depth": 0 }),
+            deadline,
+            dialog,
+        ) {
+            Ok(reply) => reply,
+            Err(failure) => match classify_hint_enrich_error(&failure) {
+                HintEnrichErrorAction::SkipNode => continue,
+                HintEnrichErrorAction::StopEnriching => break,
+                HintEnrichErrorAction::Fatal => {
+                    return Err(failure.describe("could not inspect unnamed snapshot elements"));
+                }
+            },
+        };
+        let Some(node) = reply.get("node") else {
+            continue;
+        };
+        let local_name = node
+            .get("localName")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let attrs = parse_dom_attribute_pairs(node.get("attributes"));
+        if let Some(hint) = derive_dom_hint(&attrs, local_name) {
+            hints.insert(ref_id, hint);
+        }
+    }
+
+    if !hints.is_empty() {
+        apply_dom_hints(tree, &hints);
+    }
+    Ok(())
+}
+
+fn is_dom_hint_eligible_role(role: &str) -> bool {
+    role.eq_ignore_ascii_case("image")
+        || role.eq_ignore_ascii_case("button")
+        || role.eq_ignore_ascii_case("link")
+        || role.eq_ignore_ascii_case("menuitem")
+        || role.eq_ignore_ascii_case("tab")
+        || role.eq_ignore_ascii_case("canvas")
+        || role.eq_ignore_ascii_case("generic")
+}
+
+fn collect_dom_hint_candidates(nodes: &[Value], out: &mut Vec<String>) {
+    for node in nodes {
+        if out.len() >= MAX_DOM_HINT_ENRICHMENTS {
+            return;
+        }
+        let Some(obj) = node.as_object() else {
+            continue;
+        };
+        let has_name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| !n.trim().is_empty());
+        let has_value = obj.contains_key("value");
+        let role = obj.get("role").and_then(Value::as_str).unwrap_or_default();
+        if !has_name
+            && !has_value
+            && is_dom_hint_eligible_role(role)
+            && let Some(ref_id) = obj.get("ref").and_then(Value::as_str)
+        {
+            out.push(ref_id.to_string());
+        }
+        if let Some(children) = obj.get("children").and_then(Value::as_array) {
+            collect_dom_hint_candidates(children, out);
+        }
+    }
+}
+
+fn apply_dom_hints(nodes: &mut [Value], hints: &HashMap<String, String>) {
+    for node in nodes {
+        let Some(obj) = node.as_object_mut() else {
+            continue;
+        };
+        if let Some(ref_id) = obj.get("ref").and_then(Value::as_str)
+            && let Some(hint) = hints.get(ref_id)
+        {
+            obj.insert("hint".to_string(), Value::String(hint.clone()));
+        }
+        if let Some(children) = obj.get_mut("children").and_then(Value::as_array_mut) {
+            apply_dom_hints(children, hints);
+        }
+    }
+}
+
+fn parse_dom_attribute_pairs(raw: Option<&Value>) -> Vec<(String, String)> {
+    let Some(items) = raw.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len() / 2);
+    for [k_val, v_val] in items.as_chunks::<2>().0 {
+        if let (Some(k), Some(v)) = (k_val.as_str(), v_val.as_str()) {
+            out.push((k.to_ascii_lowercase(), v.to_string()));
+        }
+    }
+    out
+}
+
+fn normalize_hint_text(raw: &str) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let truncated: String = collapsed.chars().take(MAX_DOM_HINT_LEN).collect();
+    let trimmed = truncated.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn looks_like_generated_identifier(id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_DOM_HINT_LEN {
+        return true;
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with(":r")
+        || lower.starts_with("ember")
+        || lower.starts_with("react-")
+        || lower.starts_with("mui-")
+        || lower.starts_with("radix-")
+        || lower.starts_with("uid")
+        || lower.starts_with("el-")
+        || lower.starts_with("css-")
+        || lower.starts_with("sc-")
+        || lower.starts_with("jsx-")
+    {
+        return true;
+    }
+    // Reject hex-like UUIDs / hashes (e.g. `9f8e7d6c5b4a`).
+    let hex_len = lower
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit() || *c == '-')
+        .count();
+    let digit_count = lower.chars().filter(char::is_ascii_digit).count();
+    trimmed.len() >= 8 && hex_len == trimmed.len() && digit_count >= 2
+}
+
+fn is_noise_class_token(tok: &str) -> bool {
+    if tok.len() <= 1 || tok.len() > 36 || tok.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if tok.contains(':') || tok.contains('[') || tok.contains('/') {
+        return true;
+    }
+    let lower = tok.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "flex"
+            | "grid"
+            | "block"
+            | "inline"
+            | "inline-block"
+            | "inline-flex"
+            | "relative"
+            | "absolute"
+            | "fixed"
+            | "sticky"
+            | "static"
+            | "hidden"
+            | "hide"
+            | "show"
+            | "visible"
+            | "invisible"
+            | "sr-only"
+            | "clearfix"
+            | "container"
+            | "wrapper"
+            | "wrap"
+            | "inner"
+            | "outer"
+            | "row"
+            | "col"
+            | "btn"
+            | "button"
+            | "icon"
+            | "img"
+            | "image"
+            | "svg"
+            | "fa"
+            | "fas"
+            | "far"
+            | "fab"
+            | "fal"
+            | "fad"
+            | "bi"
+            | "mdi"
+            | "material-icons"
+            | "material-symbols-outlined"
+            | "glyphicon"
+    ) {
+        return true;
+    }
+    const UTILITY_PREFIXES: &[&str] = &[
+        "w-",
+        "h-",
+        "min-w-",
+        "min-h-",
+        "max-w-",
+        "max-h-",
+        "p-",
+        "px-",
+        "py-",
+        "pt-",
+        "pb-",
+        "pl-",
+        "pr-",
+        "m-",
+        "mx-",
+        "my-",
+        "mt-",
+        "mb-",
+        "ml-",
+        "mr-",
+        "text-",
+        "bg-",
+        "border-",
+        "rounded",
+        "shadow",
+        "opacity-",
+        "z-",
+        "gap-",
+        "space-",
+        "items-",
+        "justify-",
+        "self-",
+        "col-",
+        "row-",
+        "grid-",
+        "flex-",
+        "font-",
+        "leading-",
+        "tracking-",
+        "overflow-",
+        "cursor-",
+        "select-",
+        "pointer-events-",
+        "transition",
+        "duration-",
+        "ease-",
+        "css-",
+        "sc-",
+        "jsx-",
+        "svelte-",
+        "ng-",
+    ];
+    if UTILITY_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    // Reject hashed suffixes like `foo_a1b2c3d4` where trailing segment is >=6 mixed hex/digits.
+    if let Some((_, suffix)) = lower.rsplit_once('_')
+        && suffix.len() >= 6
+        && suffix.chars().all(|c| c.is_ascii_hexdigit())
+        && suffix.chars().any(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
+fn extract_src_stem(src: &str) -> Option<String> {
+    let trimmed = src.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty() || lower.starts_with("data:") || lower.starts_with("blob:") {
+        return None;
+    }
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let file_name = without_query.rsplit('/').next().unwrap_or(without_query);
+    let stem = file_name
+        .rsplit_once('.')
+        .map_or(file_name, |(base, _)| base);
+    if stem.is_empty() || looks_like_generated_identifier(stem) {
+        return None;
+    }
+    normalize_hint_text(stem)
+}
+
+fn derive_dom_hint(attrs: &[(String, String)], local_name: &str) -> Option<String> {
+    let attr = |name: &str| -> Option<&str> {
+        attrs
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    for key in [
+        "aria-label",
+        "title",
+        "alt",
+        "data-testid",
+        "data-test-id",
+        "data-action",
+    ] {
+        if let Some(val) = attr(key).and_then(normalize_hint_text) {
+            return Some(val);
+        }
+    }
+    if let Some(id) = attr("id")
+        && !looks_like_generated_identifier(id)
+        && let Some(hint) = normalize_hint_text(id)
+    {
+        return Some(hint);
+    }
+    if let Some(classes) = attr("class") {
+        let semantic: Vec<&str> = classes
+            .split_whitespace()
+            .filter(|tok| !is_noise_class_token(tok))
+            .take(3)
+            .collect();
+        if !semantic.is_empty()
+            && let Some(hint) = normalize_hint_text(&semantic.join(" "))
+        {
+            return Some(hint);
+        }
+    }
+    if local_name.eq_ignore_ascii_case("img")
+        && let Some(src) = attr("src").and_then(extract_src_stem)
+    {
+        return Some(src);
+    }
+    None
 }
 
 struct TreeBuilder<'a, F: AxChildFetcher> {
@@ -2912,5 +3308,151 @@ mod tests {
             // Ref store only holds combobox (100), listbox (200), and listbox option (201).
             assert_eq!(builder.refs.refs.len(), 3);
         }
+    }
+
+    #[test]
+    fn derive_dom_hint_extracts_semantic_icon_hints_and_filters_noise() {
+        let pairs = |raw: &[(&str, &str)]| -> Vec<(String, String)> {
+            raw.iter()
+                .map(|(k, v)| (k.to_ascii_lowercase(), (*v).to_string()))
+                .collect()
+        };
+
+        assert_eq!(
+            derive_dom_hint(&pairs(&[("title", "Like Post"), ("class", "like")]), "span"),
+            Some("Like Post".to_string())
+        );
+        assert_eq!(
+            derive_dom_hint(&pairs(&[("id", "send-reply")]), "span"),
+            Some("send-reply".to_string())
+        );
+        assert_eq!(
+            derive_dom_hint(&pairs(&[("class", "like active")]), "span"),
+            Some("like active".to_string())
+        );
+        assert_eq!(
+            derive_dom_hint(
+                &pairs(&[("class", "flex w-4 h-4 p-2 hover:opacity-80 close-modal btn")]),
+                "button"
+            ),
+            Some("close-modal".to_string())
+        );
+        assert_eq!(
+            derive_dom_hint(&pairs(&[("src", "/assets/icons/trash-bin.svg?v=2")]), "img"),
+            Some("trash-bin".to_string())
+        );
+
+        // Negative controls: noise utilities, generated IDs, CSS-in-JS hashes, and data URIs yield None.
+        assert_eq!(
+            derive_dom_hint(
+                &pairs(&[
+                    ("id", "ember42"),
+                    ("class", "flex w-4 h-4 text-sm css-1a2b3c btn icon")
+                ]),
+                "span"
+            ),
+            None
+        );
+        assert_eq!(
+            derive_dom_hint(
+                &pairs(&[
+                    ("id", "9f8e7d6c5b4a"),
+                    ("src", "data:image/png;base64,AAAA")
+                ]),
+                "img"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn collect_dom_hint_candidates_skips_named_and_editable_nodes() {
+        let mut tree = vec![
+            json!({"ref": "e1", "role": "image"}),
+            json!({"ref": "e2", "role": "button", "name": "Save"}),
+            json!({"ref": "e3", "role": "button", "children": [{"ref": "e4", "role": "image"}]}),
+            json!({"ref": "e5", "role": "Canvas"}),
+            json!({"ref": "e6", "role": "textbox", "value": "secret"}),
+            json!({"ref": "e7", "role": "textbox"}),
+            json!({"ref": "e8", "role": "combobox"}),
+            json!({"ref": "e9", "role": "spinbutton"}),
+        ];
+        let mut refs = Vec::new();
+        collect_dom_hint_candidates(&tree, &mut refs);
+        assert_eq!(refs, vec!["e1", "e3", "e4", "e5"]);
+
+        let hints = HashMap::from([
+            ("e1".to_string(), "like".to_string()),
+            ("e3".to_string(), "close-modal".to_string()),
+            ("e5".to_string(), "click-canvas".to_string()),
+        ]);
+        apply_dom_hints(&mut tree, &hints);
+        assert_eq!(tree[0]["hint"], "like");
+        assert!(tree[0].get("name").is_none());
+        assert!(tree[1].get("hint").is_none());
+        assert_eq!(tree[2]["hint"], "close-modal");
+        assert_eq!(tree[3]["hint"], "click-canvas");
+        assert!(tree[4].get("hint").is_none());
+    }
+
+    #[test]
+    fn classify_hint_enrich_error_distinguishes_recoverable_timeout_and_fatal() {
+        use std::time::Duration;
+
+        use super::super::PageFailureDetail;
+        use super::super::cdp::OpenedDialog;
+
+        let make_failure = |error: CdpError| {
+            PageFailure(Box::new(PageFailureDetail {
+                error,
+                events: Vec::new(),
+                scope: PageScope {
+                    target_id: "t1".to_string(),
+                    session_id: "s1".to_string(),
+                },
+            }))
+        };
+
+        assert_eq!(
+            classify_hint_enrich_error(&make_failure(CdpError::Method {
+                method: "DOM.describeNode".to_string(),
+                message: "Could not find node with given id".to_string(),
+            })),
+            HintEnrichErrorAction::SkipNode
+        );
+        assert_eq!(
+            classify_hint_enrich_error(&make_failure(CdpError::Timeout {
+                waiting_for: "DOM.describeNode".to_string(),
+                timeout: Duration::from_millis(50),
+            })),
+            HintEnrichErrorAction::StopEnriching
+        );
+        assert_eq!(
+            classify_hint_enrich_error(&make_failure(CdpError::Dialog(OpenedDialog {
+                dialog_type: "alert".to_string(),
+                message: "boom".to_string(),
+                accepted: false,
+            }))),
+            HintEnrichErrorAction::Fatal
+        );
+        assert_eq!(
+            classify_hint_enrich_error(&make_failure(CdpError::Aborted {
+                waiting_for: "DOM.describeNode".to_string(),
+            })),
+            HintEnrichErrorAction::Fatal
+        );
+        assert_eq!(
+            classify_hint_enrich_error(&make_failure(CdpError::Transport(
+                "socket closed".to_string(),
+            ))),
+            HintEnrichErrorAction::Fatal
+        );
+        assert_eq!(
+            classify_hint_enrich_error(&make_failure(CdpError::Method {
+                method: "DOM.describeNode".to_string(),
+                message: "Target closed".to_string(),
+            })),
+            HintEnrichErrorAction::Fatal
+        );
     }
 }

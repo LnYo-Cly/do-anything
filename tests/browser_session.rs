@@ -6801,3 +6801,466 @@ fn ua_shadow_spinbuttons_inner_scroll_clipping_and_native_select_option_refs() {
         &registry,
     );
 }
+
+#[test]
+fn unnamed_icon_hints_temporal_input_typing_and_select_click_guidance() {
+    use do_anything::core::registry::Registry;
+    use do_anything::drivers;
+    use do_anything::session::{self, SessionRequest, StepInput};
+
+    let Some(_guard) = chrome_guard() else {
+        return;
+    };
+
+    let svg_icon = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'%3E%3Crect width='16' height='16' fill='%23333'/%3E%3C/svg%3E";
+    let html = format!(
+        r#"<!doctype html><html><head><meta charset="utf-8"><title>Second Layer Fixes</title>
+<style>
+  body {{ margin: 16px; font-family: sans-serif; }}
+  .reply, .like, #send-reply {{ display: inline-block; width: 16px; height: 16px; margin-right: 8px; cursor: pointer; content: url("{svg_icon}"); }}
+</style></head><body>
+  <div id="icons">
+    <span class="reply" onclick="document.getElementById('icon-out').textContent='reply'"></span>
+    <span class="like" onclick="this.classList.toggle('active'); document.getElementById('icon-out').textContent='like:' + this.classList.contains('active')"></span>
+    <span id="send-reply" onclick="document.getElementById('icon-out').textContent='sent'"></span>
+    <button class="close-modal" type="button" onclick="document.getElementById('icon-out').textContent='closed'"><svg width="12" height="12"><rect width="12" height="12"/></svg></button>
+    <button id="save-btn" type="button">Save</button>
+    <canvas id="click-canvas" width="20" height="20"></canvas>
+  </div>
+  <div id="icon-out">idle</div>
+
+  <div id="forms" style="margin-top: 12px;">
+    <input id="dt" type="date" oninput="window.__dtEvents=(window.__dtEvents||0)+1" onchange="window.__dtEvents=(window.__dtEvents||0)+10" />
+    <input id="tm" type="time" oninput="window.__tmEvents=(window.__tmEvents||0)+1" onchange="window.__tmEvents=(window.__tmEvents||0)+10" />
+    <input id="dtl" type="datetime-local" aria-label="Event Start" oninput="window.__dtlEvents=(window.__dtlEvents||0)+1" onchange="window.__dtlEvents=(window.__dtlEvents||0)+10" />
+    <input id="wk" type="week" aria-label="Billing Week" value="2025-W10" />
+    <input id="dt-ro" type="date" aria-label="Readonly Date" readonly value="2000-01-01" oninput="window.__dtRoEvents=(window.__dtRoEvents||0)+1" onchange="window.__dtRoEvents=(window.__dtRoEvents||0)+10" />
+    <input id="plain" type="text" value="hello" />
+    <input id="pw" type="password" value="s3cr3t" />
+    <select id="sel" aria-label="Choice">
+      <option value="a">Alpha</option>
+      <option value="b">Beta</option>
+    </select>
+  </div>
+  <div id="probe-out"></div>
+  <button id="probe-btn" type="button" onclick="document.getElementById('probe-out').textContent=JSON.stringify({{dt:document.getElementById('dt').value, dtEv:window.__dtEvents||0, tm:document.getElementById('tm').value, tmEv:window.__tmEvents||0, dtl:document.getElementById('dtl').value, dtlEv:window.__dtlEvents||0, wk:document.getElementById('wk').value, dtRo:document.getElementById('dt-ro').value, dtRoEv:window.__dtRoEvents||0, plain:document.getElementById('plain').value}})">Probe</button>
+</body></html>"#
+    );
+
+    let page_server = PageServer::start(BTreeMap::from([("/second-layer".to_string(), html)]));
+    let dir = TempDir::new("browser-second-layer-fixes");
+    let sessions_dir = dir.path().join("sessions");
+
+    let mut registry = Registry::new();
+    drivers::register(&mut registry).expect("register drivers");
+    drivers::register_observers(&mut registry).expect("register observers");
+
+    let start = session::handle(
+        SessionRequest::Start {
+            sessions_dir: sessions_dir.clone(),
+            idle_timeout_ms: 60_000,
+            observe: Vec::new(),
+            model_hook: None,
+            model: None,
+            plugins: Vec::new(),
+            preview_frames: false,
+        },
+        &registry,
+    );
+    let session_id = start.payload["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_string();
+
+    let step = |action: &str, with_val: Value| {
+        session::handle(
+            SessionRequest::Step {
+                sessions_dir: sessions_dir.clone(),
+                id: session_id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                step: StepInput::Flags {
+                    action: action.to_string(),
+                    with_raw: Some(with_val.to_string()),
+                    args: Vec::new(),
+                    save: Vec::new(),
+                },
+            },
+            &registry,
+        )
+    };
+
+    let snapshot = || {
+        session::handle(
+            SessionRequest::Snapshot {
+                sessions_dir: sessions_dir.clone(),
+                id: session_id.clone(),
+                scope_ref: None,
+                max_depth: None,
+                max_nodes: Some(200),
+            },
+            &registry,
+        )
+    };
+
+    let open = step(
+        "browser.open",
+        json!({
+            "url": page_server.url("/second-layer"),
+            "headless": true,
+            "width": 800,
+            "height": 600
+        }),
+    );
+    assert_eq!(open.payload["ok"], true, "{}", open.payload);
+
+    let snap = snapshot();
+    assert_eq!(snap.payload["ok"], true, "{}", snap.payload);
+    let tree = &snap.payload["snapshot"]["tree"];
+
+    fn find_by_hint<'a>(node: &'a Value, hint: &str, out: &mut Vec<&'a Value>) {
+        if let Some(items) = node.as_array() {
+            for item in items {
+                find_by_hint(item, hint, out);
+            }
+            return;
+        }
+        if node.get("hint").and_then(Value::as_str) == Some(hint) {
+            out.push(node);
+        }
+        if let Some(children) = node.get("children").and_then(Value::as_array) {
+            for child in children {
+                find_by_hint(child, hint, out);
+            }
+        }
+    }
+
+    fn find_by_role<'a>(node: &'a Value, role: &str, name: Option<&str>, out: &mut Vec<&'a Value>) {
+        if let Some(items) = node.as_array() {
+            for item in items {
+                find_by_role(item, role, name, out);
+            }
+            return;
+        }
+        let role_ok = node.get("role").and_then(Value::as_str) == Some(role);
+        let name_ok = name.is_none_or(|n| node.get("name").and_then(Value::as_str) == Some(n));
+        if role_ok && name_ok {
+            out.push(node);
+        }
+        if let Some(children) = node.get("children").and_then(Value::as_array) {
+            for child in children {
+                find_by_role(child, role, name, out);
+            }
+        }
+    }
+
+    // --- Fix 1: Unnamed icon controls expose static DOM `hint` without touching `name` or editable inputs ---
+    let mut like_nodes = Vec::new();
+    find_by_hint(tree, "like", &mut like_nodes);
+    assert_eq!(
+        like_nodes.len(),
+        1,
+        "expected unnamed `.like` icon span to expose hint='like': {tree}"
+    );
+    assert!(
+        like_nodes[0].get("name").is_none(),
+        "hint must not overwrite AX name: {}",
+        like_nodes[0]
+    );
+    let like_ref = like_nodes[0]["ref"].as_str().expect("like ref").to_string();
+
+    let mut send_nodes = Vec::new();
+    find_by_hint(tree, "send-reply", &mut send_nodes);
+    assert_eq!(
+        send_nodes.len(),
+        1,
+        "expected `#send-reply` icon span to expose hint='send-reply': {tree}"
+    );
+
+    let mut close_nodes = Vec::new();
+    find_by_hint(tree, "close-modal", &mut close_nodes);
+    assert_eq!(
+        close_nodes.len(),
+        1,
+        "expected unnamed `.close-modal` icon button to expose hint='close-modal': {tree}"
+    );
+
+    // Negative controls: named button and editable text/password inputs must not get `hint`.
+    let mut save_btns = Vec::new();
+    find_by_role(tree, "button", Some("Save"), &mut save_btns);
+    assert_eq!(save_btns.len(), 1);
+    assert!(
+        save_btns[0].get("hint").is_none(),
+        "already-named button must not get redundant hint: {}",
+        save_btns[0]
+    );
+    let mut textboxes = Vec::new();
+    find_by_role(tree, "textbox", None, &mut textboxes);
+    for tb in &textboxes {
+        assert!(
+            tb.get("hint").is_none(),
+            "editable textbox/password must never emit DOM hint: {tb}"
+        );
+    }
+    assert!(
+        !tree.to_string().contains("s3cr3t"),
+        "password value must never leak into snapshot"
+    );
+
+    // Clicking `.like` toggles `.active` and updates the hint on the next snapshot.
+    let click_like = step("browser.click", json!({ "ref": like_ref }));
+    assert_eq!(click_like.payload["ok"], true, "{}", click_like.payload);
+    let snap2 = snapshot();
+    let tree2 = &snap2.payload["snapshot"]["tree"];
+    let mut like_active = Vec::new();
+    find_by_hint(tree2, "like active", &mut like_active);
+    assert_eq!(
+        like_active.len(),
+        1,
+        "toggled `.like.active` icon should reflect active state in hint: {tree2}"
+    );
+
+    // --- Fix 2: `browser.type` populates `<input type="date">` / `<input type="time">` & spinbuttons ---
+    let mut date_nodes = Vec::new();
+    find_by_role(tree2, "Date", None, &mut date_nodes);
+    let date_ref = date_nodes
+        .first()
+        .and_then(|n| n.get("ref"))
+        .and_then(Value::as_str)
+        .expect("Date ref")
+        .to_string();
+    let mut date_spins = Vec::new();
+    find_by_role(date_nodes[0], "spinbutton", None, &mut date_spins);
+    let date_spin_ref = date_spins[1]["ref"]
+        .as_str()
+        .expect("date spinbutton ref")
+        .to_string();
+
+    let mut time_nodes = Vec::new();
+    find_by_role(tree2, "InputTime", None, &mut time_nodes);
+    let time_ref = time_nodes
+        .first()
+        .and_then(|n| n.get("ref"))
+        .and_then(Value::as_str)
+        .expect("InputTime ref")
+        .to_string();
+
+    let read_probe = || -> Value {
+        let click_p = step("browser.click", json!({ "css": "#probe-btn" }));
+        assert_eq!(click_p.payload["ok"], true, "{}", click_p.payload);
+        let read_p = step("browser.read", json!({ "css": "#probe-out" }));
+        assert_eq!(read_p.payload["ok"], true, "{}", read_p.payload);
+        serde_json::from_str(
+            read_p.payload["step"]["result"]["text"]
+                .as_str()
+                .expect("probe text"),
+        )
+        .expect("probe json")
+    };
+
+    // Type MM/DD/YYYY directly onto <input type="date"> ref.
+    let type_date = step(
+        "browser.type",
+        json!({ "ref": date_ref, "text": "01/26/2010" }),
+    );
+    assert_eq!(type_date.payload["ok"], true, "{}", type_date.payload);
+    let p1 = read_probe();
+    assert_eq!(
+        p1["dt"], "2010-01-26",
+        "date value must be set in DOM: {p1}"
+    );
+    assert_eq!(
+        p1["dtEv"], 11,
+        "date typing must fire both input (1) and change (10): {p1}"
+    );
+
+    // Type 12-hour time directly onto <input type="time"> ref.
+    let type_time = step(
+        "browser.type",
+        json!({ "ref": time_ref, "text": "1:28 PM" }),
+    );
+    assert_eq!(type_time.payload["ok"], true, "{}", type_time.payload);
+    let p2 = read_probe();
+    assert_eq!(
+        p2["tm"], "13:28",
+        "12-hour PM time must normalize to 24h HH:MM: {p2}"
+    );
+    assert_eq!(
+        p2["tmEv"], 11,
+        "time typing must fire both input (1) and change (10): {p2}"
+    );
+
+    // Type 12:05 AM edge case.
+    let type_midnight = step(
+        "browser.type",
+        json!({ "ref": time_ref, "text": "12:05 AM" }),
+    );
+    assert_eq!(
+        type_midnight.payload["ok"], true,
+        "{}",
+        type_midnight.payload
+    );
+    assert_eq!(read_probe()["tm"], "00:05");
+
+    // Type full date string onto a UA shadow spinbutton inside <input type="date"> -> updates host date.
+    let type_spin_full = step(
+        "browser.type",
+        json!({ "ref": date_spin_ref, "text": "03/14/2018" }),
+    );
+    assert_eq!(
+        type_spin_full.payload["ok"], true,
+        "{}",
+        type_spin_full.payload
+    );
+    assert_eq!(read_probe()["dt"], "2018-03-14");
+
+    // Type single 2-digit segment onto the 2nd spinbutton -> updates that segment via key events.
+    let type_spin_seg = step(
+        "browser.type",
+        json!({ "ref": date_spin_ref, "text": "06" }),
+    );
+    assert_eq!(
+        type_spin_seg.payload["ok"], true,
+        "{}",
+        type_spin_seg.payload
+    );
+    let after_seg = read_probe()["dt"].as_str().unwrap_or("").to_string();
+    assert!(
+        after_seg == "2018-06-14" || after_seg == "2018-03-06",
+        "single-segment spinbutton typing must update the focused date field (got `{after_seg}`)"
+    );
+
+    // Negative control: invalid date string must fail cleanly instead of silently succeeding.
+    let bad_date = step(
+        "browser.type",
+        json!({ "ref": date_ref, "text": "not-a-date" }),
+    );
+    assert_eq!(
+        bad_date.payload["ok"], false,
+        "invalid date string must fail: {}",
+        bad_date.payload
+    );
+
+    // Rework regression (F1): `datetime-local` with `:00` seconds normalizes to Chromium's
+    // canonical `YYYY-MM-DDTHH:MM` and fires both input and change events.
+    let type_dtl_zero_sec = step(
+        "browser.type",
+        json!({ "css": "#dtl", "text": "2025-07-04T09:05:00" }),
+    );
+    assert_eq!(
+        type_dtl_zero_sec.payload["ok"], true,
+        "{}",
+        type_dtl_zero_sec.payload
+    );
+    let p_dtl = read_probe();
+    assert_eq!(
+        p_dtl["dtl"], "2025-07-04T09:05",
+        "datetime-local :00 must match Chromium canonical value: {p_dtl}"
+    );
+    assert_eq!(
+        p_dtl["dtlEv"], 11,
+        "datetime-local typing must fire both input (1) and change (10): {p_dtl}"
+    );
+
+    // Non-zero seconds on `datetime-local` are preserved.
+    let type_dtl_sec = step(
+        "browser.type",
+        json!({ "css": "#dtl", "text": "2025-07-04T09:05:30" }),
+    );
+    assert_eq!(type_dtl_sec.payload["ok"], true, "{}", type_dtl_sec.payload);
+    assert_eq!(read_probe()["dtl"], "2025-07-04T09:05:30");
+
+    // Rework regression (F1): browser-rejected temporal write (e.g. nonexistent 2025-W53)
+    // must fail AND restore the prior DOM value instead of clobbering it to "".
+    let bad_week = step("browser.type", json!({ "css": "#wk", "text": "2025-W53" }));
+    assert_eq!(
+        bad_week.payload["ok"], false,
+        "browser-rejected ISO week must fail: {}",
+        bad_week.payload
+    );
+    assert_eq!(
+        read_probe()["wk"],
+        "2025-W10",
+        "rejected temporal write must restore prior value"
+    );
+
+    // Rework regression (F2): `readonly` temporal input must reject writes without
+    // mutating the value or dispatching synthetic input/change events.
+    let type_ro = step(
+        "browser.type",
+        json!({ "css": "#dt-ro", "text": "2020-05-05" }),
+    );
+    assert_eq!(
+        type_ro.payload["ok"], false,
+        "readonly date input must reject browser.type: {}",
+        type_ro.payload
+    );
+    let ro_msg = type_ro.payload["step"]["error"]["message"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        ro_msg.contains("read-only"),
+        "readonly temporal error should explain read-only state: {ro_msg}"
+    );
+    let p_ro = read_probe();
+    assert_eq!(
+        p_ro["dtRo"], "2000-01-01",
+        "readonly value must not mutate: {p_ro}"
+    );
+    assert_eq!(
+        p_ro["dtRoEv"], 0,
+        "readonly rejection must not fire events: {p_ro}"
+    );
+
+    // Negative control: normal text input keeps existing Input.insertText behavior.
+    let type_plain = step("browser.type", json!({ "css": "#plain", "text": " world" }));
+    assert_eq!(type_plain.payload["ok"], true, "{}", type_plain.payload);
+    let plain_val = read_probe()["plain"].as_str().unwrap_or("").to_string();
+    assert!(
+        plain_val.contains("hello") && plain_val.contains("world"),
+        "normal text input must keep Input.insertText insertion without replacing existing text: {plain_val}"
+    );
+
+    // --- Fix 3: `browser.click` with select-only fields guides caller to `browser.select` ---
+    let mut sel_nodes = Vec::new();
+    find_by_role(tree2, "combobox", Some("Choice"), &mut sel_nodes);
+    let sel_ref = sel_nodes[0]["ref"]
+        .as_str()
+        .expect("select ref")
+        .to_string();
+
+    let bad_click_ref = step("browser.click", json!({ "ref": sel_ref, "value": "Beta" }));
+    assert_eq!(bad_click_ref.payload["ok"], false);
+    let bad_ref_msg = bad_click_ref.payload["step"]["error"]["message"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        bad_ref_msg.contains("browser.select"),
+        "browser.click with `value` must recommend browser.select: {bad_ref_msg}"
+    );
+
+    let bad_click_css = step("browser.click", json!({ "css": "#sel", "label": "Beta" }));
+    assert_eq!(bad_click_css.payload["ok"], false);
+    let bad_css_msg = bad_click_css.payload["step"]["error"]["message"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        bad_css_msg.contains("browser.select"),
+        "browser.click with `label` must recommend browser.select: {bad_css_msg}"
+    );
+
+    // Negative control: plain browser.click on <select> without select-only fields still succeeds.
+    let plain_click_sel = step("browser.click", json!({ "ref": sel_ref }));
+    assert_eq!(
+        plain_click_sel.payload["ok"], true,
+        "{}",
+        plain_click_sel.payload
+    );
+
+    let _ = session::handle(
+        SessionRequest::Stop {
+            sessions_dir,
+            id: session_id,
+        },
+        &registry,
+    );
+}
