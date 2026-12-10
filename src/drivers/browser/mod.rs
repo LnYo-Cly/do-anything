@@ -63,8 +63,25 @@ use crate::drivers::vision::{self, ImageLocator, OcrLocator, VisionOffset, ocr};
 /// Session kind the browser steps share.
 pub const SESSION_KIND: &str = "browser";
 
+/// Default browser context name used when `browser.open.context` is omitted.
+const DEFAULT_CONTEXT_NAME: &str = "default";
+
+/// Validates a named browser context identifier (`^[A-Za-z0-9_-]+$`).
+fn validate_context_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(format!(
+            "invalid arguments: `context` must be non-empty ASCII letters, digits, `-`, or `_`, got `{name}`"
+        ));
+    }
+    Ok(())
+}
+
 /// Step names, in the order they are registered.
-pub const STEP_NAMES: [&str; 18] = [
+pub const STEP_NAMES: [&str; 20] = [
     "browser.open",
     "browser.click",
     "browser.type",
@@ -83,6 +100,8 @@ pub const STEP_NAMES: [&str; 18] = [
     "browser.read_clipboard",
     "browser.select",
     "browser.mock",
+    "browser.switch_context",
+    "browser.close_context",
 ];
 
 const DEFAULT_TIMEOUT_MS: u64 = 5_000;
@@ -128,14 +147,16 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
         read_clipboard_step()?,
         select_step()?,
         mock_step()?,
+        switch_context_step()?,
+        close_context_step()?,
     ] {
         registry.register(definition)?;
     }
     network::register(registry)?;
     registry.register_session(SessionDefinition {
         kind: SESSION_KIND,
-        reattach: BrowserSession::reattach_boxed,
-        dispose_handle: BrowserSession::dispose_handle,
+        reattach: BrowserSessionPool::reattach_boxed,
+        dispose_handle: BrowserSessionPool::dispose_handle,
     })?;
     registry.register_session_validator("browser.click", validate_click_session)?;
     registry.register_session_validator("browser.type", validate_type_session)?;
@@ -177,15 +198,17 @@ const EMULATION_PERMISSIONS: [&str; 19] = [
     "topLevelStorageAccess",
 ];
 
-/// Builds `browser.open`, whose `connect`, `profile`, `storage_state`, and
-/// emulation options have self-contained JSON schemas without `$defs`.
+/// Builds `browser.open`, whose `context`, `incognito`, `connect`, `profile`,
+/// `storage_state`, and emulation options have self-contained JSON schemas without `$defs`.
 fn open_step() -> Result<StepDefinition, String> {
     let mut definition = step::<OpenArgs>(
         STEP_NAMES[0],
-        "Opens `url` in the case's browser, in a named persistent profile when `profile` is given, or in a browser the user already runs when `connect` is given, and returns the page's `url` and `title`. Supports optional `storage_state` and device/UA/locale/timezone/geolocation/permissions emulation for `da`-launched browsers.",
+        "Opens `url` in the named browser context (`context`, default `\"default\"`), in a named persistent profile when `profile` is given, in an isolated incognito CDP BrowserContext when `incognito: true`, or in a browser the user already runs when `connect` is given, and returns the page's `url` and `title`. Supports optional `storage_state` and device/UA/locale/timezone/geolocation/permissions emulation for `da`-launched browsers.",
         validate_open,
         run_open,
     )?;
+    string_property(&mut definition.args_schema, "context");
+    boolean_property(&mut definition.args_schema, "incognito");
     string_property(&mut definition.args_schema, "connect");
     string_property(&mut definition.args_schema, "profile");
     string_property(&mut definition.args_schema, "storage_state");
@@ -211,6 +234,17 @@ fn open_step() -> Result<StepDefinition, String> {
                 { "not": { "required": ["connect", "timezone"] } },
                 { "not": { "required": ["connect", "geolocation"] } },
                 { "not": { "required": ["connect", "permissions"] } },
+                {
+                    "not": {
+                        "allOf": [
+                            { "required": ["profile"] },
+                            {
+                                "properties": { "incognito": { "const": true } },
+                                "required": ["incognito"]
+                            }
+                        ]
+                    }
+                },
             ]),
         );
     }
@@ -240,6 +274,30 @@ fn switch_tab_step() -> Result<StepDefinition, String> {
     )?;
     string_property(&mut definition.args_schema, "url_contains");
     string_property(&mut definition.args_schema, "title_contains");
+    Ok(definition)
+}
+
+/// Builds `browser.switch_context`, which switches the active named browser
+/// context of the case to another already-open context.
+fn switch_context_step() -> Result<StepDefinition, String> {
+    step::<SwitchContextArgs>(
+        STEP_NAMES[18],
+        "Switches the active browser context of this case to an already-open named `context` and returns `{ context, url, title }`; every later `browser.*` step and default `browser.network` observation then apply to that context.",
+        validate_switch_context,
+        run_switch_context,
+    )
+}
+
+/// Builds `browser.close_context`, which closes one open browser context early
+/// and falls back to the most recently active remaining context if any.
+fn close_context_step() -> Result<StepDefinition, String> {
+    let mut definition = step::<CloseContextArgs>(
+        STEP_NAMES[19],
+        "Closes an open named browser `context` (defaulting to the currently active context), releasing its incognito BrowserContext, tabs, browser process, and profile lock, and returns `{ closed, active_context }`.",
+        validate_close_context,
+        run_close_context,
+    )?;
+    string_property(&mut definition.args_schema, "context");
     Ok(definition)
 }
 
@@ -1264,6 +1322,17 @@ struct OpenArgs {
     /// Absolute URL of the page to open, including the scheme.
     #[schemars(extend("minLength" = 1))]
     url: String,
+    /// Named browser context inside this case (`^[A-Za-z0-9_-]+$`). Defaults to
+    /// `"default"`. Opening a new context creates and activates it; opening an
+    /// existing context activates it and navigates to `url`.
+    #[schemars(extend("minLength" = 1, "pattern" = "^[A-Za-z0-9_-]+$"))]
+    #[serde(default)]
+    context: Option<String>,
+    /// Open this context inside an isolated CDP incognito BrowserContext
+    /// (`Target.createBrowserContext`), disposed on teardown. Cannot be combined
+    /// with `profile`. Defaults to `false` when creating a new context.
+    #[serde(default)]
+    incognito: Option<bool>,
     /// Loopback DevTools endpoint of a browser the user already runs, for
     /// example `http://127.0.0.1:9222`, or `"auto"` to discover a local
     /// Chrome/Edge debug port (`DA_BROWSER_CONNECT`, `DevToolsActivePort`, or
@@ -1337,6 +1406,26 @@ struct OpenArgs {
     /// How to respond if navigating opens a JavaScript dialog.
     #[serde(default)]
     dialog: Option<DialogArg>,
+}
+
+/// Arguments of `browser.switch_context`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SwitchContextArgs {
+    /// Name of the already-open browser context to activate (`^[A-Za-z0-9_-]+$`).
+    #[schemars(extend("minLength" = 1, "pattern" = "^[A-Za-z0-9_-]+$"))]
+    context: String,
+}
+
+/// Arguments of `browser.close_context`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CloseContextArgs {
+    /// Optional name of the open browser context to close (`^[A-Za-z0-9_-]+$`).
+    /// Defaults to the currently active context.
+    #[schemars(extend("minLength" = 1, "pattern" = "^[A-Za-z0-9_-]+$"))]
+    #[serde(default)]
+    context: Option<String>,
 }
 
 /// Cookie `SameSite` attribute for `browser.set_cookies` and `browser.save_state`.
@@ -4226,6 +4315,10 @@ struct BrowserSession {
     connect: Option<String>,
     /// Named persistent profile directory name, if `profile` was given.
     profile: Option<String>,
+    /// Whether this context was opened with `incognito: true`.
+    incognito: bool,
+    /// CDP `browserContextId` created via `Target.createBrowserContext`, if any.
+    browser_context_id: Option<String>,
     /// Pending one-shot `Page.addScriptToEvaluateOnNewDocument` `(origin, script_id)`
     /// pairs registered by `browser.set_cookies` for origins not yet loaded.
     pending_local_storage_scripts: Vec<(String, String)>,
@@ -4264,10 +4357,14 @@ impl BrowserSession {
         allowed_origins: Vec<String>,
         detached: bool,
     ) -> Result<Self, String> {
+        let incognito = args.incognito.unwrap_or(false);
         match connect {
-            Some(endpoint) => {
-                Self::connect_to(endpoint, args.testid_attribute.as_deref(), allowed_origins)
-            }
+            Some(endpoint) => Self::connect_to(
+                endpoint,
+                args.testid_attribute.as_deref(),
+                allowed_origins,
+                incognito,
+            ),
             None => Self::launch(args, allowed_origins, detached),
         }
     }
@@ -4277,6 +4374,8 @@ impl BrowserSession {
     fn open_default(detached: bool) -> Result<Self, String> {
         let defaults = OpenArgs {
             url: "about:blank".to_string(),
+            context: None,
+            incognito: None,
             connect: None,
             allowed_origins: None,
             profile: None,
@@ -4304,8 +4403,9 @@ impl BrowserSession {
         allowed_origins: Vec<String>,
         detached: bool,
     ) -> Result<Self, String> {
+        let incognito = args.incognito.unwrap_or(false);
         let deadline = Deadline::after(launch_timeout());
-        let (browser, (connection, page, tabs)) = launch_browser_with_retry(
+        let (browser, (connection, page, tabs, browser_context_id)) = launch_browser_with_retry(
             deadline,
             MAX_LAUNCH_ATTEMPTS,
             |attempt_deadline| {
@@ -4323,13 +4423,37 @@ impl BrowserSession {
                     .map_err(|error| {
                         format!("could not connect to the browser it started: {error}; set `DA_CHROME` to the Chrome or Chromium executable")
                     })?;
-                let (page, target_id) = attach(&mut connection, attempt_deadline)?;
-                let tabs = tabs::Tabs::start(
+                let bc_id = if incognito {
+                    Some(create_browser_context(&mut connection, attempt_deadline)?)
+                } else {
+                    None
+                };
+                let (page, target_id) =
+                    match attach_in_context(&mut connection, bc_id.as_deref(), attempt_deadline) {
+                        Ok(attached) => attached,
+                        Err(err) => {
+                            if let Some(id) = bc_id.as_deref() {
+                                let mut ignored = Vec::new();
+                                send_dispose_browser_context(&mut connection, id, &mut ignored);
+                            }
+                            return Err(err);
+                        }
+                    };
+                let tabs = match tabs::Tabs::start(
                     &mut connection,
                     &target_id,
                     attempt_deadline.capped(TAB_QUERY_TIMEOUT),
-                )?;
-                Ok((connection, page, tabs))
+                ) {
+                    Ok(tabs) => tabs,
+                    Err(err) => {
+                        if let Some(id) = bc_id.as_deref() {
+                            let mut ignored = Vec::new();
+                            send_dispose_browser_context(&mut connection, id, &mut ignored);
+                        }
+                        return Err(err);
+                    }
+                };
+                Ok((connection, page, tabs, bc_id))
             },
             Launched::abort,
         )?;
@@ -4351,6 +4475,8 @@ impl BrowserSession {
             height: args.height,
             connect: None,
             profile: args.profile.clone(),
+            incognito,
+            browser_context_id,
             pending_local_storage_scripts: Vec::new(),
             testid_attribute: args
                 .testid_attribute
@@ -4382,6 +4508,7 @@ impl BrowserSession {
         endpoint: &Endpoint,
         testid_attribute: Option<&str>,
         allowed_origins: Vec<String>,
+        incognito: bool,
     ) -> Result<Self, String> {
         let websocket_url = endpoint.websocket_url(connect::CONNECT_TIMEOUT)?;
         let mut connection = Connection::connect(&websocket_url, Deadline::after(launch_timeout()))
@@ -4389,12 +4516,37 @@ impl BrowserSession {
                 endpoint.explain(format!("could not open the DevTools connection: {error}"))
             })?;
         let deadline = Deadline::after(launch_timeout());
-        let (page, target_id) = attach(&mut connection, deadline)?;
-        let tabs = tabs::Tabs::start(
+        let browser_context_id = if incognito {
+            Some(create_browser_context(&mut connection, deadline)?)
+        } else {
+            None
+        };
+        let (page, target_id) =
+            match attach_in_context(&mut connection, browser_context_id.as_deref(), deadline) {
+                Ok(attached) => attached,
+                Err(err) => {
+                    if let Some(id) = browser_context_id.as_deref() {
+                        let mut ignored = Vec::new();
+                        send_dispose_browser_context(&mut connection, id, &mut ignored);
+                    }
+                    return Err(err);
+                }
+            };
+        let tabs = match tabs::Tabs::start(
             &mut connection,
             &target_id,
             deadline.capped(TAB_QUERY_TIMEOUT),
-        )?;
+        ) {
+            Ok(tabs) => tabs,
+            Err(err) => {
+                let mut ignored = Vec::new();
+                send_target_close(&mut connection, &target_id, &mut ignored);
+                if let Some(id) = browser_context_id.as_deref() {
+                    send_dispose_browser_context(&mut connection, id, &mut ignored);
+                }
+                return Err(err);
+            }
+        };
         let network = network::NetworkState::new(&page);
 
         Ok(Self {
@@ -4410,6 +4562,8 @@ impl BrowserSession {
             height: DEFAULT_HEIGHT,
             connect: Some(endpoint.name()),
             profile: None,
+            incognito,
+            browser_context_id,
             pending_local_storage_scripts: Vec::new(),
             testid_attribute: testid_attribute
                 .unwrap_or(DEFAULT_TESTID_ATTRIBUTE)
@@ -4424,10 +4578,6 @@ impl BrowserSession {
             emulation: EmulationConfig::default(),
             mock_rules: Vec::new(),
         })
-    }
-
-    fn reattach_boxed(handle: &Value) -> Result<Box<dyn Session>, String> {
-        Self::reattach(handle).map(|session| Box::new(session) as Box<dyn Session>)
     }
 
     fn reattach(handle: &Value) -> Result<Self, String> {
@@ -4511,6 +4661,8 @@ impl BrowserSession {
             height: parsed.height,
             connect: parsed.connect,
             profile: profile_name,
+            incognito: parsed.incognito,
+            browser_context_id: parsed.browser_context_id,
             pending_local_storage_scripts: parsed.pending_local_storage_scripts,
             testid_attribute: parsed.testid_attribute,
             refs: parsed.refs,
@@ -4538,7 +4690,7 @@ impl BrowserSession {
     }
 
     fn dispose_handle(handle: &Value) -> Result<(), String> {
-        dispose_handle_with(
+        dispose_handle_with_context(
             handle,
             &std::env::temp_dir(),
             record_close,
@@ -4556,8 +4708,37 @@ impl BrowserSession {
                     send_target_close(&mut connection, target_id, errors);
                 }
             },
+            |websocket_url, browser_context_id, errors| {
+                let deadline = Deadline::after(Duration::from_secs(2));
+                if let Ok(mut connection) = Connection::connect(websocket_url, deadline) {
+                    send_dispose_browser_context(&mut connection, browser_context_id, errors);
+                }
+            },
             launch::dispose_detached,
         )
+    }
+
+    /// Reads the live `(url, title)` of this context's active tab and syncs the
+    /// tracked tab metadata.
+    fn current_url_and_title(&mut self, deadline: Deadline) -> Result<(String, String), StepError> {
+        self.ensure_target_ready()?;
+        self.ensure_current_page_origin_allowed()?;
+        let scope = self.scope();
+        let mut dialog = DialogContext::fail_fast();
+        let connection = self.connection_mut()?;
+        let url = page_evaluate(connection, &scope, "location.href", deadline, &mut dialog)
+            .map(|value| value.as_str().unwrap_or_default().to_string())
+            .map_err(|failure| {
+                failure.environment("could not read the URL of the active browser context")
+            })?;
+        let title = page_evaluate(connection, &scope, "document.title", deadline, &mut dialog)
+            .map(|value| value.as_str().unwrap_or_default().to_string())
+            .map_err(|failure| {
+                failure.environment("could not read the title of the active browser context")
+            })?;
+        let current_target = self.tabs.current().to_string();
+        self.tabs.set_current(&current_target, &url, &title);
+        Ok((url, title))
     }
 
     /// Refuses an option that only applies when the session is created.
@@ -4586,6 +4767,14 @@ impl BrowserSession {
                 "`profile` from `{}` to `{}`",
                 self.profile.as_deref().unwrap_or("none"),
                 args.profile.as_deref().unwrap_or("none")
+            ));
+        }
+        if let Some(wanted_incognito) = args.incognito
+            && wanted_incognito != self.incognito
+        {
+            changes.push(format!(
+                "`incognito` from `{}` to `{}`",
+                self.incognito, wanted_incognito
             ));
         }
         if args.headless != self.headless {
@@ -6812,23 +7001,71 @@ struct AttachAttemptFailure {
 
 /// Opens one new tab and attaches it as the session's page.
 ///
+/// Creates an isolated incognito CDP BrowserContext via `Target.createBrowserContext`.
+fn create_browser_context(
+    connection: &mut Connection,
+    deadline: Deadline,
+) -> Result<String, String> {
+    let result = connection
+        .call(
+            "Target.createBrowserContext",
+            json!({}),
+            None,
+            deadline.capped(ATTACH_ENABLE_TIMEOUT),
+        )
+        .map_err(|error| format!("could not create an incognito browser context: {error}"))?;
+    result
+        .get("browserContextId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            "the browser did not return a `browserContextId` for `incognito: true`".to_string()
+        })
+}
+
 /// Retries up to [`MAX_ATTACH_ATTEMPTS`] times inside `deadline` if a fresh
 /// `about:blank` target crashes, detaches, or silently stalls before domain
 /// setup completes; never retries once `attach` returns or navigation starts.
+#[cfg(test)]
 fn attach(connection: &mut Connection, deadline: Deadline) -> Result<(String, String), String> {
-    attach_with_enable_timeout(connection, deadline, ATTACH_ENABLE_TIMEOUT)
+    attach_in_context(connection, None, deadline)
+}
+
+/// Like [`attach`], optionally targeting an isolated CDP `browserContextId`.
+fn attach_in_context(
+    connection: &mut Connection,
+    browser_context_id: Option<&str>,
+    deadline: Deadline,
+) -> Result<(String, String), String> {
+    attach_with_enable_timeout_in_context(
+        connection,
+        browser_context_id,
+        deadline,
+        ATTACH_ENABLE_TIMEOUT,
+    )
 }
 
 /// Runs bounded target creation and domain setup with a configurable per-attempt
 /// domain-enable timeout (used directly by unit tests without sleeping 5 s).
+#[cfg(test)]
 fn attach_with_enable_timeout(
     connection: &mut Connection,
     deadline: Deadline,
     enable_timeout: Duration,
 ) -> Result<(String, String), String> {
+    attach_with_enable_timeout_in_context(connection, None, deadline, enable_timeout)
+}
+
+fn attach_with_enable_timeout_in_context(
+    connection: &mut Connection,
+    browser_context_id: Option<&str>,
+    deadline: Deadline,
+    enable_timeout: Duration,
+) -> Result<(String, String), String> {
     let mut attempt_errors = Vec::with_capacity(MAX_ATTACH_ATTEMPTS);
     for attempt in 1..=MAX_ATTACH_ATTEMPTS {
-        match attach_once(connection, deadline, enable_timeout) {
+        match attach_once(connection, browser_context_id, deadline, enable_timeout) {
             Ok(attached) => return Ok(attached),
             Err(failure) => {
                 let mut effective_kind = failure.kind;
@@ -6933,15 +7170,20 @@ where
 /// enable `Page`, `Runtime`, and `Network`.
 fn attach_once(
     connection: &mut Connection,
+    browser_context_id: Option<&str>,
     deadline: Deadline,
     enable_timeout: Duration,
 ) -> Result<(String, String), AttachAttemptFailure> {
+    let create_params = match browser_context_id {
+        Some(bc_id) => json!({ "url": "about:blank", "browserContextId": bc_id }),
+        None => json!({ "url": "about:blank" }),
+    };
     let target = attach_call(
         connection,
         AttachStep::CreateTarget,
         "could not open a page in the browser",
         "Target.createTarget",
-        json!({ "url": "about:blank" }),
+        create_params,
         AttachScope {
             target_id: None,
             session_id: None,
@@ -7968,6 +8210,19 @@ fn load_error(failure: PageFailure, url: &str, action: &str, deadline: Deadline)
     failure.step(&prefix, timeout_or_environment)
 }
 
+const BROWSER_POOL_HANDLE_SCHEMA: &str = "browser-pool/v1";
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct DetachedBrowserPoolHandle {
+    schema: String,
+    active_context: String,
+    #[serde(default)]
+    creation_order: Vec<String>,
+    #[serde(default)]
+    active_order: Vec<String>,
+    contexts: BTreeMap<String, DetachedBrowserHandle>,
+}
+
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct DetachedBrowserHandle {
     mode: String,
@@ -7978,6 +8233,10 @@ struct DetachedBrowserHandle {
     profile: Option<String>,
     #[serde(default)]
     profile_name: Option<String>,
+    #[serde(default)]
+    incognito: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    browser_context_id: Option<String>,
     headless: bool,
     width: u32,
     height: u32,
@@ -8049,6 +8308,8 @@ enum ValidatedHandle<'a> {
         websocket_url: &'a str,
         /// Every tab the case owns, so teardown closes exactly those.
         target_ids: Vec<&'a str>,
+        /// Optional CDP incognito BrowserContext ID to dispose after closing tabs.
+        browser_context_id: Option<&'a str>,
     },
 }
 
@@ -8061,6 +8322,11 @@ fn validate_detached_handle<'a>(
     }
     if parsed.target_id.trim().is_empty() {
         return Err("browser session handle has empty `target_id`".to_string());
+    }
+    if let Some(bc_id) = parsed.browser_context_id.as_deref()
+        && bc_id.trim().is_empty()
+    {
+        return Err("browser session handle has empty `browser_context_id`".to_string());
     }
     match parsed.mode.as_str() {
         "launched" => {
@@ -8121,6 +8387,7 @@ fn validate_detached_handle<'a>(
                 port: parsed.port,
                 websocket_url: &parsed.websocket_url,
                 target_ids: managed_tabs(parsed)?,
+                browser_context_id: parsed.browser_context_id.as_deref(),
             })
         }
         other => Err(format!("unknown browser session mode `{other}`")),
@@ -8148,6 +8415,7 @@ fn validate_connected_ws_url(url: &str) -> Result<(), String> {
     })
 }
 
+#[cfg(test)]
 #[allow(
     clippy::too_many_arguments,
     reason = "internal callback seam for verifying handle disposal without real sockets or disk"
@@ -8155,11 +8423,11 @@ fn validate_connected_ws_url(url: &str) -> Result<(), String> {
 fn dispose_handle_with<R, P, V, CB, CT, D>(
     handle: &Value,
     temp_root: &Path,
-    mut on_record_close: R,
+    on_record_close: R,
     port_listening: P,
     verify_before_close: V,
-    mut close_browser: CB,
-    mut close_target: CT,
+    close_browser: CB,
+    close_target: CT,
     dispose_detached_fn: D,
 ) -> Result<(), String>
 where
@@ -8168,6 +8436,43 @@ where
     V: FnMut(u32, u16, &Path) -> Result<bool, String>,
     CB: FnMut(&str, &mut Vec<String>),
     CT: FnMut(&str, &str, &mut Vec<String>),
+    D: FnMut(Option<u32>, Option<u16>, Option<&Path>) -> Result<(), String>,
+{
+    dispose_handle_with_context(
+        handle,
+        temp_root,
+        on_record_close,
+        port_listening,
+        verify_before_close,
+        close_browser,
+        close_target,
+        |_ws, _bc_id, _errors| {},
+        dispose_detached_fn,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal callback seam for verifying handle disposal without real sockets or disk"
+)]
+fn dispose_handle_with_context<R, P, V, CB, CT, DC, D>(
+    handle: &Value,
+    temp_root: &Path,
+    mut on_record_close: R,
+    port_listening: P,
+    verify_before_close: V,
+    mut close_browser: CB,
+    mut close_target: CT,
+    mut dispose_context: DC,
+    dispose_detached_fn: D,
+) -> Result<(), String>
+where
+    R: FnMut(u16),
+    P: FnMut(u16) -> bool,
+    V: FnMut(u32, u16, &Path) -> Result<bool, String>,
+    CB: FnMut(&str, &mut Vec<String>),
+    CT: FnMut(&str, &str, &mut Vec<String>),
+    DC: FnMut(&str, &str, &mut Vec<String>),
     D: FnMut(Option<u32>, Option<u16>, Option<&Path>) -> Result<(), String>,
 {
     let parsed: DetachedBrowserHandle = serde_json::from_value(handle.clone())
@@ -8179,11 +8484,15 @@ where
             port,
             websocket_url,
             target_ids,
+            browser_context_id,
         } => {
             on_record_close(port);
             let mut errors = Vec::new();
             for target_id in target_ids {
                 close_target(websocket_url, target_id, &mut errors);
+            }
+            if let Some(bc_id) = browser_context_id {
+                dispose_context(websocket_url, bc_id, &mut errors);
             }
             if errors.is_empty() {
                 Ok(())
@@ -8276,8 +8585,10 @@ struct ViewportClip {
     scale: f64,
 }
 
-impl Session for BrowserSession {
-    fn detach(&mut self) -> Result<Option<Value>, String> {
+impl BrowserSession {
+    /// Serializes this single context into a [`DetachedBrowserHandle`], releasing
+    /// local ownership without shutting down the browser.
+    fn detach_handle(&mut self) -> Result<DetachedBrowserHandle, String> {
         // A tab a page action opened after the last step is still reported by
         // the browser; it must be in the handle, or the next command neither
         // switches to it nor closes it.
@@ -8324,7 +8635,7 @@ impl Session for BrowserSession {
             }
         };
 
-        let handle = DetachedBrowserHandle {
+        Ok(DetachedBrowserHandle {
             mode,
             websocket_url,
             target_id: self.tabs.current().to_string(),
@@ -8332,6 +8643,8 @@ impl Session for BrowserSession {
             pid,
             profile,
             profile_name,
+            incognito: self.incognito,
+            browser_context_id: self.browser_context_id.take(),
             headless: self.headless,
             width: self.width,
             height: self.height,
@@ -8344,7 +8657,95 @@ impl Session for BrowserSession {
             allowed_origins: self.allowed_origins.clone(),
             emulation: self.emulation.clone(),
             mock_rules: self.mock_rules.clone(),
+        })
+    }
+
+    /// Collects masked screenshot and DOM snapshot evidence, optionally prefixed
+    /// with `context-<name>-` when multiple named contexts are open.
+    fn evidence_with_prefix(
+        &mut self,
+        context_prefix: Option<&str>,
+    ) -> Result<Vec<Evidence>, String> {
+        let name_for = |base: &str| match context_prefix {
+            Some(ctx) => format!("context-{ctx}-{base}"),
+            None => base.to_string(),
         };
+        if self.connection.is_none() {
+            return Err(
+                "the browser session is already closed; no evidence was collected".to_string(),
+            );
+        }
+        self.ensure_current_page_origin_allowed()
+            .map_err(step_error_text)?;
+        let deadline = Deadline::after(EVIDENCE_TIMEOUT);
+        let mut files = Vec::new();
+        let mut errors = Vec::new();
+
+        match self.capture_masked_png(deadline) {
+            Ok(png) => files.push(
+                Evidence::bytes(name_for("screenshot.png"), png)
+                    .map_err(|error| format!("could not name the screenshot evidence: {error}"))?,
+            ),
+            Err(error) => errors.push(format!(
+                "the screenshot could not be collected: {}",
+                step_error_text(error)
+            )),
+        }
+
+        if deadline.passed() {
+            errors.push(format!(
+                "the DOM snapshot was skipped because the {} ms evidence budget was spent",
+                EVIDENCE_TIMEOUT.as_millis()
+            ));
+        } else {
+            let scope = self.scope();
+            let mut dialog = DialogContext::fail_fast();
+            match self.connection_mut().and_then(|connection| {
+                page_evaluate(
+                    connection,
+                    &scope,
+                    "document.documentElement.outerHTML",
+                    deadline,
+                    &mut dialog,
+                )
+                .map_err(|failure| failure.environment("could not read the DOM snapshot"))
+            }) {
+                Ok(Value::String(html)) => files.push(
+                    Evidence::text(name_for("dom.html"), html)
+                        .map_err(|error| format!("could not name the DOM evidence: {error}"))?,
+                ),
+                Ok(_) => errors.push(
+                    "the DOM snapshot was not a string; the page may have navigated".to_string(),
+                ),
+                Err(error) => errors.push(step_error_text(error)),
+            }
+        }
+
+        if files.is_empty() && !errors.is_empty() {
+            return Err(format!(
+                "could not collect browser evidence: {}",
+                errors.join("; ")
+            ));
+        }
+        if !errors.is_empty() {
+            files.push(
+                Evidence::text(
+                    name_for("evidence-error.txt"),
+                    format!(
+                        "some browser evidence could not be collected:\n{}\n",
+                        errors.join("\n")
+                    ),
+                )
+                .map_err(|error| format!("could not name the evidence error file: {error}"))?,
+            );
+        }
+        Ok(files)
+    }
+}
+
+impl Session for BrowserSession {
+    fn detach(&mut self) -> Result<Option<Value>, String> {
+        let handle = self.detach_handle()?;
         serde_json::to_value(handle)
             .map(Some)
             .map_err(|error| format!("could not serialize browser session handle: {error}"))
@@ -8548,76 +8949,7 @@ impl Session for BrowserSession {
     }
 
     fn evidence(&mut self) -> Result<Vec<Evidence>, String> {
-        if self.connection.is_none() {
-            return Err(
-                "the browser session is already closed; no evidence was collected".to_string(),
-            );
-        }
-        self.ensure_current_page_origin_allowed()
-            .map_err(step_error_text)?;
-        let deadline = Deadline::after(EVIDENCE_TIMEOUT);
-        let mut files = Vec::new();
-        let mut errors = Vec::new();
-
-        match self.capture_masked_png(deadline) {
-            Ok(png) => files.push(
-                Evidence::bytes("screenshot.png", png)
-                    .map_err(|error| format!("could not name the screenshot evidence: {error}"))?,
-            ),
-            Err(error) => errors.push(format!(
-                "the screenshot could not be collected: {}",
-                step_error_text(error)
-            )),
-        }
-
-        if deadline.passed() {
-            errors.push(format!(
-                "the DOM snapshot was skipped because the {} ms evidence budget was spent",
-                EVIDENCE_TIMEOUT.as_millis()
-            ));
-        } else {
-            let scope = self.scope();
-            let mut dialog = DialogContext::fail_fast();
-            match self.connection_mut().and_then(|connection| {
-                page_evaluate(
-                    connection,
-                    &scope,
-                    "document.documentElement.outerHTML",
-                    deadline,
-                    &mut dialog,
-                )
-                .map_err(|failure| failure.environment("could not read the DOM snapshot"))
-            }) {
-                Ok(Value::String(html)) => files.push(
-                    Evidence::text("dom.html", html)
-                        .map_err(|error| format!("could not name the DOM evidence: {error}"))?,
-                ),
-                Ok(_) => errors.push(
-                    "the DOM snapshot was not a string; the page may have navigated".to_string(),
-                ),
-                Err(error) => errors.push(step_error_text(error)),
-            }
-        }
-
-        if files.is_empty() && !errors.is_empty() {
-            return Err(format!(
-                "could not collect browser evidence: {}",
-                errors.join("; ")
-            ));
-        }
-        if !errors.is_empty() {
-            files.push(
-                Evidence::text(
-                    "evidence-error.txt",
-                    format!(
-                        "some browser evidence could not be collected:\n{}\n",
-                        errors.join("\n")
-                    ),
-                )
-                .map_err(|error| format!("could not name the evidence error file: {error}"))?,
-            );
-        }
-        Ok(files)
+        self.evidence_with_prefix(None)
     }
 
     fn close(&mut self) -> Result<(), String> {
@@ -8638,6 +8970,7 @@ impl Session for BrowserSession {
         let mut errors = Vec::new();
         match self.origin.take() {
             Some(Origin::Launched(browser)) => {
+                self.browser_context_id = None;
                 send_browser_close(&mut connection, &mut errors);
                 drop(connection);
                 if let Err(error) = browser.shutdown() {
@@ -8645,6 +8978,7 @@ impl Session for BrowserSession {
                 }
             }
             Some(Origin::Detached { pid, profile }) => {
+                self.browser_context_id = None;
                 let mut connection = Some(connection);
                 if let Some(name) = self.profile.as_deref() {
                     close_and_dispose_detached_with(
@@ -8690,14 +9024,500 @@ impl Session for BrowserSession {
                 for target_id in self.tabs.ids() {
                     send_target_close(&mut connection, &target_id, &mut errors);
                 }
+                if let Some(bc_id) = self.browser_context_id.take() {
+                    send_dispose_browser_context(&mut connection, &bc_id, &mut errors);
+                }
                 drop(connection);
             }
-            None => drop(connection),
+            None => {
+                self.browser_context_id = None;
+                drop(connection);
+            }
         }
         if errors.is_empty() {
             Ok(())
         } else {
             Err(errors.join("; "))
+        }
+    }
+}
+
+/// Multi-context browser session coordinator stored in [`Sessions`] under
+/// [`SESSION_KIND`].
+///
+/// Owns one or more named [`BrowserSession`] contexts (default `"default"`),
+/// tracks the active context for all `browser.*` steps, collects per-context
+/// evidence on failure, and tears down every open context in reverse creation
+/// order on close or drop.
+struct BrowserSessionPool {
+    contexts: BTreeMap<String, BrowserSession>,
+    creation_order: Vec<String>,
+    active_order: Vec<String>,
+    active: Option<String>,
+}
+
+impl BrowserSessionPool {
+    fn new() -> Self {
+        Self {
+            contexts: BTreeMap::new(),
+            creation_order: Vec::new(),
+            active_order: Vec::new(),
+            active: None,
+        }
+    }
+
+    fn single_default(session: BrowserSession) -> Self {
+        let mut pool = Self::new();
+        pool.insert_and_activate(DEFAULT_CONTEXT_NAME.to_string(), session);
+        pool
+    }
+
+    fn open_default(detached: bool) -> Result<Self, String> {
+        let session = BrowserSession::open_default(detached)?;
+        Ok(Self::single_default(session))
+    }
+
+    fn is_single_default(&self) -> bool {
+        self.contexts.len() == 1 && self.contexts.contains_key(DEFAULT_CONTEXT_NAME)
+    }
+
+    fn insert_and_activate(&mut self, name: String, session: BrowserSession) {
+        if !self.contexts.contains_key(&name) {
+            self.creation_order.push(name.clone());
+        }
+        self.contexts.insert(name.clone(), session);
+        self.mark_active(&name);
+    }
+
+    fn mark_active(&mut self, name: &str) {
+        self.active_order.retain(|item| item != name);
+        self.active_order.push(name.to_string());
+        self.active = Some(name.to_string());
+    }
+
+    fn active_name(&self) -> Option<&str> {
+        self.active.as_deref()
+    }
+
+    fn active_mut(&mut self) -> Option<&mut BrowserSession> {
+        let key = self.active.as_deref()?;
+        self.contexts.get_mut(key)
+    }
+
+    fn context_mut(&mut self, name: &str) -> Option<&mut BrowserSession> {
+        self.contexts.get_mut(name)
+    }
+
+    fn open_context_names(&self) -> Vec<&str> {
+        self.creation_order
+            .iter()
+            .filter(|name| self.contexts.contains_key(name.as_str()))
+            .map(String::as_str)
+            .collect()
+    }
+
+    fn network_dropped_all(&self) -> BTreeMap<String, u64> {
+        self.contexts
+            .iter()
+            .map(|(name, ctx)| (name.clone(), ctx.network_dropped()))
+            .collect()
+    }
+
+    fn switch_context(&mut self, name: &str) -> Result<&mut BrowserSession, StepError> {
+        if !self.contexts.contains_key(name) {
+            let open = self.open_context_names();
+            let detail = if open.is_empty() {
+                "no browser contexts are currently open; run `browser.open` first".to_string()
+            } else {
+                format!(
+                    "browser context `{name}` is not open; open contexts are: {}",
+                    open.join(", ")
+                )
+            };
+            return Err(StepError::Execution(detail));
+        }
+        self.mark_active(name);
+        self.contexts.get_mut(name).ok_or_else(|| {
+            StepError::Execution(format!("browser context `{name}` is no longer available"))
+        })
+    }
+
+    fn remove(&mut self, name: &str) -> Option<BrowserSession> {
+        let removed = self.contexts.remove(name)?;
+        self.creation_order.retain(|item| item != name);
+        self.active_order.retain(|item| item != name);
+        self.active = self
+            .active_order
+            .iter()
+            .rev()
+            .find(|item| self.contexts.contains_key(item.as_str()))
+            .cloned()
+            .or_else(|| self.contexts.keys().next().cloned());
+        Some(removed)
+    }
+
+    fn reattach_boxed(handle: &Value) -> Result<Box<dyn Session>, String> {
+        Self::reattach(handle).map(|pool| Box::new(pool) as Box<dyn Session>)
+    }
+
+    fn reattach(handle: &Value) -> Result<Self, String> {
+        if handle.get("schema").and_then(Value::as_str) == Some(BROWSER_POOL_HANDLE_SCHEMA) {
+            let parsed: DetachedBrowserPoolHandle = serde_json::from_value(handle.clone())
+                .map_err(|error| format!("invalid browser pool session handle: {error}"))?;
+            if parsed.contexts.is_empty() {
+                return Err("browser pool session handle has no `contexts`".to_string());
+            }
+            validate_context_name(&parsed.active_context)?;
+            if !parsed.contexts.contains_key(&parsed.active_context) {
+                return Err(format!(
+                    "browser pool session handle `active_context` `{}` is missing from `contexts`",
+                    parsed.active_context
+                ));
+            }
+            for name in parsed.contexts.keys() {
+                validate_context_name(name)?;
+            }
+            let mut ordered: Vec<String> = Vec::with_capacity(parsed.contexts.len());
+            for name in &parsed.creation_order {
+                if parsed.contexts.contains_key(name) && !ordered.contains(name) {
+                    ordered.push(name.clone());
+                }
+            }
+            for name in parsed.contexts.keys() {
+                if !ordered.contains(name) {
+                    ordered.push(name.clone());
+                }
+            }
+            let mut pool = Self::new();
+            for name in ordered {
+                if let Some(ctx_handle) = parsed.contexts.get(&name) {
+                    let raw = serde_json::to_value(ctx_handle).map_err(|error| {
+                        format!("could not prepare browser context `{name}` handle: {error}")
+                    })?;
+                    match BrowserSession::reattach(&raw) {
+                        Ok(session) => pool.insert_and_activate(name, session),
+                        Err(err) => {
+                            let _ = pool.close();
+                            return Err(format!(
+                                "could not reattach browser context `{name}`: {err}"
+                            ));
+                        }
+                    }
+                }
+            }
+            let mut restored_active_order: Vec<String> = Vec::with_capacity(pool.contexts.len());
+            for name in &parsed.active_order {
+                if pool.contexts.contains_key(name) && !restored_active_order.contains(name) {
+                    restored_active_order.push(name.clone());
+                }
+            }
+            for name in &pool.creation_order {
+                if !restored_active_order.contains(name) {
+                    restored_active_order.push(name.clone());
+                }
+            }
+            pool.active_order = restored_active_order;
+            pool.mark_active(&parsed.active_context);
+            return Ok(pool);
+        }
+        let session = BrowserSession::reattach(handle)?;
+        Ok(Self::single_default(session))
+    }
+
+    fn dispose_handle(handle: &Value) -> Result<(), String> {
+        if handle.get("schema").and_then(Value::as_str) == Some(BROWSER_POOL_HANDLE_SCHEMA) {
+            let parsed: DetachedBrowserPoolHandle = serde_json::from_value(handle.clone())
+                .map_err(|error| format!("invalid browser pool session handle: {error}"))?;
+            if parsed.contexts.is_empty() {
+                return Err("browser pool session handle has no `contexts`".to_string());
+            }
+            for name in parsed.contexts.keys() {
+                validate_context_name(name)?;
+            }
+            let mut ordered: Vec<String> = Vec::with_capacity(parsed.contexts.len());
+            for name in &parsed.creation_order {
+                if parsed.contexts.contains_key(name) && !ordered.contains(name) {
+                    ordered.push(name.clone());
+                }
+            }
+            for name in parsed.contexts.keys() {
+                if !ordered.contains(name) {
+                    ordered.push(name.clone());
+                }
+            }
+            let mut errors = Vec::new();
+            for name in ordered.into_iter().rev() {
+                if let Some(ctx_handle) = parsed.contexts.get(&name) {
+                    match serde_json::to_value(ctx_handle) {
+                        Ok(raw) => {
+                            if let Err(err) = BrowserSession::dispose_handle(&raw) {
+                                errors.push(format!("context `{name}`: {err}"));
+                            }
+                        }
+                        Err(err) => errors.push(format!("context `{name}`: {err}")),
+                    }
+                }
+            }
+            return if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(errors.join("; "))
+            };
+        }
+        BrowserSession::dispose_handle(handle)
+    }
+}
+
+impl Session for BrowserSessionPool {
+    fn detach(&mut self) -> Result<Option<Value>, String> {
+        if self.contexts.is_empty() {
+            return Ok(None);
+        }
+        if self.is_single_default() && self.active.as_deref() == Some(DEFAULT_CONTEXT_NAME) {
+            let Some(mut default_ctx) = self.contexts.remove(DEFAULT_CONTEXT_NAME) else {
+                return Ok(None);
+            };
+            self.creation_order.clear();
+            self.active_order.clear();
+            self.active = None;
+            let handle = default_ctx.detach_handle()?;
+            return serde_json::to_value(handle)
+                .map(Some)
+                .map_err(|error| format!("could not serialize browser session handle: {error}"));
+        }
+        let active_context = self
+            .active
+            .clone()
+            .or_else(|| self.creation_order.last().cloned())
+            .ok_or_else(|| "no open browser context to detach".to_string())?;
+        let creation_order = self.creation_order.clone();
+        let active_order = self.active_order.clone();
+        let mut detached_map = BTreeMap::new();
+        let mut errors = Vec::new();
+        for name in &creation_order {
+            if let Some(mut ctx) = self.contexts.remove(name) {
+                match ctx.detach_handle() {
+                    Ok(handle) => {
+                        detached_map.insert(name.clone(), handle);
+                    }
+                    Err(err) => errors.push(format!("context `{name}`: {err}")),
+                }
+            }
+        }
+        self.creation_order.clear();
+        self.active_order.clear();
+        self.active = None;
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        let pool_handle = DetachedBrowserPoolHandle {
+            schema: BROWSER_POOL_HANDLE_SCHEMA.to_string(),
+            active_context,
+            creation_order,
+            active_order,
+            contexts: detached_map,
+        };
+        serde_json::to_value(pool_handle)
+            .map(Some)
+            .map_err(|error| format!("could not serialize browser pool session handle: {error}"))
+    }
+
+    fn local_only_reason(&self) -> Option<String> {
+        for name in &self.creation_order {
+            if let Some(ctx) = self.contexts.get(name)
+                && let Some(reason) = ctx.local_only_reason()
+            {
+                return Some(reason);
+            }
+        }
+        None
+    }
+
+    fn snapshot(
+        &mut self,
+        scope_ref: Option<&str>,
+        max_depth: Option<usize>,
+        max_nodes: Option<usize>,
+    ) -> Result<Option<Value>, String> {
+        let Some(ctx) = self.active_mut() else {
+            return Ok(None);
+        };
+        ctx.snapshot(scope_ref, max_depth, max_nodes)
+    }
+
+    fn snapshot_after_step(&mut self) -> Result<Option<Value>, String> {
+        let Some(ctx) = self.active_mut() else {
+            return Ok(None);
+        };
+        ctx.snapshot_after_step()
+    }
+
+    fn take_step_metadata(&mut self) -> Option<Value> {
+        self.active_mut().and_then(Session::take_step_metadata)
+    }
+
+    fn take_target_bounds(&mut self) -> Option<Value> {
+        self.active_mut().and_then(Session::take_target_bounds)
+    }
+
+    fn masked_viewport_capture(&mut self) -> Result<Option<MaskedViewportCapture>, String> {
+        let Some(ctx) = self.active_mut() else {
+            return Ok(None);
+        };
+        ctx.masked_viewport_capture()
+    }
+
+    fn masked_region_capture(
+        &mut self,
+        x: f64,
+        y: f64,
+        width: u32,
+        height: u32,
+        scale: f64,
+    ) -> Result<Option<MaskedViewportCapture>, String> {
+        let Some(ctx) = self.active_mut() else {
+            return Ok(None);
+        };
+        ctx.masked_region_capture(x, y, width, height, scale)
+    }
+
+    fn masked_som_capture(&mut self) -> Result<Option<MaskedSomCapture>, String> {
+        let Some(ctx) = self.active_mut() else {
+            return Ok(None);
+        };
+        ctx.masked_som_capture()
+    }
+
+    fn synthesize_ref(&mut self, ref_id: &str) -> Result<Option<SynthesizedTarget>, String> {
+        let Some(ctx) = self.active_mut() else {
+            return Ok(None);
+        };
+        ctx.synthesize_ref(ref_id)
+    }
+
+    fn synthesize_at_point(&mut self, x: f64, y: f64) -> Result<Option<SynthesizedTarget>, String> {
+        let Some(ctx) = self.active_mut() else {
+            return Ok(None);
+        };
+        ctx.synthesize_at_point(x, y)
+    }
+
+    fn step_evidence(&mut self) -> Result<Vec<Evidence>, String> {
+        if self.contexts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.is_single_default() {
+            let Some(ctx) = self.contexts.get_mut(DEFAULT_CONTEXT_NAME) else {
+                return Ok(Vec::new());
+            };
+            return ctx.step_evidence();
+        }
+        let Some(active_name) = self.active.clone() else {
+            return Ok(Vec::new());
+        };
+        let Some(ctx) = self.contexts.get_mut(&active_name) else {
+            return Ok(Vec::new());
+        };
+        if ctx.connection.is_none() {
+            return Ok(Vec::new());
+        }
+        ctx.evidence_with_prefix(Some(&active_name))
+    }
+
+    fn evidence(&mut self) -> Result<Vec<Evidence>, String> {
+        if self.contexts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.is_single_default() {
+            let Some(ctx) = self.contexts.get_mut(DEFAULT_CONTEXT_NAME) else {
+                return Ok(Vec::new());
+            };
+            return ctx.evidence_with_prefix(None);
+        }
+        let mut files = Vec::new();
+        let mut errors = Vec::new();
+        let order = self.creation_order.clone();
+        for name in order {
+            let Some(ctx) = self.contexts.get_mut(&name) else {
+                continue;
+            };
+            match ctx.evidence_with_prefix(Some(&name)) {
+                Ok(mut ctx_files) => files.append(&mut ctx_files),
+                Err(err) => {
+                    errors.push(format!("context `{name}`: {err}"));
+                    if let Ok(err_file) = Evidence::text(
+                        format!("context-{name}-evidence-error.txt"),
+                        format!(
+                            "browser evidence for context `{name}` could not be collected:\n{err}\n"
+                        ),
+                    ) {
+                        files.push(err_file);
+                    }
+                }
+            }
+        }
+        if files.is_empty() && !errors.is_empty() {
+            return Err(format!(
+                "could not collect browser evidence: {}",
+                errors.join("; ")
+            ));
+        }
+        Ok(files)
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        let order = std::mem::take(&mut self.creation_order);
+        self.active_order.clear();
+        self.active = None;
+        let mut errors = Vec::new();
+        for name in order.into_iter().rev() {
+            if let Some(mut ctx) = self.contexts.remove(&name)
+                && let Err(err) = ctx.close()
+            {
+                errors.push(format!("context `{name}`: {err}"));
+            }
+        }
+        // Close any straggler contexts if order ever diverged.
+        let remaining: Vec<(String, BrowserSession)> =
+            std::mem::take(&mut self.contexts).into_iter().collect();
+        for (name, mut ctx) in remaining.into_iter().rev() {
+            if let Err(err) = ctx.close() {
+                errors.push(format!("context `{name}`: {err}"));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+}
+
+impl Drop for BrowserSessionPool {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+fn send_dispose_browser_context(
+    connection: &mut Connection,
+    browser_context_id: &str,
+    errors: &mut Vec<String>,
+) {
+    if let Err(error) = connection.call(
+        "Target.disposeBrowserContext",
+        json!({ "browserContextId": browser_context_id }),
+        None,
+        Deadline::after(Duration::from_secs(2)),
+    ) {
+        match error {
+            CdpError::Transport(_) | CdpError::Timeout { .. } => {}
+            CdpError::Method { message, .. }
+                if message.contains("No browser context")
+                    || message.contains("Failed to find context") => {}
+            error => errors.push(format!(
+                "could not dispose incognito browser context `{browser_context_id}`: {error}"
+            )),
         }
     }
 }
@@ -8906,6 +9726,23 @@ fn check_open(raw: &Value, args: &OpenArgs) -> Result<(), String> {
     if args.url.trim().is_empty() {
         return Err(
             "invalid arguments: `url` must not be empty; give the page to open".to_string(),
+        );
+    }
+    if raw.get("context").is_some_and(Value::is_null) {
+        return Err(
+            "invalid arguments: `context` must be a non-empty ASCII string like `reg`".to_string(),
+        );
+    }
+    if let Some(ctx) = &args.context {
+        validate_context_name(ctx)?;
+    }
+    if raw.get("incognito").is_some_and(Value::is_null) {
+        return Err("invalid arguments: `incognito` must be a boolean".to_string());
+    }
+    if args.incognito == Some(true) && args.profile.is_some() {
+        return Err(
+            "invalid arguments: `incognito` and `profile` cannot both be set; remove one"
+                .to_string(),
         );
     }
     if raw.get("connect").is_some_and(Value::is_null) {
@@ -9181,6 +10018,24 @@ fn check_origin_against_allowlist(url: &str, allowed_origins: &[String]) -> Resu
 fn validate_open(raw: &Value) -> Result<(), String> {
     let args: OpenArgs = parse_for_validate(raw)?;
     check_open(raw, &args)
+}
+
+fn validate_switch_context(raw: &Value) -> Result<(), String> {
+    let args: SwitchContextArgs = parse_for_validate(raw)?;
+    validate_context_name(&args.context)
+}
+
+fn validate_close_context(raw: &Value) -> Result<(), String> {
+    if raw.get("context").is_some_and(Value::is_null) {
+        return Err(
+            "invalid arguments: `context` must be a non-empty ASCII string like `reg`".to_string(),
+        );
+    }
+    let args: CloseContextArgs = parse_for_validate(raw)?;
+    if let Some(ctx) = &args.context {
+        validate_context_name(ctx)?;
+    }
+    Ok(())
 }
 
 fn check_click_count(count: u32) -> Result<(), String> {
@@ -10196,19 +11051,48 @@ fn validate_drag_session(args: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Returns the raw open `BrowserSession` without verifying current tab liveness
-/// (used by `browser.switch_tab` when recovering away from a closed tab).
+/// Returns the active [`BrowserSession`] inside the case's [`BrowserSessionPool`]
+/// without verifying current tab liveness (used by `browser.switch_tab` when
+/// recovering away from a closed tab).
 fn raw_session(sessions: &mut Sessions) -> Result<&mut BrowserSession, StepError> {
-    let browser = sessions
-        .get::<BrowserSession>(SESSION_KIND)
+    let pool = sessions
+        .get::<BrowserSessionPool>(SESSION_KIND)
         .map_err(StepError::Execution)?
         .ok_or_else(|| {
             StepError::Execution(
                 "no browser session is open; run `browser.open` before this step".to_string(),
             )
         })?;
+    let browser = pool.active_mut().ok_or_else(|| {
+        StepError::Execution(
+            "no browser context is currently open; run `browser.open` before this step".to_string(),
+        )
+    })?;
     browser.snapshot_pending = true;
     Ok(browser)
+}
+
+/// Returns the active [`BrowserSession`], opening a default headless context
+/// when `browser.set_cookies` or `browser.mock` runs before `browser.open`.
+fn active_or_default_session(
+    sessions: &mut Sessions,
+    interactive: bool,
+) -> Result<&mut BrowserSession, StepError> {
+    let pool = sessions
+        .get_or_create(SESSION_KIND, || {
+            BrowserSessionPool::open_default(interactive)
+        })
+        .map_err(StepError::Environment)?;
+    if pool.active_mut().is_none() {
+        let default_ctx =
+            BrowserSession::open_default(interactive).map_err(StepError::Environment)?;
+        pool.insert_and_activate(DEFAULT_CONTEXT_NAME.to_string(), default_ctx);
+    }
+    pool.active_mut().ok_or_else(|| {
+        StepError::Execution(
+            "no browser context is currently open; run `browser.open` before this step".to_string(),
+        )
+    })
 }
 
 /// Returns the case's browser session after ensuring its current tab target is
@@ -10224,6 +11108,11 @@ fn run_open(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
     let raw = args;
     let args: OpenArgs = parse(raw)?;
     check_open(raw, &args).map_err(StepError::InvalidArguments)?;
+    let context_name = args
+        .context
+        .as_deref()
+        .unwrap_or(DEFAULT_CONTEXT_NAME)
+        .to_string();
     let connect_target = args
         .connect
         .as_deref()
@@ -10249,8 +11138,9 @@ fn run_open(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
         None => None,
     };
     let existing_connect = sessions
-        .get::<BrowserSession>(SESSION_KIND)
+        .get::<BrowserSessionPool>(SESSION_KIND)
         .map_err(StepError::Execution)?
+        .and_then(|pool| pool.context_mut(&context_name))
         .map(|s| s.connect.clone());
     let existing = existing_connect.is_some();
     let connect = match (&connect_target, &existing_connect) {
@@ -10262,13 +11152,26 @@ fn run_open(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
     };
     let interactive = sessions.is_interactive();
     let initial_origins = normalized_origins.clone().unwrap_or_default();
-    let session = sessions
-        .get_or_create(SESSION_KIND, || {
-            BrowserSession::open(&args, connect.as_ref(), initial_origins, interactive)
-        })
+    let pool = sessions
+        .get_or_create(SESSION_KIND, || Ok(BrowserSessionPool::new()))
         .map_err(StepError::Environment)?;
     if existing {
-        session.ensure_same_options(&args, connect.as_ref(), normalized_origins.as_deref())?;
+        if let Some(session) = pool.context_mut(&context_name) {
+            session.ensure_same_options(&args, connect.as_ref(), normalized_origins.as_deref())?;
+        }
+        pool.mark_active(&context_name);
+    } else {
+        let new_session =
+            BrowserSession::open(&args, connect.as_ref(), initial_origins, interactive)
+                .map_err(StepError::Environment)?;
+        pool.insert_and_activate(context_name.clone(), new_session);
+    }
+    let session = pool.context_mut(&context_name).ok_or_else(|| {
+        StepError::Execution(format!(
+            "browser context `{context_name}` is no longer available"
+        ))
+    })?;
+    if existing {
         session.ensure_target_ready()?;
         if let Some(attribute) = &args.testid_attribute {
             session.testid_attribute = attribute.clone();
@@ -10292,6 +11195,82 @@ fn run_open(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
         json!({ "url": url, "title": title }),
         &mut dialog,
     ))
+}
+
+fn run_switch_context(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    let args: SwitchContextArgs = parse(args)?;
+    validate_context_name(&args.context).map_err(StepError::InvalidArguments)?;
+    let pool = sessions
+        .get::<BrowserSessionPool>(SESSION_KIND)
+        .map_err(StepError::Execution)?
+        .ok_or_else(|| {
+            StepError::Execution(
+                "no browser session is open; run `browser.open` before `browser.switch_context`"
+                    .to_string(),
+            )
+        })?;
+    let ctx = pool.switch_context(&args.context)?;
+    ctx.snapshot_pending = true;
+    let (url, title) =
+        ctx.current_url_and_title(Deadline::after(Duration::from_millis(DEFAULT_TIMEOUT_MS)))?;
+    Ok(json!({
+        "context": args.context,
+        "url": url,
+        "title": title,
+    }))
+}
+
+fn run_close_context(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    if args.get("context").is_some_and(Value::is_null) {
+        return Err(StepError::InvalidArguments(
+            "invalid arguments: `context` must be a non-empty ASCII string like `reg`".to_string(),
+        ));
+    }
+    let args: CloseContextArgs = parse(args)?;
+    if let Some(ctx) = &args.context {
+        validate_context_name(ctx).map_err(StepError::InvalidArguments)?;
+    }
+    let pool = sessions
+        .get::<BrowserSessionPool>(SESSION_KIND)
+        .map_err(StepError::Execution)?
+        .ok_or_else(|| {
+            StepError::Execution(
+                "no browser session is open; run `browser.open` before `browser.close_context`"
+                    .to_string(),
+            )
+        })?;
+    let target_name = match args.context {
+        Some(name) => name,
+        None => pool
+            .active_name()
+            .ok_or_else(|| {
+                StepError::Execution(
+                    "no browser context is currently open; run `browser.open` first".to_string(),
+                )
+            })?
+            .to_string(),
+    };
+    let Some(mut removed) = pool.remove(&target_name) else {
+        let open = pool.open_context_names();
+        let detail = if open.is_empty() {
+            "no browser contexts are currently open; run `browser.open` first".to_string()
+        } else {
+            format!(
+                "browser context `{target_name}` is not open; open contexts are: {}",
+                open.join(", ")
+            )
+        };
+        return Err(StepError::Execution(detail));
+    };
+    let active_after = pool.active_name().map(str::to_string);
+    if let Some(next_active) = pool.active_mut() {
+        next_active.snapshot_pending = true;
+    }
+    removed.close().map_err(StepError::Environment)?;
+    Ok(json!({
+        "closed": target_name,
+        "active_context": active_after,
+    }))
 }
 
 fn run_click(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
@@ -10653,9 +11632,7 @@ fn run_mock(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
     let parsed: mock::MockArgs = parse(args)?;
     let command = mock::compile_mock_args(&parsed).map_err(StepError::InvalidArguments)?;
     let interactive = sessions.is_interactive();
-    let session = sessions
-        .get_or_create(SESSION_KIND, || BrowserSession::open_default(interactive))
-        .map_err(StepError::Environment)?;
+    let session = active_or_default_session(sessions, interactive)?;
     session.ensure_target_ready()?;
     let deadline = Deadline::after(Duration::from_millis(DEFAULT_TIMEOUT_MS));
     let mut dialog = DialogContext::fail_fast();
@@ -12445,9 +13422,7 @@ fn run_set_cookies(args: &Value, sessions: &mut Sessions) -> Result<Value, StepE
     check_set_cookies(&args).map_err(StepError::InvalidArguments)?;
 
     let interactive = sessions.is_interactive();
-    let session = sessions
-        .get_or_create(SESSION_KIND, || BrowserSession::open_default(interactive))
-        .map_err(StepError::Environment)?;
+    let session = active_or_default_session(sessions, interactive)?;
 
     if !session.allowed_origins.is_empty() {
         session.ensure_current_page_origin_allowed()?;
@@ -16508,6 +17483,8 @@ mod tests {
             height: DEFAULT_HEIGHT,
             connect: Some("http://127.0.0.1:9222".to_string()),
             profile: None,
+            incognito: false,
+            browser_context_id: None,
             pending_local_storage_scripts: Vec::new(),
             testid_attribute: DEFAULT_TESTID_ATTRIBUTE.to_string(),
             refs: snapshot::RefStore::default(),
@@ -16801,7 +17778,11 @@ mod tests {
         let mut sessions = Sessions::new();
         sessions
             .get_or_create(SESSION_KIND, || {
-                Ok(mock_session(conn, "target-1", "session-1"))
+                Ok(BrowserSessionPool::single_default(mock_session(
+                    conn,
+                    "target-1",
+                    "session-1",
+                )))
             })
             .expect("must store the mock browser session");
         let err = run_read(&json!({ "css": "#go", "timeout_ms": 250 }), &mut sessions)
@@ -16852,7 +17833,11 @@ mod tests {
         let mut sessions = Sessions::new();
         sessions
             .get_or_create(SESSION_KIND, || {
-                Ok(mock_session(conn, "target-1", "session-1"))
+                Ok(BrowserSessionPool::single_default(mock_session(
+                    conn,
+                    "target-1",
+                    "session-1",
+                )))
             })
             .expect("must store the mock browser session");
         let err = run_press(&json!({ "key": "Enter" }), &mut sessions)
@@ -16899,7 +17884,11 @@ mod tests {
         let mut sessions = Sessions::new();
         sessions
             .get_or_create(SESSION_KIND, || {
-                Ok(mock_session(conn, "target-1", "session-1"))
+                Ok(BrowserSessionPool::single_default(mock_session(
+                    conn,
+                    "target-1",
+                    "session-1",
+                )))
             })
             .expect("must store the mock browser session");
         let started = std::time::Instant::now();
@@ -17901,6 +18890,8 @@ mod tests {
             pid: Some(4242),
             profile: Some(owned_profile.clone()),
             profile_name: None,
+            incognito: false,
+            browser_context_id: None,
             headless: true,
             width: 1280,
             height: 800,
@@ -17976,6 +18967,8 @@ mod tests {
             pid: None,
             profile: None,
             profile_name: None,
+            incognito: false,
+            browser_context_id: None,
             headless: true,
             width: 1280,
             height: 800,
@@ -18812,7 +19805,9 @@ mod tests {
 
                 let mut sessions = Sessions::new();
                 sessions
-                    .get_or_create(SESSION_KIND, || Ok(sess))
+                    .get_or_create(SESSION_KIND, || {
+                        Ok(BrowserSessionPool::single_default(sess))
+                    })
                     .expect("store mock session");
                 let err = if is_set {
                     run_set_clipboard(&json!({ "text": "secret" }), &mut sessions)
@@ -18862,7 +19857,9 @@ mod tests {
 
             let mut sessions = Sessions::new();
             sessions
-                .get_or_create(SESSION_KIND, || Ok(sess))
+                .get_or_create(SESSION_KIND, || {
+                    Ok(BrowserSessionPool::single_default(sess))
+                })
                 .expect("store mock session");
             let err = if is_set {
                 run_set_clipboard(&json!({ "text": "abc" }), &mut sessions)
@@ -19126,6 +20123,376 @@ mod tests {
         sess2.origin = None;
         drop(sess2);
         let _ = server2.join();
+    }
+
+    #[test]
+    fn browser_open_context_incognito_and_context_steps_validation() {
+        assert!(
+            validate_open(
+                &json!({ "url": "http://127.0.0.1/", "context": "reg_1", "incognito": true })
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_open(&json!({
+                "url": "http://127.0.0.1/",
+                "context": "platform-a",
+                "connect": "http://127.0.0.1:9222",
+                "incognito": true
+            }))
+            .is_ok()
+        );
+        assert!(
+            validate_open(&json!({
+                "url": "http://127.0.0.1/",
+                "profile": "saved_user",
+                "incognito": false
+            }))
+            .is_ok()
+        );
+
+        for bad_open in [
+            json!({ "url": "http://127.0.0.1/", "context": "" }),
+            json!({ "url": "http://127.0.0.1/", "context": "bad/name" }),
+            json!({ "url": "http://127.0.0.1/", "context": "has space" }),
+            json!({ "url": "http://127.0.0.1/", "context": Value::Null }),
+            json!({ "url": "http://127.0.0.1/", "incognito": Value::Null }),
+            json!({ "url": "http://127.0.0.1/", "profile": "saved_user", "incognito": true }),
+        ] {
+            assert!(
+                validate_open(&bad_open).is_err(),
+                "validate_open must reject {bad_open}"
+            );
+        }
+
+        assert!(validate_switch_context(&json!({ "context": "reg" })).is_ok());
+        for bad_switch in [
+            json!({}),
+            json!({ "context": "" }),
+            json!({ "context": "bad/ctx" }),
+            json!({ "context": Value::Null }),
+            json!({ "context": "reg", "extra": true }),
+        ] {
+            assert!(
+                validate_switch_context(&bad_switch).is_err(),
+                "validate_switch_context must reject {bad_switch}"
+            );
+        }
+
+        assert!(validate_close_context(&json!({})).is_ok());
+        assert!(validate_close_context(&json!({ "context": "reg" })).is_ok());
+        for bad_close in [
+            json!({ "context": "" }),
+            json!({ "context": "bad/ctx" }),
+            json!({ "context": Value::Null }),
+            json!({ "context": "reg", "extra": 1 }),
+        ] {
+            assert!(
+                validate_close_context(&bad_close).is_err(),
+                "validate_close_context must reject {bad_close}"
+            );
+        }
+    }
+
+    #[test]
+    fn incognito_connect_creates_and_disposes_cdp_browser_context_and_detached_disposal() {
+        use std::sync::Arc;
+        let saw_create_ctx = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_create_target_ctx = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_close_target = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_dispose_ctx = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let c_create = Arc::clone(&saw_create_ctx);
+        let c_target = Arc::clone(&saw_create_target_ctx);
+        let c_close = Arc::clone(&saw_close_target);
+        let c_dispose = Arc::clone(&saw_dispose_ctx);
+
+        let (ws_url, server) = spawn_mock_cdp(move |mut socket| {
+            loop {
+                match socket.read() {
+                    Ok(tungstenite::Message::Text(frame)) => {
+                        let cmd: Value = serde_json::from_str(frame.as_str()).expect("valid json");
+                        let id = cmd["id"].clone();
+                        let method = cmd["method"].as_str().unwrap_or("");
+                        let reply = match method {
+                            "Target.createBrowserContext" => {
+                                c_create.store(true, std::sync::atomic::Ordering::SeqCst);
+                                json!({ "id": id, "result": { "browserContextId": "bc-incognito-1" } })
+                            }
+                            "Target.createTarget" => {
+                                if cmd["params"]["browserContextId"] == "bc-incognito-1" {
+                                    c_target.store(true, std::sync::atomic::Ordering::SeqCst);
+                                }
+                                json!({ "id": id, "result": { "targetId": "t-incog-1" } })
+                            }
+                            "Target.attachToTarget" => {
+                                json!({ "id": id, "result": { "sessionId": "s-incog-1" } })
+                            }
+                            "Page.enable"
+                            | "Runtime.enable"
+                            | "Network.enable"
+                            | "Target.setDiscoverTargets" => {
+                                json!({ "id": id, "result": {} })
+                            }
+                            "Target.getTargets" => {
+                                json!({
+                                    "id": id,
+                                    "result": {
+                                        "targetInfos": [{
+                                            "targetId": "t-incog-1",
+                                            "type": "page",
+                                            "url": "about:blank",
+                                            "title": ""
+                                        }]
+                                    }
+                                })
+                            }
+                            "Target.closeTarget" => {
+                                c_close.store(true, std::sync::atomic::Ordering::SeqCst);
+                                json!({ "id": id, "result": { "success": true } })
+                            }
+                            "Target.disposeBrowserContext" => {
+                                assert_eq!(cmd["params"]["browserContextId"], "bc-incognito-1");
+                                assert!(
+                                    c_close.load(std::sync::atomic::Ordering::SeqCst),
+                                    "Target.closeTarget must run before Target.disposeBrowserContext"
+                                );
+                                c_dispose.store(true, std::sync::atomic::Ordering::SeqCst);
+                                json!({ "id": id, "result": {} })
+                            }
+                            other => panic!("unexpected CDP method in incognito mock: {other}"),
+                        };
+                        socket
+                            .send(tungstenite::Message::text(reply.to_string()))
+                            .expect("send mock reply");
+                    }
+                    Ok(tungstenite::Message::Close(_)) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let deadline = Deadline::after(Duration::from_secs(3));
+        let mut conn = Connection::connect(&ws_url, deadline).expect("connect mock cdp");
+        let bc_id = create_browser_context(&mut conn, deadline).expect("createBrowserContext");
+        assert_eq!(bc_id, "bc-incognito-1");
+        let (page, target_id) =
+            attach_in_context(&mut conn, Some(&bc_id), deadline).expect("attach in context");
+        assert_eq!(target_id, "t-incog-1");
+        assert_eq!(page, "s-incog-1");
+
+        let mut sess = mock_session(conn, &target_id, &page);
+        sess.incognito = true;
+        sess.browser_context_id = Some(bc_id.clone());
+        sess.close().expect("close incognito connected session");
+        server.join().expect("mock server thread join");
+
+        assert!(saw_create_ctx.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(saw_create_target_ctx.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(saw_close_target.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(saw_dispose_ctx.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Verify detached connected incognito handle disposal also invokes dispose_context.
+        let temp_root = std::env::temp_dir();
+        let detached = json!({
+            "mode": "connected",
+            "websocket_url": "ws://127.0.0.1:9222/devtools/browser/mock",
+            "target_id": "t-incog-1",
+            "port": 9222,
+            "pid": null,
+            "profile": null,
+            "profile_name": null,
+            "incognito": true,
+            "browser_context_id": "bc-incognito-1",
+            "headless": true,
+            "width": 1280,
+            "height": 800,
+            "connect": "http://127.0.0.1:9222",
+            "testid_attribute": "data-testid",
+            "tabs": ["t-incog-1"]
+        });
+        let mut disposed_contexts = Vec::new();
+        let mut closed_targets = Vec::new();
+        dispose_handle_with_context(
+            &detached,
+            &temp_root,
+            |_| {},
+            |_| true,
+            |_, _, _| Ok(false),
+            |_, _| {},
+            |_, tid, _| closed_targets.push(tid.to_string()),
+            |_, cid, _| disposed_contexts.push(cid.to_string()),
+            |_, _, _| Ok(()),
+        )
+        .expect("dispose connected incognito handle");
+        assert_eq!(closed_targets, vec!["t-incog-1".to_string()]);
+        assert_eq!(disposed_contexts, vec!["bc-incognito-1".to_string()]);
+
+        // Empty browser_context_id must fail closed during handle validation.
+        let mut bad = detached.clone();
+        bad["browser_context_id"] = json!("   ");
+        let parsed_bad: DetachedBrowserHandle = serde_json::from_value(bad).expect("deserialize");
+        assert!(validate_detached_handle(&parsed_bad, &temp_root).is_err());
+    }
+
+    #[test]
+    fn browser_session_pool_switches_closes_collects_evidence_detaches_and_observes_network() {
+        use std::sync::Arc;
+        let spawn_context_cdp = |url: &'static str, title: &'static str, html: &'static str| {
+            let png_b64 = crate::report::base64_encode(b"\x89PNG\r\n\x1a\nfake");
+            let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let closed_flag = Arc::clone(&closed);
+            let (ws_url, handle) = spawn_mock_cdp(move |mut socket| {
+                loop {
+                    match socket.read() {
+                        Ok(tungstenite::Message::Text(frame)) => {
+                            let cmd: Value =
+                                serde_json::from_str(frame.as_str()).expect("valid json");
+                            let id = cmd["id"].clone();
+                            let method = cmd["method"].as_str().unwrap_or("");
+                            let reply = match method {
+                                "Runtime.evaluate" => {
+                                    let expr = cmd["params"]["expression"].as_str().unwrap_or("");
+                                    if expr == "location.href" {
+                                        json!({ "id": id, "result": { "result": { "value": url } } })
+                                    } else if expr == "document.title" {
+                                        json!({ "id": id, "result": { "result": { "value": title } } })
+                                    } else if expr == "document.documentElement.outerHTML" {
+                                        json!({ "id": id, "result": { "result": { "value": html } } })
+                                    } else {
+                                        json!({ "id": id, "result": { "result": { "value": { "ok": true } } } })
+                                    }
+                                }
+                                "Page.captureScreenshot" => {
+                                    json!({ "id": id, "result": { "data": png_b64 } })
+                                }
+                                "Target.closeTarget" => {
+                                    closed_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    json!({ "id": id, "result": { "success": true } })
+                                }
+                                other => panic!("unexpected mock CDP call: {other}"),
+                            };
+                            socket
+                                .send(tungstenite::Message::text(reply.to_string()))
+                                .expect("send reply");
+                        }
+                        Ok(tungstenite::Message::Close(_)) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            });
+            (ws_url, handle, closed)
+        };
+
+        let (ws1, srv1, closed1) =
+            spawn_context_cdp("http://127.0.0.1/reg", "Reg Page", "<html>reg</html>");
+        let (ws2, srv2, closed2) = spawn_context_cdp(
+            "http://127.0.0.1/platform",
+            "Platform A",
+            "<html>platform</html>",
+        );
+
+        let conn1 =
+            Connection::connect(&ws1, Deadline::after(Duration::from_secs(2))).expect("conn1");
+        let conn2 =
+            Connection::connect(&ws2, Deadline::after(Duration::from_secs(2))).expect("conn2");
+        let mut s1 = mock_session(conn1, "t-reg", "s-reg");
+        s1.incognito = true;
+        s1.connect = None;
+        s1.origin = Some(Origin::Connected);
+        let mut s2 = mock_session(conn2, "t-plat", "s-plat");
+        s2.connect = Some("http://127.0.0.1:9222".to_string());
+        s2.origin = Some(Origin::Connected);
+
+        let mut pool = BrowserSessionPool::new();
+        pool.insert_and_activate("reg".to_string(), s1);
+        pool.insert_and_activate("platform_a".to_string(), s2);
+
+        // Local-only propagates if ANY open context uses `connect`.
+        assert!(pool.local_only_reason().is_some());
+
+        // Multi-context failure evidence uses deterministic `context-<name>-*` filenames for ALL open contexts.
+        let ev = pool.evidence().expect("collect multi-context evidence");
+        let ev_names: Vec<&str> = ev.iter().map(Evidence::name).collect();
+        assert_eq!(
+            ev_names,
+            vec![
+                "context-reg-screenshot.png",
+                "context-reg-dom.html",
+                "context-platform_a-screenshot.png",
+                "context-platform_a-dom.html",
+            ]
+        );
+
+        let mut sessions = Sessions::new();
+        sessions
+            .get_or_create(SESSION_KIND, || Ok(pool))
+            .expect("insert pool");
+
+        // Switch from `platform_a` to `reg` returns live `{ context, url, title }`.
+        let switched =
+            run_switch_context(&json!({ "context": "reg" }), &mut sessions).expect("switch to reg");
+        assert_eq!(
+            switched,
+            json!({ "context": "reg", "url": "http://127.0.0.1/reg", "title": "Reg Page" })
+        );
+
+        // Unknown context reports open context names.
+        let missing_err = run_switch_context(&json!({ "context": "ghost" }), &mut sessions)
+            .expect_err("unknown context rejected");
+        let missing_msg = step_error_text(missing_err);
+        assert!(
+            missing_msg.contains("reg") && missing_msg.contains("platform_a"),
+            "error must list open contexts: {missing_msg}"
+        );
+
+        // Network observer with explicit `context: platform_a` observes `platform_a` even while `reg` is active.
+        let mut reg = Registry::new();
+        network::register(&mut reg).expect("register network observer");
+        let def = reg
+            .observer(network::OBSERVER_NAME)
+            .expect("network observer registered");
+        let mut obs_plat = def
+            .create(&json!({ "context": "platform_a" }))
+            .expect("create obs");
+        let mut obs_missing = def
+            .create(&json!({ "context": "not_open" }))
+            .expect("create obs");
+        obs_plat.start(&mut sessions).expect("start plat obs");
+        obs_missing.start(&mut sessions).expect("start missing obs");
+        let plat_res = obs_plat.collect(&mut sessions).expect("collect plat obs");
+        assert_eq!(plat_res["requests"], json!([]));
+        let miss_res = obs_missing
+            .collect(&mut sessions)
+            .expect("collect missing obs");
+        assert_eq!(miss_res["requests"], json!([]));
+
+        // Closing active context `reg` closes it and falls back active_context to `platform_a`.
+        let closed = run_close_context(&json!({}), &mut sessions).expect("close active reg");
+        assert_eq!(
+            closed,
+            json!({ "closed": "reg", "active_context": "platform_a" })
+        );
+        assert!(closed1.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!closed2.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Detaching remaining non-default named context emits `browser-pool/v1` handle.
+        let pool_ref = sessions
+            .get::<BrowserSessionPool>(SESSION_KIND)
+            .expect("get pool")
+            .expect("pool exists");
+        let detached = pool_ref
+            .detach()
+            .expect("detach pool")
+            .expect("handle present");
+        assert_eq!(detached["schema"], BROWSER_POOL_HANDLE_SCHEMA);
+        assert_eq!(detached["active_context"], "platform_a");
+        assert!(detached["contexts"].get("platform_a").is_some());
+        assert!(detached["contexts"].get("reg").is_none());
+
+        drop(sessions);
+        srv1.join().expect("srv1 join");
+        srv2.join().expect("srv2 join");
     }
 }
 

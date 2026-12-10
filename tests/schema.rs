@@ -418,6 +418,8 @@ fn valid_arguments(step: &str) -> Value {
         }
         "browser.save_state" => json!({"path": "state.json"}),
         "browser.switch_tab" => json!({}),
+        "browser.switch_context" => json!({"context": "reg"}),
+        "browser.close_context" => json!({}),
         "browser.scroll" => json!({"css": "#list", "delta_y": 200}),
         "browser.hover" => json!({"css": "#name"}),
         "browser.drag" => json!({"from": {"css": "#source"}, "to": {"css": "#target"}}),
@@ -2224,6 +2226,70 @@ fn suite_file_and_lifecycle_hooks_schema_agrees_with_parser() {
         assert!(
             !validator.is_valid(&bad),
             "schema must reject invalid suite/hook document: {bad}"
+        );
+    }
+}
+
+#[cfg(feature = "browser")]
+#[test]
+fn browser_multi_context_and_incognito_schema_match_validate() {
+    let validator = validator(schema());
+    let valid_cases = [
+        json!({
+            "name": "Multi-context and incognito",
+            "observe": {
+                "active_net": { "browser.network": {} },
+                "plat_net": { "browser.network": { "context": "platform_a" } }
+            },
+            "steps": [
+                { "browser.open": { "context": "reg", "incognito": true, "url": "http://127.0.0.1/reg" } },
+                { "browser.open": { "context": "platform_a", "connect": "http://127.0.0.1:9222", "incognito": true, "url": "http://127.0.0.1/a" } },
+                { "browser.switch_context": { "context": "reg" } },
+                { "browser.close_context": { "context": "reg" } },
+                { "browser.close_context": {} }
+            ]
+        }),
+        json!({
+            "name": "Profile with explicit incognito false",
+            "steps": [
+                { "browser.open": { "context": "saved", "profile": "acct1", "incognito": false, "url": "http://127.0.0.1/" } }
+            ]
+        }),
+    ];
+    for valid in valid_cases {
+        assert!(
+            validator.is_valid(&valid),
+            "schema must accept valid multi-context case: {valid}"
+        );
+    }
+
+    let invalid_cases = [
+        json!({
+            "name": "profile + incognito true",
+            "steps": [{ "browser.open": { "url": "http://127.0.0.1/", "profile": "acct1", "incognito": true } }]
+        }),
+        json!({
+            "name": "bad context name in open",
+            "steps": [{ "browser.open": { "url": "http://127.0.0.1/", "context": "bad/name" } }]
+        }),
+        json!({
+            "name": "missing context in switch_context",
+            "steps": [{ "browser.switch_context": {} }]
+        }),
+        json!({
+            "name": "bad context in close_context",
+            "steps": [{ "browser.close_context": { "context": "bad name" } }]
+        }),
+        json!({
+            "name": "bad context in browser.network",
+            "observe": { "net": { "browser.network": { "context": "bad/ctx" } } },
+            "steps": [{ "browser.open": { "url": "http://127.0.0.1/" } }]
+        }),
+    ];
+    for bad in invalid_cases {
+        assert!(
+            !validator.is_valid(&bad),
+            "schema must reject invalid multi-context case: {bad}"
         );
     }
 }

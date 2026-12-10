@@ -1162,6 +1162,7 @@ fn preview_driver_kind(action: &str) -> Option<&'static str> {
         | "browser.wait"
         | "browser.set_cookies"
         | "browser.switch_tab"
+        | "browser.switch_context"
         | "browser.scroll"
         | "browser.hover"
         | "browser.drag" => Some("browser"),
