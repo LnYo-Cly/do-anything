@@ -24,6 +24,8 @@ pub mod report;
 pub mod run_ai;
 pub mod sdk;
 pub mod session;
+#[cfg(feature = "live-preview")]
+pub mod studio;
 pub mod update;
 pub mod workspace;
 

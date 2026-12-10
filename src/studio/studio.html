@@ -1,0 +1,1289 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>da studio — 可视化 RPA 工作台</title>
+<style>
+  :root {
+    --bg: #f8fafc;
+    --surface: #ffffff;
+    --surface-2: #f1f5f9;
+    --border: #e2e8f0;
+    --text: #0f172a;
+    --muted: #64748b;
+    --primary: #2563eb;
+    --primary-hover: #1d4ed8;
+    --danger: #dc2626;
+    --danger-bg: #fef2f2;
+    --success: #16a34a;
+    --success-bg: #f0fdf4;
+    --warn: #d97706;
+    --warn-bg: #fffbeb;
+    --radius: 10px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  header.topbar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 20px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 700;
+    font-size: 16px;
+  }
+  .brand-badge {
+    background: var(--primary);
+    color: #fff;
+    padding: 2px 8px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-family: var(--mono);
+  }
+  nav.steps-nav {
+    display: flex;
+    gap: 6px;
+    background: var(--surface-2);
+    padding: 4px;
+    border-radius: 999px;
+  }
+  nav.steps-nav button {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    padding: 6px 14px;
+    border-radius: 999px;
+    font-weight: 600;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  nav.steps-nav button.active {
+    background: var(--surface);
+    color: var(--primary);
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1);
+  }
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--surface-2);
+    color: var(--muted);
+  }
+  .pill.rec { background: var(--danger-bg); color: var(--danger); }
+  .pill.paused { background: var(--warn-bg); color: var(--warn); }
+  .pill.ok { background: var(--success-bg); color: var(--success); }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  main {
+    max-width: 1360px;
+    margin: 0 auto;
+    padding: 20px;
+  }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px;
+    margin-bottom: 16px;
+  }
+  .card h2 {
+    margin: 0 0 12px 0;
+    font-size: 15px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .muted { color: var(--muted); font-size: 13px; }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 14px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    font-weight: 600;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .btn:hover:not(:disabled) { background: var(--surface-2); }
+  .btn:disabled { opacity: 0.48; cursor: not-allowed; }
+  .btn-primary {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #fff;
+  }
+  .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
+  .btn-danger {
+    background: var(--danger);
+    border-color: var(--danger);
+    color: #fff;
+  }
+  .btn-danger:hover:not(:disabled) { background: #b91c1c; }
+  .btn-sm { padding: 4px 9px; font-size: 12px; border-radius: 6px; }
+  input[type="text"], input[type="url"], select, textarea {
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 10px;
+    font-size: 13px;
+    color: var(--text);
+    background: var(--surface);
+    font-family: inherit;
+  }
+  input[type="text"]:focus, input[type="url"]:focus, select:focus, textarea:focus {
+    outline: 2px solid rgba(37, 99, 235, 0.25);
+    border-color: var(--primary);
+  }
+  .ctx-row {
+    display: grid;
+    grid-template-columns: 120px 175px 1fr 180px auto;
+    gap: 8px;
+    align-items: center;
+    padding: 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    margin-bottom: 8px;
+    background: var(--bg);
+  }
+  @media (max-width: 900px) {
+    .ctx-row { grid-template-columns: 1fr; }
+    .split-grid { grid-template-columns: 1fr !important; }
+  }
+  .preset-bar {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .form-row {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    align-items: center;
+    margin-top: 10px;
+  }
+  .live-feed {
+    max-height: 260px;
+    overflow-y: auto;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px;
+    background: var(--bg);
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .live-item {
+    padding: 5px 8px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+  .live-item:last-child { border-bottom: none; }
+  .split-grid {
+    display: grid;
+    grid-template-columns: 1.55fr 1fr;
+    gap: 16px;
+    align-items: start;
+  }
+  .step-card {
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 12px;
+    margin-bottom: 10px;
+    background: var(--surface);
+  }
+  .step-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .step-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .step-idx {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    background: var(--surface-2);
+    color: var(--text);
+    font-weight: 700;
+    font-size: 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .badge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: #eff6ff;
+    color: var(--primary);
+  }
+  .badge.secret { background: var(--warn-bg); color: var(--warn); }
+  .badge.save { background: var(--success-bg); color: var(--success); }
+  .badge.action { background: var(--surface-2); color: var(--muted); font-family: var(--mono); }
+  .step-fields {
+    display: grid;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .field-line {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .field-line label {
+    font-size: 12px;
+    font-family: var(--mono);
+    color: var(--muted);
+    min-width: 56px;
+  }
+  .field-line input { flex: 1; min-width: 180px; }
+  .yaml-editor {
+    width: 100%;
+    min-height: 460px;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.55;
+    padding: 12px;
+    resize: vertical;
+  }
+  .preflight-box {
+    padding: 10px 12px;
+    border-radius: 8px;
+    font-size: 13px;
+    margin-bottom: 12px;
+  }
+  .preflight-box.ok { background: var(--success-bg); color: var(--success); border: 1px solid #bbf7d0; }
+  .preflight-box.err { background: var(--danger-bg); color: var(--danger); border: 1px solid #fecaca; }
+  .dropzone {
+    border: 2px dashed var(--border);
+    border-radius: 9px;
+    padding: 18px;
+    text-align: center;
+    cursor: pointer;
+    background: var(--bg);
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .dropzone.over { border-color: var(--primary); background: #eff6ff; }
+  table.data-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+    margin-top: 10px;
+  }
+  table.data-table th, table.data-table td {
+    border: 1px solid var(--border);
+    padding: 6px 8px;
+    text-align: left;
+    max-width: 160px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  table.data-table th { background: var(--surface-2); font-weight: 600; }
+  .cmd-box {
+    background: #0f172a;
+    color: #e2e8f0;
+    padding: 12px 14px;
+    border-radius: 8px;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+  .toast {
+    position: fixed;
+    bottom: 18px;
+    right: 18px;
+    z-index: 40;
+    padding: 10px 14px;
+    border-radius: 8px;
+    background: #0f172a;
+    color: #fff;
+    font-size: 13px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
+    display: none;
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-badge">da</span>
+    <span>RPA Studio 工作台</span>
+  </div>
+  <nav class="steps-nav" id="stepsNav">
+    <button type="button" class="active" data-tab="record">① 录制流程</button>
+    <button type="button" data-tab="edit">② 编辑与绑表</button>
+    <button type="button" data-tab="optimize">③ AI 优化</button>
+    <button type="button" data-tab="run">④ 批量运行</button>
+  </nav>
+  <div class="topbar-right">
+    <select id="fileSelect" title="切换工作区 YAML 文件"></select>
+    <button type="button" class="btn btn-sm" id="saveBtn">保存 YAML</button>
+    <span class="pill" id="statusPill"><span class="dot"></span><span id="statusText">连接中...</span></span>
+  </div>
+</header>
+
+<main>
+  <!-- TAB 1: RECORD -->
+  <section class="tab-panel active" id="tab-record">
+    <div class="card">
+      <h2>
+        <span>浏览器多窗口 / 隐私上下文配置</span>
+        <span class="muted" id="capBadge"></span>
+      </h2>
+      <p class="muted" style="margin-top:0">
+        添加本次流程需要用到的窗口。录制启动后，每个浏览器页面右上角都会出现<strong>悬浮控制条</strong>（支持 <code>取文本</code>、<code>取网址</code>、<code>暂停</code>、<code>结束</code>，点击悬浮条绝不会被误录）。
+      </p>
+      <div class="preset-bar">
+        <button type="button" class="btn btn-sm" id="addIncognitoBtn">+ 隐私窗口（无痕注册）</button>
+        <button type="button" class="btn btn-sm" id="addProfileBtn">+ 记住登录态窗口（A/B 平台）</button>
+        <button type="button" class="btn btn-sm" id="addConnectBtn">+ 连接已有浏览器（CDP / 扩展）</button>
+        <button type="button" class="btn btn-sm" id="addPlainBtn">+ 普通窗口</button>
+      </div>
+      <div id="contextList"></div>
+      <div class="form-row">
+        <label>输出文件：<input type="text" id="recOutPath" value="flow.yaml" style="width:180px" /></label>
+        <label>用例名：<input type="text" id="recCaseName" placeholder="自动取文件名" style="width:180px" /></label>
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+          <input type="checkbox" id="recCaptureNet" checked />
+          同步抓取脱敏网络请求（供 AI 优化）
+        </label>
+        <input type="text" id="recNetPath" value="network.jsonl" style="width:150px" />
+      </div>
+      <div class="form-row" style="margin-top:14px">
+        <button type="button" class="btn btn-primary" id="startRecBtn">● 开始录制</button>
+        <button type="button" class="btn" id="pauseRecBtn" disabled>暂停录制</button>
+        <button type="button" class="btn btn-danger" id="stopRecBtn" disabled>■ 停止并生成步骤</button>
+        <span class="muted" id="recStats"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>
+        <span>实时录制步骤流</span>
+        <span class="muted" id="recFeedHint">开始录制后，操作步骤将实时显示在这里</span>
+      </h2>
+      <div class="live-feed" id="liveFeed">
+        <div class="muted" style="padding:12px;text-align:center">暂无录制步骤</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: EDIT & BIND DATA -->
+  <section class="tab-panel" id="tab-edit">
+    <div class="split-grid">
+      <div>
+        <div class="card">
+          <h2>
+            <span>流程步骤（标准 YAML 真相源）</span>
+            <span style="display:flex;gap:6px">
+              <button type="button" class="btn btn-sm btn-primary" id="modeCardsBtn">卡片视图</button>
+              <button type="button" class="btn btn-sm" id="modeYamlBtn">YAML 源码</button>
+            </span>
+          </h2>
+          <div id="preflightBox" class="preflight-box ok">校验状态：等待加载</div>
+
+          <div id="cardsContainer">
+            <div class="form-row" style="margin-top:0;margin-bottom:12px">
+              <label style="flex:1">流程名称：<input type="text" id="flowNameInput" style="width:calc(100% - 80px)" /></label>
+              <button type="button" class="btn btn-sm" id="addVarBtn">+ 新增变量</button>
+            </div>
+            <div id="varsBox" style="margin-bottom:12px"></div>
+            <div id="stepsList"></div>
+          </div>
+
+          <div id="yamlContainer" style="display:none">
+            <textarea id="yamlTextarea" class="yaml-editor" spellcheck="false"></textarea>
+            <div class="form-row">
+              <button type="button" class="btn btn-sm btn-primary" id="applyYamlBtn">同步源码到卡片并校验</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="card">
+          <h2><span>表格数据（CSV / JSONL）预览与列绑定</span></h2>
+          <div class="dropzone" id="dataDropzone">
+            <strong>拖拽 CSV / JSONL 文件到这里</strong>
+            <div class="muted">或点击选择本地文件（敏感列自动识别并以 *** 脱敏预览）</div>
+            <input type="file" id="dataFileInput" accept=".csv,.jsonl,.yaml,.yml" style="display:none" />
+          </div>
+          <div class="form-row">
+            <select id="workspaceDataSelect" style="flex:1"></select>
+            <button type="button" class="btn btn-sm" id="loadWsDataBtn">加载工作区数据</button>
+          </div>
+          <label style="display:inline-flex;align-items:center;gap:6px;margin-top:8px;font-size:12px;color:var(--muted)">
+            <input type="checkbox" id="saveUploadedData" checked />
+            上传时同步保存到工作区目录（方便直接批量执行）
+          </label>
+          <div id="dataSummary" style="margin-top:12px"></div>
+          <div id="dataColumnsBox" style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px"></div>
+          <div style="overflow-x:auto" id="dataTableWrap"></div>
+          <div id="batchBindControls" style="display:none;margin-top:12px;border-top:1px solid var(--border);padding-top:10px">
+            <div class="form-row" style="margin-top:0">
+              <label style="flex:1">唯一键列（<code>--row-key</code>）：
+                <select id="rowKeySelect" style="width:100%;margin-top:4px"></select>
+              </label>
+            </div>
+            <div class="form-row">
+              <label style="flex:1">导出变量（<code>--export-vars</code>，逗号分隔）：
+                <input type="text" id="exportVarsInput" placeholder="例如 auth_url" style="width:100%;margin-top:4px" />
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: AI OPTIMIZE (PHASE S2 READY) -->
+  <section class="tab-panel" id="tab-optimize">
+    <div class="card">
+      <h2><span>③ 离线 AI 流程优化（`da optimize`）</span><span class="badge">Phase S2 将升级为页内 Diff 审核</span></h2>
+      <p class="muted">
+        当前流程与脱敏抓包已按标准格式就绪。你可以直接复制下面命令在终端运行离线优化（默认 Tier 1 干跑预览 Diff 且零实时副作用）：
+      </p>
+      <div class="cmd-box" id="optimizeCmdPreview"></div>
+      <div class="form-row">
+        <button type="button" class="btn btn-primary btn-sm" id="copyOptCmdBtn">复制优化命令</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: BATCH RUN (PHASE S2 READY) -->
+  <section class="tab-panel" id="tab-run">
+    <div class="card">
+      <h2><span>④ 零 Token 批量运行与断点续跑（`da run --data`）</span><span class="badge">Phase S2 将升级为实时进度看板</span></h2>
+      <p class="muted">
+        当前工作台保存的标准 YAML 与绑定的 CSV/JSONL 已 100% 兼容 <code>da run</code> 零 Token 批量引擎，可直接复制运行：
+      </p>
+      <div class="cmd-box" id="runCmdPreview"></div>
+      <div class="form-row">
+        <button type="button" class="btn btn-primary btn-sm" id="copyRunCmdBtn">复制批量运行命令</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  var token = '';
+  var hash = String(window.location.hash || '');
+  var m = hash.match(/token=([a-fA-F0-9]+)/);
+  if (m) {
+    token = m[1];
+    try { history.replaceState(null, '', window.location.pathname + window.location.search); } catch (e) {}
+  }
+
+  var state = {
+    status: 'idle',
+    paused: false,
+    activeFile: 'flow.yaml',
+    networkPath: '',
+    yaml: '',
+    doc: null,
+    preflight: { ok: true, errors: [], unset_env_vars: [] },
+    dataset: null,
+    contexts: [
+      { name: 'reg', mode: 'incognito', url: 'https://example.com/register', profile: '', connect: '' },
+      { name: 'auth', mode: 'profile', url: 'https://example.com/auth', profile: 'browser-a', connect: '' }
+    ]
+  };
+
+  function toast(msg) {
+    var el = document.getElementById('toast');
+    el.textContent = msg;
+    el.style.display = 'block';
+    clearTimeout(toast._t);
+    toast._t = setTimeout(function () { el.style.display = 'none'; }, 2800);
+  }
+
+  function api(method, path, body) {
+    var opts = {
+      method: method,
+      headers: { 'Authorization': 'Bearer ' + token }
+    };
+    if (body !== undefined) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
+    return fetch(path, opts).then(function (resp) {
+      return resp.json().then(function (data) {
+        if (!resp.ok && data && data.error) {
+          throw new Error(data.error);
+        }
+        return data;
+      });
+    });
+  }
+
+  function switchTab(name) {
+    document.querySelectorAll('#stepsNav button').forEach(function (btn) {
+      btn.classList.toggle('active', btn.dataset.tab === name);
+    });
+    document.querySelectorAll('.tab-panel').forEach(function (sec) {
+      sec.classList.toggle('active', sec.id === 'tab-' + name);
+    });
+    refreshCliPreviews();
+  }
+
+  document.querySelectorAll('#stepsNav button').forEach(function (btn) {
+    btn.addEventListener('click', function () { switchTab(btn.dataset.tab); });
+  });
+
+  function updateStatusPill() {
+    var pill = document.getElementById('statusPill');
+    var txt = document.getElementById('statusText');
+    pill.className = 'pill';
+    if (state.status === 'recording') {
+      if (state.paused) {
+        pill.classList.add('paused');
+        txt.textContent = '已暂停录制';
+      } else {
+        pill.classList.add('rec');
+        txt.textContent = '录制中';
+      }
+    } else {
+      pill.classList.add('ok');
+      txt.textContent = '就绪';
+    }
+    document.getElementById('startRecBtn').disabled = state.status !== 'idle';
+    document.getElementById('pauseRecBtn').disabled = state.status !== 'recording';
+    document.getElementById('pauseRecBtn').textContent = state.paused ? '▶ 继续录制' : '⏸ 暂停录制';
+    document.getElementById('stopRecBtn').disabled = state.status !== 'recording';
+  }
+
+  function renderContexts() {
+    var wrap = document.getElementById('contextList');
+    wrap.innerHTML = '';
+    state.contexts.forEach(function (ctx, idx) {
+      var row = document.createElement('div');
+      row.className = 'ctx-row';
+
+      var nameIn = document.createElement('input');
+      nameIn.type = 'text';
+      nameIn.value = ctx.name;
+      nameIn.placeholder = '上下文名';
+      nameIn.addEventListener('input', function () { ctx.name = nameIn.value; });
+
+      var modeSel = document.createElement('select');
+      [
+        ['incognito', '隐私窗口（无痕）'],
+        ['profile', '记住登录态（Profile）'],
+        ['connect', '连接已有浏览器'],
+        ['connect+incognito', '连接浏览器+隐私窗'],
+        ['url', '普通临时窗口']
+      ].forEach(function (pair) {
+        var opt = document.createElement('option');
+        opt.value = pair[0];
+        opt.textContent = pair[1];
+        if (ctx.mode === pair[0]) opt.selected = true;
+        modeSel.appendChild(opt);
+      });
+      modeSel.addEventListener('change', function () {
+        ctx.mode = modeSel.value;
+        renderContexts();
+      });
+
+      var urlIn = document.createElement('input');
+      urlIn.type = 'url';
+      urlIn.value = ctx.url;
+      urlIn.placeholder = '起始网址 https://...';
+      urlIn.addEventListener('input', function () { ctx.url = urlIn.value; });
+
+      var extraIn = document.createElement('input');
+      extraIn.type = 'text';
+      if (ctx.mode === 'profile') {
+        extraIn.value = ctx.profile || '';
+        extraIn.placeholder = '账号配置名 (如 browser-a)';
+        extraIn.addEventListener('input', function () { ctx.profile = extraIn.value; });
+      } else if (ctx.mode === 'connect' || ctx.mode === 'connect+incognito') {
+        extraIn.value = ctx.connect || 'auto';
+        extraIn.placeholder = 'http://127.0.0.1:9222 或 auto';
+        extraIn.addEventListener('input', function () { ctx.connect = extraIn.value; });
+      } else {
+        extraIn.value = '';
+        extraIn.placeholder = '无需额外配置';
+        extraIn.disabled = true;
+      }
+
+      var rmBtn = document.createElement('button');
+      rmBtn.type = 'button';
+      rmBtn.className = 'btn btn-sm';
+      rmBtn.textContent = '移除';
+      rmBtn.disabled = state.contexts.length <= 1;
+      rmBtn.addEventListener('click', function () {
+        state.contexts.splice(idx, 1);
+        renderContexts();
+      });
+
+      row.appendChild(nameIn);
+      row.appendChild(modeSel);
+      row.appendChild(urlIn);
+      row.appendChild(extraIn);
+      row.appendChild(rmBtn);
+      wrap.appendChild(row);
+    });
+  }
+
+  document.getElementById('addIncognitoBtn').addEventListener('click', function () {
+    state.contexts.push({ name: 'reg_' + (state.contexts.length + 1), mode: 'incognito', url: 'https://example.com', profile: '', connect: '' });
+    renderContexts();
+  });
+  document.getElementById('addProfileBtn').addEventListener('click', function () {
+    state.contexts.push({ name: 'acc_' + (state.contexts.length + 1), mode: 'profile', url: 'https://example.com', profile: 'account-' + (state.contexts.length + 1), connect: '' });
+    renderContexts();
+  });
+  document.getElementById('addConnectBtn').addEventListener('click', function () {
+    state.contexts.push({ name: 'ext_' + (state.contexts.length + 1), mode: 'connect', url: 'https://example.com', profile: '', connect: 'auto' });
+    renderContexts();
+  });
+  document.getElementById('addPlainBtn').addEventListener('click', function () {
+    state.contexts.push({ name: 'win_' + (state.contexts.length + 1), mode: 'url', url: 'https://example.com', profile: '', connect: '' });
+    renderContexts();
+  });
+
+  function appendLiveStep(step) {
+    var feed = document.getElementById('liveFeed');
+    if (feed.querySelector('.muted')) feed.innerHTML = '';
+    var row = document.createElement('div');
+    row.className = 'live-item';
+    var badge = document.createElement('span');
+    badge.className = 'badge';
+    badge.textContent = '#' + step.index + ' · ' + step.context;
+    var text = document.createElement('span');
+    text.textContent = step.summary;
+    row.appendChild(badge);
+    row.appendChild(text);
+    feed.appendChild(row);
+    feed.scrollTop = feed.scrollHeight;
+  }
+
+  document.getElementById('startRecBtn').addEventListener('click', function () {
+    var payload = {
+      contexts: state.contexts.map(function (c) {
+        return {
+          name: c.name,
+          mode: c.mode,
+          url: c.url,
+          profile: c.mode === 'profile' ? c.profile : null,
+          connect: (c.mode === 'connect' || c.mode === 'connect+incognito') ? c.connect : null
+        };
+      }),
+      out_path: document.getElementById('recOutPath').value.trim() || state.activeFile,
+      case_name: document.getElementById('recCaseName').value.trim() || null,
+      capture_network: document.getElementById('recCaptureNet').checked
+        ? (document.getElementById('recNetPath').value.trim() || 'network.jsonl')
+        : null,
+      show_hud: true
+    };
+    document.getElementById('liveFeed').innerHTML = '<div class="muted" style="padding:12px;text-align:center">浏览器启动中，请稍候...</div>';
+    api('POST', '/api/record/start', payload).then(function (res) {
+      state.status = 'recording';
+      state.paused = false;
+      state.activeFile = res.out_path || state.activeFile;
+      updateStatusPill();
+      toast('录制已启动，可直接操作浏览器并使用页面右上角悬浮条');
+    }).catch(function (err) {
+      toast('启动录制失败: ' + err.message);
+    });
+  });
+
+  document.getElementById('pauseRecBtn').addEventListener('click', function () {
+    var route = state.paused ? '/api/record/resume' : '/api/record/pause';
+    api('POST', route, {}).then(function (res) {
+      state.paused = Boolean(res.paused);
+      updateStatusPill();
+    }).catch(function (err) { toast(err.message); });
+  });
+
+  document.getElementById('stopRecBtn').addEventListener('click', function () {
+    api('POST', '/api/record/stop', {}).then(function () {
+      toast('正在停止并生成步骤 YAML...');
+    }).catch(function (err) { toast(err.message); });
+  });
+
+  function renderPreflight() {
+    var box = document.getElementById('preflightBox');
+    var pf = state.preflight || { ok: true, errors: [], unset_env_vars: [] };
+    if (pf.ok) {
+      box.className = 'preflight-box ok';
+      var note = (pf.unset_env_vars && pf.unset_env_vars.length)
+        ? '（提示：检测到未设置的环境变量占位符：' + pf.unset_env_vars.join(', ') + '）'
+        : '';
+      box.textContent = '✓ da lint 预检通过' + note;
+    } else {
+      box.className = 'preflight-box err';
+      var msgs = (pf.errors || []).map(function (e) { return e.message; }).join('；');
+      box.textContent = '✗ 预检发现问题：' + (msgs || 'YAML 解析失败');
+    }
+  }
+
+  function syncDocToServer() {
+    if (!state.doc) return;
+    api('POST', '/api/flow/render', { document: state.doc }).then(function (res) {
+      if (res.yaml) {
+        state.yaml = res.yaml;
+        document.getElementById('yamlTextarea').value = res.yaml;
+      }
+      if (res.document) state.doc = res.document;
+      if (res.preflight) state.preflight = res.preflight;
+      renderPreflight();
+      renderFlowCards();
+      refreshCliPreviews();
+    }).catch(function (err) { toast('同步失败: ' + err.message); });
+  }
+
+  function renderFlowCards() {
+    if (!state.doc) return;
+    document.getElementById('flowNameInput').value = state.doc.name || '';
+
+    var varsBox = document.getElementById('varsBox');
+    varsBox.innerHTML = '';
+    var varKeys = Object.keys(state.doc.vars || {});
+    if (varKeys.length) {
+      varKeys.forEach(function (k) {
+        var line = document.createElement('div');
+        line.className = 'field-line';
+        line.style.marginBottom = '6px';
+        var lbl = document.createElement('label');
+        lbl.textContent = k;
+        var inp = document.createElement('input');
+        inp.type = 'text';
+        inp.value = state.doc.vars[k];
+        inp.addEventListener('change', function () {
+          state.doc.vars[k] = inp.value;
+          syncDocToServer();
+        });
+        var del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'btn btn-sm';
+        del.textContent = '删除';
+        del.addEventListener('click', function () {
+          delete state.doc.vars[k];
+          syncDocToServer();
+        });
+        line.appendChild(lbl);
+        line.appendChild(inp);
+        line.appendChild(del);
+        varsBox.appendChild(line);
+      });
+    }
+
+    var list = document.getElementById('stepsList');
+    list.innerHTML = '';
+    var cols = (state.dataset && state.dataset.columns) ? state.dataset.columns : [];
+    (state.doc.steps || []).forEach(function (step, idx) {
+      var card = document.createElement('div');
+      card.className = 'step-card';
+
+      var head = document.createElement('div');
+      head.className = 'step-head';
+      var meta = document.createElement('div');
+      meta.className = 'step-meta';
+
+      var num = document.createElement('span');
+      num.className = 'step-idx';
+      num.textContent = String(idx + 1);
+      var ctxBadge = document.createElement('span');
+      ctxBadge.className = 'badge';
+      ctxBadge.textContent = step.context_badge || '步骤';
+      var actBadge = document.createElement('span');
+      actBadge.className = 'badge action';
+      actBadge.textContent = step.action;
+      var sum = document.createElement('strong');
+      sum.textContent = step.summary || step.action;
+      meta.appendChild(num);
+      meta.appendChild(ctxBadge);
+      meta.appendChild(actBadge);
+      meta.appendChild(sum);
+
+      if (step.save && Object.keys(step.save).length) {
+        var sv = document.createElement('span');
+        sv.className = 'badge save';
+        sv.textContent = 'save: ' + Object.keys(step.save).join(', ');
+        meta.appendChild(sv);
+      }
+
+      var ops = document.createElement('div');
+      ops.style.display = 'flex';
+      ops.style.gap = '4px';
+
+      var up = document.createElement('button');
+      up.type = 'button';
+      up.className = 'btn btn-sm';
+      up.textContent = '↑';
+      up.disabled = idx === 0;
+      up.addEventListener('click', function () {
+        var tmp = state.doc.steps[idx - 1];
+        state.doc.steps[idx - 1] = state.doc.steps[idx];
+        state.doc.steps[idx] = tmp;
+        syncDocToServer();
+      });
+
+      var down = document.createElement('button');
+      down.type = 'button';
+      down.className = 'btn btn-sm';
+      down.textContent = '↓';
+      down.disabled = idx === state.doc.steps.length - 1;
+      down.addEventListener('click', function () {
+        var tmp = state.doc.steps[idx + 1];
+        state.doc.steps[idx + 1] = state.doc.steps[idx];
+        state.doc.steps[idx] = tmp;
+        syncDocToServer();
+      });
+
+      var rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'btn btn-sm';
+      rm.textContent = '删除';
+      rm.addEventListener('click', function () {
+        state.doc.steps.splice(idx, 1);
+        syncDocToServer();
+      });
+
+      ops.appendChild(up);
+      ops.appendChild(down);
+      ops.appendChild(rm);
+      head.appendChild(meta);
+      head.appendChild(ops);
+      card.appendChild(head);
+
+      var fields = step.bindable_fields || [];
+      if (fields.length && step.args && typeof step.args === 'object') {
+        var fWrap = document.createElement('div');
+        fWrap.className = 'step-fields';
+        fields.forEach(function (field) {
+          var line = document.createElement('div');
+          line.className = 'field-line';
+          var lbl = document.createElement('label');
+          lbl.textContent = field;
+          var inp = document.createElement('input');
+          inp.type = 'text';
+          inp.value = String(step.args[field] === undefined ? '' : step.args[field]);
+          inp.addEventListener('change', function () {
+            step.args[field] = inp.value;
+            syncDocToServer();
+          });
+          line.appendChild(lbl);
+          line.appendChild(inp);
+
+          if (cols.length) {
+            var bindSel = document.createElement('select');
+            var defOpt = document.createElement('option');
+            defOpt.value = '';
+            defOpt.textContent = '绑定数据列...';
+            bindSel.appendChild(defOpt);
+            cols.forEach(function (c) {
+              var opt = document.createElement('option');
+              opt.value = c.name;
+              opt.textContent = (c.secret ? '🔒 ' : '') + c.name + ' → ${' + c.name + '}';
+              bindSel.appendChild(opt);
+            });
+            bindSel.addEventListener('change', function () {
+              if (!bindSel.value) return;
+              step.args[field] = '${' + bindSel.value + '}';
+              syncDocToServer();
+            });
+            line.appendChild(bindSel);
+          }
+
+          var envBtn = document.createElement('button');
+          envBtn.type = 'button';
+          envBtn.className = 'btn btn-sm';
+          envBtn.textContent = '转为密钥';
+          envBtn.title = '替换为环境变量 ${env:...} 避免明文落盘';
+          envBtn.addEventListener('click', function () {
+            var envName = window.prompt('请输入环境变量名（仅大写字母/数字/下划线）', 'APP_SECRET');
+            if (!envName) return;
+            var cleaned = envName.trim().toUpperCase().replace(/[^A-Z0-9_]/g, '_');
+            if (!cleaned) return;
+            step.args[field] = '${env:' + cleaned + '}';
+            syncDocToServer();
+          });
+          line.appendChild(envBtn);
+          fWrap.appendChild(line);
+        });
+        card.appendChild(fWrap);
+      }
+
+      list.appendChild(card);
+    });
+  }
+
+  document.getElementById('flowNameInput').addEventListener('change', function (ev) {
+    if (!state.doc) return;
+    state.doc.name = ev.target.value;
+    syncDocToServer();
+  });
+
+  document.getElementById('addVarBtn').addEventListener('click', function () {
+    if (!state.doc) return;
+    var k = window.prompt('变量名（如 email 或 base_url）');
+    if (!k || !k.trim()) return;
+    var v = window.prompt('默认值（敏感值请填 ${env:VAR_NAME}）', '');
+    if (v === null) return;
+    state.doc.vars = state.doc.vars || {};
+    state.doc.vars[k.trim()] = v;
+    syncDocToServer();
+  });
+
+  document.getElementById('modeCardsBtn').addEventListener('click', function () {
+    document.getElementById('cardsContainer').style.display = 'block';
+    document.getElementById('yamlContainer').style.display = 'none';
+    document.getElementById('modeCardsBtn').classList.add('btn-primary');
+    document.getElementById('modeYamlBtn').classList.remove('btn-primary');
+  });
+  document.getElementById('modeYamlBtn').addEventListener('click', function () {
+    document.getElementById('cardsContainer').style.display = 'none';
+    document.getElementById('yamlContainer').style.display = 'block';
+    document.getElementById('modeYamlBtn').classList.add('btn-primary');
+    document.getElementById('modeCardsBtn').classList.remove('btn-primary');
+  });
+
+  document.getElementById('applyYamlBtn').addEventListener('click', function () {
+    var raw = document.getElementById('yamlTextarea').value;
+    api('POST', '/api/flow/parse', { yaml: raw }).then(function (res) {
+      state.yaml = raw;
+      if (res.document) state.doc = res.document;
+      state.preflight = res.preflight || state.preflight;
+      renderPreflight();
+      renderFlowCards();
+      toast(res.ok ? '已同步到卡片视图' : 'YAML 存在语法错误，请查看提示');
+    }).catch(function (err) { toast(err.message); });
+  });
+
+  function saveFlow() {
+    var body = document.getElementById('yamlContainer').style.display === 'none' && state.doc
+      ? { path: state.activeFile, document: state.doc }
+      : { path: state.activeFile, yaml: document.getElementById('yamlTextarea').value };
+    api('PUT', '/api/flow', body).then(function (res) {
+      state.yaml = res.yaml;
+      if (res.document) state.doc = res.document;
+      state.preflight = res.preflight;
+      document.getElementById('yamlTextarea').value = res.yaml;
+      renderPreflight();
+      renderFlowCards();
+      refreshState();
+      toast('已保存到 ' + res.path);
+    }).catch(function (err) { toast('保存失败: ' + err.message); });
+  }
+  document.getElementById('saveBtn').addEventListener('click', saveFlow);
+  window.addEventListener('keydown', function (ev) {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
+      ev.preventDefault();
+      saveFlow();
+    }
+  });
+
+  function renderDataset() {
+    var ds = state.dataset;
+    var sum = document.getElementById('dataSummary');
+    var colsBox = document.getElementById('dataColumnsBox');
+    var tableWrap = document.getElementById('dataTableWrap');
+    var batchCtrl = document.getElementById('batchBindControls');
+    if (!ds) {
+      sum.innerHTML = '';
+      colsBox.innerHTML = '';
+      tableWrap.innerHTML = '';
+      batchCtrl.style.display = 'none';
+      return;
+    }
+    sum.replaceChildren();
+    var pathStrong = document.createElement('strong');
+    pathStrong.textContent = String(ds.path || '');
+    var countStrong = document.createElement('strong');
+    countStrong.textContent = String(ds.row_count);
+    sum.appendChild(pathStrong);
+    sum.appendChild(document.createTextNode(' · 共 '));
+    sum.appendChild(countStrong);
+    sum.appendChild(document.createTextNode(' 行（前 ' + ds.preview_rows.length + ' 行脱敏预览）'));
+    colsBox.innerHTML = '';
+    var rowKeySel = document.getElementById('rowKeySelect');
+    rowKeySel.innerHTML = '<option value="">按行号（默认）</option>';
+    ds.columns.forEach(function (c) {
+      var sp = document.createElement('span');
+      sp.className = 'badge' + (c.secret ? ' secret' : '');
+      sp.textContent = (c.secret ? '🔒 ' : '') + c.name;
+      colsBox.appendChild(sp);
+      var opt = document.createElement('option');
+      opt.value = c.name;
+      opt.textContent = c.name + (c.secret ? ' (敏感列将自动 SHA-256 哈希)' : '');
+      rowKeySel.appendChild(opt);
+    });
+
+    var table = document.createElement('table');
+    table.className = 'data-table';
+    var thead = document.createElement('thead');
+    var htr = document.createElement('tr');
+    var th0 = document.createElement('th');
+    th0.textContent = '#';
+    htr.appendChild(th0);
+    ds.columns.forEach(function (c) {
+      var th = document.createElement('th');
+      th.textContent = c.name;
+      htr.appendChild(th);
+    });
+    thead.appendChild(htr);
+    table.appendChild(thead);
+
+    var tbody = document.createElement('tbody');
+    ds.preview_rows.forEach(function (r) {
+      var tr = document.createElement('tr');
+      var td0 = document.createElement('td');
+      td0.textContent = String(r.row_index);
+      tr.appendChild(td0);
+      ds.columns.forEach(function (c) {
+        var td = document.createElement('td');
+        td.textContent = String((r.values && r.values[c.name]) || '');
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    tableWrap.innerHTML = '';
+    tableWrap.appendChild(table);
+    batchCtrl.style.display = 'block';
+    renderFlowCards();
+    refreshCliPreviews();
+  }
+
+  function handleUploadedFile(file) {
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onload = function () {
+      api('POST', '/api/data/preview', {
+        filename: file.name,
+        content: String(reader.result || ''),
+        save: document.getElementById('saveUploadedData').checked
+      }).then(function (res) {
+        state.dataset = res;
+        renderDataset();
+        refreshState();
+        toast('已加载数据集 ' + res.path + '（' + res.row_count + ' 行）');
+      }).catch(function (err) { toast('读取表格失败: ' + err.message); });
+    };
+    reader.readAsText(file);
+  }
+
+  var dz = document.getElementById('dataDropzone');
+  var fileInput = document.getElementById('dataFileInput');
+  dz.addEventListener('click', function () { fileInput.click(); });
+  fileInput.addEventListener('change', function () {
+    if (fileInput.files && fileInput.files[0]) handleUploadedFile(fileInput.files[0]);
+  });
+  dz.addEventListener('dragover', function (ev) { ev.preventDefault(); dz.classList.add('over'); });
+  dz.addEventListener('dragleave', function () { dz.classList.remove('over'); });
+  dz.addEventListener('drop', function (ev) {
+    ev.preventDefault();
+    dz.classList.remove('over');
+    if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0]) {
+      handleUploadedFile(ev.dataTransfer.files[0]);
+    }
+  });
+
+  document.getElementById('loadWsDataBtn').addEventListener('click', function () {
+    var sel = document.getElementById('workspaceDataSelect').value;
+    if (!sel) return;
+    api('POST', '/api/data/preview', { path: sel }).then(function (res) {
+      state.dataset = res;
+      renderDataset();
+      toast('已加载 ' + res.path);
+    }).catch(function (err) { toast(err.message); });
+  });
+
+  function refreshCliPreviews() {
+    var flow = state.activeFile || 'flow.yaml';
+    var netFlag = state.networkPath ? (' --network ' + state.networkPath) : '';
+    document.getElementById('optimizeCmdPreview').textContent =
+      'da optimize ' + flow + netFlag + ' --model openai/gpt-4o-mini -o ' + flow.replace(/\.ya?ml$/i, '.opt.yaml');
+
+    var dataPath = (state.dataset && state.dataset.path) ? state.dataset.path : 'accounts.csv';
+    var rk = document.getElementById('rowKeySelect').value;
+    var ev = document.getElementById('exportVarsInput').value.trim();
+    var runCmd = 'da run ' + flow + ' --data ' + dataPath + ' --checkpoint run.checkpoint.jsonl --resume';
+    if (rk) runCmd += ' --row-key ' + rk;
+    if (ev) runCmd += ' --export-vars ' + ev;
+    document.getElementById('runCmdPreview').textContent = runCmd;
+  }
+
+  document.getElementById('rowKeySelect').addEventListener('change', refreshCliPreviews);
+  document.getElementById('exportVarsInput').addEventListener('input', refreshCliPreviews);
+  document.getElementById('copyOptCmdBtn').addEventListener('click', function () {
+    if (navigator.clipboard) navigator.clipboard.writeText(document.getElementById('optimizeCmdPreview').textContent);
+    toast('已复制 da optimize 命令');
+  });
+  document.getElementById('copyRunCmdBtn').addEventListener('click', function () {
+    if (navigator.clipboard) navigator.clipboard.writeText(document.getElementById('runCmdPreview').textContent);
+    toast('已复制 da run 批量命令');
+  });
+
+  function loadFlow(path) {
+    var url = '/api/flow' + (path ? ('?path=' + encodeURIComponent(path)) : '');
+    api('GET', url).then(function (res) {
+      state.activeFile = res.path;
+      state.yaml = res.yaml;
+      state.doc = res.document;
+      state.preflight = res.preflight;
+      document.getElementById('recOutPath').value = res.path;
+      document.getElementById('yamlTextarea').value = res.yaml || '';
+      renderPreflight();
+      renderFlowCards();
+      refreshCliPreviews();
+    }).catch(function (err) { toast('加载流程失败: ' + err.message); });
+  }
+
+  document.getElementById('fileSelect').addEventListener('change', function (ev) {
+    loadFlow(ev.target.value);
+  });
+
+  function applyStatePayload(s) {
+    state.status = s.status || 'idle';
+    state.paused = Boolean(s.paused);
+    if (s.active_file) state.activeFile = s.active_file;
+    if (s.network_capture_path) state.networkPath = s.network_capture_path;
+
+    var caps = s.capabilities || {};
+    document.getElementById('capBadge').textContent =
+      '浏览器录制：已就绪' + (caps.desktop ? ' · Windows 桌面驱动：已编译' : ' · 桌面录制将在 Phase S3/S4 接入');
+
+    var fSel = document.getElementById('fileSelect');
+    fSel.innerHTML = '';
+    var files = (s.files || []).slice();
+    if (files.indexOf(state.activeFile) === -1) files.unshift(state.activeFile);
+    files.forEach(function (f) {
+      var opt = document.createElement('option');
+      opt.value = f;
+      opt.textContent = f;
+      if (f === state.activeFile) opt.selected = true;
+      fSel.appendChild(opt);
+    });
+
+    var dSel = document.getElementById('workspaceDataSelect');
+    dSel.innerHTML = '<option value="">选择工作区已有 CSV / JSONL...</option>';
+    (s.data_files || []).forEach(function (f) {
+      var opt = document.createElement('option');
+      opt.value = f;
+      opt.textContent = f;
+      dSel.appendChild(opt);
+    });
+    updateStatusPill();
+  }
+
+  function refreshState() {
+    api('GET', '/api/state').then(applyStatePayload).catch(function () {});
+  }
+
+  function connectWs() {
+    var proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    var ws = new WebSocket(proto + '//' + window.location.host + '/ws/studio');
+    ws.addEventListener('open', function () {
+      ws.send(JSON.stringify({ type: 'auth', token: token }));
+    });
+    ws.addEventListener('message', function (ev) {
+      var msg;
+      try { msg = JSON.parse(ev.data); } catch (e) { return; }
+      if (msg.type === 'ready' && msg.state) {
+        applyStatePayload(msg.state);
+        loadFlow(state.activeFile);
+      } else if (msg.type === 'record.state') {
+        state.status = msg.status === 'stopped' ? 'idle' : 'recording';
+        state.paused = Boolean(msg.paused);
+        document.getElementById('recStats').textContent =
+          '已捕获 ' + (msg.step_count || 0) + ' 步' +
+          (msg.captured_requests ? (' · 抓包 ' + msg.captured_requests + ' 条') : '');
+        updateStatusPill();
+      } else if (msg.type === 'record.event' && msg.step) {
+        appendLiveStep(msg.step);
+        document.getElementById('recStats').textContent =
+          '已捕获 ' + (msg.step_count || 0) + ' 步' +
+          (msg.captured_requests ? (' · 抓包 ' + msg.captured_requests + ' 条') : '');
+      } else if (msg.type === 'record.finished') {
+        state.status = 'idle';
+        state.paused = false;
+        state.activeFile = msg.path || state.activeFile;
+        state.networkPath = msg.network_capture_path || '';
+        state.yaml = msg.yaml || '';
+        state.doc = msg.document || null;
+        state.preflight = msg.preflight || state.preflight;
+        document.getElementById('yamlTextarea').value = state.yaml;
+        updateStatusPill();
+        renderPreflight();
+        renderFlowCards();
+        refreshState();
+        toast('录制完成！共生成 ' + msg.step_count + ' 步，已自动进入编辑与绑表');
+        switchTab('edit');
+      } else if (msg.type === 'record.error') {
+        state.status = 'idle';
+        state.paused = false;
+        updateStatusPill();
+        toast('录制出错: ' + (msg.error || '未知错误'));
+      }
+    });
+    ws.addEventListener('close', function () {
+      setTimeout(connectWs, 1500);
+    });
+  }
+
+  renderContexts();
+  if (token) {
+    connectWs();
+  } else {
+    document.getElementById('statusText').textContent = '缺少访问令牌';
+  }
+})();
+</script>
+</body>
+</html>

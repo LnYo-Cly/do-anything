@@ -1,0 +1,2480 @@
+//! Loopback (`127.0.0.1`) visual RPA Studio workbench (`da studio`).
+//!
+//! Serves a zero-dependency single-file HTML workbench (`src/studio/studio.html`)
+//! backed by standard `da` YAML files, live browser multi-context recording with
+//! the on-page Closed Shadow DOM HUD, bidirectional visual step-card <-> YAML
+//! editing with live `runner::preflight`, and PII-aware CSV/JSONL preview and
+//! column binding.
+//!
+//! Security boundaries:
+//! - Hardcoded `127.0.0.1` loopback bind.
+//! - Rejects non-loopback `Host` and `Origin` headers (`403`).
+//! - Constant-time 256-bit CSPRNG Bearer token authentication (`401`) on all
+//!   `/api/*` and `/ws/studio` routes.
+//! - Strict workspace path sandbox: every file read/write resolves canonically
+//!   inside `--workspace` and refuses `..` traversal or symlink escape.
+//! - Single-active-session state machine (`Idle` / `Recording`) preventing
+//!   concurrent recorder collisions, with clean browser teardown on shutdown.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Cursor, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use tungstenite::Message;
+
+use crate::core::case::{self, Case, Expectation, LoadedCase, Observation, OverlayRule, Step};
+use crate::core::data::{self, DataFormat, DataSet, SecretColumnPolicy};
+use crate::core::paths;
+use crate::core::registry::Registry;
+use crate::core::runner;
+use crate::core::secrets::Secrets;
+use crate::record::browser::{
+    BrowserRecordControl, BrowserRecordOptions, ContextRecordSpec, LiveRecordUpdate,
+    record_browser_controlled, validate_context_specs,
+};
+use crate::session::live_preview::{
+    HttpHead, PrefixedStream, constant_time_eq, generate_bearer_token, is_loopback_authority,
+    is_loopback_origin, read_http_head, read_optional_json_body, write_http_json,
+};
+
+const STUDIO_HTML: &str = include_str!("studio.html");
+const POLL_SLICE: Duration = Duration::from_millis(25);
+const WS_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_WS_QUEUE: usize = 128;
+const MAX_WORKSPACE_SCAN_DEPTH: usize = 3;
+const MAX_WORKSPACE_FILES: usize = 200;
+const MAX_PREVIEW_ROWS: usize = 8;
+const MAX_UPLOAD_DATA_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_FLOW_FILENAME: &str = "flow.yaml";
+
+/// Configuration for [`StudioServer::start`].
+#[derive(Debug, Clone)]
+pub struct StudioConfig {
+    /// Root workspace directory for loading/saving YAML flows and datasets.
+    pub workspace: PathBuf,
+    /// Optional initial flow YAML file (relative to `workspace` or inside it).
+    pub initial_file: Option<PathBuf>,
+    /// Loopback TCP port on `127.0.0.1` (`0` selects an ephemeral port).
+    pub port: u16,
+}
+
+impl StudioConfig {
+    /// Validates workspace existence and initial file confinement.
+    pub fn validate(&self) -> Result<(PathBuf, String), String> {
+        if !self.workspace.is_dir() {
+            return Err(format!(
+                "workspace `{}` does not exist or is not a directory",
+                paths::display(&self.workspace)
+            ));
+        }
+        let canonical_ws = fs::canonicalize(&self.workspace).map_err(|err| {
+            format!(
+                "could not canonicalize workspace `{}`: {err}",
+                paths::display(&self.workspace)
+            )
+        })?;
+        let active_rel = match &self.initial_file {
+            Some(path) => {
+                let resolved = resolve_workspace_path(&canonical_ws, path)?;
+                relative_display(&canonical_ws, &resolved)
+            }
+            None => DEFAULT_FLOW_FILENAME.to_string(),
+        };
+        Ok((canonical_ws, active_rel))
+    }
+}
+
+/// Active recording handle tracked under the single-active-session mutex.
+struct ActiveRecording {
+    stop_flag: Arc<AtomicBool>,
+    paused_flag: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+/// Mutable server state guarded by `Mutex`.
+struct StudioRuntime {
+    status: String,
+    paused: bool,
+    active_file: String,
+    network_capture_path: Option<String>,
+    captured_requests: usize,
+    recorded_steps: Vec<Value>,
+    active_recording: Option<ActiveRecording>,
+    last_error: Option<String>,
+}
+
+struct StudioShared {
+    workspace: PathBuf,
+    token: String,
+    registry: Registry,
+    shutdown: AtomicBool,
+    active_clients: AtomicUsize,
+    runtime: Mutex<StudioRuntime>,
+    ws_subscribers: Mutex<Vec<mpsc::SyncSender<String>>>,
+}
+
+impl StudioShared {
+    fn broadcast(&self, event: &Value) {
+        let Ok(text) = serde_json::to_string(event) else {
+            return;
+        };
+        let mut subs = lock_mutex(&self.ws_subscribers);
+        subs.retain(|tx| match tx.try_send(text.clone()) {
+            Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,
+            Err(mpsc::TrySendError::Disconnected(_)) => false,
+        });
+    }
+
+    fn subscribe_ws(&self) -> mpsc::Receiver<String> {
+        let (tx, rx) = mpsc::sync_channel(MAX_WS_QUEUE);
+        let mut subs = lock_mutex(&self.ws_subscribers);
+        subs.push(tx);
+        rx
+    }
+}
+
+/// Running loopback `da studio` HTTP + WebSocket server.
+pub struct StudioServer {
+    addr: SocketAddr,
+    shared: Arc<StudioShared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl StudioServer {
+    /// Starts the loopback studio workbench server on `127.0.0.1`.
+    pub fn start(config: StudioConfig, registry: Registry) -> Result<Self, String> {
+        let (workspace, active_file) = config.validate()?;
+
+        let token = generate_bearer_token();
+        let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, config.port));
+        let listener = TcpListener::bind(bind_addr)
+            .map_err(|err| format!("could not bind studio server on `{bind_addr}`: {err}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|err| format!("could not read studio local address: {err}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|err| format!("could not configure studio listener: {err}"))?;
+
+        let shared = Arc::new(StudioShared {
+            workspace,
+            token,
+            registry,
+            shutdown: AtomicBool::new(false),
+            active_clients: AtomicUsize::new(0),
+            runtime: Mutex::new(StudioRuntime {
+                status: "idle".to_string(),
+                paused: false,
+                active_file,
+                network_capture_path: None,
+                captured_requests: 0,
+                recorded_steps: Vec::new(),
+                active_recording: None,
+                last_error: None,
+            }),
+            ws_subscribers: Mutex::new(Vec::new()),
+        });
+
+        let loop_shared = Arc::clone(&shared);
+        let thread = thread::Builder::new()
+            .name("da-studio".to_string())
+            .spawn(move || accept_loop(listener, loop_shared))
+            .map_err(|err| format!("could not spawn studio server thread: {err}"))?;
+
+        Ok(Self {
+            addr,
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn http_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    /// URL carrying the bearer token in the URL fragment (`#token=...`), which
+    /// browsers never send in HTTP requests or `Referer` headers.
+    pub fn ui_url(&self) -> String {
+        format!("http://{}/#token={}", self.addr, self.shared.token)
+    }
+
+    pub fn ws_url(&self) -> String {
+        format!("ws://{}/ws/studio", self.addr)
+    }
+
+    pub fn token(&self) -> &str {
+        &self.shared.token
+    }
+
+    pub fn announcement_json(&self) -> Value {
+        let rt = lock_mutex(&self.shared.runtime);
+        json!({
+            "ok": true,
+            "bind": self.addr.to_string(),
+            "http_url": self.http_url(),
+            "ui_url": self.ui_url(),
+            "ws_url": self.ws_url(),
+            "token": self.token(),
+            "workspace": paths::display(&self.shared.workspace),
+            "active_file": rt.active_file,
+        })
+    }
+
+    /// Stops accepting connections, stops any active recording cleanly, and joins workers.
+    pub fn shutdown(&mut self) {
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+
+        // Signal any active recording to stop and join it outside the runtime lock.
+        let active_handle = {
+            let mut rt = lock_mutex(&self.shared.runtime);
+            if let Some(mut rec) = rt.active_recording.take() {
+                rec.stop_flag.store(true, Ordering::SeqCst);
+                rec.handle.take()
+            } else {
+                None
+            }
+        };
+        if let Some(handle) = active_handle {
+            let _ = handle.join();
+        }
+
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for StudioServer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Best-effort launcher opening a strictly validated local `http://127.0.0.1:...`
+/// Studio URL in the operator's default system browser.
+pub fn open_url_in_browser(url: &str) -> Result<(), String> {
+    if !url.starts_with("http://127.0.0.1:")
+        || !url
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'/' | b'.' | b'#' | b'='))
+    {
+        return Err("refused to open non-loopback or unsafe studio URL".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("could not launch browser: {err}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("could not launch browser: {err}"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("could not launch browser: {err}"))
+    }
+}
+
+fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn accept_loop(listener: TcpListener, shared: Arc<StudioShared>) {
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    while !shared.shutdown.load(Ordering::Relaxed) {
+        workers.retain(|h| !h.is_finished());
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                let conn_shared = Arc::clone(&shared);
+                if let Ok(handle) = thread::Builder::new()
+                    .name("da-studio-conn".to_string())
+                    .spawn(move || handle_connection(stream, conn_shared))
+                {
+                    workers.push(handle);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(POLL_SLICE);
+            }
+            Err(_) => break,
+        }
+    }
+    for handle in workers {
+        let _ = handle.join();
+    }
+}
+
+fn write_http_html(stream: &mut TcpStream, html: &str) {
+    let csp = "default-src 'self' 'unsafe-inline' data:; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; img-src 'self' data: blob:;";
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: {csp}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{html}",
+        html.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+fn is_bearer_authorized(head: &HttpHead, expected: &str) -> bool {
+    head.header("authorization")
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .is_some_and(|cand| constant_time_eq(cand.as_bytes(), expected.as_bytes()))
+}
+
+fn handle_connection(mut stream: TcpStream, shared: Arc<StudioShared>) {
+    let Ok(head) = read_http_head(&mut stream) else {
+        write_http_json(
+            &mut stream,
+            "400 Bad Request",
+            &json!({ "ok": false, "error": "malformed HTTP request" }),
+        );
+        return;
+    };
+
+    if !head.header("host").is_some_and(is_loopback_authority) {
+        write_http_json(
+            &mut stream,
+            "403 Forbidden",
+            &json!({ "ok": false, "error": "non-loopback Host refused" }),
+        );
+        return;
+    }
+
+    if let Some(origin) = head.header("origin")
+        && !is_loopback_origin(origin)
+    {
+        write_http_json(
+            &mut stream,
+            "403 Forbidden",
+            &json!({ "ok": false, "error": "non-loopback Origin refused" }),
+        );
+        return;
+    }
+
+    let (path, query) = match head.target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (head.target.as_str(), None),
+    };
+    let is_ws_upgrade = head
+        .header("upgrade")
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+
+    if !is_ws_upgrade && head.method == "GET" && matches!(path, "/" | "/index.html") {
+        write_http_html(&mut stream, STUDIO_HTML);
+        return;
+    }
+
+    if is_ws_upgrade && path == "/ws/studio" {
+        let header_authed = is_bearer_authorized(&head, &shared.token);
+        let mut combined = head.raw_head;
+        combined.extend_from_slice(&head.extra_bytes);
+        let prefixed = PrefixedStream {
+            prefix: Cursor::new(combined),
+            stream,
+        };
+        if let Ok(ws) = tungstenite::accept(prefixed) {
+            handle_studio_ws(ws, shared, header_authed);
+        }
+        return;
+    }
+
+    if !is_bearer_authorized(&head, &shared.token) {
+        write_http_json(
+            &mut stream,
+            "401 Unauthorized",
+            &json!({ "ok": false, "error": "missing or invalid bearer token" }),
+        );
+        return;
+    }
+
+    let body = if matches!(head.method.as_str(), "POST" | "PUT") {
+        match read_optional_json_body(&mut stream, &head) {
+            Ok(val) => val.unwrap_or_else(|| json!({})),
+            Err(msg) => {
+                write_http_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "ok": false, "error": msg }),
+                );
+                return;
+            }
+        }
+    } else {
+        json!({})
+    };
+
+    match (head.method.as_str(), path) {
+        ("GET", "/api/state") => handle_api_state(&mut stream, &shared),
+        ("GET", "/api/flow") => handle_api_flow_get(&mut stream, &shared, query),
+        ("PUT", "/api/flow") => handle_api_flow_put(&mut stream, &shared, &body),
+        ("POST", "/api/flow/parse") => handle_api_flow_parse(&mut stream, &shared, &body),
+        ("POST", "/api/flow/render") => handle_api_flow_render(&mut stream, &shared, &body),
+        ("POST", "/api/data/preview") => handle_api_data_preview(&mut stream, &shared, &body),
+        ("POST", "/api/record/start") => handle_api_record_start(&mut stream, &shared, &body),
+        ("POST", "/api/record/pause") => handle_api_record_pause(&mut stream, &shared, true),
+        ("POST", "/api/record/resume") => handle_api_record_pause(&mut stream, &shared, false),
+        ("POST", "/api/record/stop") => handle_api_record_stop(&mut stream, &shared),
+        _ => write_http_json(
+            &mut stream,
+            "404 Not Found",
+            &json!({ "ok": false, "error": format!("unknown route `{} {path}`", head.method) }),
+        ),
+    }
+}
+
+fn handle_studio_ws(
+    mut ws: tungstenite::WebSocket<PrefixedStream>,
+    shared: Arc<StudioShared>,
+    header_authed: bool,
+) {
+    let _ = ws.get_ref().stream.set_read_timeout(Some(POLL_SLICE));
+    let _ = ws
+        .get_ref()
+        .stream
+        .set_write_timeout(Some(Duration::from_secs(5)));
+
+    if !header_authed {
+        let deadline = Instant::now() + WS_AUTH_TIMEOUT;
+        let mut authed = false;
+        while !shared.shutdown.load(Ordering::Relaxed) && Instant::now() < deadline {
+            match ws.read() {
+                Ok(Message::Text(text)) => {
+                    if let Ok(val) = serde_json::from_str::<Value>(&text)
+                        && val.get("type").and_then(Value::as_str) == Some("auth")
+                        && let Some(cand) = val.get("token").and_then(Value::as_str)
+                        && constant_time_eq(cand.as_bytes(), shared.token.as_bytes())
+                    {
+                        authed = true;
+                        break;
+                    }
+                    let _ = ws.send(Message::Text(
+                        json!({ "type": "error", "message": "unauthorized" })
+                            .to_string()
+                            .into(),
+                    ));
+                    let _ = ws.close(None);
+                    return;
+                }
+                Ok(Message::Ping(payload)) => {
+                    let _ = ws.send(Message::Pong(payload));
+                }
+                Ok(Message::Close(_)) => {
+                    let _ = ws.close(None);
+                    return;
+                }
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(err))
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => return,
+            }
+        }
+        if !authed {
+            let _ = ws.send(Message::Text(
+                json!({ "type": "error", "message": "authentication timed out" })
+                    .to_string()
+                    .into(),
+            ));
+            let _ = ws.close(None);
+            return;
+        }
+    }
+
+    shared.active_clients.fetch_add(1, Ordering::SeqCst);
+    let rx = shared.subscribe_ws();
+
+    // Send an immediate authenticated state snapshot.
+    let initial = json!({
+        "type": "ready",
+        "state": build_state_payload(&shared),
+    });
+    if ws.send(Message::Text(initial.to_string().into())).is_err() {
+        shared.active_clients.fetch_sub(1, Ordering::SeqCst);
+        return;
+    }
+
+    while !shared.shutdown.load(Ordering::Relaxed) {
+        let mut disconnected = false;
+        while let Ok(msg) = rx.try_recv() {
+            if ws.send(Message::Text(msg.into())).is_err() {
+                disconnected = true;
+                break;
+            }
+        }
+        if disconnected {
+            break;
+        }
+        match ws.read() {
+            Ok(Message::Ping(payload)) => {
+                if ws.send(Message::Pong(payload)).is_err() {
+                    break;
+                }
+            }
+            Ok(Message::Close(_)) => {
+                let _ = ws.close(None);
+                break;
+            }
+            Ok(Message::Text(text)) => {
+                if let Ok(val) = serde_json::from_str::<Value>(&text)
+                    && val.get("type").and_then(Value::as_str) == Some("ping")
+                    && ws
+                        .send(Message::Text(json!({ "type": "pong" }).to_string().into()))
+                        .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(err))
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => break,
+        }
+    }
+
+    let _ = ws.close(None);
+    shared.active_clients.fetch_sub(1, Ordering::SeqCst);
+}
+
+fn build_state_payload(shared: &StudioShared) -> Value {
+    let (yaml_files, data_files) = scan_workspace_files(&shared.workspace);
+    let rt = lock_mutex(&shared.runtime);
+    json!({
+        "ok": true,
+        "status": rt.status,
+        "paused": rt.paused,
+        "workspace": paths::display(&shared.workspace),
+        "active_file": rt.active_file,
+        "network_capture_path": rt.network_capture_path,
+        "captured_requests": rt.captured_requests,
+        "recorded_steps": rt.recorded_steps,
+        "last_error": rt.last_error,
+        "active_clients": shared.active_clients.load(Ordering::Relaxed),
+        "files": yaml_files,
+        "data_files": data_files,
+        "capabilities": {
+            "browser": cfg!(feature = "browser"),
+            "desktop": cfg!(all(windows, feature = "desktop")),
+            "ai": cfg!(feature = "ai"),
+            "optimize": true,
+        },
+    })
+}
+
+fn handle_api_state(stream: &mut TcpStream, shared: &StudioShared) {
+    write_http_json(stream, "200 OK", &build_state_payload(shared));
+}
+
+fn handle_api_flow_get(stream: &mut TcpStream, shared: &StudioShared, query: Option<&str>) {
+    let requested = query
+        .and_then(|q| parse_query_param(q, "path"))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| lock_mutex(&shared.runtime).active_file.clone());
+
+    let resolved = match resolve_workspace_path(&shared.workspace, Path::new(&requested)) {
+        Ok(p) => p,
+        Err(msg) => {
+            write_http_json(
+                stream,
+                "403 Forbidden",
+                &json!({ "ok": false, "error": msg }),
+            );
+            return;
+        }
+    };
+    let rel = relative_display(&shared.workspace, &resolved);
+
+    if !resolved.exists() {
+        let starter_yaml = default_starter_yaml(&rel);
+        let parsed = parse_and_preflight_yaml(&starter_yaml, &resolved, &shared.registry);
+        write_http_json(
+            stream,
+            "200 OK",
+            &json!({
+                "ok": true,
+                "path": rel,
+                "exists": false,
+                "yaml": starter_yaml,
+                "document": parsed.document,
+                "preflight": parsed.preflight,
+            }),
+        );
+        return;
+    }
+
+    let raw_yaml = match fs::read_to_string(&resolved) {
+        Ok(text) => text,
+        Err(err) => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": format!("could not read `{rel}`: {err}") }),
+            );
+            return;
+        }
+    };
+
+    {
+        let mut rt = lock_mutex(&shared.runtime);
+        rt.active_file = rel.clone();
+    }
+
+    let parsed = parse_and_preflight_yaml(&raw_yaml, &resolved, &shared.registry);
+    write_http_json(
+        stream,
+        "200 OK",
+        &json!({
+            "ok": true,
+            "path": rel,
+            "exists": true,
+            "yaml": raw_yaml,
+            "document": parsed.document,
+            "preflight": parsed.preflight,
+        }),
+    );
+}
+
+fn handle_api_flow_put(stream: &mut TcpStream, shared: &StudioShared, body: &Value) {
+    let requested = body
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| lock_mutex(&shared.runtime).active_file.clone());
+
+    let resolved = match resolve_workspace_path(&shared.workspace, Path::new(&requested)) {
+        Ok(p) => p,
+        Err(msg) => {
+            write_http_json(
+                stream,
+                "403 Forbidden",
+                &json!({ "ok": false, "error": msg }),
+            );
+            return;
+        }
+    };
+    let rel = relative_display(&shared.workspace, &resolved);
+
+    let yaml = if let Some(raw) = body.get("yaml").and_then(Value::as_str) {
+        normalize_lf(raw)
+    } else if let Some(doc_val) = body.get("document") {
+        let doc: StudioFlowDocument = match serde_json::from_value(doc_val.clone()) {
+            Ok(d) => d,
+            Err(err) => {
+                write_http_json(
+                    stream,
+                    "400 Bad Request",
+                    &json!({ "ok": false, "error": format!("invalid flow document: {err}") }),
+                );
+                return;
+            }
+        };
+        render_flow_document_yaml(&doc)
+    } else {
+        write_http_json(
+            stream,
+            "400 Bad Request",
+            &json!({ "ok": false, "error": "request must include `yaml` or `document`" }),
+        );
+        return;
+    };
+
+    if let Some(parent) = resolved.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(err) = fs::create_dir_all(parent)
+    {
+        write_http_json(
+            stream,
+            "500 Internal Server Error",
+            &json!({ "ok": false, "error": format!("could not create directory for `{rel}`: {err}") }),
+        );
+        return;
+    }
+
+    if let Err(err) = fs::write(&resolved, yaml.as_bytes()) {
+        write_http_json(
+            stream,
+            "500 Internal Server Error",
+            &json!({ "ok": false, "error": format!("could not save `{rel}`: {err}") }),
+        );
+        return;
+    }
+
+    {
+        let mut rt = lock_mutex(&shared.runtime);
+        rt.active_file = rel.clone();
+    }
+
+    let parsed = parse_and_preflight_yaml(&yaml, &resolved, &shared.registry);
+    write_http_json(
+        stream,
+        "200 OK",
+        &json!({
+            "ok": true,
+            "saved": true,
+            "path": rel,
+            "yaml": yaml,
+            "document": parsed.document,
+            "preflight": parsed.preflight,
+        }),
+    );
+}
+
+fn handle_api_flow_parse(stream: &mut TcpStream, shared: &StudioShared, body: &Value) {
+    let Some(raw_yaml) = body.get("yaml").and_then(Value::as_str) else {
+        write_http_json(
+            stream,
+            "400 Bad Request",
+            &json!({ "ok": false, "error": "missing `yaml` string" }),
+        );
+        return;
+    };
+    let active_rel = lock_mutex(&shared.runtime).active_file.clone();
+    let fake_path = shared.workspace.join(&active_rel);
+    let parsed = parse_and_preflight_yaml(raw_yaml, &fake_path, &shared.registry);
+    write_http_json(
+        stream,
+        "200 OK",
+        &json!({
+            "ok": parsed.parse_error.is_none(),
+            "parse_error": parsed.parse_error,
+            "document": parsed.document,
+            "preflight": parsed.preflight,
+        }),
+    );
+}
+
+fn handle_api_flow_render(stream: &mut TcpStream, shared: &StudioShared, body: &Value) {
+    let Some(doc_val) = body.get("document") else {
+        write_http_json(
+            stream,
+            "400 Bad Request",
+            &json!({ "ok": false, "error": "missing `document` object" }),
+        );
+        return;
+    };
+    let doc: StudioFlowDocument = match serde_json::from_value(doc_val.clone()) {
+        Ok(d) => d,
+        Err(err) => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": format!("invalid `document`: {err}") }),
+            );
+            return;
+        }
+    };
+    let yaml = render_flow_document_yaml(&doc);
+    let active_rel = lock_mutex(&shared.runtime).active_file.clone();
+    let fake_path = shared.workspace.join(&active_rel);
+    let parsed = parse_and_preflight_yaml(&yaml, &fake_path, &shared.registry);
+    write_http_json(
+        stream,
+        "200 OK",
+        &json!({
+            "ok": parsed.parse_error.is_none(),
+            "parse_error": parsed.parse_error,
+            "yaml": yaml,
+            "document": parsed.document,
+            "preflight": parsed.preflight,
+        }),
+    );
+}
+
+fn handle_api_data_preview(stream: &mut TcpStream, shared: &StudioShared, body: &Value) {
+    let explicit_secret_cols: Vec<String> = body
+        .get("secret_cols")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let auto_detect = body
+        .get("auto_secret_cols")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let policy = match SecretColumnPolicy::new(auto_detect, &explicit_secret_cols) {
+        Ok(p) => p,
+        Err(msg) => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": msg }),
+            );
+            return;
+        }
+    };
+
+    let (dataset, display_path) = if let Some(raw_content) =
+        body.get("content").and_then(Value::as_str)
+    {
+        if raw_content.len() > MAX_UPLOAD_DATA_BYTES {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": "dataset content exceeds 2 MiB studio upload limit" }),
+            );
+            return;
+        }
+        let filename = body
+            .get("filename")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("dataset.csv");
+        let save_to_ws = body.get("save").and_then(Value::as_bool).unwrap_or(false);
+        let format = match DataFormat::from_path(Path::new(filename)) {
+            Ok(f) => f,
+            Err(msg) => {
+                write_http_json(
+                    stream,
+                    "400 Bad Request",
+                    &json!({ "ok": false, "error": msg }),
+                );
+                return;
+            }
+        };
+        let rows = match format {
+            DataFormat::Csv => data::parse_csv(raw_content),
+            DataFormat::Jsonl => data::parse_jsonl(raw_content),
+            DataFormat::Yaml => data::parse_yaml_sequence(raw_content),
+        };
+        let rows = match rows {
+            Ok(r) => r,
+            Err(msg) => {
+                write_http_json(
+                    stream,
+                    "400 Bad Request",
+                    &json!({ "ok": false, "error": msg }),
+                );
+                return;
+            }
+        };
+        let saved_rel = if save_to_ws {
+            let dest = match resolve_workspace_path(&shared.workspace, Path::new(filename)) {
+                Ok(p) => p,
+                Err(msg) => {
+                    write_http_json(
+                        stream,
+                        "403 Forbidden",
+                        &json!({ "ok": false, "error": msg }),
+                    );
+                    return;
+                }
+            };
+            if let Some(parent) = dest.parent()
+                && !parent.as_os_str().is_empty()
+                && let Err(err) = fs::create_dir_all(parent)
+            {
+                write_http_json(
+                    stream,
+                    "500 Internal Server Error",
+                    &json!({ "ok": false, "error": format!("could not create directory: {err}") }),
+                );
+                return;
+            }
+            if let Err(err) = fs::write(&dest, normalize_lf(raw_content).as_bytes()) {
+                write_http_json(
+                    stream,
+                    "500 Internal Server Error",
+                    &json!({ "ok": false, "error": format!("could not save dataset: {err}") }),
+                );
+                return;
+            }
+            relative_display(&shared.workspace, &dest)
+        } else {
+            filename.to_string()
+        };
+        (
+            DataSet {
+                path: PathBuf::from(&saved_rel),
+                format,
+                rows,
+            },
+            saved_rel,
+        )
+    } else if let Some(rel_path) = body.get("path").and_then(Value::as_str) {
+        let resolved = match resolve_workspace_path(&shared.workspace, Path::new(rel_path)) {
+            Ok(p) => p,
+            Err(msg) => {
+                write_http_json(
+                    stream,
+                    "403 Forbidden",
+                    &json!({ "ok": false, "error": msg }),
+                );
+                return;
+            }
+        };
+        let rel = relative_display(&shared.workspace, &resolved);
+        match data::load_dataset(&resolved) {
+            Ok(ds) => (ds, rel),
+            Err(msg) => {
+                write_http_json(
+                    stream,
+                    "400 Bad Request",
+                    &json!({ "ok": false, "error": msg }),
+                );
+                return;
+            }
+        }
+    } else {
+        write_http_json(
+            stream,
+            "400 Bad Request",
+            &json!({ "ok": false, "error": "provide either `path` or `content` + `filename`" }),
+        );
+        return;
+    };
+
+    let mut secrets = Secrets::new();
+    policy.register_dataset_secrets(&dataset, &mut secrets);
+
+    let mut col_names = BTreeSet::new();
+    for row in &dataset.rows {
+        for key in row.values.keys() {
+            col_names.insert(key.clone());
+        }
+    }
+    let columns: Vec<Value> = col_names
+        .iter()
+        .map(|name| {
+            json!({
+                "name": name,
+                "secret": policy.is_secret_column(name),
+            })
+        })
+        .collect();
+
+    let preview_rows: Vec<Value> = dataset
+        .rows
+        .iter()
+        .take(MAX_PREVIEW_ROWS)
+        .map(|row| {
+            let mut obj = Map::new();
+            for col in &col_names {
+                let val = row.values.get(col).map(String::as_str).unwrap_or("");
+                let display = if policy.is_secret_column(col) {
+                    if val.is_empty() {
+                        String::new()
+                    } else {
+                        "***".to_string()
+                    }
+                } else {
+                    secrets.redact(val)
+                };
+                obj.insert(col.clone(), Value::String(display));
+            }
+            json!({
+                "row_index": row.row_index,
+                "values": Value::Object(obj),
+            })
+        })
+        .collect();
+
+    write_http_json(
+        stream,
+        "200 OK",
+        &json!({
+            "ok": true,
+            "path": display_path,
+            "row_count": dataset.rows.len(),
+            "columns": columns,
+            "preview_rows": preview_rows,
+        }),
+    );
+}
+
+#[derive(Debug, Deserialize)]
+struct RecordStartRequest {
+    #[serde(default)]
+    contexts: Vec<RecordContextInput>,
+    #[serde(default)]
+    out_path: Option<String>,
+    #[serde(default)]
+    case_name: Option<String>,
+    #[serde(default)]
+    capture_network: Option<String>,
+    #[serde(default)]
+    headless: bool,
+    #[serde(default)]
+    show_hud: Option<bool>,
+    #[serde(default)]
+    keep_open: bool,
+    #[serde(default)]
+    max_events: Option<usize>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RecordContextInput {
+    name: String,
+    #[serde(default = "default_context_mode")]
+    mode: String,
+    url: String,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    connect: Option<String>,
+}
+
+fn default_context_mode() -> String {
+    "url".to_string()
+}
+
+fn handle_api_record_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, body: &Value) {
+    let req: RecordStartRequest = match serde_json::from_value(body.clone()) {
+        Ok(r) => r,
+        Err(err) => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": format!("invalid record start request: {err}") }),
+            );
+            return;
+        }
+    };
+    if req.contexts.is_empty() {
+        write_http_json(
+            stream,
+            "400 Bad Request",
+            &json!({ "ok": false, "error": "at least one browser context is required" }),
+        );
+        return;
+    }
+
+    let mut specs = Vec::with_capacity(req.contexts.len());
+    for item in &req.contexts {
+        let name = item.name.trim().to_string();
+        let url = item.url.trim().to_string();
+        if url.is_empty() {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": format!("context `{name}` requires a starting URL") }),
+            );
+            return;
+        }
+        let spec = match item.mode.trim() {
+            "url" => ContextRecordSpec {
+                name,
+                url,
+                connect: None,
+                profile: None,
+                incognito: false,
+            },
+            "incognito" => ContextRecordSpec {
+                name,
+                url,
+                connect: None,
+                profile: None,
+                incognito: true,
+            },
+            "profile" => {
+                let profile = item
+                    .profile
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if profile.is_none() {
+                    write_http_json(
+                        stream,
+                        "400 Bad Request",
+                        &json!({ "ok": false, "error": format!("context `{name}` in `profile` mode requires a profile name") }),
+                    );
+                    return;
+                }
+                ContextRecordSpec {
+                    name,
+                    url,
+                    connect: None,
+                    profile,
+                    incognito: false,
+                }
+            }
+            "connect" | "connect+incognito" => {
+                let connect = item
+                    .connect
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if connect.is_none() {
+                    write_http_json(
+                        stream,
+                        "400 Bad Request",
+                        &json!({ "ok": false, "error": format!("context `{name}` in `{}` mode requires a DevTools `connect` endpoint", item.mode) }),
+                    );
+                    return;
+                }
+                ContextRecordSpec {
+                    name,
+                    url,
+                    connect,
+                    profile: None,
+                    incognito: item.mode.trim() == "connect+incognito",
+                }
+            }
+            other => {
+                write_http_json(
+                    stream,
+                    "400 Bad Request",
+                    &json!({ "ok": false, "error": format!("unknown context mode `{other}`; use url, incognito, profile, connect, or connect+incognito") }),
+                );
+                return;
+            }
+        };
+        specs.push(spec);
+    }
+
+    if let Err(msg) = validate_context_specs(&specs) {
+        write_http_json(
+            stream,
+            "400 Bad Request",
+            &json!({ "ok": false, "error": msg }),
+        );
+        return;
+    }
+
+    let out_rel = req
+        .out_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| lock_mutex(&shared.runtime).active_file.clone());
+    let out_resolved = match resolve_workspace_path(&shared.workspace, Path::new(&out_rel)) {
+        Ok(p) => p,
+        Err(msg) => {
+            write_http_json(
+                stream,
+                "403 Forbidden",
+                &json!({ "ok": false, "error": msg }),
+            );
+            return;
+        }
+    };
+    let out_display = relative_display(&shared.workspace, &out_resolved);
+
+    let capture_net_resolved = match req
+        .capture_network
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match resolve_workspace_path(&shared.workspace, Path::new(raw)) {
+            Ok(p) => Some(p),
+            Err(msg) => {
+                write_http_json(
+                    stream,
+                    "403 Forbidden",
+                    &json!({ "ok": false, "error": msg }),
+                );
+                return;
+            }
+        },
+        None => None,
+    };
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let paused_flag = Arc::new(AtomicBool::new(false));
+
+    // Enforce single-active-session invariant atomically and register control flags
+    // before spawning the worker so pause/stop and fast-exit cleanup never race.
+    {
+        let mut rt = lock_mutex(&shared.runtime);
+        if rt.status != "idle" {
+            write_http_json(
+                stream,
+                "409 Conflict",
+                &json!({ "ok": false, "error": format!("studio is busy (`{}`); stop the current session first", rt.status) }),
+            );
+            return;
+        }
+        rt.status = "recording".to_string();
+        rt.paused = false;
+        rt.active_file = out_display.clone();
+        rt.recorded_steps.clear();
+        rt.captured_requests = 0;
+        rt.last_error = None;
+        rt.network_capture_path = capture_net_resolved
+            .as_ref()
+            .map(|p| relative_display(&shared.workspace, p));
+        rt.active_recording = Some(ActiveRecording {
+            stop_flag: Arc::clone(&stop_flag),
+            paused_flag: Arc::clone(&paused_flag),
+            handle: None,
+        });
+    }
+
+    let options = if specs.len() == 1 && !specs[0].incognito && specs[0].name == "default" {
+        BrowserRecordOptions {
+            url: specs[0].url.clone(),
+            connect: specs[0].connect.clone(),
+            profile: specs[0].profile.clone(),
+            case_name: req.case_name,
+            out_path: Some(out_resolved.clone()),
+            capture_network: capture_net_resolved.clone(),
+            headless: req.headless,
+            show_hud: Some(req.show_hud.unwrap_or(!req.headless)),
+            keep_open: req.keep_open,
+            max_events: req.max_events,
+            timeout_ms: req.timeout_ms,
+            quiet: true,
+            ..BrowserRecordOptions::default()
+        }
+    } else {
+        BrowserRecordOptions {
+            contexts: specs,
+            case_name: req.case_name,
+            out_path: Some(out_resolved.clone()),
+            capture_network: capture_net_resolved.clone(),
+            headless: req.headless,
+            show_hud: Some(req.show_hud.unwrap_or(!req.headless)),
+            keep_open: req.keep_open,
+            max_events: req.max_events,
+            timeout_ms: req.timeout_ms,
+            quiet: true,
+            ..BrowserRecordOptions::default()
+        }
+    };
+
+    let worker_shared = Arc::clone(shared);
+    let worker_stop = Arc::clone(&stop_flag);
+    let worker_paused = Arc::clone(&paused_flag);
+    let out_rel_worker = out_display.clone();
+
+    let cb_shared = Arc::clone(shared);
+    let on_update: Arc<dyn Fn(LiveRecordUpdate) + Send + Sync> =
+        Arc::new(move |update| match &update {
+            LiveRecordUpdate::State {
+                status,
+                paused,
+                step_count,
+                captured_requests,
+            } => {
+                {
+                    let mut rt = lock_mutex(&cb_shared.runtime);
+                    rt.paused = *paused;
+                    rt.captured_requests = *captured_requests;
+                }
+                cb_shared.broadcast(&json!({
+                    "type": "record.state",
+                    "status": status,
+                    "paused": paused,
+                    "step_count": step_count,
+                    "captured_requests": captured_requests,
+                }));
+            }
+            LiveRecordUpdate::Step {
+                index,
+                context,
+                summary,
+                step_count,
+                captured_requests,
+            } => {
+                let step_item = json!({
+                    "index": index,
+                    "context": context,
+                    "summary": summary,
+                });
+                {
+                    let mut rt = lock_mutex(&cb_shared.runtime);
+                    rt.recorded_steps.push(step_item.clone());
+                    rt.captured_requests = *captured_requests;
+                }
+                cb_shared.broadcast(&json!({
+                    "type": "record.event",
+                    "step": step_item,
+                    "step_count": step_count,
+                    "captured_requests": captured_requests,
+                }));
+            }
+        });
+
+    let control = BrowserRecordControl {
+        stop_flag: worker_stop,
+        paused_flag: worker_paused,
+        on_update: Some(on_update),
+        disable_stdin_stop: true,
+    };
+
+    let spawn_res = thread::Builder::new()
+        .name("da-studio-record".to_string())
+        .spawn(move || {
+            let outcome = record_browser_controlled(&options, Some(control));
+            match outcome {
+                Ok(result) => {
+                    let parsed = parse_and_preflight_yaml(
+                        &result.yaml,
+                        &out_resolved,
+                        &worker_shared.registry,
+                    );
+                    let net_rel = result
+                        .network_capture_path
+                        .as_deref()
+                        .map(|p| relative_display(&worker_shared.workspace, p));
+                    {
+                        let mut rt = lock_mutex(&worker_shared.runtime);
+                        rt.status = "idle".to_string();
+                        rt.paused = false;
+                        rt.captured_requests = result.captured_requests;
+                        rt.network_capture_path = net_rel.clone();
+                        rt.active_recording = None;
+                        rt.last_error = None;
+                    }
+                    worker_shared.broadcast(&json!({
+                        "type": "record.finished",
+                        "ok": true,
+                        "path": out_rel_worker,
+                        "step_count": result.step_count,
+                        "captured_requests": result.captured_requests,
+                        "network_capture_path": net_rel,
+                        "required_env_vars": result.required_env_vars,
+                        "yaml": result.yaml,
+                        "document": parsed.document,
+                        "preflight": parsed.preflight,
+                    }));
+                }
+                Err(message) => {
+                    {
+                        let mut rt = lock_mutex(&worker_shared.runtime);
+                        rt.status = "idle".to_string();
+                        rt.paused = false;
+                        rt.active_recording = None;
+                        rt.last_error = Some(message.clone());
+                    }
+                    worker_shared.broadcast(&json!({
+                        "type": "record.error",
+                        "ok": false,
+                        "error": message,
+                    }));
+                }
+            }
+        });
+
+    match spawn_res {
+        Ok(handle) => {
+            let mut early_finished_handle = None;
+            {
+                let mut rt = lock_mutex(&shared.runtime);
+                if let Some(rec) = &mut rt.active_recording {
+                    rec.handle = Some(handle);
+                } else {
+                    early_finished_handle = Some(handle);
+                }
+            }
+            if let Some(done) = early_finished_handle {
+                let _ = done.join();
+            }
+            write_http_json(
+                stream,
+                "200 OK",
+                &json!({
+                    "ok": true,
+                    "status": "recording",
+                    "out_path": out_display,
+                }),
+            );
+        }
+        Err(err) => {
+            let mut rt = lock_mutex(&shared.runtime);
+            rt.status = "idle".to_string();
+            rt.paused = false;
+            rt.active_recording = None;
+            write_http_json(
+                stream,
+                "500 Internal Server Error",
+                &json!({ "ok": false, "error": format!("could not spawn recorder thread: {err}") }),
+            );
+        }
+    }
+}
+
+fn handle_api_record_pause(stream: &mut TcpStream, shared: &StudioShared, pause: bool) {
+    let mut rt = lock_mutex(&shared.runtime);
+    let Some(rec) = &rt.active_recording else {
+        write_http_json(
+            stream,
+            "409 Conflict",
+            &json!({ "ok": false, "error": "no active recording session" }),
+        );
+        return;
+    };
+    rec.paused_flag.store(pause, Ordering::SeqCst);
+    rt.paused = pause;
+    let step_count = rt.recorded_steps.len();
+    let captured_requests = rt.captured_requests;
+    drop(rt);
+
+    shared.broadcast(&json!({
+        "type": "record.state",
+        "status": "recording",
+        "paused": pause,
+        "step_count": step_count,
+        "captured_requests": captured_requests,
+    }));
+    write_http_json(stream, "200 OK", &json!({ "ok": true, "paused": pause }));
+}
+
+fn handle_api_record_stop(stream: &mut TcpStream, shared: &StudioShared) {
+    let rt = lock_mutex(&shared.runtime);
+    let Some(rec) = &rt.active_recording else {
+        write_http_json(
+            stream,
+            "409 Conflict",
+            &json!({ "ok": false, "error": "no active recording session" }),
+        );
+        return;
+    };
+    rec.stop_flag.store(true, Ordering::SeqCst);
+    drop(rt);
+    write_http_json(stream, "200 OK", &json!({ "ok": true, "stopping": true }));
+}
+
+/// Resolves `requested` strictly inside `canonical_workspace`, rejecting empty
+/// paths, NUL bytes, `..` traversal, out-of-workspace absolute paths, and
+/// symlinks whose target escapes `canonical_workspace`.
+pub(crate) fn resolve_workspace_path(
+    canonical_workspace: &Path,
+    requested: &Path,
+) -> Result<PathBuf, String> {
+    let raw = requested.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("workspace file path must not be empty or contain NUL bytes".to_string());
+    }
+
+    for comp in requested.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(format!(
+                "path `{trimmed}` escapes workspace boundary; `..` traversal is forbidden"
+            ));
+        }
+    }
+
+    let candidate = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        for comp in requested.components() {
+            if matches!(comp, Component::RootDir | Component::Prefix(_)) {
+                return Err(format!(
+                    "path `{trimmed}` escapes workspace boundary; root prefix traversal is forbidden"
+                ));
+            }
+        }
+        canonical_workspace.join(requested)
+    };
+
+    // Walk up to the deepest existing directory entry (using symlink_metadata so
+    // dangling symlinks stop here and fail canonicalize rather than bypassing containment).
+    let mut existing = candidate.clone();
+    let mut suffix_parts: Vec<std::ffi::OsString> = Vec::new();
+    while fs::symlink_metadata(&existing).is_err() {
+        let Some(name) = existing.file_name().map(std::ffi::OsStr::to_os_string) else {
+            return Err(format!(
+                "path `{trimmed}` has no existing workspace ancestor"
+            ));
+        };
+        suffix_parts.push(name);
+        let Some(parent) = existing.parent() else {
+            return Err(format!(
+                "path `{trimmed}` has no existing workspace ancestor"
+            ));
+        };
+        existing = parent.to_path_buf();
+    }
+
+    let mut canonical = fs::canonicalize(&existing)
+        .map_err(|err| format!("could not resolve path `{trimmed}`: {err}"))?;
+    if !canonical.starts_with(canonical_workspace) {
+        return Err(format!(
+            "path `{trimmed}` resolves outside workspace `{}`",
+            paths::display(canonical_workspace)
+        ));
+    }
+    for part in suffix_parts.into_iter().rev() {
+        if part == ".." {
+            return Err(format!(
+                "path `{trimmed}` escapes workspace boundary; `..` traversal is forbidden"
+            ));
+        }
+        canonical.push(part);
+    }
+    if !canonical.starts_with(canonical_workspace) {
+        return Err(format!(
+            "path `{trimmed}` resolves outside workspace `{}`",
+            paths::display(canonical_workspace)
+        ));
+    }
+    Ok(canonical)
+}
+
+fn relative_display(workspace: &Path, target: &Path) -> String {
+    target
+        .strip_prefix(workspace)
+        .map(paths::display)
+        .unwrap_or_else(|_| paths::display(target))
+}
+
+fn scan_workspace_files(workspace: &Path) -> (Vec<String>, Vec<String>) {
+    let mut yaml_files = Vec::new();
+    let mut data_files = Vec::new();
+    scan_dir_recursive(workspace, workspace, 0, &mut yaml_files, &mut data_files);
+    yaml_files.sort();
+    data_files.sort();
+    (yaml_files, data_files)
+}
+
+fn scan_dir_recursive(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    yaml_files: &mut Vec<String>,
+    data_files: &mut Vec<String>,
+) {
+    if depth > MAX_WORKSPACE_SCAN_DEPTH
+        || yaml_files.len() + data_files.len() >= MAX_WORKSPACE_FILES
+    {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if yaml_files.len() + data_files.len() >= MAX_WORKSPACE_FILES {
+            break;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || matches!(name.as_str(), "target" | "node_modules" | "harness") {
+            continue;
+        }
+        if path.is_dir() {
+            scan_dir_recursive(root, &path, depth + 1, yaml_files, data_files);
+        } else if path.is_file() {
+            let lower = name.to_ascii_lowercase();
+            let rel = relative_display(root, &path);
+            if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+                yaml_files.push(rel);
+            } else if lower.ends_with(".csv") || lower.ends_with(".jsonl") {
+                data_files.push(rel);
+            }
+        }
+    }
+}
+
+fn parse_query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(percent_decode(v));
+        }
+    }
+    None
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn normalize_lf(raw: &str) -> String {
+    let mut s = raw.replace("\r\n", "\n");
+    if !s.ends_with('\n') {
+        s.push('\n');
+    }
+    s
+}
+
+fn default_starter_yaml(rel_path: &str) -> String {
+    let stem = Path::new(rel_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("New RPA Flow");
+    format!(
+        "name: {}\nsteps:\n  - browser.open:\n      url: \"https://example.com\"\n",
+        yaml_scalar_str(stem)
+    )
+}
+
+/// Structured flow representation exchanged between Studio cards UI and YAML.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioFlowDocument {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub vars: BTreeMap<String, String>,
+    #[serde(default)]
+    pub observe: Vec<StudioObservationCard>,
+    #[serde(default)]
+    pub on_overlay: Vec<StudioOverlayCard>,
+    #[serde(default)]
+    pub steps: Vec<StudioStepCard>,
+    #[serde(default)]
+    pub finally: Vec<StudioStepCard>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioObservationCard {
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub args: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioOverlayCard {
+    pub name: String,
+    pub when: StudioStepCard,
+    #[serde(default)]
+    pub do_steps: Vec<StudioStepCard>,
+    #[serde(default = "default_overlay_triggers")]
+    pub max_triggers: usize,
+}
+
+fn default_overlay_triggers() -> usize {
+    case::DEFAULT_OVERLAY_MAX_TRIGGERS
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioExpectCard {
+    pub path: String,
+    pub matcher: String,
+    pub expected: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioRetryCard {
+    pub timeout_ms: u64,
+    #[serde(default = "default_retry_interval")]
+    pub interval_ms: u64,
+    #[serde(default)]
+    pub until: Vec<StudioExpectCard>,
+}
+
+fn default_retry_interval() -> u64 {
+    case::DEFAULT_RETRY_INTERVAL_MS
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioStepCard {
+    pub action: String,
+    #[serde(default)]
+    pub args: Value,
+    #[serde(default)]
+    pub optional: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<StudioRetryCard>,
+    #[serde(default)]
+    pub save: BTreeMap<String, String>,
+    #[serde(default)]
+    pub expect: Vec<StudioExpectCard>,
+    /// Computed display metadata (ignored when rendering YAML).
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub context_badge: String,
+    #[serde(default)]
+    pub bindable_fields: Vec<String>,
+}
+
+struct ParsedFlowBundle {
+    parse_error: Option<String>,
+    document: Option<StudioFlowDocument>,
+    preflight: Value,
+}
+
+fn parse_and_preflight_yaml(raw_yaml: &str, path: &Path, registry: &Registry) -> ParsedFlowBundle {
+    let parsed_case = match case::parse(raw_yaml) {
+        Ok(c) => c,
+        Err(err) => {
+            return ParsedFlowBundle {
+                parse_error: Some(err.to_string()),
+                document: None,
+                preflight: json!({
+                    "ok": false,
+                    "errors": [{ "message": err.to_string() }],
+                    "unset_env_vars": [],
+                }),
+            };
+        }
+    };
+
+    let doc = case_to_studio_document(&parsed_case);
+
+    // Offline-safe preflight: substitute unset `${env:...}` placeholders only on a
+    // temporary copy so cases containing `${env:PASSWORD}` or `${env:BASE_URL}`
+    // validate cleanly in the visual editor without requiring live shell secrets.
+    let mut temp_case = parsed_case.clone();
+    let mut secrets = Secrets::new();
+    let mut unset_env_vars = BTreeSet::new();
+    let expand_err =
+        expand_case_offline_for_studio(&mut temp_case, &mut secrets, &mut unset_env_vars);
+    let preflight = match expand_err {
+        Err(msg) => json!({
+            "ok": false,
+            "errors": [{ "message": secrets.redact(&msg) }],
+            "unset_env_vars": unset_env_vars.into_iter().collect::<Vec<_>>(),
+        }),
+        Ok(()) => {
+            let mut loaded = LoadedCase::new(path.to_path_buf(), temp_case);
+            loaded.source_yaml = Some(raw_yaml.to_string());
+            let errors = runner::preflight(std::slice::from_ref(&loaded), registry, &mut secrets);
+            let error_items: Vec<Value> = errors
+                .iter()
+                .map(|e| json!({ "message": secrets.redact(&e.message) }))
+                .collect();
+            json!({
+                "ok": error_items.is_empty(),
+                "errors": error_items,
+                "unset_env_vars": unset_env_vars.into_iter().collect::<Vec<_>>(),
+            })
+        }
+    };
+
+    ParsedFlowBundle {
+        parse_error: None,
+        document: Some(doc),
+        preflight,
+    }
+}
+
+fn expand_case_offline_for_studio(
+    case: &mut Case,
+    secrets: &mut Secrets,
+    unset: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    let mut url_prefix_vars = BTreeSet::new();
+    for step in case.steps.iter().chain(&case.finally) {
+        collect_url_prefix_vars_value(&step.args, None, &mut url_prefix_vars);
+    }
+    for (name, val) in &mut case.vars {
+        let lower = name.to_ascii_lowercase();
+        let url_ctx = matches!(
+            lower.as_str(),
+            "url" | "connect" | "endpoint" | "base_url" | "origin"
+        ) || lower.ends_with("_url")
+            || lower.ends_with("_endpoint")
+            || lower.ends_with("_origin")
+            || url_prefix_vars.contains(name.as_str());
+        *val = expand_env_placeholder_offline(val, url_ctx, secrets, unset)?;
+    }
+    for obs in &mut case.observe {
+        expand_value_offline(&mut obs.args, None, secrets, unset)?;
+    }
+    for rule in &mut case.on_overlay {
+        expand_value_offline(&mut rule.when.args, None, secrets, unset)?;
+        for s in &mut rule.do_steps {
+            expand_value_offline(&mut s.args, None, secrets, unset)?;
+        }
+    }
+    for step in case.steps.iter_mut().chain(case.finally.iter_mut()) {
+        expand_value_offline(&mut step.args, None, secrets, unset)?;
+    }
+    Ok(())
+}
+
+fn collect_url_prefix_vars_value(val: &Value, key: Option<&str>, out: &mut BTreeSet<String>) {
+    match val {
+        Value::String(s) => {
+            if let Some(k) = key {
+                let l = k.to_ascii_lowercase();
+                if matches!(
+                    l.as_str(),
+                    "url" | "connect" | "endpoint" | "base_url" | "origin"
+                ) && let Some(after) = s.trim().strip_prefix("${")
+                    && let Some(end) = after.find('}')
+                {
+                    let name = after[..end].trim();
+                    if !name.is_empty() && !name.starts_with("env:") {
+                        out.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_url_prefix_vars_value(item, None, out);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                collect_url_prefix_vars_value(v, Some(k.as_str()), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expand_value_offline(
+    val: &mut Value,
+    key: Option<&str>,
+    secrets: &mut Secrets,
+    unset: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    match val {
+        Value::String(s) => {
+            let url_ctx = key.is_some_and(|k| {
+                matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "url" | "connect" | "endpoint" | "base_url" | "origin"
+                )
+            });
+            *s = expand_env_placeholder_offline(s, url_ctx, secrets, unset)?;
+        }
+        Value::Array(items) => {
+            for item in items {
+                expand_value_offline(item, None, secrets, unset)?;
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                expand_value_offline(v, Some(k.as_str()), secrets, unset)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn expand_env_placeholder_offline(
+    text: &str,
+    url_ctx: bool,
+    secrets: &mut Secrets,
+    unset: &mut BTreeSet<String>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("${env:") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 6..];
+        let Some(end) = after.find('}') else {
+            return Err(format!("unclosed `${{env:...}}` placeholder in `{text}`"));
+        };
+        let env_name = &after[..end];
+        if env_name.is_empty()
+            || !env_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(format!("invalid env variable name `{env_name}`"));
+        }
+        match std::env::var(env_name) {
+            Ok(val) => {
+                if !val.is_empty() {
+                    secrets.record(&val);
+                }
+                out.push_str(&val);
+            }
+            Err(_) => {
+                unset.insert(env_name.to_string());
+                if url_ctx && out.is_empty() && !after[end + 1..].starts_with("://") {
+                    out.push_str("http://127.0.0.1:1");
+                } else {
+                    out.push_str(&format!("env_placeholder_{env_name}"));
+                }
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn case_to_studio_document(c: &Case) -> StudioFlowDocument {
+    let mut active_ctx = "default".to_string();
+    let steps = c
+        .steps
+        .iter()
+        .map(|s| step_to_card(s, &mut active_ctx))
+        .collect();
+    let finally = c
+        .finally
+        .iter()
+        .map(|s| step_to_card(s, &mut active_ctx))
+        .collect();
+    let observe = c.observe.iter().map(obs_to_card).collect();
+    let on_overlay = c.on_overlay.iter().map(overlay_to_card).collect();
+    StudioFlowDocument {
+        name: c.name.clone(),
+        project: c.project.clone(),
+        suite: c.suite.clone(),
+        layer: c.layer.clone(),
+        tags: c.tags.clone(),
+        vars: c.vars.clone(),
+        observe,
+        on_overlay,
+        steps,
+        finally,
+    }
+}
+
+fn obs_to_card(obs: &Observation) -> StudioObservationCard {
+    StudioObservationCard {
+        name: obs.name.clone(),
+        kind: obs.kind.clone(),
+        args: obs.args.clone(),
+    }
+}
+
+fn overlay_to_card(rule: &OverlayRule) -> StudioOverlayCard {
+    let mut ctx = "overlay".to_string();
+    StudioOverlayCard {
+        name: rule.name.clone(),
+        when: step_to_card(&rule.when, &mut ctx),
+        do_steps: rule
+            .do_steps
+            .iter()
+            .map(|s| step_to_card(s, &mut ctx))
+            .collect(),
+        max_triggers: rule.max_triggers,
+    }
+}
+
+fn expect_to_card(exp: &Expectation) -> StudioExpectCard {
+    StudioExpectCard {
+        path: exp.path.clone(),
+        matcher: exp.matcher.comparison().to_string(),
+        expected: exp.matcher.expected(),
+    }
+}
+
+fn step_to_card(step: &Step, active_ctx: &mut String) -> StudioStepCard {
+    if (step.action == "browser.open" || step.action == "browser.switch_context")
+        && let Some(ctx) = step.args.get("context").and_then(Value::as_str)
+        && !ctx.trim().is_empty()
+    {
+        *active_ctx = ctx.to_string();
+    }
+
+    let badge = if step.action.starts_with("browser.") {
+        let incognito = step
+            .args
+            .get("incognito")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if incognito {
+            format!("浏览器 · {active_ctx} (隐私)")
+        } else {
+            format!("浏览器 · {active_ctx}")
+        }
+    } else if step.action.starts_with("desktop.") {
+        "桌面应用".to_string()
+    } else if step.action.starts_with("http.") {
+        "HTTP 接口".to_string()
+    } else {
+        step.action.split('.').next().unwrap_or("step").to_string()
+    };
+
+    let summary = summarize_step_human(step);
+    let bindable_fields = detect_bindable_fields(step);
+
+    let mut save = BTreeMap::new();
+    for sv in &step.save {
+        save.insert(sv.name.clone(), sv.path.clone());
+    }
+    let expect = step.expect.iter().map(expect_to_card).collect();
+    let retry = step.retry.as_ref().map(|r| StudioRetryCard {
+        timeout_ms: r.timeout_ms,
+        interval_ms: r.interval_ms,
+        until: r.until.iter().map(expect_to_card).collect(),
+    });
+
+    StudioStepCard {
+        action: step.action.clone(),
+        args: step.args.clone(),
+        optional: step.optional,
+        retry,
+        save,
+        expect,
+        summary,
+        context_badge: badge,
+        bindable_fields,
+    }
+}
+
+fn summarize_step_human(step: &Step) -> String {
+    let args = step.args.as_object();
+    let target = args
+        .and_then(|m| {
+            m.get("testid")
+                .or_else(|| m.get("name"))
+                .or_else(|| m.get("text"))
+                .or_else(|| m.get("css"))
+                .or_else(|| m.get("automation_id"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("");
+    match step.action.as_str() {
+        "browser.open" => format!(
+            "打开页面 {}",
+            args.and_then(|m| m.get("url"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        ),
+        "browser.switch_context" => format!(
+            "切换到窗口 {}",
+            args.and_then(|m| m.get("context"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        ),
+        "browser.switch_tab" => "切换标签页".to_string(),
+        "browser.click" => format!("点击元素 {target}"),
+        "browser.type" => {
+            let val = args
+                .and_then(|m| m.get("text").or_else(|| m.get("value")))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            format!("输入内容 `{val}` → {target}")
+        }
+        "browser.select" => format!("选择下拉项 → {target}"),
+        "browser.read" => {
+            let saved: Vec<&str> = step.save.iter().map(|s| s.name.as_str()).collect();
+            if saved.is_empty() {
+                format!("读取元素 {target}")
+            } else {
+                format!("提取 {target} → 存为 {}", saved.join(", "))
+            }
+        }
+        "browser.press" => format!(
+            "按键 {}",
+            args.and_then(|m| m.get("key"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        ),
+        "http.request" => format!(
+            "{} {}",
+            args.and_then(|m| m.get("method"))
+                .and_then(Value::as_str)
+                .unwrap_or("GET"),
+            args.and_then(|m| m.get("url"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        ),
+        other => format!("{other} {target}").trim().to_string(),
+    }
+}
+
+fn detect_bindable_fields(step: &Step) -> Vec<String> {
+    let Some(obj) = step.args.as_object() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for key in ["url", "text", "value", "label", "body"] {
+        if obj.get(key).and_then(Value::as_str).is_some() {
+            out.push(key.to_string());
+        }
+    }
+    out
+}
+
+/// Renders a [`StudioFlowDocument`] back into clean, deterministic standard `da` YAML.
+pub(crate) fn render_flow_document_yaml(doc: &StudioFlowDocument) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("name: {}\n", yaml_scalar_str(&doc.name)));
+    if let Some(project) = doc.project.as_deref().filter(|s| !s.trim().is_empty()) {
+        out.push_str(&format!("project: {}\n", yaml_scalar_str(project)));
+    }
+    if let Some(suite) = doc.suite.as_deref().filter(|s| !s.trim().is_empty()) {
+        out.push_str(&format!("suite: {}\n", yaml_scalar_str(suite)));
+    }
+    if let Some(layer) = doc.layer.as_deref().filter(|s| !s.trim().is_empty()) {
+        out.push_str(&format!("layer: {}\n", yaml_scalar_str(layer)));
+    }
+    if !doc.tags.is_empty() {
+        out.push_str("tags:\n");
+        for tag in &doc.tags {
+            out.push_str(&format!("  - {}\n", yaml_scalar_str(tag)));
+        }
+    }
+    if !doc.vars.is_empty() {
+        out.push_str("vars:\n");
+        for (k, v) in &doc.vars {
+            out.push_str(&format!("  {k}: {}\n", yaml_scalar_str(v)));
+        }
+    }
+    if !doc.observe.is_empty() {
+        out.push_str("observe:\n");
+        for obs in &doc.observe {
+            out.push_str(&format!("  {}:\n", obs.name));
+            if obs.args.as_object().is_none_or(Map::is_empty) {
+                out.push_str(&format!("    {}: {{}}\n", obs.kind));
+            } else {
+                out.push_str(&format!("    {}:\n", obs.kind));
+                write_yaml_value(&mut out, &obs.args, 6);
+            }
+        }
+    }
+    if !doc.on_overlay.is_empty() {
+        out.push_str("on_overlay:\n");
+        for rule in &doc.on_overlay {
+            out.push_str(&format!("  - name: {}\n", yaml_scalar_str(&rule.name)));
+            if rule.max_triggers != case::DEFAULT_OVERLAY_MAX_TRIGGERS {
+                out.push_str(&format!("    max_triggers: {}\n", rule.max_triggers));
+            }
+            out.push_str("    when:\n");
+            write_step_mapping(&mut out, &rule.when, 6);
+            out.push_str("    do:\n");
+            for step in &rule.do_steps {
+                write_step_list_item(&mut out, step, 6);
+            }
+        }
+    }
+
+    out.push_str("steps:\n");
+    for step in &doc.steps {
+        write_step_list_item(&mut out, step, 2);
+    }
+
+    if !doc.finally.is_empty() {
+        out.push_str("finally:\n");
+        for step in &doc.finally {
+            write_step_list_item(&mut out, step, 2);
+        }
+    }
+    out
+}
+
+fn write_step_list_item(out: &mut String, step: &StudioStepCard, indent: usize) {
+    let pad = " ".repeat(indent);
+    let inner_pad = " ".repeat(indent + 2);
+    if step.args.as_object().is_none_or(Map::is_empty) {
+        out.push_str(&format!("{pad}- {}: {{}}\n", step.action));
+    } else {
+        out.push_str(&format!("{pad}- {}:\n", step.action));
+        write_yaml_value(out, &step.args, indent + 4);
+    }
+    if step.optional {
+        out.push_str(&format!("{inner_pad}optional: true\n"));
+    }
+    if let Some(retry) = &step.retry {
+        out.push_str(&format!("{inner_pad}retry:\n"));
+        out.push_str(&format!("{inner_pad}  timeout_ms: {}\n", retry.timeout_ms));
+        if retry.interval_ms != case::DEFAULT_RETRY_INTERVAL_MS {
+            out.push_str(&format!(
+                "{inner_pad}  interval_ms: {}\n",
+                retry.interval_ms
+            ));
+        }
+        if !retry.until.is_empty() {
+            out.push_str(&format!("{inner_pad}  until:\n"));
+            for exp in &retry.until {
+                write_expect_item(out, exp, indent + 6);
+            }
+        }
+    }
+    if !step.save.is_empty() {
+        out.push_str(&format!("{inner_pad}save:\n"));
+        for (k, v) in &step.save {
+            out.push_str(&format!("{inner_pad}  {k}: {}\n", yaml_scalar_str(v)));
+        }
+    }
+    if !step.expect.is_empty() {
+        out.push_str(&format!("{inner_pad}expect:\n"));
+        for exp in &step.expect {
+            write_expect_item(out, exp, indent + 4);
+        }
+    }
+}
+
+fn write_step_mapping(out: &mut String, step: &StudioStepCard, indent: usize) {
+    let pad = " ".repeat(indent);
+    if step.args.as_object().is_none_or(Map::is_empty) {
+        out.push_str(&format!("{pad}{}: {{}}\n", step.action));
+    } else {
+        out.push_str(&format!("{pad}{}:\n", step.action));
+        write_yaml_value(out, &step.args, indent + 2);
+    }
+}
+
+fn write_expect_item(out: &mut String, exp: &StudioExpectCard, indent: usize) {
+    let pad = " ".repeat(indent);
+    out.push_str(&format!("{pad}- path: {}\n", yaml_scalar_str(&exp.path)));
+    match &exp.expected {
+        Value::Object(_) | Value::Array(_) => {
+            out.push_str(&format!("{pad}  {}:\n", exp.matcher));
+            write_yaml_value(out, &exp.expected, indent + 4);
+        }
+        scalar => {
+            out.push_str(&format!(
+                "{pad}  {}: {}\n",
+                exp.matcher,
+                yaml_inline_scalar(scalar)
+            ));
+        }
+    }
+}
+
+fn write_yaml_value(out: &mut String, val: &Value, indent: usize) {
+    let pad = " ".repeat(indent);
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let key = if is_plain_yaml_key(k) {
+                    k.clone()
+                } else {
+                    yaml_scalar_str(k)
+                };
+                match v {
+                    Value::Object(inner) if inner.is_empty() => {
+                        out.push_str(&format!("{pad}{key}: {{}}\n"));
+                    }
+                    Value::Array(arr) if arr.is_empty() => {
+                        out.push_str(&format!("{pad}{key}: []\n"));
+                    }
+                    Value::Object(_) | Value::Array(_) => {
+                        out.push_str(&format!("{pad}{key}:\n"));
+                        write_yaml_value(out, v, indent + 2);
+                    }
+                    scalar => {
+                        out.push_str(&format!("{pad}{key}: {}\n", yaml_inline_scalar(scalar)));
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                match item {
+                    Value::Object(map) if map.is_empty() => {
+                        out.push_str(&format!("{pad}- {{}}\n"));
+                    }
+                    Value::Object(map) => {
+                        let mut first = true;
+                        for (k, v) in map {
+                            let key = if is_plain_yaml_key(k) {
+                                k.clone()
+                            } else {
+                                yaml_scalar_str(k)
+                            };
+                            let prefix = if first {
+                                first = false;
+                                format!("{pad}- ")
+                            } else {
+                                format!("{pad}  ")
+                            };
+                            match v {
+                                Value::Object(inner) if inner.is_empty() => {
+                                    out.push_str(&format!("{prefix}{key}: {{}}\n"));
+                                }
+                                Value::Array(arr) if arr.is_empty() => {
+                                    out.push_str(&format!("{prefix}{key}: []\n"));
+                                }
+                                Value::Object(_) | Value::Array(_) => {
+                                    out.push_str(&format!("{prefix}{key}:\n"));
+                                    write_yaml_value(out, v, indent + 4);
+                                }
+                                scalar => {
+                                    out.push_str(&format!(
+                                        "{prefix}{key}: {}\n",
+                                        yaml_inline_scalar(scalar)
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Value::Array(arr) if arr.is_empty() => {
+                        out.push_str(&format!("{pad}- []\n"));
+                    }
+                    Value::Array(_) => {
+                        out.push_str(&format!("{pad}-\n"));
+                        write_yaml_value(out, item, indent + 2);
+                    }
+                    scalar => {
+                        out.push_str(&format!("{pad}- {}\n", yaml_inline_scalar(scalar)));
+                    }
+                }
+            }
+        }
+        scalar => {
+            out.push_str(&format!("{pad}{}\n", yaml_inline_scalar(scalar)));
+        }
+    }
+}
+
+fn is_plain_yaml_key(k: &str) -> bool {
+    !k.is_empty()
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn yaml_inline_scalar(val: &Value) -> String {
+    match val {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => yaml_scalar_str(s),
+        other => other.to_string(),
+    }
+}
+
+fn yaml_scalar_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_sandbox_allows_nested_files_and_rejects_traversal() {
+        let dir = std::env::temp_dir().join(format!("da-studio-sandbox-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("flows")).expect("create workspace");
+        let ws = fs::canonicalize(&dir).expect("canonicalize ws");
+
+        let ok_existing_dir =
+            resolve_workspace_path(&ws, Path::new("flows/demo.yaml")).expect("allow nested");
+        assert!(ok_existing_dir.starts_with(&ws));
+
+        let ok_new_subdir = resolve_workspace_path(&ws, Path::new("sub/a/flow.yaml"))
+            .expect("allow new nested dir");
+        assert!(ok_new_subdir.starts_with(&ws));
+
+        assert!(resolve_workspace_path(&ws, Path::new("../escape.yaml")).is_err());
+        assert!(resolve_workspace_path(&ws, Path::new("flows/../../escape.yaml")).is_err());
+        assert!(resolve_workspace_path(&ws, Path::new("")).is_err());
+        assert!(resolve_workspace_path(&ws, Path::new("a\0b.yaml")).is_err());
+
+        let outside = std::env::temp_dir().join("outside-da-studio-file.yaml");
+        assert!(resolve_workspace_path(&ws, &outside).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flow_document_round_trips_steps_vars_save_and_expect_losslessly() {
+        let yaml = r##"name: Studio Roundtrip
+vars:
+  base_url: "${env:UNSET_STUDIO_BASE_URL}"
+  email: alice@example.com
+steps:
+  - browser.open:
+      context: reg
+      incognito: true
+      url: "${base_url}/register"
+  - browser.type:
+      css: "#email"
+      text: "${email}"
+  - browser.read:
+      css: "#auth-link"
+    save:
+      auth_url: $.text
+    expect:
+      - path: $.found
+        equals: true
+"##;
+        let parsed = case::parse(yaml).expect("parse baseline");
+        let doc = case_to_studio_document(&parsed);
+        assert_eq!(doc.name, "Studio Roundtrip");
+        assert_eq!(doc.steps.len(), 3);
+        assert!(doc.steps[0].context_badge.contains("隐私"));
+        assert!(doc.steps[1].bindable_fields.contains(&"text".to_string()));
+        assert_eq!(
+            doc.steps[2].save.get("auth_url").map(String::as_str),
+            Some("$.text")
+        );
+
+        let rendered = render_flow_document_yaml(&doc);
+        let reparsed = case::parse(&rendered).expect("reparse rendered yaml");
+        assert_eq!(reparsed.name, parsed.name);
+        assert_eq!(reparsed.vars, parsed.vars);
+        assert_eq!(reparsed.steps.len(), parsed.steps.len());
+        assert_eq!(reparsed.steps[2].save, parsed.steps[2].save);
+        assert_eq!(reparsed.steps[2].expect, parsed.steps[2].expect);
+    }
+}
