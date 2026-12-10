@@ -152,6 +152,14 @@ pub(crate) fn call_select_ref(
 }
 
 /// Grounds a visual query on an input-masked PNG via `genai` and validates bounds.
+fn build_locate_refusal_clause(is_normalized_crop: bool) -> &'static str {
+    if is_normalized_crop {
+        "Context outside this zoomed crop (such as page titles, parent headings, or sibling rows) was already verified in Stage 1; only set `found` to `false` (with null coordinates and a brief `reason`) if the requested target control itself is clearly absent from this zoomed region—do NOT refuse merely because outer page context is cropped out. Otherwise set `found` to `true` and `reason` to `null`."
+    } else {
+        "If the requested target is genuinely absent from the screenshot, set `found` to `false`, leave coordinates `null`, and give a brief `reason`. Only set `found` to `false` when the target truly does not exist on screen; otherwise set `found` to `true` and `reason` to `null`."
+    }
+}
+
 pub(crate) fn call_locate(
     spec: &BuiltinModelSpec,
     timeout_ms: u64,
@@ -237,7 +245,7 @@ pub(crate) fn call_locate(
     } else {
         format!("the attached {}x{} screenshot", params.width, params.height)
     };
-    let refusal_clause = "If the requested target is genuinely absent from the screenshot, set `found` to `false`, leave coordinates `null`, and give a brief `reason`. Only set `found` to `false` when the target truly does not exist on screen; otherwise set `found` to `true` and `reason` to `null`.";
+    let refusal_clause = build_locate_refusal_clause(is_normalized_crop);
     let (system_prompt, response_format) = if has_som {
         let coord_desc = match effective_mode {
             CoordMode::Bbox1000 | CoordMode::Norm1000 => {
@@ -1517,5 +1525,12 @@ mod tests {
         assert!(desktop_prompt.contains("automation_id"));
         assert!(!desktop_prompt.contains("browser.click"));
         assert!(!desktop_prompt.contains("url_contains"));
+
+        let stage1_refusal = build_locate_refusal_clause(false);
+        assert!(stage1_refusal.contains("genuinely absent from the screenshot"));
+        assert!(!stage1_refusal.contains("Stage 1"));
+        let stage2_refusal = build_locate_refusal_clause(true);
+        assert!(stage2_refusal.contains("already verified in Stage 1"));
+        assert!(stage2_refusal.contains("do NOT refuse merely because outer page context"));
     }
 }

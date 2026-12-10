@@ -999,8 +999,14 @@ fn collect_dom_hint_candidates(nodes: &[Value], out: &mut Vec<String>) {
             .is_some_and(|n| !n.trim().is_empty());
         let has_value = obj.contains_key("value");
         let role = obj.get("role").and_then(Value::as_str).unwrap_or_default();
+        let has_children = obj
+            .get("children")
+            .and_then(Value::as_array)
+            .is_some_and(|kids| !kids.is_empty());
+        let is_non_leaf_generic = role.eq_ignore_ascii_case("generic") && has_children;
         if !has_name
             && !has_value
+            && !is_non_leaf_generic
             && is_dom_hint_eligible_role(role)
             && let Some(ref_id) = obj.get("ref").and_then(Value::as_str)
         {
@@ -3376,10 +3382,12 @@ mod tests {
             json!({"ref": "e7", "role": "textbox"}),
             json!({"ref": "e8", "role": "combobox"}),
             json!({"ref": "e9", "role": "spinbutton"}),
+            json!({"ref": "e10", "role": "generic", "children": [{"ref": "e11", "role": "button", "name": "Submit"}]}),
+            json!({"ref": "e12", "role": "generic"}),
         ];
         let mut refs = Vec::new();
         collect_dom_hint_candidates(&tree, &mut refs);
-        assert_eq!(refs, vec!["e1", "e3", "e4", "e5"]);
+        assert_eq!(refs, vec!["e1", "e3", "e4", "e5", "e12"]);
 
         let hints = HashMap::from([
             ("e1".to_string(), "like".to_string()),

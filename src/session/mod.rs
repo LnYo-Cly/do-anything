@@ -4118,6 +4118,10 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
     let mut usage_totals = ActUsageAccumulator::default();
     const MAX_CONSECUTIVE_INVALID_OUTPUTS: usize = 2;
     let mut consecutive_invalid_outputs: usize = 0;
+    let mut prev_obs_fp: Option<u64> = None;
+    let mut prev_step_expects_change = false;
+    let mut consecutive_unchanged: usize = 0;
+    let mut last_failed_sig: Option<(String, String)> = None;
 
     let mut last_preview = PreviewOutcome::default();
     for step_num in 1..=req.max_steps {
@@ -4229,6 +4233,33 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
             (None, None)
         };
         final_session_kind = session_kind.clone();
+
+        let curr_obs_fp = if snapshot.is_some() || masked_capture.is_some() {
+            Some(state_fingerprint(
+                snapshot.as_ref(),
+                masked_capture.as_ref(),
+            ))
+        } else {
+            None
+        };
+        if std::mem::take(&mut prev_step_expects_change)
+            && let (Some(prev_fp), Some(curr_fp)) = (prev_obs_fp, curr_obs_fp)
+        {
+            if curr_fp == prev_fp {
+                consecutive_unchanged += 1;
+                if let Some(last_obj) = history.last_mut().and_then(Value::as_object_mut) {
+                    last_obj.insert("page_changed".to_string(), Value::Bool(false));
+                    let note = if consecutive_unchanged >= 2 {
+                        "Page state has not changed across consecutive actions. Stop repeating the same target—inspect `snapshot`/screenshot carefully and try a different control or action."
+                    } else {
+                        "Page state did not change after this action; verify you targeted an interactive control before repeating."
+                    };
+                    last_obj.insert("note".to_string(), Value::String(note.to_string()));
+                }
+            } else {
+                consecutive_unchanged = 0;
+            }
+        }
 
         let available_actions = act_available_actions(effective_registry.as_ref(), &session_kind);
         let dyn_evidence = explicit_evidence.clone().or_else(|| {
@@ -4610,6 +4641,28 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
                 {
                     obj.insert("result".to_string(), res);
                 }
+                if step_ok {
+                    last_failed_sig = None;
+                    prev_obs_fp = curr_obs_fp;
+                    prev_step_expects_change = is_mutating_act_step(&last_step_action);
+                } else {
+                    consecutive_unchanged = 0;
+                    if let Some(err_msg) = &step_err {
+                        let sig = (last_step_action.clone(), err_msg.clone());
+                        if last_failed_sig.as_ref() == Some(&sig)
+                            && let Some(obj) = history_entry.as_object_mut()
+                        {
+                            obj.insert(
+                                "note".to_string(),
+                                Value::String(
+                                    "This action failed again with the same error. Switch strategy (e.g. dismiss an occluding overlay with `Escape` or use `locate_click` on a canvas/grid) instead of repeating it."
+                                        .to_string(),
+                                ),
+                            );
+                        }
+                        last_failed_sig = Some(sig);
+                    }
+                }
                 history.push(history_entry);
 
                 if last_step_env_err {
@@ -4766,6 +4819,21 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
         raw_yaml: None,
         raw_text: Some(secrets.redact(&text)),
     }
+}
+
+/// Returns `true` when an `act` step action is expected to mutate UI state
+/// (as opposed to read-only inspection, waiting, or screenshot capture).
+fn is_mutating_act_step(action: &str) -> bool {
+    let trimmed = action.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    !trimmed.ends_with(".read")
+        && !trimmed.ends_with(".read_clipboard")
+        && !trimmed.ends_with(".wait")
+        && !trimmed.ends_with(".screenshot")
+        && !trimmed.ends_with(".save_state")
+        && !trimmed.ends_with(".get")
 }
 
 const MAX_ACT_HISTORY_RESULT_DEPTH: usize = 3;
@@ -6602,5 +6670,26 @@ mod tests {
             capped["preview"].as_str().unwrap_or("").chars().count()
                 <= MAX_ACT_HISTORY_RESULT_TOTAL_CHARS + 3
         );
+    }
+
+    #[test]
+    fn is_mutating_act_step_distinguishes_mutating_and_read_only_actions() {
+        assert!(is_mutating_act_step("browser.click"));
+        assert!(is_mutating_act_step("browser.type"));
+        assert!(is_mutating_act_step("browser.press"));
+        assert!(is_mutating_act_step("browser.select"));
+        assert!(is_mutating_act_step("browser.hover"));
+        assert!(is_mutating_act_step("browser.click + browser.type"));
+        assert!(is_mutating_act_step("desktop.click"));
+        assert!(is_mutating_act_step("android.tap_on"));
+
+        assert!(!is_mutating_act_step(""));
+        assert!(!is_mutating_act_step("browser.read"));
+        assert!(!is_mutating_act_step("browser.read_clipboard"));
+        assert!(!is_mutating_act_step("browser.wait"));
+        assert!(!is_mutating_act_step("browser.screenshot"));
+        assert!(!is_mutating_act_step("browser.save_state"));
+        assert!(!is_mutating_act_step("desktop.read"));
+        assert!(!is_mutating_act_step("http.get"));
     }
 }
