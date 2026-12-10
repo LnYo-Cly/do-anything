@@ -28,11 +28,12 @@ use crate::report::base64_encode;
 use super::model_hook::{
     ActStepOutcome, ActStepParams, BuiltinModelSpec, CoordMode, CropAnchor, DecodedLocate,
     ExtractOutcome, ExtractParams, HookError, JudgeOutcome, JudgeParams, LocateOutcome,
-    LocateParams, METHOD_ACT_STEP, METHOD_EXTRACT, METHOD_JUDGE, METHOD_LOCATE, METHOD_SELECT_REF,
-    ModelAudit, SelectRefOutcome, SelectRefParams, build_act_step_payload, build_extract_payload,
-    build_judge_payload, decode_locate_response, extract_confidence, som_legend_json,
+    LocateParams, METHOD_ACT_STEP, METHOD_EXTRACT, METHOD_JUDGE, METHOD_LOCATE, METHOD_OPTIMIZE,
+    METHOD_SELECT_REF, ModelAudit, OptimizeModelOutcome, OptimizeParams, SelectRefOutcome,
+    SelectRefParams, build_act_step_payload, build_extract_payload, build_judge_payload,
+    build_optimize_payload, decode_locate_response, extract_confidence, som_legend_json,
     validate_act_step_fields_with_mode, validate_extract_fields, validate_judge_fields,
-    validate_reasoning_effort, validate_select_ref_choice,
+    validate_optimize_fields, validate_reasoning_effort, validate_select_ref_choice,
 };
 
 const VALID_ADAPTER_HINT: &str = "use a `genai` adapter name such as `openai`, `openai_resp`, `anthropic`, `gemini`, `gemini_ix`, `deepseek`, `ollama`, `ollama_cloud`, `omlx`, `open_router`, or `genai_<n>`";
@@ -572,6 +573,93 @@ pub(crate) fn call_extract(
     )?;
     let data = validate_extract_fields(&obj, secrets)?;
     Ok(ExtractOutcome { data, audit })
+}
+
+/// Analyzes a recorded YAML flow plus optional redacted trace/network evidence
+/// and proposes a cleaner, deterministic YAML via `genai`.
+pub(crate) fn call_optimize(
+    spec: &BuiltinModelSpec,
+    timeout_ms: u64,
+    params: OptimizeParams<'_>,
+    secrets: &mut Secrets,
+) -> Result<OptimizeModelOutcome, HookError> {
+    let payload = build_optimize_payload(&params, secrets);
+    let system_prompt = if params.allow_api_shortcuts {
+        "You optimize a deterministic `do-anything` YAML workflow (Tier 2: UI optimization + opt-in API shortcuts). You may prune provably redundant UI steps (no-op clicks, duplicate focus clicks, unused scrolls), collapse side-effect-free navigation detours into direct `browser.open` URLs, parameterize hardcoded personal/repeated inputs into `vars:` + `${...}`, upgrade brittle CSS selectors using `trace_summary` (prefer `testid` > `role`+`name` > `text` > stable `css`), insert minimal `browser.wait` guards where needed, and replace network-evidenced UI segments with `http.request` steps. HARD RULES: (1) NEVER drop or weaken any original `expect:` assertion or delete any step carrying `expect:`; (2) EVERY original `save:` variable name must still be produced; (3) NEVER emit literal `Cookie`, `Authorization`, `X-Api-Key`, or raw tokens — auth headers MUST reference `${env:...}` or a previously `save:`d variable; (4) use ONLY step actions listed in `available_steps`; (5) return complete, valid single-case YAML in `optimized_yaml`. Reply ONLY with JSON matching the schema."
+    } else {
+        "You optimize a deterministic `do-anything` YAML workflow (Tier 1: safe UI optimization ONLY). You may prune provably redundant UI steps (no-op clicks, duplicate focus clicks, unused scrolls), collapse side-effect-free navigation detours into direct `browser.open` URLs, parameterize hardcoded personal/repeated inputs into `vars:` + `${...}`, upgrade brittle CSS selectors using `trace_summary` (prefer `testid` > `role`+`name` > `text` > stable `css`), and insert minimal `browser.wait` guards where needed. When `network_entries` shows clean HTTP endpoints that could replace UI segments, list them in `api_shortcut_suggestions` (with required auth/CSRF dependencies) WITHOUT adding new `http.*` steps to `optimized_yaml`. HARD RULES: (1) DO NOT add new `http.*` steps in Tier 1; (2) NEVER drop or weaken any original `expect:` assertion or delete any step carrying `expect:`; (3) EVERY original `save:` variable name must still be produced; (4) NEVER introduce hardcoded credentials, cookies, or auth tokens; (5) use ONLY step actions listed in `available_steps`; (6) return complete, valid single-case YAML in `optimized_yaml`. Reply ONLY with JSON matching the schema."
+    };
+
+    let schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "optimized_yaml",
+            "summary",
+            "changes",
+            "api_shortcut_suggestions",
+            "confidence"
+        ],
+        "properties": {
+            "optimized_yaml": { "type": "string" },
+            "summary": { "type": "string" },
+            "changes": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["category", "description", "steps_before", "steps_after"],
+                    "properties": {
+                        "category": { "type": "string" },
+                        "description": { "type": "string" },
+                        "steps_before": { "type": "array", "items": { "type": "integer" } },
+                        "steps_after": { "type": "array", "items": { "type": "integer" } }
+                    }
+                }
+            },
+            "api_shortcut_suggestions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["steps", "method", "url", "auth_dependencies", "rationale"],
+                    "properties": {
+                        "steps": { "type": "array", "items": { "type": "integer" } },
+                        "method": { "type": "string" },
+                        "url": { "type": "string" },
+                        "auth_dependencies": { "type": "array", "items": { "type": "string" } },
+                        "rationale": { "type": "string" }
+                    }
+                }
+            },
+            "confidence": { "type": ["number", "null"] }
+        }
+    });
+
+    let (obj, audit) = exec_structured_op(
+        spec,
+        timeout_ms,
+        StructuredOp {
+            method: METHOD_OPTIMIZE,
+            response_format: StructuredFormat::JsonSpec {
+                name: "optimize_outcome",
+                schema,
+            },
+            system_prompt,
+            user_text: payload.to_string(),
+            image: None,
+        },
+        secrets,
+    )?;
+    let (optimized_yaml, summary, changes, api_shortcut_suggestions) =
+        validate_optimize_fields(&obj, secrets)?;
+    Ok(OptimizeModelOutcome {
+        optimized_yaml,
+        summary,
+        changes,
+        api_shortcut_suggestions,
+        audit,
+    })
 }
 
 /// Requests the next bounded autonomous action or terminal verdict from `genai`.
