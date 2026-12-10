@@ -4508,6 +4508,11 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
 
                 let mut step_ok = report.status == StepStatus::Passed;
                 let mut step_err = report.error.as_ref().map(|p| secrets.redact(&p.message));
+                let mut step_result = if step_ok {
+                    summarize_act_history_result(report.result.as_ref(), &secrets)
+                } else {
+                    None
+                };
                 let mut last_step_action = step.action.clone();
                 let mut last_step_env_err = matches!(
                     report.error.as_ref().map(|p| p.kind),
@@ -4568,6 +4573,11 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
                     next_step_index += 1;
                     step_ok = f_report.status == StepStatus::Passed;
                     step_err = f_report.error.as_ref().map(|p| secrets.redact(&p.message));
+                    step_result = if step_ok {
+                        summarize_act_history_result(f_report.result.as_ref(), &secrets)
+                    } else {
+                        None
+                    };
                     last_step_env_err = matches!(
                         f_report.error.as_ref().map(|p| p.kind),
                         Some(ProblemKind::Environment)
@@ -4587,14 +4597,20 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
                     }));
                 }
 
-                history.push(json!({
+                let mut history_entry = json!({
                     "iteration": step_num,
                     "action_kind": action_kind_label,
                     "use": last_step_action,
                     "status": if step_ok { "passed" } else { "failed" },
                     "summary": outcome.summary,
                     "error": step_err,
-                }));
+                });
+                if let Some(res) = step_result
+                    && let Some(obj) = history_entry.as_object_mut()
+                {
+                    obj.insert("result".to_string(), res);
+                }
+                history.push(history_entry);
 
                 if last_step_env_err {
                     let _ =
@@ -4749,6 +4765,84 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
         payload: secrets.redact_json(&payload),
         raw_yaml: None,
         raw_text: Some(secrets.redact(&text)),
+    }
+}
+
+const MAX_ACT_HISTORY_RESULT_DEPTH: usize = 3;
+const MAX_ACT_HISTORY_RESULT_ITEMS: usize = 12;
+const MAX_ACT_HISTORY_RESULT_STR_CHARS: usize = 512;
+const MAX_ACT_HISTORY_RESULT_TOTAL_CHARS: usize = 1024;
+
+fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    let mut chars = raw.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+fn bound_act_history_value(val: &Value, depth: usize) -> Value {
+    match val {
+        Value::String(s) => Value::String(truncate_chars(s, MAX_ACT_HISTORY_RESULT_STR_CHARS)),
+        Value::Array(items) => {
+            if depth >= MAX_ACT_HISTORY_RESULT_DEPTH {
+                return json!({ "truncated": true, "length": items.len() });
+            }
+            let mut out: Vec<Value> = items
+                .iter()
+                .take(MAX_ACT_HISTORY_RESULT_ITEMS)
+                .map(|item| bound_act_history_value(item, depth + 1))
+                .collect();
+            if items.len() > MAX_ACT_HISTORY_RESULT_ITEMS {
+                out.push(Value::String(format!(
+                    "... (+{} more)",
+                    items.len() - MAX_ACT_HISTORY_RESULT_ITEMS
+                )));
+            }
+            Value::Array(out)
+        }
+        Value::Object(map) => {
+            if depth >= MAX_ACT_HISTORY_RESULT_DEPTH {
+                return json!({ "truncated": true, "keys": map.len() });
+            }
+            let mut out = Map::new();
+            for (k, v) in map.iter().take(MAX_ACT_HISTORY_RESULT_ITEMS) {
+                out.insert(k.clone(), bound_act_history_value(v, depth + 1));
+            }
+            if map.len() > MAX_ACT_HISTORY_RESULT_ITEMS {
+                out.insert(
+                    "_truncated_keys".to_string(),
+                    Value::from(map.len() - MAX_ACT_HISTORY_RESULT_ITEMS),
+                );
+            }
+            Value::Object(out)
+        }
+        _ => val.clone(),
+    }
+}
+
+/// Redacts and bounds a passed step's JSON `result` for `da session act` `history`.
+///
+/// Omits `None`, `null`, and empty `{}` results so mutating actions that produce no
+/// payload do not bloat prompt history, and always redacts registered secrets before
+/// applying character or structural truncation.
+fn summarize_act_history_result(result: Option<&Value>, secrets: &Secrets) -> Option<Value> {
+    let raw = result?;
+    if raw.is_null() || raw.as_object().is_some_and(Map::is_empty) {
+        return None;
+    }
+    let redacted = secrets.redact_json(raw);
+    let bounded = bound_act_history_value(&redacted, 0);
+    let serialized = serde_json::to_string(&bounded).unwrap_or_default();
+    if serialized.chars().count() <= MAX_ACT_HISTORY_RESULT_TOTAL_CHARS {
+        Some(bounded)
+    } else {
+        Some(json!({
+            "truncated": true,
+            "preview": truncate_chars(&serialized, MAX_ACT_HISTORY_RESULT_TOTAL_CHARS),
+        }))
     }
 }
 
@@ -6443,6 +6537,70 @@ mod tests {
         assert_ne!(
             state_fingerprint(Some(&s1), Some(&cap_a)),
             state_fingerprint(Some(&s1), Some(&cap_b))
+        );
+    }
+
+    #[test]
+    fn summarize_act_history_result_omits_empty_redacts_secrets_and_bounds_size() {
+        let mut secrets = Secrets::new();
+        secrets.record("top-secret-token-999");
+
+        // Empty / null / missing results are omitted so history stays compact.
+        assert_eq!(summarize_act_history_result(None, &secrets), None);
+        assert_eq!(
+            summarize_act_history_result(Some(&Value::Null), &secrets),
+            None
+        );
+        assert_eq!(
+            summarize_act_history_result(Some(&json!({})), &secrets),
+            None
+        );
+
+        // Normal read result passes through cleanly and redacts secrets BEFORE truncation.
+        let secret_tail = format!("{}top-secret-token-999", "a".repeat(505));
+        let summarized = summarize_act_history_result(
+            Some(&json!({ "text": secret_tail, "extra": "ok" })),
+            &secrets,
+        )
+        .expect("non-empty result");
+        let serialized = summarized.to_string();
+        assert!(
+            !serialized.contains("top-secret-token"),
+            "secret must be redacted before truncation: {serialized}"
+        );
+        assert!(
+            serialized.contains("***"),
+            "redaction marker must be preserved: {serialized}"
+        );
+        assert_eq!(summarized["extra"], "ok");
+
+        // Large arrays, deep nesting, and oversized objects stay bounded within budget.
+        let big_arr: Vec<Value> = (0..30).map(|i| json!(format!("item-{i}"))).collect();
+        let deep = json!({
+            "a": { "b": { "c": { "d": "too-deep" } } },
+            "arr": big_arr,
+        });
+        let bounded =
+            summarize_act_history_result(Some(&deep), &secrets).expect("bounded deep result");
+        assert_eq!(bounded["a"]["b"]["c"]["truncated"], true);
+        let bounded_arr = bounded["arr"].as_array().expect("bounded array");
+        assert_eq!(bounded_arr.len(), MAX_ACT_HISTORY_RESULT_ITEMS + 1);
+        assert!(
+            bounded_arr[MAX_ACT_HISTORY_RESULT_ITEMS]
+                .as_str()
+                .unwrap_or("")
+                .contains("+18 more")
+        );
+
+        let huge_obj: Map<String, Value> = (0..12)
+            .map(|i| (format!("k{i}"), Value::String("x".repeat(300))))
+            .collect();
+        let capped = summarize_act_history_result(Some(&Value::Object(huge_obj)), &secrets)
+            .expect("capped oversized result");
+        assert_eq!(capped["truncated"], true);
+        assert!(
+            capped["preview"].as_str().unwrap_or("").chars().count()
+                <= MAX_ACT_HISTORY_RESULT_TOTAL_CHARS + 3
         );
     }
 }
