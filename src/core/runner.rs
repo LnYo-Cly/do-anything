@@ -136,6 +136,19 @@ pub trait FailureHandler: Send + Sync {
     ) -> Result<RecoveryOutcome, Problem>;
 }
 
+/// Domain-neutral completion hook invoked immediately after each case finishes
+/// (including failure/interruption) so durable progress ledgers can flush per row.
+pub trait CaseCompletionSink: Send + Sync {
+    /// Persists or observes the completion of one case execution.
+    fn on_case_completed(
+        &self,
+        loaded: &LoadedCase,
+        report: &CaseReport,
+        secrets: &Secrets,
+        interrupted: bool,
+    ) -> Result<(), String>;
+}
+
 /// Execution policy options for [`run_configured`].
 #[derive(Clone, Default)]
 pub struct RunConfig {
@@ -149,6 +162,8 @@ pub struct RunConfig {
     pub cancel: Option<CancelToken>,
     /// Optional domain-neutral recovery handler invoked on main-step `Execution`/`Timeout` failures.
     pub failure_handler: Option<Arc<dyn FailureHandler>>,
+    /// Optional per-case completion sink flushed immediately as each case finishes.
+    pub completion_sink: Option<Arc<dyn CaseCompletionSink>>,
 }
 
 impl std::fmt::Debug for RunConfig {
@@ -159,6 +174,7 @@ impl std::fmt::Debug for RunConfig {
             .field("retries", &self.retries)
             .field("cancel", &self.cancel)
             .field("failure_handler", &self.failure_handler.is_some())
+            .field("completion_sink", &self.completion_sink.is_some())
             .finish()
     }
 }
@@ -345,6 +361,7 @@ pub fn run_configured(
                         config.retries,
                         config.bail.then_some(&bailed),
                         config.failure_handler.as_deref(),
+                        config.completion_sink.as_deref(),
                     );
                 }
             });
@@ -380,6 +397,7 @@ pub fn run_configured(
         interrupted,
         bailed: did_bail,
         not_run,
+        skipped_resumed: 0,
         usage: None,
     };
     bus.emit(Event::RunFinished {
@@ -584,6 +602,7 @@ pub fn run_scoped(
                                         config.retries,
                                         config.bail.then_some(&bailed),
                                         config.failure_handler.as_deref(),
+                                        config.completion_sink.as_deref(),
                                     );
                                 }
                             });
@@ -686,6 +705,7 @@ pub fn run_scoped(
         interrupted,
         bailed: did_bail,
         not_run,
+        skipped_resumed: 0,
         usage: None,
     };
     bus.emit(Event::RunFinished {
@@ -953,6 +973,7 @@ fn run_one(
     retries: usize,
     bail_flag: Option<&AtomicBool>,
     failure_handler: Option<&dyn FailureHandler>,
+    completion_sink: Option<&dyn CaseCompletionSink>,
 ) {
     let empty_saved = BTreeMap::new();
     run_one_with_hooks(
@@ -969,6 +990,7 @@ fn run_one(
         retries,
         bail_flag,
         failure_handler,
+        completion_sink,
     );
 }
 
@@ -990,6 +1012,7 @@ fn run_one_with_hooks(
     retries: usize,
     bail_flag: Option<&AtomicBool>,
     failure_handler: Option<&dyn FailureHandler>,
+    completion_sink: Option<&dyn CaseCompletionSink>,
 ) {
     bus.emit(Event::CaseStarted {
         case: global_index,
@@ -1072,6 +1095,14 @@ fn run_one_with_hooks(
             &evidence,
             &step_traces,
         ) {
+            lock(collected).bundle_errors.push((slot_index, message));
+        }
+    }
+    if let Some(sink) = completion_sink {
+        let secrets = lock(secrets);
+        if let Err(message) =
+            sink.on_case_completed(loaded, &report, &secrets, cancel.is_cancelled())
+        {
             lock(collected).bundle_errors.push((slot_index, message));
         }
     }
@@ -6066,6 +6097,7 @@ mod tests {
                 retries: 2,
                 cancel: Some(cancel),
                 failure_handler: None,
+                completion_sink: None,
             },
         );
 
@@ -6135,6 +6167,7 @@ mod tests {
                 retries: 0,
                 cancel: Some(cancel),
                 failure_handler: None,
+                completion_sink: None,
             },
         );
         let elapsed = started.elapsed();
@@ -6193,6 +6226,7 @@ mod tests {
                 retries: 0,
                 cancel: None,
                 failure_handler: None,
+                completion_sink: None,
             },
         );
         assert_eq!(outcome.exit_code(), crate::exit::ExitCode::TestFailure);
@@ -6283,6 +6317,7 @@ mod tests {
                 retries: 2,
                 cancel: None,
                 failure_handler: None,
+                completion_sink: None,
             },
         );
         assert_eq!(outcome.exit_code(), crate::exit::ExitCode::Success);
@@ -6322,6 +6357,7 @@ mod tests {
                 retries: 3,
                 cancel: None,
                 failure_handler: None,
+                completion_sink: None,
             },
         );
         assert_eq!(
@@ -6343,6 +6379,7 @@ mod tests {
             source_yaml: Some(yaml.to_string()),
             overridden_vars: Vec::new(),
             case: parsed,
+            data_row: None,
         }
     }
 

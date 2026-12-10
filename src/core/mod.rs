@@ -8,6 +8,7 @@
 pub mod assert;
 pub mod bundle;
 pub mod case;
+pub mod data;
 pub mod events;
 pub mod filter;
 pub mod lock;

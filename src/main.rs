@@ -4,19 +4,22 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use do_anything::compare as run_compare;
 use do_anything::core::bundle::{self, FailureBundles};
-use do_anything::core::case::{self, CaseError, LifecycleHooks, LoadedCase};
+use do_anything::core::case::{self, CaseError, CaseErrorKind, LifecycleHooks, LoadedCase};
+use do_anything::core::data::{
+    self, CheckpointLedger, CheckpointSink, DataSet, PreparedRowIdentity, SecretColumnPolicy,
+};
 use do_anything::core::events::EventBus;
 use do_anything::core::filter::{self, Filters};
 use do_anything::core::output::{self, Format};
 use do_anything::core::paths as core_paths;
 use do_anything::core::registry::Registry;
 use do_anything::core::repeat::{RepeatOutcome, RepeatReport};
-use do_anything::core::report::{RunOutcome, rejected_exit_code};
+use do_anything::core::report::{RunOutcome, RunReport, rejected_exit_code};
 use do_anything::core::runner;
 use do_anything::core::schema;
 use do_anything::core::secrets::Secrets;
@@ -191,6 +194,22 @@ struct ModelCallArgs {
 }
 
 #[derive(Debug, Args)]
+struct DataInputArgs {
+    /// Dataset file (`.csv`, `.jsonl`/`.ndjson`, or `.yaml`/`.yml`) expanding each case once per row.
+    #[arg(long, value_name = "FILE")]
+    data: Option<PathBuf>,
+    /// Dataset columns whose values must be redacted from output, reports, bundles, and checkpoints (repeatable or comma-separated).
+    #[arg(long = "secret-cols", value_name = "COL1,COL2", value_delimiter = ',')]
+    secret_cols: Vec<String>,
+    /// Disable automatic PII/secret column redaction (only `--secret-cols` are redacted).
+    #[arg(long)]
+    no_auto_secret_cols: bool,
+    /// Dataset column uniquely identifying each row for checkpointing and row labels.
+    #[arg(long, value_name = "COL")]
+    row_key: Option<String>,
+}
+
+#[derive(Debug, Args)]
 struct RunArgs {
     /// Case files or directories to run (omit when using `--config` or `--project` with `./da.yaml`).
     paths: Vec<PathBuf>,
@@ -202,6 +221,17 @@ struct RunArgs {
     trust_config_plugins: bool,
     #[command(flatten)]
     vars: CaseVarArgs,
+    #[command(flatten)]
+    data_input: DataInputArgs,
+    /// Append one JSONL checkpoint line to `FILE` immediately after each row completes. Requires `--data`.
+    #[arg(long, value_name = "FILE")]
+    checkpoint: Option<PathBuf>,
+    /// Skip rows already marked `passed` in `--checkpoint`. Requires `--checkpoint` and `--data`.
+    #[arg(long)]
+    resume: bool,
+    /// Non-secret saved variable names to record inside each `--checkpoint` entry (repeatable or comma-separated).
+    #[arg(long = "export-vars", value_name = "VAR1,VAR2", value_delimiter = ',')]
+    export_vars: Vec<String>,
     #[command(flatten)]
     filters: CaseFilterArgs,
     /// Directory that receives one subdirectory per failed case.
@@ -309,6 +339,8 @@ struct LintArgs {
     trust_config_plugins: bool,
     #[command(flatten)]
     vars: CaseVarArgs,
+    #[command(flatten)]
+    data_input: DataInputArgs,
     /// Baseline case file or directory to guard against Goodhart assertion weakening.
     #[arg(long, value_name = "PATH")]
     against: Option<PathBuf>,
@@ -1257,6 +1289,16 @@ fn dispatch_run(
             "`--retries` and `--repeat > 1` cannot be combined; use `--retries` for CI recovery or `--repeat` to measure flakiness",
         );
     }
+    let data_batch = match parse_run_data_options(
+        &args.data_input,
+        args.checkpoint,
+        args.resume,
+        &args.export_vars,
+        args.repeat,
+    ) {
+        Ok(batch) => batch,
+        Err(message) => return usage_error(&message),
+    };
     let filters: Filters = args.filters.into();
     let on_failure = match RunOnFailure::parse(&args.on_failure) {
         Ok(mode) => mode,
@@ -1429,6 +1471,7 @@ fn dispatch_run(
             report_link: args.report_link,
             on_failure,
             ai_config,
+            data_batch,
         },
     )
 }
@@ -1491,6 +1534,10 @@ fn dispatch_lint(
         Ok(path) => path,
         Err(message) => return lint_usage_error(default_output, &message),
     };
+    let data_input = match parse_data_input_args(&args.data_input) {
+        Ok(input) => input,
+        Err(message) => return lint_usage_error(default_output, &message),
+    };
     let filters: Filters = args.filters.into();
     let case_source = if let Some(cfg_path) = config_path {
         let ws = match WorkspaceConfig::load(&cfg_path) {
@@ -1542,6 +1589,7 @@ fn dispatch_lint(
             against: args.against,
             allow_weaken: args.allow_weaken,
             filters,
+            data_input,
         },
     )
 }
@@ -2612,6 +2660,230 @@ enum CaseSource {
     },
 }
 
+#[derive(Debug, Clone)]
+struct DataInputOptions {
+    path: PathBuf,
+    secret_policy: SecretColumnPolicy,
+    row_key: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct DataBatchOptions {
+    input: DataInputOptions,
+    checkpoint: Option<PathBuf>,
+    resume: bool,
+    export_vars: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+struct LoadedBatchData<'a> {
+    dataset: &'a DataSet,
+    identities: &'a [PreparedRowIdentity],
+}
+
+fn parse_data_input_args(args: &DataInputArgs) -> Result<Option<DataInputOptions>, String> {
+    let Some(path) = &args.data else {
+        if !args.secret_cols.is_empty() {
+            return Err("`--secret-cols` requires `--data <FILE>`".to_string());
+        }
+        if args.no_auto_secret_cols {
+            return Err("`--no-auto-secret-cols` requires `--data <FILE>`".to_string());
+        }
+        if args.row_key.is_some() {
+            return Err("`--row-key` requires `--data <FILE>`".to_string());
+        }
+        return Ok(None);
+    };
+    let row_key = match &args.row_key {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("`--row-key` column name must not be empty".to_string());
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+    let secret_policy = SecretColumnPolicy::new(!args.no_auto_secret_cols, &args.secret_cols)?;
+    Ok(Some(DataInputOptions {
+        path: path.clone(),
+        secret_policy,
+        row_key,
+    }))
+}
+
+fn normalize_export_vars(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return Err("`--export-vars` contains an empty variable name".to_string());
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn parse_run_data_options(
+    data_input: &DataInputArgs,
+    checkpoint: Option<PathBuf>,
+    resume: bool,
+    export_vars: &[String],
+    repeat: usize,
+) -> Result<Option<DataBatchOptions>, String> {
+    if resume && checkpoint.is_none() {
+        return Err("`--resume` requires `--checkpoint <FILE>`".to_string());
+    }
+    if !export_vars.is_empty() && checkpoint.is_none() {
+        return Err("`--export-vars` requires `--checkpoint <FILE>`".to_string());
+    }
+    if checkpoint.is_some() && data_input.data.is_none() {
+        return Err("`--checkpoint` requires `--data <FILE>`".to_string());
+    }
+    if checkpoint.is_some() && repeat > 1 {
+        return Err("`--checkpoint` cannot be combined with `--repeat > 1`".to_string());
+    }
+    let export_vars = normalize_export_vars(export_vars)?;
+    let Some(input) = parse_data_input_args(data_input)? else {
+        return Ok(None);
+    };
+    Ok(Some(DataBatchOptions {
+        input,
+        checkpoint,
+        resume,
+        export_vars,
+    }))
+}
+
+fn load_batch_data(
+    input: &DataInputOptions,
+    secrets: &mut Secrets,
+) -> Result<(DataSet, Vec<PreparedRowIdentity>), CaseError> {
+    let dataset = data::load_dataset(&input.path)
+        .map_err(|message| CaseError::invalid(input.path.clone(), message))?;
+    // Register secret columns before validating row keys or preflighting cases
+    // so PII cannot leak into any error, report, bundle, or model prompt.
+    input
+        .secret_policy
+        .register_dataset_secrets(&dataset, secrets);
+    let identities = data::prepare_row_identities(
+        &dataset,
+        input.row_key.as_deref(),
+        &input.secret_policy,
+        secrets,
+    )?;
+    Ok((dataset, identities))
+}
+
+fn apply_checkpoint_resume(
+    scopes: Vec<runner::ProjectScope>,
+    ledger: &CheckpointLedger,
+) -> (Vec<runner::ProjectScope>, usize) {
+    let mut skipped_resumed = 0usize;
+    let mut remaining_projects = Vec::with_capacity(scopes.len());
+    for mut project in scopes {
+        let mut remaining_files = Vec::with_capacity(project.files.len());
+        for mut file in project.files {
+            let mut remaining_cases = Vec::with_capacity(file.cases.len());
+            for loaded in file.cases {
+                if loaded
+                    .data_row
+                    .as_ref()
+                    .is_some_and(|meta| ledger.is_passed(meta))
+                {
+                    skipped_resumed += 1;
+                } else {
+                    remaining_cases.push(loaded);
+                }
+            }
+            if !remaining_cases.is_empty() {
+                file.cases = remaining_cases;
+                remaining_files.push(file);
+            }
+        }
+        if !remaining_files.is_empty() {
+            project.files = remaining_files;
+            remaining_projects.push(project);
+        }
+    }
+    (remaining_projects, skipped_resumed)
+}
+
+fn collect_profile_from_step(
+    step: &case::Step,
+    vars: &BTreeMap<String, String>,
+    secrets: &Secrets,
+    out: &mut BTreeSet<String>,
+) {
+    if step.action != "browser.open" {
+        return;
+    }
+    let Some(raw) = step.args.get("profile").and_then(|value| value.as_str()) else {
+        return;
+    };
+    let mut temp_secrets = secrets.clone();
+    let resolved = case::interpolate(
+        &serde_json::Value::String(raw.to_string()),
+        vars,
+        &mut temp_secrets,
+    )
+    .ok()
+    .and_then(|value| value.as_str().map(str::to_string))
+    .unwrap_or_else(|| raw.to_string());
+    let trimmed = resolved.trim();
+    if !trimmed.is_empty() {
+        out.insert(trimmed.to_string());
+    }
+}
+
+fn warn_parallel_browser_profiles(scopes: &[runner::ProjectScope], jobs: usize, secrets: &Secrets) {
+    if jobs <= 1 {
+        return;
+    }
+    let total_cases = count_scope_cases(scopes);
+    if total_cases == 0 {
+        return;
+    }
+    let mut profile_case_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for project in scopes {
+        for file in &project.files {
+            for loaded in &file.cases {
+                let mut case_profiles = BTreeSet::new();
+                for step in project
+                    .hooks
+                    .before_each
+                    .iter()
+                    .chain(&file.hooks.before_each)
+                    .chain(&loaded.case.steps)
+                    .chain(&loaded.case.finally)
+                    .chain(&file.hooks.after_each)
+                    .chain(&project.hooks.after_each)
+                {
+                    collect_profile_from_step(step, &loaded.case.vars, secrets, &mut case_profiles);
+                }
+                for profile in case_profiles {
+                    *profile_case_counts.entry(profile).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    for (profile, count) in profile_case_counts {
+        let safe_profile = secrets.redact(&profile);
+        if count >= 2 {
+            let _ = write_stderr(&format!(
+                "warning: `--jobs {jobs}` shares `browser.open` profile `{safe_profile}` across {count} cases; named browser profiles hold an exclusive lock and cannot run concurrently (use `--jobs 1` or distinct per-row profiles)\n"
+            ));
+        } else if total_cases == 1 {
+            let _ = write_stderr(&format!(
+                "warning: `--jobs {jobs}` combined with `browser.open` profile `{safe_profile}`; named browser profiles hold an exclusive lock and cannot run concurrently across parallel workers (use `--jobs 1`)\n"
+            ));
+        }
+    }
+}
+
 /// Everything one `da run` asked for, as the command line stated it.
 struct RunOptions {
     source: CaseSource,
@@ -2628,6 +2900,7 @@ struct RunOptions {
     report_link: Option<String>,
     on_failure: RunOnFailure,
     ai_config: Option<RunAiConfig>,
+    data_batch: Option<DataBatchOptions>,
 }
 
 /// Registers a cross-platform `Ctrl+C`/`SIGTERM` handler that triggers
@@ -2759,10 +3032,12 @@ fn write_repeat_summary(
 }
 
 /// Prepared scopes ready for execution after loading, 0-token gating, active AI
-/// registry wiring, whole-workspace static preflight, and per-project filters.
+/// registry wiring, whole-workspace static preflight, per-project filters, and
+/// optional `--resume` checkpoint filtering.
 struct PreparedRun {
     selected_scopes: Vec<runner::ProjectScope>,
     filtered: usize,
+    skipped_resumed: usize,
     active_registry: Registry,
     ai_runtime: Option<Arc<RunAiRuntime>>,
 }
@@ -2842,14 +3117,26 @@ fn prepare_run_cases(
     options: &RunOptions,
     secrets: &mut Secrets,
 ) -> PrepareOutcome {
-    match &options.source {
+    let loaded_batch = if let Some(batch) = &options.data_batch {
+        match load_batch_data(&batch.input, secrets) {
+            Ok(pair) => Some(pair),
+            Err(error) => return PrepareOutcome::Rejected(vec![error]),
+        }
+    } else {
+        None
+    };
+    let batch_ref = loaded_batch
+        .as_ref()
+        .map(|(dataset, identities)| LoadedBatchData {
+            dataset,
+            identities,
+        });
+
+    let (selected_scopes, filtered, active_registry, ai_runtime) = match &options.source {
         CaseSource::Direct { paths, sources } => {
             let LoadedCases {
-                cases,
-                scopes,
-                errors,
-                ..
-            } = load_cases(paths, sources, secrets);
+                mut scopes, errors, ..
+            } = load_cases(paths, sources, batch_ref, secrets);
             if !errors.is_empty() {
                 return PrepareOutcome::Rejected(errors);
             }
@@ -2864,24 +3151,26 @@ fn prepare_run_cases(
             if !preflight_errors.is_empty() {
                 return PrepareOutcome::Rejected(preflight_errors);
             }
+            data::sanitize_row_identities_for_secrets(&mut scopes, secrets);
+            let total_cases = count_scope_cases(&scopes);
             let selected_scopes: Vec<runner::ProjectScope> = scopes
                 .iter()
                 .filter_map(|scope| filter_project_scope(scope, &options.filters))
                 .collect();
             let selected_count = count_scope_cases(&selected_scopes);
             if selected_count == 0 && !options.filters.is_empty() {
+                let all_cases: Vec<LoadedCase> = scopes
+                    .iter()
+                    .flat_map(|project| project.files.iter())
+                    .flat_map(|file| file.cases.iter().cloned())
+                    .collect();
                 return PrepareOutcome::NoMatch(filter::no_match_message(
                     &options.filters,
-                    &filter::Available::of(&cases),
+                    &filter::Available::of(&all_cases),
                 ));
             }
-            let filtered = cases.len().saturating_sub(selected_count);
-            PrepareOutcome::Ready(PreparedRun {
-                selected_scopes,
-                filtered,
-                active_registry,
-                ai_runtime,
-            })
+            let filtered = total_cases.saturating_sub(selected_count);
+            (selected_scopes, filtered, active_registry, ai_runtime)
         }
         CaseSource::Workspace {
             config,
@@ -2890,13 +3179,16 @@ fn prepare_run_cases(
             cli_inline_vars,
         } => {
             let LoadedWorkspaceCases {
-                projects, errors, ..
+                mut projects,
+                errors,
+                ..
             } = load_workspace_cases(
                 config,
                 selected_projects,
                 cli_vars_files,
                 cli_inline_vars,
                 &options.filters,
+                batch_ref,
                 secrets,
             );
             if !errors.is_empty() {
@@ -2915,16 +3207,25 @@ fn prepare_run_cases(
             if !preflight_errors.is_empty() {
                 return PrepareOutcome::Rejected(preflight_errors);
             }
-            let total_cases = count_scope_cases(&all_scopes);
+            for entry in &mut projects {
+                data::sanitize_row_identities_for_secrets(
+                    std::slice::from_mut(&mut entry.scope),
+                    secrets,
+                );
+            }
+            let total_cases: usize = projects
+                .iter()
+                .map(|entry| count_scope_cases(std::slice::from_ref(&entry.scope)))
+                .sum();
             let selected_scopes: Vec<runner::ProjectScope> = projects
                 .iter()
                 .filter_map(|entry| filter_project_scope(&entry.scope, &entry.filters))
                 .collect();
             let selected_count = count_scope_cases(&selected_scopes);
             if selected_count == 0 {
-                let all_cases: Vec<LoadedCase> = all_scopes
+                let all_cases: Vec<LoadedCase> = projects
                     .iter()
-                    .flat_map(|project| project.files.iter())
+                    .flat_map(|entry| entry.scope.files.iter())
                     .flat_map(|file| file.cases.iter().cloned())
                     .collect();
                 let effective = projects
@@ -2937,14 +3238,35 @@ fn prepare_run_cases(
                 ));
             }
             let filtered = total_cases.saturating_sub(selected_count);
-            PrepareOutcome::Ready(PreparedRun {
-                selected_scopes,
-                filtered,
-                active_registry,
-                ai_runtime,
-            })
+            (selected_scopes, filtered, active_registry, ai_runtime)
         }
-    }
+    };
+
+    let (selected_scopes, skipped_resumed) = if let Some(batch) = &options.data_batch
+        && batch.resume
+        && let Some(ckpt_path) = &batch.checkpoint
+    {
+        let ledger = match CheckpointLedger::load(ckpt_path) {
+            Ok(ledger) => ledger,
+            Err(message) => {
+                return PrepareOutcome::Rejected(vec![CaseError::invalid(
+                    ckpt_path.clone(),
+                    message,
+                )]);
+            }
+        };
+        apply_checkpoint_resume(selected_scopes, &ledger)
+    } else {
+        (selected_scopes, 0)
+    };
+
+    PrepareOutcome::Ready(PreparedRun {
+        selected_scopes,
+        filtered,
+        skipped_resumed,
+        active_registry,
+        ai_runtime,
+    })
 }
 
 fn execute_repeat_prepared(
@@ -2962,6 +3284,8 @@ fn execute_repeat_prepared(
         } else {
             None
         };
+
+    warn_parallel_browser_profiles(&prepared.selected_scopes, options.jobs, secrets);
 
     let started = Instant::now();
     let mut attempt_reports = Vec::with_capacity(options.repeat);
@@ -3003,6 +3327,7 @@ fn execute_repeat_prepared(
                 retries: 0,
                 cancel: Some(cancel.clone()),
                 failure_handler: failure_handler.clone(),
+                completion_sink: None,
             },
         );
 
@@ -3137,6 +3462,47 @@ fn execute_prepared(
     secrets: &mut Secrets,
     cancel: &runner::CancelToken,
 ) -> RunOutcome {
+    warn_parallel_browser_profiles(&prepared.selected_scopes, options.jobs, secrets);
+
+    if prepared.selected_scopes.is_empty() && prepared.skipped_resumed > 0 {
+        return RunOutcome::Completed(RunReport {
+            cases: Vec::new(),
+            hooks: Vec::new(),
+            filtered: prepared.filtered,
+            duration: Duration::ZERO,
+            bundle_errors: Vec::new(),
+            interrupted: false,
+            bailed: false,
+            not_run: 0,
+            skipped_resumed: prepared.skipped_resumed,
+            usage: None,
+        });
+    }
+
+    let completion_sink: Option<Arc<dyn runner::CaseCompletionSink>> = if let Some(batch) =
+        &options.data_batch
+        && let Some(ckpt_path) = &batch.checkpoint
+    {
+        match CheckpointSink::open(
+            ckpt_path.clone(),
+            batch.export_vars.clone(),
+            batch.input.secret_policy.clone(),
+        ) {
+            Ok(sink) => Some(Arc::new(sink) as Arc<dyn runner::CaseCompletionSink>),
+            Err(message) => {
+                return RunOutcome::Rejected {
+                    errors: vec![CaseError {
+                        file: ckpt_path.clone(),
+                        message,
+                        kind: CaseErrorKind::Environment,
+                    }],
+                };
+            }
+        }
+    } else {
+        None
+    };
+
     let failure_handler: Option<Arc<dyn runner::FailureHandler>> =
         if options.on_failure == RunOnFailure::AiHeal {
             prepared
@@ -3176,10 +3542,12 @@ fn execute_prepared(
             retries: options.retries,
             cancel: Some(cancel.clone()),
             failure_handler,
+            completion_sink,
         },
     );
     if let RunOutcome::Completed(ref mut report) = outcome {
         report.filtered += prepared.filtered;
+        report.skipped_resumed += prepared.skipped_resumed;
         if let Some(rt) = &prepared.ai_runtime {
             let usage = rt.usage_totals();
             if usage.calls > 0 {
@@ -3196,6 +3564,7 @@ struct LintOptions {
     against: Option<PathBuf>,
     allow_weaken: Option<String>,
     filters: Filters,
+    data_input: Option<DataInputOptions>,
 }
 
 fn lint_usage_error(format: OutputFormat, message: &str) -> ExitCode {
@@ -3217,87 +3586,115 @@ fn lint_usage_error(format: OutputFormat, message: &str) -> ExitCode {
 /// keeps going after the first bad file and reports every problem at once.
 fn lint(registry: &Registry, options: LintOptions) -> ExitCode {
     let mut secrets = Secrets::new();
-    let (files, cases, scopes, mut errors, candidate_inputs, baseline_sources) =
-        match &options.source {
-            CaseSource::Direct { paths, sources } => {
-                let LoadedCases {
-                    files,
-                    cases,
-                    scopes,
-                    errors,
-                } = load_cases(paths, sources, &mut secrets);
-                (
-                    files,
-                    cases,
-                    scopes,
-                    errors,
-                    paths.clone(),
-                    VarSources {
-                        files: sources.files.clone(),
-                        inline: sources.inline.clone(),
-                    },
-                )
+    let loaded_batch = if let Some(input) = &options.data_input {
+        match load_batch_data(input, &mut secrets) {
+            Ok(pair) => Some(pair),
+            Err(error) => {
+                let report = output::LintReport {
+                    files: 0,
+                    errors: vec![error],
+                    warnings: Vec::new(),
+                    cases: Vec::new(),
+                    against: options.against,
+                    strength_findings: Vec::new(),
+                    acknowledged_reason: options.allow_weaken,
+                };
+                let rendered = output::render_lint(&report, options.format.into(), &secrets);
+                let _ = write_stdout(&rendered.stdout);
+                let _ = write_stderr(&rendered.stderr);
+                return rejected_exit_code(&report.errors).into();
             }
-            CaseSource::Workspace {
+        }
+    } else {
+        None
+    };
+    let batch_ref = loaded_batch
+        .as_ref()
+        .map(|(dataset, identities)| LoadedBatchData {
+            dataset,
+            identities,
+        });
+
+    let (files, mut scopes, mut errors, candidate_inputs, baseline_sources) = match &options.source
+    {
+        CaseSource::Direct { paths, sources } => {
+            let LoadedCases {
+                files,
+                scopes,
+                errors,
+                ..
+            } = load_cases(paths, sources, batch_ref, &mut secrets);
+            (
+                files,
+                scopes,
+                errors,
+                paths.clone(),
+                VarSources {
+                    files: sources.files.clone(),
+                    inline: sources.inline.clone(),
+                },
+            )
+        }
+        CaseSource::Workspace {
+            config,
+            selected_projects,
+            cli_vars_files,
+            cli_inline_vars,
+        } => {
+            let LoadedWorkspaceCases {
+                files,
+                projects,
+                errors,
+            } = load_workspace_cases(
                 config,
                 selected_projects,
                 cli_vars_files,
                 cli_inline_vars,
-            } => {
-                let LoadedWorkspaceCases {
-                    files,
-                    projects,
-                    errors,
-                } = load_workspace_cases(
-                    config,
-                    selected_projects,
-                    cli_vars_files,
-                    cli_inline_vars,
-                    &options.filters,
-                    &mut secrets,
-                );
-                let scopes: Vec<runner::ProjectScope> =
-                    projects.into_iter().map(|entry| entry.scope).collect();
-                let cases: Vec<LoadedCase> = scopes
-                    .iter()
-                    .flat_map(|project| project.files.iter())
-                    .flat_map(|file| file.cases.iter().cloned())
-                    .collect();
-                let candidate_inputs: Vec<PathBuf> = selected_projects
-                    .iter()
-                    .filter_map(|name| config.projects.get(name))
-                    .flat_map(|p| p.paths.iter().cloned())
-                    .collect();
-                let baseline_sources =
-                    VarSources::load(cli_vars_files, cli_inline_vars).unwrap_or_default();
-                (
-                    files,
-                    cases,
-                    scopes,
-                    errors,
-                    candidate_inputs,
-                    baseline_sources,
-                )
-            }
-        };
+                &options.filters,
+                batch_ref,
+                &mut secrets,
+            );
+            let scopes: Vec<runner::ProjectScope> =
+                projects.into_iter().map(|entry| entry.scope).collect();
+            let candidate_inputs: Vec<PathBuf> = selected_projects
+                .iter()
+                .filter_map(|name| config.projects.get(name))
+                .flat_map(|p| p.paths.iter().cloned())
+                .collect();
+            let baseline_sources =
+                VarSources::load(cli_vars_files, cli_inline_vars).unwrap_or_default();
+            (files, scopes, errors, candidate_inputs, baseline_sources)
+        }
+    };
     errors.extend(runner::preflight_scopes(&scopes, registry, &mut secrets));
     let warnings = runner::preflight_warnings_scopes(&scopes, registry, &mut secrets);
+    data::sanitize_row_identities_for_secrets(&mut scopes, &secrets);
+    let cases: Vec<LoadedCase> = scopes
+        .iter()
+        .flat_map(|project| project.files.iter())
+        .flat_map(|file| file.cases.iter().cloned())
+        .collect();
 
     let mut strength_findings = Vec::new();
     if let Some(against_path) = &options.against {
         let baseline_inputs = std::slice::from_ref(against_path);
         let LoadedCases {
-            cases: baseline_cases,
-            scopes: baseline_scopes,
+            scopes: mut baseline_scopes,
             errors: baseline_errors,
             ..
-        } = load_cases(baseline_inputs, &baseline_sources, &mut secrets);
+        } = load_cases(baseline_inputs, &baseline_sources, batch_ref, &mut secrets);
         errors.extend(baseline_errors);
         errors.extend(runner::preflight_scopes(
             &baseline_scopes,
             registry,
             &mut secrets,
         ));
+        data::sanitize_row_identities_for_secrets(&mut baseline_scopes, &secrets);
+        let baseline_cases: Vec<LoadedCase> = baseline_scopes
+            .iter()
+            .flat_map(|project| project.files.iter())
+            .flat_map(|file| file.cases.iter().cloned())
+            .collect();
 
         if errors.is_empty() {
             strength_findings = strength::compare_strength(
@@ -3344,10 +3741,9 @@ fn print_schema(registry: &Registry, format: OutputFormat) -> ExitCode {
     DaExitCode::Success.into()
 }
 
-/// The files a path list expands to, their flattened cases, and their scoped representation.
+/// The files a path list expands to and their scoped representation.
 struct LoadedCases {
     files: Vec<PathBuf>,
-    cases: Vec<LoadedCase>,
     scopes: Vec<runner::ProjectScope>,
     errors: Vec<CaseError>,
 }
@@ -3357,13 +3753,17 @@ struct LoadedCases {
 ///
 /// A file that does not parse becomes an entry in `errors`; the remaining files
 /// still load, so lint can report every problem at once.
-fn load_cases(paths: &[PathBuf], sources: &VarSources, secrets: &mut Secrets) -> LoadedCases {
+fn load_cases(
+    paths: &[PathBuf],
+    sources: &VarSources,
+    batch: Option<LoadedBatchData<'_>>,
+    secrets: &mut Secrets,
+) -> LoadedCases {
     let files = match case::discover(paths) {
         Ok(files) => files,
         Err(error) => {
             return LoadedCases {
                 files: Vec::new(),
-                cases: Vec::new(),
                 scopes: Vec::new(),
                 errors: vec![error],
             };
@@ -3372,7 +3772,6 @@ fn load_cases(paths: &[PathBuf], sources: &VarSources, secrets: &mut Secrets) ->
     if files.is_empty() {
         return LoadedCases {
             files,
-            cases: Vec::new(),
             scopes: Vec::new(),
             errors: vec![CaseError::invalid(
                 paths.first().cloned().unwrap_or_default(),
@@ -3381,7 +3780,6 @@ fn load_cases(paths: &[PathBuf], sources: &VarSources, secrets: &mut Secrets) ->
         };
     }
 
-    let mut cases = Vec::with_capacity(files.len());
     let mut file_scopes = Vec::with_capacity(files.len());
     let mut errors = Vec::new();
     // The command line beats the case file, and a later source beats an earlier
@@ -3427,17 +3825,26 @@ fn load_cases(paths: &[PathBuf], sources: &VarSources, secrets: &mut Secrets) ->
                         file_had_error = true;
                         continue;
                     }
-                    // A case that does not use the name ignores it.
-                    for (name, value) in &overrides {
-                        loaded_case.case.vars.insert(name.clone(), value.clone());
+                    if let Some(batch) = batch {
+                        valid_cases.extend(data::expand_case_with_dataset(
+                            &loaded_case,
+                            batch.dataset,
+                            batch.identities,
+                            &overrides,
+                            &overridden_vars,
+                        ));
+                    } else {
+                        // A case that does not use the name ignores it.
+                        for (name, value) in &overrides {
+                            loaded_case.case.vars.insert(name.clone(), value.clone());
+                        }
+                        loaded_case.overridden_vars = overridden_vars.clone();
+                        valid_cases.push(loaded_case);
                     }
-                    loaded_case.overridden_vars = overridden_vars.clone();
-                    valid_cases.push(loaded_case);
                 }
                 if file_had_error && valid_cases.is_empty() {
                     continue;
                 }
-                cases.extend(valid_cases.iter().cloned());
                 file_scopes.push(runner::FileScope {
                     path: loaded_file.path,
                     source_yaml: None,
@@ -3465,7 +3872,6 @@ fn load_cases(paths: &[PathBuf], sources: &VarSources, secrets: &mut Secrets) ->
 
     LoadedCases {
         files,
-        cases,
         scopes,
         errors,
     }
@@ -3540,6 +3946,7 @@ fn load_workspace_cases(
     cli_vars_files: &[PathBuf],
     cli_inline_vars: &[(String, String)],
     cli_filters: &Filters,
+    batch: Option<LoadedBatchData<'_>>,
     secrets: &mut Secrets,
 ) -> LoadedWorkspaceCases {
     let mut all_files = Vec::new();
@@ -3568,52 +3975,63 @@ fn load_workspace_cases(
             continue;
         }
 
-        let layers = config.var_layers_for(project_name, cli_vars_files, cli_inline_vars);
-        let mut overrides: Vec<(String, String)> = Vec::new();
+        let workspace_layers = config.var_layers_for(project_name, &[], &[]);
+        let mut workspace_overrides: Vec<(String, String)> = Vec::new();
+        let mut cli_overrides: Vec<(String, String)> = Vec::new();
         let mut overridden_names = BTreeSet::new();
-        for layer in layers {
-            match layer {
-                VarLayer::File(path) => match case::load_vars_file(&path) {
-                    Ok(pairs) => {
-                        for (name, value) in pairs {
-                            overridden_names.insert(name.clone());
-                            match case::expand_env(&value, secrets) {
-                                Ok(expanded) => overrides.push((name, expanded)),
-                                Err(message) => errors.push(CaseError::invalid(
-                                    path.clone(),
-                                    format!("variable `{name}`: {message}"),
-                                )),
-                            }
-                        }
-                    }
-                    Err(message) => errors.push(CaseError::invalid(path, message)),
-                },
-                VarLayer::Inline {
-                    source,
-                    entries: inline_entries,
-                } => {
-                    for (name, value) in inline_entries {
+        let mut load_layer = |layer: VarLayer, target: &mut Vec<(String, String)>| match layer {
+            VarLayer::File(path) => match case::load_vars_file(&path) {
+                Ok(pairs) => {
+                    for (name, value) in pairs {
                         overridden_names.insert(name.clone());
                         match case::expand_env(&value, secrets) {
-                            Ok(expanded) => overrides.push((name, expanded)),
+                            Ok(expanded) => target.push((name, expanded)),
                             Err(message) => errors.push(CaseError::invalid(
-                                source.clone(),
+                                path.clone(),
                                 format!("variable `{name}`: {message}"),
                             )),
                         }
                     }
                 }
-                VarLayer::CliLiteral(inline_entries) => {
-                    for (name, value) in inline_entries {
-                        overridden_names.insert(name.clone());
-                        overrides.push((name, value));
+                Err(message) => errors.push(CaseError::invalid(path, message)),
+            },
+            VarLayer::Inline {
+                source,
+                entries: inline_entries,
+            } => {
+                for (name, value) in inline_entries {
+                    overridden_names.insert(name.clone());
+                    match case::expand_env(&value, secrets) {
+                        Ok(expanded) => target.push((name, expanded)),
+                        Err(message) => errors.push(CaseError::invalid(
+                            source.clone(),
+                            format!("variable `{name}`: {message}"),
+                        )),
                     }
                 }
             }
+            VarLayer::CliLiteral(inline_entries) => {
+                for (name, value) in inline_entries {
+                    overridden_names.insert(name.clone());
+                    target.push((name, value));
+                }
+            }
+        };
+        for layer in workspace_layers {
+            load_layer(layer, &mut workspace_overrides);
+        }
+        for file in cli_vars_files {
+            load_layer(VarLayer::File(file.clone()), &mut cli_overrides);
+        }
+        if !cli_inline_vars.is_empty() {
+            load_layer(
+                VarLayer::CliLiteral(cli_inline_vars.to_vec()),
+                &mut cli_overrides,
+            );
         }
         let overridden_vars: Vec<String> = overridden_names.into_iter().collect();
         let mut project_vars = BTreeMap::new();
-        for (name, value) in &overrides {
+        for (name, value) in workspace_overrides.iter().chain(&cli_overrides) {
             project_vars.insert(name.clone(), value.clone());
         }
         let project_filters = config.filters_for(project_name, cli_filters);
@@ -3628,7 +4046,7 @@ fn load_workspace_cases(
                         errors.push(CaseError::invalid(loaded_file.path.clone(), message));
                         continue;
                     }
-                    for (name, value) in &overrides {
+                    for (name, value) in workspace_overrides.iter().chain(&cli_overrides) {
                         loaded_file.file_vars.insert(name.clone(), value.clone());
                     }
 
@@ -3641,14 +4059,27 @@ fn load_workspace_cases(
                             file_had_error = true;
                             continue;
                         }
-                        for (name, value) in &overrides {
+                        for (name, value) in &workspace_overrides {
                             loaded_case.case.vars.insert(name.clone(), value.clone());
                         }
                         if loaded_case.case.project.is_none() {
                             loaded_case.case.project = Some(project_name.clone());
                         }
-                        loaded_case.overridden_vars = overridden_vars.clone();
-                        valid_cases.push(loaded_case);
+                        if let Some(batch) = batch {
+                            valid_cases.extend(data::expand_case_with_dataset(
+                                &loaded_case,
+                                batch.dataset,
+                                batch.identities,
+                                &cli_overrides,
+                                &overridden_vars,
+                            ));
+                        } else {
+                            for (name, value) in &cli_overrides {
+                                loaded_case.case.vars.insert(name.clone(), value.clone());
+                            }
+                            loaded_case.overridden_vars = overridden_vars.clone();
+                            valid_cases.push(loaded_case);
+                        }
                     }
                     if file_had_error && valid_cases.is_empty() {
                         continue;

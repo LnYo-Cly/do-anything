@@ -344,6 +344,7 @@ mod tests {
             interrupted: false,
             bailed: false,
             not_run: 0,
+            skipped_resumed: 0,
             usage: None,
         };
         let attempt_2 = RunReport {
@@ -359,6 +360,7 @@ mod tests {
             interrupted: false,
             bailed: false,
             not_run: 0,
+            skipped_resumed: 0,
             usage: None,
         };
         let attempt_3 = attempt_2.clone();
@@ -399,6 +401,7 @@ mod tests {
             interrupted: false,
             bailed: false,
             not_run: 0,
+            skipped_resumed: 0,
             usage: None,
         };
         let attempt_2 = RunReport {
@@ -414,6 +417,7 @@ mod tests {
             interrupted: false,
             bailed: false,
             not_run: 0,
+            skipped_resumed: 0,
             usage: None,
         };
         let report = RepeatReport::from_attempts(
