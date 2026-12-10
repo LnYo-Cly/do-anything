@@ -27,6 +27,7 @@ use do_anything::core::strength::{self, StrengthCheck};
 use do_anything::doctor::{self, DoctorCheckName, DoctorOptions};
 use do_anything::drivers;
 use do_anything::exit::ExitCode as DaExitCode;
+use do_anything::optimize::{self, OptimizeRequest};
 use do_anything::record;
 use do_anything::repair::{self, DEFAULT_MAX_REPAIRS, RepairRequest};
 use do_anything::report as html_report;
@@ -386,6 +387,41 @@ struct RepairArgs {
     model: ModelStartArgs,
 }
 
+#[derive(Debug, Args)]
+struct OptimizeArgs {
+    /// Case YAML file whose workflow should be analyzed and optimized offline.
+    #[arg(value_name = "CASE")]
+    case: PathBuf,
+    /// Optional `da run --record` / failure-bundle trace directory for DOM/AX and timing context.
+    #[arg(long = "trace", value_name = "DIR")]
+    trace_dir: Option<PathBuf>,
+    /// Optional JSONL file recorded by `da record --capture-network` for API shortcut analysis.
+    #[arg(long = "network", value_name = "FILE")]
+    network_path: Option<PathBuf>,
+    /// Opt into Tier 2 cross-layer rewrites introducing `http.request` steps (guarded by credential hygiene).
+    #[arg(long = "allow-api-shortcuts")]
+    allow_api_shortcuts: bool,
+    /// Opt into executing one fresh 0-token `da run` against the candidate YAML before writing.
+    #[arg(long)]
+    verify: bool,
+    #[command(flatten)]
+    vars: CaseVarArgs,
+    /// Write the gate-checked optimized YAML to `FILE`.
+    #[arg(short = 'o', long = "out", value_name = "FILE")]
+    out: Option<PathBuf>,
+    /// Overwrite `CASE` in place after all safety gates (and optional `--verify`) pass.
+    #[arg(short = 'i', long = "in-place")]
+    in_place: bool,
+    /// Preview the optimization summary and unified diff without writing any file (default when neither `--out` nor `--in-place` is passed).
+    #[arg(long)]
+    dry_run: bool,
+    /// Maximum model/hook runtime in milliseconds. Defaults to 30000.
+    #[arg(long, value_name = "MS", default_value_t = DEFAULT_HOOK_TIMEOUT_MS)]
+    timeout_ms: u64,
+    #[command(flatten)]
+    model: ModelStartArgs,
+}
+
 #[cfg(feature = "live-preview")]
 #[derive(Debug, Args)]
 struct PlaygroundArgs {
@@ -529,6 +565,8 @@ enum Command {
     Lint(Box<LintArgs>),
     /// Repair broken UI locators in a case file and verify with `da lint --against` and zero-token replay.
     Repair(Box<RepairArgs>),
+    /// Analyze and rewrite a YAML workflow offline with tiered AI optimization and safety gates.
+    Optimize(Box<OptimizeArgs>),
     /// Record interactive browser, desktop, or event-stream interactions into a deterministic YAML case.
     Record(Box<RecordArgs>),
     /// Launch the local single-file Web Playground with live screencast, human takeover, AI exploration, and YAML export.
@@ -1019,6 +1057,7 @@ fn run_main() -> ExitCode {
         ),
         Command::Lint(args) => dispatch_lint(default_output, &mut registry, &plugin_paths, *args),
         Command::Repair(args) => dispatch_repair(default_output, &registry, *args),
+        Command::Optimize(args) => dispatch_optimize(default_output, &registry, *args),
         Command::Record(args) => dispatch_record(default_output, &registry, *args),
         #[cfg(feature = "live-preview")]
         Command::Playground(args) => {
@@ -1649,6 +1688,78 @@ fn dispatch_repair(
             model_hook: resolved_models.hook,
             model: resolved_models.model,
             coord_mode,
+        },
+        registry,
+        &mut secrets,
+    );
+
+    match default_output {
+        OutputFormat::Json => {
+            let line =
+                serde_json::to_string_pretty(&outcome.payload).unwrap_or_else(|_| "{}".to_string());
+            let _ = write_stdout(&format!("{line}\n"));
+        }
+        OutputFormat::Text => {
+            if outcome.exit_code == DaExitCode::Success {
+                let _ = write_stdout(&outcome.text);
+            } else {
+                let _ = write_stderr(&outcome.text);
+            }
+        }
+    }
+    outcome.exit_code.into()
+}
+
+fn dispatch_optimize(
+    default_output: OutputFormat,
+    registry: &Registry,
+    args: OptimizeArgs,
+) -> ExitCode {
+    let resolved_models = match args.model.resolve() {
+        Ok(models) => models,
+        Err(message) => return usage_error(&message),
+    };
+    let sources = match VarSources::load(&args.vars.vars_files, &args.vars.vars) {
+        Ok(sources) => sources,
+        Err(message) => return usage_error(&message),
+    };
+    let mut secrets = Secrets::new();
+    let mut var_overrides = Vec::new();
+    let mut overridden_names = BTreeSet::new();
+    for (file, entries) in &sources.files {
+        for (name, value) in entries {
+            overridden_names.insert(name.clone());
+            match case::expand_env(value, &mut secrets) {
+                Ok(expanded) => var_overrides.push((name.clone(), expanded)),
+                Err(message) => {
+                    let msg = format!("{}: variable `{name}`: {message}", file.display());
+                    let _ = write_stderr(&format!("da optimize: {}\n", secrets.redact(&msg)));
+                    return DaExitCode::InvalidCase.into();
+                }
+            }
+        }
+    }
+    for (name, _) in &sources.inline {
+        overridden_names.insert(name.clone());
+    }
+    var_overrides.extend(sources.inline);
+    let overridden_vars: Vec<String> = overridden_names.into_iter().collect();
+
+    let outcome = optimize::run_optimize(
+        OptimizeRequest {
+            case_path: args.case,
+            trace_dir: args.trace_dir,
+            network_path: args.network_path,
+            allow_api_shortcuts: args.allow_api_shortcuts,
+            verify: args.verify,
+            var_overrides,
+            overridden_vars,
+            out: args.out,
+            in_place: args.in_place,
+            dry_run: args.dry_run,
+            timeout_ms: args.timeout_ms,
+            model_hook: resolved_models.hook,
+            model: resolved_models.model,
         },
         registry,
         &mut secrets,

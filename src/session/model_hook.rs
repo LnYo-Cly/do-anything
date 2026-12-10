@@ -43,6 +43,9 @@ pub const METHOD_EXTRACT: &str = "model/extract";
 /// JSON-RPC 2.0 method name for one iteration of a bounded autonomous `act` loop.
 pub const METHOD_ACT_STEP: &str = "model/act_step";
 
+/// JSON-RPC 2.0 method name for tiered YAML flow optimization (`da optimize`).
+pub const METHOD_OPTIMIZE: &str = "model/optimize";
+
 /// Action name recorded in `steps.jsonl` for `select-ref` diagnostics.
 pub const STEP_ACTION_SELECT_REF: &str = "model.select_ref";
 
@@ -424,6 +427,51 @@ pub struct ActStepOutcome {
     pub audit: ModelAudit,
 }
 
+/// Input parameters for [`METHOD_OPTIMIZE`].
+pub struct OptimizeParams<'a> {
+    pub case_file: &'a str,
+    pub case_yaml: &'a str,
+    pub allow_api_shortcuts: bool,
+    pub available_steps: &'a [String],
+    pub trace_summary: &'a [Value],
+    pub network_entries: &'a [Value],
+}
+
+/// One structured optimization change reported by [`METHOD_OPTIMIZE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptimizationChange {
+    pub category: String,
+    pub description: String,
+    #[serde(default)]
+    pub steps_before: Vec<usize>,
+    #[serde(default)]
+    pub steps_after: Vec<usize>,
+}
+
+/// One advisory Tier-2 API shortcut opportunity identified by [`METHOD_OPTIMIZE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiShortcutSuggestion {
+    #[serde(default)]
+    pub steps: Vec<usize>,
+    pub method: String,
+    pub url: String,
+    #[serde(default)]
+    pub auth_dependencies: Vec<String>,
+    pub rationale: String,
+}
+
+/// Validated response from [`METHOD_OPTIMIZE`].
+#[derive(Debug, Clone)]
+pub struct OptimizeModelOutcome {
+    /// Raw candidate YAML text (unredacted so the caller's credential gate can
+    /// detect and reject any leaked secrets before writing or returning).
+    pub optimized_yaml: String,
+    pub summary: String,
+    pub changes: Vec<OptimizationChange>,
+    pub api_shortcut_suggestions: Vec<ApiShortcutSuggestion>,
+    pub audit: ModelAudit,
+}
+
 /// Extracts flat candidate objects with a `ref` from a session snapshot JSON.
 pub fn extract_snapshot_candidates(snapshot: &Value) -> Vec<Value> {
     if let Some(elements) = snapshot.get("elements").and_then(Value::as_array) {
@@ -771,6 +819,30 @@ pub fn call_extract(
     Ok(ExtractOutcome { data, audit })
 }
 
+/// Invokes `model/optimize` over redacted case YAML, trace summaries, and
+/// captured network metadata, returning the validated optimization proposal.
+pub fn call_optimize(
+    hook: &ModelHookSpec,
+    timeout_ms: u64,
+    params: OptimizeParams<'_>,
+    secrets: &Secrets,
+) -> Result<OptimizeModelOutcome, HookError> {
+    let redacted_params = build_optimize_payload(&params, secrets);
+    let (result, elapsed_ms) =
+        invoke_jsonrpc(hook, timeout_ms, METHOD_OPTIMIZE, redacted_params, secrets)?;
+    let obj = expect_result_object(&result, METHOD_OPTIMIZE, secrets)?;
+    let (optimized_yaml, summary, changes, api_shortcut_suggestions) =
+        validate_optimize_fields(obj, secrets)?;
+    let audit = parse_audit(obj, METHOD_OPTIMIZE, elapsed_ms, secrets)?;
+    Ok(OptimizeModelOutcome {
+        optimized_yaml,
+        summary,
+        changes,
+        api_shortcut_suggestions,
+        audit,
+    })
+}
+
 /// Invokes `model/act_step` to choose the next step, visual target, or terminal status.
 pub fn call_act_step(
     hook: &ModelHookSpec,
@@ -1105,6 +1177,188 @@ pub(crate) fn validate_extract_fields(
         ))
     })?;
     Ok(secrets.redact_json(data))
+}
+
+pub(crate) fn build_optimize_payload(params: &OptimizeParams<'_>, secrets: &Secrets) -> Value {
+    let tier = if params.allow_api_shortcuts {
+        "tier2_api_shortcuts"
+    } else {
+        "tier1_ui_only"
+    };
+    secrets.redact_json(&json!({
+        "case_file": params.case_file,
+        "case_yaml": params.case_yaml,
+        "tier": tier,
+        "allow_api_shortcuts": params.allow_api_shortcuts,
+        "available_steps": params.available_steps,
+        "trace_summary": params.trace_summary,
+        "network_entries": params.network_entries,
+    }))
+}
+
+fn strip_yaml_fences(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = match rest.find('\n') {
+            Some(idx) => &rest[idx + 1..],
+            None => rest,
+        };
+        if let Some(body) = after_lang.trim_end().strip_suffix("```") {
+            return format!("{}\n", body.trim_end());
+        }
+    }
+    if raw.ends_with('\n') {
+        raw.to_string()
+    } else {
+        format!("{raw}\n")
+    }
+}
+
+fn parse_step_index_array(val: Option<&Value>) -> Vec<usize> {
+    val.and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
+                .filter(|n| *n > 0)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn validate_optimize_fields(
+    obj: &Map<String, Value>,
+    secrets: &Secrets,
+) -> Result<
+    (
+        String,
+        String,
+        Vec<OptimizationChange>,
+        Vec<ApiShortcutSuggestion>,
+    ),
+    HookError,
+> {
+    let raw_yaml = obj
+        .get("optimized_yaml")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            HookError::invalid_output(format!(
+                "model `{METHOD_OPTIMIZE}` response must carry non-empty string `optimized_yaml`"
+            ))
+        })?;
+    let optimized_yaml = strip_yaml_fences(raw_yaml);
+    let summary = required_non_empty_str(obj, "summary", METHOD_OPTIMIZE, secrets)?;
+
+    let mut changes = Vec::new();
+    if let Some(raw_changes) = obj.get("changes")
+        && !raw_changes.is_null()
+    {
+        let arr = raw_changes.as_array().ok_or_else(|| {
+            HookError::invalid_output(format!(
+                "model `{METHOD_OPTIMIZE}` field `changes` must be an array"
+            ))
+        })?;
+        for item in arr {
+            let Some(entry) = item.as_object() else {
+                return Err(HookError::invalid_output(format!(
+                    "model `{METHOD_OPTIMIZE}` each item in `changes` must be an object"
+                )));
+            };
+            let category = entry
+                .get("category")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| secrets.redact(s))
+                .unwrap_or_else(|| "other".to_string());
+            let description = entry
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    HookError::invalid_output(format!(
+                        "model `{METHOD_OPTIMIZE}` each `changes` item must carry non-empty string `description`"
+                    ))
+                })?;
+            changes.push(OptimizationChange {
+                category,
+                description: secrets.redact(description),
+                steps_before: parse_step_index_array(entry.get("steps_before")),
+                steps_after: parse_step_index_array(entry.get("steps_after")),
+            });
+        }
+    }
+
+    let mut suggestions = Vec::new();
+    if let Some(raw_suggestions) = obj.get("api_shortcut_suggestions")
+        && !raw_suggestions.is_null()
+    {
+        let arr = raw_suggestions.as_array().ok_or_else(|| {
+            HookError::invalid_output(format!(
+                "model `{METHOD_OPTIMIZE}` field `api_shortcut_suggestions` must be an array"
+            ))
+        })?;
+        for item in arr {
+            let Some(entry) = item.as_object() else {
+                return Err(HookError::invalid_output(format!(
+                    "model `{METHOD_OPTIMIZE}` each item in `api_shortcut_suggestions` must be an object"
+                )));
+            };
+            let method = entry
+                .get("method")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    HookError::invalid_output(format!(
+                        "model `{METHOD_OPTIMIZE}` each `api_shortcut_suggestions` item must carry non-empty string `method`"
+                    ))
+                })?;
+            let url = entry
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    HookError::invalid_output(format!(
+                        "model `{METHOD_OPTIMIZE}` each `api_shortcut_suggestions` item must carry non-empty string `url`"
+                    ))
+                })?;
+            let rationale = entry
+                .get("rationale")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    HookError::invalid_output(format!(
+                        "model `{METHOD_OPTIMIZE}` each `api_shortcut_suggestions` item must carry non-empty string `rationale`"
+                    ))
+                })?;
+            let auth_dependencies = entry
+                .get("auth_dependencies")
+                .and_then(Value::as_array)
+                .map(|deps| {
+                    deps.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| secrets.redact(s))
+                        .collect()
+                })
+                .unwrap_or_default();
+            suggestions.push(ApiShortcutSuggestion {
+                steps: parse_step_index_array(entry.get("steps")),
+                method: secrets.redact(&method.to_ascii_uppercase()),
+                url: secrets.redact(url),
+                auth_dependencies,
+                rationale: secrets.redact(rationale),
+            });
+        }
+    }
+
+    Ok((optimized_yaml, summary, changes, suggestions))
 }
 
 #[allow(dead_code)]

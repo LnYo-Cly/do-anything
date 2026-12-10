@@ -13,6 +13,7 @@ pub mod drivers;
 pub mod exit;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+pub mod optimize;
 #[cfg(feature = "live-preview")]
 pub mod playground;
 #[cfg(feature = "plugin")]

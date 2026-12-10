@@ -1627,6 +1627,21 @@ fn invoke_act_step(
     }
 }
 
+pub(crate) fn invoke_optimize(
+    backend: &ModelBackend,
+    timeout_ms: u64,
+    params: model_hook::OptimizeParams<'_>,
+    secrets: &mut Secrets,
+) -> Result<model_hook::OptimizeModelOutcome, HookError> {
+    match backend {
+        ModelBackend::Hook(hook) => model_hook::call_optimize(hook, timeout_ms, params, secrets),
+        #[cfg(feature = "ai")]
+        ModelBackend::Builtin(spec) => model_ai::call_optimize(spec, timeout_ms, params, secrets),
+        #[cfg(not(feature = "ai"))]
+        ModelBackend::Builtin(spec) => Err(ai_feature_disabled_error(spec)),
+    }
+}
+
 pub(crate) fn build_at_value(
     session_kind: &str,
     x: f64,
