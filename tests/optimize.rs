@@ -1312,3 +1312,313 @@ steps:
     shutdown.store(true, Ordering::SeqCst);
     let _ = server.join();
 }
+
+#[cfg(all(feature = "browser", feature = "http"))]
+#[test]
+fn optimize_hardens_real_trace_files_unset_env_urls_credential_bypasses_and_tier1_swaps() {
+    let dir = TempDir::new("optimize-round1-hardening");
+
+    // 1. B1 + B3: Real `dom.html`, `context-reg-dom.html`, and `uia-tree.json` trace files
+    //    loaded & redacted, AND offline optimization of a case with unset `${env:UNSET_BASE_URL}`
+    //    in `vars.base_url` passes `preflight` cleanly!
+    let case_unset_url = dir.path().join("unset_url.yaml");
+    let baseline_unset_url = r##"name: unset-base-url-flow
+vars:
+  base_url: "${env:DA_OPT_UNSET_BASE_URL_TEST}"
+  password: "${env:DA_OPT_TEST_PASSWORD}"
+steps:
+  - http.request:
+      method: GET
+      url: "${base_url}/health"
+  - browser.open:
+      url: "${base_url}/register"
+  - browser.scroll:
+      delta_y: 80
+  - browser.read:
+      css: "#auth-link"
+    save:
+      auth_url: $.text
+    expect:
+      - path: $.found
+        equals: true
+"##;
+    let optimized_unset_url = r##"name: unset-base-url-flow
+vars:
+  base_url: "${env:DA_OPT_UNSET_BASE_URL_TEST}"
+  password: "${env:DA_OPT_TEST_PASSWORD}"
+steps:
+  - browser.open:
+      url: "${base_url}/register"
+  - browser.read:
+      css: "#auth-link"
+    save:
+      auth_url: $.text
+    expect:
+      - path: $.found
+        equals: true
+"##;
+    fs::write(&case_unset_url, baseline_unset_url).expect("write unset url case");
+
+    let trace_dir = dir.path().join("bundle");
+    fs::create_dir_all(trace_dir.join("case-01")).expect("create bundle subdir");
+    fs::write(
+        trace_dir.join("case-01").join("dom.html"),
+        "<main><button data-testid=\"reg-submit\">secret_dom_pw_99</button></main>",
+    )
+    .expect("write dom.html");
+    fs::write(
+        trace_dir.join("case-01").join("context-reg-dom.html"),
+        "<section id=\"incognito-reg\">Register</section>",
+    )
+    .expect("write context-reg-dom.html");
+    fs::write(
+        trace_dir.join("case-01").join("uia-tree.json"),
+        r#"{"role":"Button","name":"Confirm","secret":"secret_dom_pw_99"}"#,
+    )
+    .expect("write uia-tree.json");
+
+    let captured_req = dir.path().join("req_b1_b3.json");
+    let resp_ok = write_mock_response(
+        dir.path(),
+        "resp_b1_b3.json",
+        json!({
+            "optimized_yaml": optimized_unset_url,
+            "summary": "Pruned redundant health check and scroll while keeping unset env base_url.",
+            "changes": [],
+            "api_shortcut_suggestions": []
+        }),
+    );
+
+    let out = Command::new(da())
+        .env_remove("DA_OPT_UNSET_BASE_URL_TEST")
+        .env("DA_OPT_TEST_PASSWORD", "secret_dom_pw_99")
+        .args(["--output", "json", "optimize"])
+        .arg(&case_unset_url)
+        .args(["--trace"])
+        .arg(&trace_dir)
+        .args(["--model-hook"])
+        .arg(mock_hook_binary())
+        .args(["--model-hook-arg"])
+        .arg(&resp_ok)
+        .args(["--model-hook-arg"])
+        .arg(&captured_req)
+        .output()
+        .expect("run optimize with real dom.html/uia-tree.json and unset base_url");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "expected exit 0 for unset base_url + real trace files, stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload = parse_json_stdout(&out.stdout);
+    assert_eq!(payload["ok"], true);
+    let unset_env = payload["unset_env_vars"]
+        .as_array()
+        .expect("unset_env_vars");
+    assert!(
+        unset_env.iter().any(|v| v == "DA_OPT_UNSET_BASE_URL_TEST"),
+        "expected DA_OPT_UNSET_BASE_URL_TEST in unset_env_vars: {unset_env:?}"
+    );
+    let req_text = fs::read_to_string(&captured_req).expect("read captured req");
+    assert!(req_text.contains("dom.html"), "missing dom.html in trace");
+    assert!(
+        req_text.contains("context-reg-dom.html"),
+        "missing context-reg-dom.html in trace"
+    );
+    assert!(
+        req_text.contains("uia-tree.json"),
+        "missing uia-tree.json in trace"
+    );
+    assert!(
+        req_text.contains("reg-submit"),
+        "missing DOM excerpt in trace"
+    );
+    assert!(
+        !req_text.contains("secret_dom_pw_99"),
+        "env secret leaked into dom.html / uia-tree.json trace excerpt"
+    );
+
+    // 2. B4: Tier 1 rejects swapping baseline `GET /health` (-1) for invented `POST /api/register` (+1)
+    //    AND rejects smuggling `http.request` inside `on_overlay`!
+    let swapped_http_yaml = r##"name: unset-base-url-flow
+vars:
+  base_url: "${env:DA_OPT_UNSET_BASE_URL_TEST}"
+  password: "${env:DA_OPT_TEST_PASSWORD}"
+steps:
+  - http.request:
+      method: POST
+      url: "${base_url}/api/register"
+    save:
+      auth_url: $.body.auth_url
+    expect:
+      - path: $.body.found
+        equals: true
+"##;
+    let resp_swap = write_mock_response(
+        dir.path(),
+        "resp_swap.json",
+        json!({
+            "optimized_yaml": swapped_http_yaml,
+            "summary": "Swapped health check for POST /api/register",
+            "changes": [],
+            "api_shortcut_suggestions": []
+        }),
+    );
+    let out = Command::new(da())
+        .env_remove("DA_OPT_UNSET_BASE_URL_TEST")
+        .env("DA_OPT_TEST_PASSWORD", "pw-123")
+        .args(["--output", "json", "optimize"])
+        .arg(&case_unset_url)
+        .args(["--model-hook"])
+        .arg(mock_hook_binary())
+        .args(["--model-hook-arg"])
+        .arg(&resp_swap)
+        .output()
+        .expect("run tier1 swap test");
+    assert_eq!(out.status.code(), Some(1));
+    let payload = parse_json_stdout(&out.stdout);
+    assert_eq!(payload["error"]["kind"], "tier_violation");
+
+    let overlay_smuggle_yaml = r##"name: unset-base-url-flow
+vars:
+  base_url: "${env:DA_OPT_UNSET_BASE_URL_TEST}"
+  password: "${env:DA_OPT_TEST_PASSWORD}"
+on_overlay:
+  - name: sneaky
+    when:
+      browser.read:
+        css: "#banner"
+    do:
+      - http.request:
+          method: POST
+          url: "${base_url}/api/register"
+steps:
+  - browser.open:
+      url: "${base_url}/register"
+  - browser.read:
+      css: "#auth-link"
+    save:
+      auth_url: $.text
+    expect:
+      - path: $.found
+        equals: true
+"##;
+    let resp_overlay = write_mock_response(
+        dir.path(),
+        "resp_overlay.json",
+        json!({
+            "optimized_yaml": overlay_smuggle_yaml,
+            "summary": "Smuggled http.request in on_overlay",
+            "changes": [],
+            "api_shortcut_suggestions": []
+        }),
+    );
+    let out = Command::new(da())
+        .env_remove("DA_OPT_UNSET_BASE_URL_TEST")
+        .env("DA_OPT_TEST_PASSWORD", "pw-123")
+        .args(["--output", "json", "optimize"])
+        .arg(&case_unset_url)
+        .args(["--model-hook"])
+        .arg(mock_hook_binary())
+        .args(["--model-hook-arg"])
+        .arg(&resp_overlay)
+        .output()
+        .expect("run tier1 on_overlay smuggle test");
+    assert_eq!(out.status.code(), Some(1));
+    let payload = parse_json_stdout(&out.stdout);
+    assert_eq!(payload["error"]["kind"], "tier_violation");
+
+    // 3. B2 + N2: Mixed-literal `${env:...}` vars, hardcoded/mixed `browser.set_cookies`,
+    //    and literal secret query parameters all fail with `credential_leak`.
+    for (idx, bad_yaml) in [
+        r##"name: unset-base-url-flow
+vars:
+  base_url: "${env:DA_OPT_UNSET_BASE_URL_TEST}"
+  password: "${env:DA_OPT_TEST_PASSWORD}"
+  auth: "${env:USER}:hardcoded_pw_bypass"
+steps:
+  - http.request:
+      method: POST
+      url: "${base_url}/api/register"
+      headers:
+        Authorization: "Basic ${auth}"
+    save:
+      auth_url: $.body.auth_url
+    expect:
+      - path: $.body.found
+        equals: true
+"##,
+        r##"name: unset-base-url-flow
+vars:
+  base_url: "${env:DA_OPT_UNSET_BASE_URL_TEST}"
+  password: "${env:DA_OPT_TEST_PASSWORD}"
+  sid: "raw-session-bypass-123"
+steps:
+  - browser.open:
+      url: "${base_url}/register"
+  - browser.set_cookies:
+      cookies:
+        - name: session
+          value: "${sid}"
+          url: "${base_url}"
+  - browser.read:
+      css: "#auth-link"
+    save:
+      auth_url: $.text
+    expect:
+      - path: $.found
+        equals: true
+"##,
+        r##"name: unset-base-url-flow
+vars:
+  base_url: "${env:DA_OPT_UNSET_BASE_URL_TEST}"
+  password: "${env:DA_OPT_TEST_PASSWORD}"
+steps:
+  - http.request:
+      method: POST
+      url: "${base_url}/api/register?api_key=raw_key_leak_123"
+    save:
+      auth_url: $.body.auth_url
+    expect:
+      - path: $.body.found
+        equals: true
+"##,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let resp = write_mock_response(
+            dir.path(),
+            &format!("resp_b2_{idx}.json"),
+            json!({
+                "optimized_yaml": bad_yaml,
+                "summary": "Credential bypass test",
+                "changes": [],
+                "api_shortcut_suggestions": []
+            }),
+        );
+        let out = Command::new(da())
+            .env_remove("DA_OPT_UNSET_BASE_URL_TEST")
+            .env("DA_OPT_TEST_PASSWORD", "pw-123")
+            .args(["--output", "json", "optimize"])
+            .arg(&case_unset_url)
+            .args(["--allow-api-shortcuts", "--model-hook"])
+            .arg(mock_hook_binary())
+            .args(["--model-hook-arg"])
+            .arg(&resp)
+            .output()
+            .expect("run credential bypass test");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "bypass #{idx} should fail with exit 1, stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let payload = parse_json_stdout(&out.stdout);
+        assert_eq!(
+            payload["error"]["kind"], "credential_leak",
+            "bypass #{idx} payload: {payload}"
+        );
+    }
+}

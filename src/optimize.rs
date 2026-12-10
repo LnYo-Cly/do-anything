@@ -299,6 +299,7 @@ pub fn run_optimize(
     // Gate 1b: Hard Credential Hygiene Gate (unconditional across Tier 1 & Tier 2).
     if let Err(message) = check_credential_hygiene(
         &baseline_raw.case,
+        &baseline_yaml_text,
         &candidate_case,
         &candidate_yaml,
         secrets,
@@ -316,25 +317,22 @@ pub fn run_optimize(
         );
     }
 
-    // Gate 2: Tier 1 scope check (forbids adding new `http.*` steps unless opted in).
-    if !req.allow_api_shortcuts {
-        let base_http = count_http_steps(&baseline_raw.case);
-        let cand_http = count_http_steps(&candidate_case);
-        if cand_http > base_http {
-            return failure_outcome(
-                &req,
-                ExitCode::TestFailure,
-                "tier_violation",
-                format!(
-                    "Tier 1 (`da optimize` default) forbids introducing new `http.*` steps (baseline: {base_http}, candidate: {cand_http}); pass `--allow-api-shortcuts` to opt into Tier 2 API shortcut rewrites"
-                ),
-                &changes,
-                &suggestions,
-                &[],
-                Some(&audit),
-                secrets,
-            );
-        }
+    // Gate 2: Tier 1 scope check (forbids adding or substituting new `http.*` steps
+    // across `steps`, `finally`, and `on_overlay` unless `--allow-api-shortcuts` is passed).
+    if !req.allow_api_shortcuts
+        && let Err(message) = check_tier1_http_policy(&baseline_raw.case, &candidate_case)
+    {
+        return failure_outcome(
+            &req,
+            ExitCode::TestFailure,
+            "tier_violation",
+            message,
+            &changes,
+            &suggestions,
+            &[],
+            Some(&audit),
+            secrets,
+        );
     }
 
     // Gate 3: Full `runner::preflight` on candidate YAML.
@@ -674,8 +672,11 @@ fn prepare_case_for_validation(
     if strict_env {
         case::expand_vars(&mut loaded.case.vars, secrets)?;
     } else {
+        let url_prefix_vars = collect_url_prefix_vars(&loaded.case);
         for (name, value) in &mut loaded.case.vars {
-            *value = expand_env_offline_safe(value, false, secrets, &mut unset_env_vars)
+            let url_ctx =
+                is_url_field(Some(name.as_str())) || url_prefix_vars.contains(name.as_str());
+            *value = expand_env_offline_safe(value, url_ctx, secrets, &mut unset_env_vars)
                 .map_err(|msg| format!("variable `{name}`: {msg}"))?;
         }
         for obs in &mut loaded.case.observe {
@@ -705,10 +706,64 @@ fn prepare_case_for_validation(
 }
 
 fn is_url_field(key: Option<&str>) -> bool {
+    let Some(lower) = key.map(str::to_ascii_lowercase) else {
+        return false;
+    };
     matches!(
-        key.map(str::to_ascii_lowercase).as_deref(),
-        Some("url" | "connect" | "endpoint" | "base_url" | "origin")
-    )
+        lower.as_str(),
+        "url" | "connect" | "endpoint" | "base_url" | "origin"
+    ) || lower.ends_with("_url")
+        || lower.ends_with("_endpoint")
+        || lower.ends_with("_origin")
+}
+
+/// Collects variable names referenced at the start of URL-typed step/observer
+/// arguments (e.g. `url: "${portal_host}/register"`) so unset `${env:...}`
+/// definitions for those `vars:` entries receive a valid `http://` validation
+/// placeholder offline.
+fn collect_url_prefix_vars(case: &Case) -> BTreeSet<String> {
+    let mut vars = BTreeSet::new();
+    for obs in &case.observe {
+        collect_url_prefix_vars_in_value(&obs.args, None, &mut vars);
+    }
+    for step in all_case_steps(case) {
+        collect_url_prefix_vars_in_value(&step.args, None, &mut vars);
+    }
+    vars
+}
+
+fn collect_url_prefix_vars_in_value(
+    value: &Value,
+    parent_key: Option<&str>,
+    out: &mut BTreeSet<String>,
+) {
+    match value {
+        Value::String(text) => {
+            if is_url_field(parent_key) {
+                let trimmed = text.trim();
+                if let Some(after) = trimmed.strip_prefix("${")
+                    && let Some(end) = after.find('}')
+                {
+                    let name = after[..end].trim();
+                    let rest = &after[end + 1..];
+                    if !name.is_empty() && !name.starts_with("env:") && !rest.starts_with("://") {
+                        out.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_url_prefix_vars_in_value(item, None, out);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                collect_url_prefix_vars_in_value(v, Some(k.as_str()), out);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
 }
 
 fn replace_unset_env_in_value(
@@ -787,6 +842,17 @@ fn is_valid_env_ident(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+fn all_case_steps(case: &Case) -> Vec<&Step> {
+    let mut out = Vec::new();
+    out.extend(case.steps.iter());
+    out.extend(case.finally.iter());
+    for rule in &case.on_overlay {
+        out.push(&rule.when);
+        out.extend(rule.do_steps.iter());
+    }
+    out
+}
+
 fn count_http_steps(case: &Case) -> usize {
     case.steps
         .iter()
@@ -795,35 +861,204 @@ fn count_http_steps(case: &Case) -> usize {
         .count()
 }
 
+/// Enforces Tier 1's strict boundary against unrequested `http.*` steps:
+/// - Covers `steps`, `finally`, AND `on_overlay` (`when` + `do_steps`).
+/// - Requires every candidate `http.*` step to match an existing baseline
+///   `(action, method, normalized_path)` entry in multiset count, so deleting a
+///   prunable baseline `http.request` (e.g. `GET /health`) can never fund a
+///   newly invented API shortcut (e.g. `POST /api/register`).
+fn check_tier1_http_policy(baseline: &Case, candidate: &Case) -> Result<(), String> {
+    let mut baseline_multiset: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    for step in all_case_steps(baseline) {
+        if step.action.starts_with("http.") {
+            let sig = http_step_signature(step, &baseline.vars);
+            *baseline_multiset.entry(sig).or_insert(0) += 1;
+        }
+    }
+
+    let mut remaining = baseline_multiset.clone();
+    for step in all_case_steps(candidate) {
+        if !step.action.starts_with("http.") {
+            continue;
+        }
+        let sig = http_step_signature(step, &candidate.vars);
+        let entry = remaining.get_mut(&sig).filter(|count| **count > 0);
+        if let Some(count) = entry {
+            *count -= 1;
+        } else {
+            return Err(format!(
+                "Tier 1 (`da optimize` default) forbids introducing new `http.*` step `{}` (`{} {}`); pass `--allow-api-shortcuts` to opt into Tier 2 API shortcut rewrites",
+                sig.0, sig.1, sig.2
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn http_step_signature(step: &Step, vars: &BTreeMap<String, String>) -> (String, String, String) {
+    let method = step
+        .args
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("GET")
+        .trim()
+        .to_ascii_uppercase();
+    let raw_url = step
+        .args
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let expanded = substitute_case_vars(raw_url, vars);
+    let path = normalize_url_path_signature(&expanded);
+    (step.action.clone(), method, path)
+}
+
+fn substitute_case_vars(raw: &str, vars: &BTreeMap<String, String>) -> String {
+    let mut current = raw.to_string();
+    for _ in 0..4 {
+        let mut next = String::with_capacity(current.len());
+        let mut rest = current.as_str();
+        let mut replaced = false;
+        while let Some(start) = rest.find("${") {
+            next.push_str(&rest[..start]);
+            let after = &rest[start + 2..];
+            let Some(end) = after.find('}') else {
+                next.push_str(&rest[start..]);
+                rest = "";
+                break;
+            };
+            let name = after[..end].trim();
+            if let Some(val) = vars.get(name) {
+                next.push_str(val);
+                replaced = true;
+            } else {
+                next.push_str(&rest[start..start + 2 + end + 1]);
+            }
+            rest = &after[end + 1..];
+        }
+        next.push_str(rest);
+        current = next;
+        if !replaced {
+            break;
+        }
+    }
+    current
+}
+
+fn normalize_url_path_signature(url: &str) -> String {
+    let without_frag = url.split_once('#').map_or(url, |(before, _)| before);
+    let without_query = without_frag
+        .split_once('?')
+        .map_or(without_frag, |(before, _)| before);
+    let path = if let Some((_, after_scheme)) = without_query.split_once("://") {
+        after_scheme
+            .find('/')
+            .map_or("/", |slash| &after_scheme[slash..])
+    } else if let Some(after_placeholder) = without_query.strip_prefix("${")
+        && let Some(end) = after_placeholder.find('}')
+    {
+        let tail = &after_placeholder[end + 1..];
+        if tail.is_empty() { "/" } else { tail }
+    } else {
+        without_query
+    };
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Returns `true` only when `raw` references at least one `${env:...}`
+/// placeholder, contains no non-`env:` placeholders, and leaves no literal
+/// credential characters outside `${env:...}` (after an optional single auth
+/// scheme prefix and `:` user:pass separator).
+fn is_pure_env_backed_value(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let placeholders = extract_placeholders(trimmed);
+    if placeholders.is_empty() || !placeholders.iter().all(|ph| ph.starts_with("env:")) {
+        return false;
+    }
+    let masked = mask_placeholders(trimmed);
+    let mut remainder = masked.trim();
+    for prefix in ["bearer ", "basic ", "token ", "apikey ", "digest "] {
+        if remainder.len() >= prefix.len() && remainder[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            remainder = remainder[prefix.len()..].trim();
+            break;
+        }
+    }
+    remainder
+        .replace("<PH>", "")
+        .replace(':', "")
+        .trim()
+        .is_empty()
+}
+
 /// Hard credential hygiene gate enforced across both Tier 1 and Tier 2.
 fn check_credential_hygiene(
     baseline: &Case,
+    baseline_yaml: &str,
     candidate: &Case,
     candidate_yaml: &str,
     secrets: &Secrets,
 ) -> Result<(), String> {
-    if secrets.redact(candidate_yaml) != candidate_yaml {
-        return Err(
-            "candidate YAML echoed a resolved secret value; keep secrets behind `${env:...}` placeholders"
-                .to_string(),
-        );
-    }
-
     let baseline_literals = collect_case_string_literals(baseline);
     let secret_policy = SecretColumnPolicy::default();
 
-    // 1. Check candidate `vars:` for newly introduced literal secrets.
+    // 0. Reject echoed resolved env secrets while avoiding false positives when
+    //    an unrelated active env value (e.g. `TEST_ENV=test`) already appeared
+    //    as an untouched substring in the baseline YAML.
+    if secrets.redact(baseline_yaml) == baseline_yaml {
+        if secrets.redact(candidate_yaml) != candidate_yaml {
+            return Err(
+                "candidate YAML echoed a resolved secret value; keep secrets behind `${env:...}` placeholders"
+                    .to_string(),
+            );
+        }
+    } else {
+        let mut candidate_strings: Vec<&str> =
+            candidate.vars.values().map(String::as_str).collect();
+        for obs in &candidate.observe {
+            collect_value_strings(&obs.args, &mut candidate_strings);
+        }
+        for step in all_case_steps(candidate) {
+            collect_value_strings(&step.args, &mut candidate_strings);
+        }
+        for s in candidate_strings {
+            let trimmed = s.trim();
+            if !trimmed.is_empty()
+                && !baseline_literals.contains(trimmed)
+                && secrets.redact(trimmed) != trimmed
+            {
+                return Err(
+                    "candidate YAML echoed a resolved secret value; keep secrets behind `${env:...}` placeholders"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    // 1. Check candidate `vars:` for newly introduced literal or mixed-literal secrets.
     for (name, val) in &candidate.vars {
         let trimmed = val.trim();
-        if trimmed.is_empty() || trimmed.contains("${env:") {
+        if trimmed.is_empty() || baseline_literals.contains(trimmed) {
             continue;
         }
-        if secret_policy.is_secret_column(name) && !baseline_literals.contains(trimmed) {
-            return Err(format!(
-                "candidate `vars.{name}` introduces a hardcoded secret literal; reference `${{env:...}}` instead"
-            ));
+        if secret_policy.is_secret_column(name) {
+            if !is_pure_env_backed_value(trimmed) {
+                return Err(format!(
+                    "candidate `vars.{name}` introduces a hardcoded or mixed-literal secret; reference `${{env:...}}` exclusively"
+                ));
+            }
+            continue;
         }
-        if contains_raw_bearer_or_jwt(trimmed) && !baseline_literals.contains(trimmed) {
+        if contains_raw_bearer_or_jwt(trimmed) && !is_pure_env_backed_value(trimmed) {
             return Err(format!(
                 "candidate `vars.{name}` introduces a raw credential/JWT token; reference `${{env:...}}` instead"
             ));
@@ -831,7 +1066,7 @@ fn check_credential_hygiene(
     }
 
     // 2. Walk every candidate step in order so we know which variables were
-    //    produced by earlier `save:` steps (allowed inside auth headers).
+    //    produced by earlier `save:` steps (allowed inside auth headers/cookies/params).
     let mut saved_vars: BTreeSet<String> = BTreeSet::new();
     for (idx, step) in candidate.steps.iter().enumerate() {
         check_step_credentials(
@@ -886,6 +1121,8 @@ fn check_step_credentials(
     saved_vars: &BTreeSet<String>,
     baseline_literals: &BTreeSet<String>,
 ) -> Result<(), String> {
+    let secret_policy = SecretColumnPolicy::default();
+
     if let Some(obj) = step.args.as_object() {
         if let Some(headers) = obj.get("headers").and_then(Value::as_object) {
             for (header_name, header_val) in headers {
@@ -914,13 +1151,39 @@ fn check_step_credentials(
             for cookie in cookies {
                 if let Some(val) = cookie.get("value").and_then(Value::as_str) {
                     let trimmed = val.trim();
-                    if !trimmed.is_empty()
-                        && !trimmed.contains("${")
-                        && !baseline_literals.contains(trimmed)
-                    {
+                    if !trimmed.is_empty() && !baseline_literals.contains(trimmed) {
+                        validate_secret_placeholder_value(
+                            label,
+                            &step.action,
+                            "cookie value",
+                            trimmed,
+                            candidate_vars,
+                            saved_vars,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        if let Some(query_map) = obj.get("query").and_then(Value::as_object) {
+            for (param_name, param_val) in query_map {
+                if secret_policy.is_secret_column(param_name) {
+                    let Some(raw) = param_val.as_str() else {
                         return Err(format!(
-                            "{label} (`browser.set_cookies`): literal cookie value is forbidden; reference `${{env:...}}` or a `save:`d variable"
+                            "{label} (`{}`): secret query parameter `{param_name}` must reference `${{env:...}}` or a previously `save:`d variable",
+                            step.action
                         ));
+                    };
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() && !baseline_literals.contains(trimmed) {
+                        validate_secret_placeholder_value(
+                            label,
+                            &step.action,
+                            &format!("query parameter `{param_name}`"),
+                            trimmed,
+                            candidate_vars,
+                            saved_vars,
+                        )?;
                     }
                 }
             }
@@ -928,13 +1191,23 @@ fn check_step_credentials(
 
         for url_key in ["url", "connect", "endpoint"] {
             if let Some(url) = obj.get(url_key).and_then(Value::as_str)
-                && has_literal_url_userinfo(url)
                 && !baseline_literals.contains(url.trim())
             {
-                return Err(format!(
-                    "{label} (`{}`): literal credentials in `{url_key}` userinfo are forbidden",
-                    step.action
-                ));
+                if has_literal_url_userinfo(url) {
+                    return Err(format!(
+                        "{label} (`{}`): literal credentials in `{url_key}` userinfo are forbidden",
+                        step.action
+                    ));
+                }
+                check_url_secret_params(
+                    label,
+                    &step.action,
+                    url_key,
+                    url,
+                    candidate_vars,
+                    saved_vars,
+                    &secret_policy,
+                )?;
             }
         }
     }
@@ -950,6 +1223,91 @@ fn check_step_credentials(
                 step.action
             ));
         }
+    }
+    Ok(())
+}
+
+fn check_url_secret_params(
+    label: &str,
+    action: &str,
+    url_key: &str,
+    url: &str,
+    candidate_vars: &BTreeMap<String, String>,
+    saved_vars: &BTreeSet<String>,
+    secret_policy: &SecretColumnPolicy,
+) -> Result<(), String> {
+    let (before_frag, frag_opt) = match url.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (url, None),
+    };
+    let mut param_slices: Vec<&str> = Vec::new();
+    if let Some((_, query)) = before_frag.split_once('?') {
+        param_slices.push(query);
+    }
+    if let Some(frag) = frag_opt {
+        if let Some((_, fquery)) = frag.split_once('?') {
+            param_slices.push(fquery);
+        } else if frag.contains('=') {
+            param_slices.push(frag);
+        }
+    }
+    for slice in param_slices {
+        for pair in slice.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && secret_policy.is_secret_column(k.trim())
+            {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    validate_secret_placeholder_value(
+                        label,
+                        action,
+                        &format!("`{url_key}` parameter `{}`", k.trim()),
+                        trimmed,
+                        candidate_vars,
+                        saved_vars,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates that a secret value (cookie value, secret query param, etc.) is
+/// composed exclusively of `${env:...}`, previously `save:`d variables, or
+/// purely env-backed `vars:` entries with zero literal token material.
+fn validate_secret_placeholder_value(
+    label: &str,
+    action: &str,
+    field_desc: &str,
+    raw: &str,
+    candidate_vars: &BTreeMap<String, String>,
+    saved_vars: &BTreeSet<String>,
+) -> Result<(), String> {
+    let placeholders = extract_placeholders(raw);
+    if placeholders.is_empty() {
+        return Err(format!(
+            "{label} (`{action}`): literal {field_desc} is forbidden; reference `${{env:...}}` or a previously `save:`d variable"
+        ));
+    }
+    for ph in &placeholders {
+        if ph.starts_with("env:") || saved_vars.contains(ph) {
+            continue;
+        }
+        if let Some(var_val) = candidate_vars.get(ph) {
+            if is_pure_env_backed_value(var_val) {
+                continue;
+            }
+            return Err(format!(
+                "{label} (`{action}`): {field_desc} references hardcoded or mixed-literal `vars.{ph}`; use `${{env:...}}` or a previously `save:`d variable"
+            ));
+        }
+    }
+    let residual = mask_placeholders(raw).replace("<PH>", "");
+    if !residual.trim().is_empty() {
+        return Err(format!(
+            "{label} (`{action}`): {field_desc} contains literal credential characters outside `${{...}}`; use `${{env:...}}` or a previously `save:`d variable"
+        ));
     }
     Ok(())
 }
@@ -992,7 +1350,7 @@ fn validate_sensitive_header_value(
     }
 
     // Verify every placeholder inside the header is either `${env:...}`, a
-    // previously `save:`d variable, or a `vars:` entry backed by `${env:...}`.
+    // previously `save:`d variable, or a purely env-backed `vars:` entry.
     for ph in &placeholders {
         if ph.starts_with("env:") {
             continue;
@@ -1000,14 +1358,12 @@ fn validate_sensitive_header_value(
         if saved_vars.contains(ph) {
             continue;
         }
-        if let Some(var_val) = candidate_vars.get(ph)
-            && var_val.contains("${env:")
-        {
-            continue;
-        }
-        if candidate_vars.contains_key(ph) {
+        if let Some(var_val) = candidate_vars.get(ph) {
+            if is_pure_env_backed_value(var_val) {
+                continue;
+            }
             return Err(format!(
-                "{label} (`{action}`): sensitive header `{header_name}` references hardcoded `vars.{ph}`; auth headers must use `${{env:...}}` or a previously `save:`d variable"
+                "{label} (`{action}`): sensitive header `{header_name}` references hardcoded or mixed-literal `vars.{ph}`; auth headers must use `${{env:...}}` or a previously `save:`d variable"
             ));
         }
     }
@@ -1143,7 +1499,10 @@ fn collect_case_string_literals(case: &Case) -> BTreeSet<String> {
         }
     }
     let mut buf = Vec::new();
-    for step in case.steps.iter().chain(&case.finally) {
+    for obs in &case.observe {
+        collect_value_strings(&obs.args, &mut buf);
+    }
+    for step in all_case_steps(case) {
         collect_value_strings(&step.args, &mut buf);
     }
     for s in buf {
@@ -1407,9 +1766,16 @@ fn load_trace_summary(root: &Path, secrets: &Secrets) -> Result<Vec<Value>, Stri
                 }),
             }
         } else {
+            let kind = if file_name.ends_with(".html") {
+                "dom"
+            } else if file_name.ends_with(".json") {
+                "snapshot"
+            } else {
+                "text"
+            };
             json!({
                 "file": rel,
-                "kind": if file_name.ends_with(".json") { "snapshot" } else { "text" },
+                "kind": kind,
                 "excerpt": truncate_utf8(&redacted_raw, MAX_TRACE_FILE_BYTES),
             })
         };
@@ -1461,11 +1827,17 @@ fn collect_trace_files(
                 "report.json"
                     | "snapshot.json"
                     | "ax.json"
+                    | "ax-tree.json"
                     | "dom.json"
                     | "dom.txt"
+                    | "dom.html"
+                    | "uia-tree.json"
                     | "steps.jsonl"
             ) || name.ends_with("snapshot.json")
-                || name.ends_with("dom.txt");
+                || name.ends_with("dom.txt")
+                || name.ends_with("dom.html")
+                || name.ends_with("uia-tree.json")
+                || name.ends_with("ax-tree.json");
             if interesting {
                 let rel = path
                     .strip_prefix(root)
@@ -2066,20 +2438,21 @@ mod tests {
 
     #[test]
     fn credential_hygiene_accepts_env_and_saved_auth_headers_and_rejects_literals() {
-        let baseline = case::parse(
-            r#"name: Signup
+        let baseline_yaml = r#"name: Signup
 steps:
   - http.request:
       method: GET
       url: "https://example.test/csrf"
     save:
       csrf_tok: $.body.csrf
-"#,
-        )
-        .expect("parse baseline");
+"#;
+        let baseline = case::parse(baseline_yaml).expect("parse baseline");
 
         // 1. Clean `${env:...}` + `save:`d header passes.
         let clean_yaml = r#"name: Signup
+vars:
+  pure_auth: "${env:USER}:${env:PASS}"
+  pure_sid: "${env:SESSION_ID}"
 steps:
   - http.request:
       method: GET
@@ -2088,15 +2461,30 @@ steps:
       csrf_tok: $.body.csrf
   - http.request:
       method: POST
-      url: "https://example.test/register"
+      url: "https://example.test/register?api_key=${env:API_KEY}"
+      query:
+        token: "${csrf_tok}"
       headers:
-        Authorization: "Bearer ${env:API_TOKEN}"
+        Authorization: "Basic ${pure_auth}"
         X-CSRF-Token: "${csrf_tok}"
         Cookie: "csrf=${csrf_tok}"
+  - browser.set_cookies:
+      cookies:
+        - name: session
+          value: "${pure_sid}"
+        - name: csrf
+          value: "${csrf_tok}"
 "#;
         let clean_case = case::parse(clean_yaml).expect("parse clean");
         assert!(
-            check_credential_hygiene(&baseline, &clean_case, clean_yaml, &Secrets::new()).is_ok()
+            check_credential_hygiene(
+                &baseline,
+                baseline_yaml,
+                &clean_case,
+                clean_yaml,
+                &Secrets::new()
+            )
+            .is_ok()
         );
 
         // 2. Literal Bearer token rejected.
@@ -2110,8 +2498,14 @@ steps:
 "#;
         let literal_case = case::parse(literal_bearer).expect("parse bearer");
         assert!(
-            check_credential_hygiene(&baseline, &literal_case, literal_bearer, &Secrets::new())
-                .is_err()
+            check_credential_hygiene(
+                &baseline,
+                baseline_yaml,
+                &literal_case,
+                literal_bearer,
+                &Secrets::new()
+            )
+            .is_err()
         );
 
         // 3. Literal Cookie rejected.
@@ -2125,8 +2519,14 @@ steps:
 "#;
         let cookie_case = case::parse(literal_cookie).expect("parse cookie");
         assert!(
-            check_credential_hygiene(&baseline, &cookie_case, literal_cookie, &Secrets::new())
-                .is_err()
+            check_credential_hygiene(
+                &baseline,
+                baseline_yaml,
+                &cookie_case,
+                literal_cookie,
+                &Secrets::new()
+            )
+            .is_err()
         );
 
         // 4. Hardcoded var referenced in Authorization rejected.
@@ -2142,16 +2542,269 @@ steps:
 "#;
         let hardcoded_case = case::parse(hardcoded_var).expect("parse hardcoded");
         assert!(
-            check_credential_hygiene(&baseline, &hardcoded_case, hardcoded_var, &Secrets::new())
-                .is_err()
+            check_credential_hygiene(
+                &baseline,
+                baseline_yaml,
+                &hardcoded_case,
+                hardcoded_var,
+                &Secrets::new()
+            )
+            .is_err()
         );
 
-        // 5. Echoed resolved env secret anywhere in candidate YAML rejected.
+        // 5. Mixed literal + `${env:...}` in `vars:` (both secret-named and header-referenced) rejected (B2).
+        for mixed in [
+            r#"name: Signup
+vars:
+  auth: "${env:USER}:hardcoded_password"
+steps:
+  - http.request:
+      method: POST
+      url: "https://example.test/register"
+      headers:
+        Authorization: "Basic ${auth}"
+"#,
+            r#"name: Signup
+vars:
+  api_token: "sk-live-secret-${env:DUMMY}"
+steps:
+  - http.request:
+      method: POST
+      url: "https://example.test/register"
+      headers:
+        Authorization: "Bearer ${api_token}"
+"#,
+            r#"name: Signup
+vars:
+  sid: "raw-session-123"
+steps:
+  - browser.set_cookies:
+      cookies:
+        - name: session
+          value: "${sid}"
+"#,
+            r#"name: Signup
+steps:
+  - browser.set_cookies:
+      cookies:
+        - name: session
+          value: "raw-secret-${env:SUFFIX}"
+"#,
+            // Literal secret URL query/fragment params and `query:` map rejected (N2).
+            r#"name: Signup
+steps:
+  - http.request:
+      method: GET
+      url: "https://example.test/register?api_key=raw_key_999"
+"#,
+            r#"name: Signup
+steps:
+  - http.request:
+      method: GET
+      url: "https://example.test/register#access_token=raw_frag_999"
+"#,
+            r#"name: Signup
+steps:
+  - http.request:
+      method: GET
+      url: "https://example.test/register"
+      query:
+        token: "raw_query_tok_999"
+"#,
+        ] {
+            let parsed = case::parse(mixed).expect("parse bypass candidate");
+            assert!(
+                check_credential_hygiene(&baseline, baseline_yaml, &parsed, mixed, &Secrets::new())
+                    .is_err(),
+                "expected credential_leak rejection for:\n{mixed}"
+            );
+        }
+
+        // 6. Echoed resolved env secret anywhere in candidate YAML rejected.
         let mut secrets = Secrets::new();
         secrets.record("REAL_ENV_SECRET_42");
         let echoed = "name: Signup\nsteps:\n  - http.request:\n      method: GET\n      url: \"https://example.test/?q=REAL_ENV_SECRET_42\"\n";
         let echoed_case = case::parse(echoed).expect("parse echoed");
-        assert!(check_credential_hygiene(&baseline, &echoed_case, echoed, &secrets).is_err());
+        assert!(
+            check_credential_hygiene(&baseline, baseline_yaml, &echoed_case, echoed, &secrets)
+                .is_err()
+        );
+
+        // 7. Unrelated active env secret colliding with an untouched baseline substring
+        //    (e.g. `test` in `example.test`) does NOT false-positive (N1).
+        let mut colliding = Secrets::new();
+        colliding.record("test");
+        assert!(
+            check_credential_hygiene(
+                &baseline,
+                baseline_yaml,
+                &baseline,
+                baseline_yaml,
+                &colliding
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn tier1_http_policy_blocks_swapped_endpoints_and_on_overlay_http_steps() {
+        let baseline = case::parse(
+            r#"name: MixedFlow
+vars:
+  base_url: "https://portal.example.test"
+steps:
+  - http.request:
+      method: GET
+      url: "${base_url}/health"
+  - browser.open:
+      url: "${base_url}/register"
+"#,
+        )
+        .expect("parse baseline");
+
+        // Deleting GET /health alone is valid Tier 1 pruning.
+        let pruned_health = case::parse(
+            r#"name: MixedFlow
+vars:
+  base_url: "https://portal.example.test"
+steps:
+  - browser.open:
+      url: "${base_url}/register"
+"#,
+        )
+        .expect("parse pruned");
+        assert!(check_tier1_http_policy(&baseline, &pruned_health).is_ok());
+
+        // Swapping GET /health (-1) for a brand-new POST /api/register (+1) MUST FAIL (B4).
+        let swapped = case::parse(
+            r#"name: MixedFlow
+vars:
+  base_url: "https://portal.example.test"
+steps:
+  - http.request:
+      method: POST
+      url: "${base_url}/api/register"
+"#,
+        )
+        .expect("parse swapped");
+        assert!(check_tier1_http_policy(&baseline, &swapped).is_err());
+
+        // Smuggling `http.request` inside `on_overlay` MUST FAIL even when base_http == 0 (B4).
+        let browser_only_base = case::parse(
+            r#"name: UiOnly
+steps:
+  - browser.open:
+      url: "https://portal.example.test/register"
+"#,
+        )
+        .expect("parse ui only");
+        let overlay_smuggle = case::parse(
+            r##"name: UiOnly
+on_overlay:
+  - name: sneaky
+    when:
+      browser.read:
+        css: "#banner"
+    do:
+      - http.request:
+          method: POST
+          url: "https://portal.example.test/api/register"
+steps:
+  - browser.open:
+      url: "https://portal.example.test/register"
+"##,
+        )
+        .expect("parse overlay smuggle");
+        assert!(check_tier1_http_policy(&browser_only_base, &overlay_smuggle).is_err());
+    }
+
+    #[test]
+    fn trace_loader_reads_and_redacts_real_dom_html_and_uia_tree_files() {
+        let dir = std::env::temp_dir().join(format!("da-opt-trace-b1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("case-1")).expect("create trace subdir");
+        fs::write(
+            dir.join("case-1").join("dom.html"),
+            "<button data-testid=\"submit-btn\">TOP_SECRET_DOM_42</button>",
+        )
+        .expect("write dom.html");
+        fs::write(
+            dir.join("case-1").join("context-reg-dom.html"),
+            "<form id=\"reg-form\"><input name=\"email\"/></form>",
+        )
+        .expect("write context-reg-dom.html");
+        fs::write(
+            dir.join("case-1").join("uia-tree.json"),
+            r#"{"control":"Button","name":"Register","secret":"TOP_SECRET_DOM_42"}"#,
+        )
+        .expect("write uia-tree.json");
+
+        let mut secrets = Secrets::new();
+        secrets.record("TOP_SECRET_DOM_42");
+        let loaded = load_trace_summary(&dir, &secrets).expect("load trace summary");
+        let _ = fs::remove_dir_all(&dir);
+
+        let files: Vec<&str> = loaded
+            .iter()
+            .filter_map(|v| v.get("file").and_then(Value::as_str))
+            .collect();
+        assert!(files.iter().any(|f| f.ends_with("dom.html")), "{files:?}");
+        assert!(
+            files.iter().any(|f| f.ends_with("context-reg-dom.html")),
+            "{files:?}"
+        );
+        assert!(
+            files.iter().any(|f| f.ends_with("uia-tree.json")),
+            "{files:?}"
+        );
+        let serialized = Value::Array(loaded).to_string();
+        assert!(!serialized.contains("TOP_SECRET_DOM_42"));
+        assert!(serialized.contains("submit-btn"));
+        assert!(serialized.contains("reg-form"));
+    }
+
+    #[test]
+    fn offline_validation_expands_unset_env_url_vars_to_valid_http_placeholder() {
+        let raw_case = case::parse(
+            r#"name: UnsetBaseUrl
+vars:
+  base_url: "${env:DA_OPT_NEVER_SET_BASE_URL_B3}"
+  portal_host: "${env:DA_OPT_NEVER_SET_PORTAL_HOST_B3}"
+steps:
+  - http.request:
+      method: GET
+      url: "${base_url}/health"
+  - http.request:
+      method: GET
+      url: "${portal_host}/status"
+"#,
+        )
+        .expect("parse unset base_url case");
+        let loaded_raw = LoadedCase::new(PathBuf::from("unset.yaml"), raw_case);
+        let mut secrets = Secrets::new();
+        let (prepared, unset) =
+            prepare_case_for_validation(&loaded_raw, &[], &[], false, &mut secrets)
+                .expect("prepare offline");
+        assert!(
+            prepared
+                .case
+                .vars
+                .get("base_url")
+                .is_some_and(|v| v.starts_with("http://")),
+            "vars: {:?}",
+            prepared.case.vars
+        );
+        assert!(
+            prepared
+                .case
+                .vars
+                .get("portal_host")
+                .is_some_and(|v| v.starts_with("http://")),
+            "vars: {:?}",
+            prepared.case.vars
+        );
+        assert!(unset.contains(&"DA_OPT_NEVER_SET_BASE_URL_B3".to_string()));
+        assert!(unset.contains(&"DA_OPT_NEVER_SET_PORTAL_HOST_B3".to_string()));
     }
 
     #[test]
