@@ -1051,15 +1051,20 @@ fn dispatch_record(
     let result: Result<record::RecordResult, String> = if let Some(events_path) = args.from_events {
         record::record_from_events_file(&events_path, args.name.as_deref(), args.out.as_deref())
     } else if has_browser {
+        let mut parsed_contexts = Vec::with_capacity(args.context.len());
+        for raw in &args.context {
+            match record::parse_context_spec(raw) {
+                Ok(spec) => parsed_contexts.push(spec),
+                Err(message) => return usage_error(&message),
+            }
+        }
+        if !parsed_contexts.is_empty()
+            && let Err(message) = record::validate_context_specs(&parsed_contexts)
+        {
+            return usage_error(&message);
+        }
         #[cfg(feature = "browser")]
         {
-            let mut parsed_contexts = Vec::with_capacity(args.context.len());
-            for raw in &args.context {
-                match record::browser::parse_context_spec(raw) {
-                    Ok(spec) => parsed_contexts.push(spec),
-                    Err(message) => return usage_error(&message),
-                }
-            }
             record::browser::record_browser(&record::browser::BrowserRecordOptions {
                 url: args.url.unwrap_or_default(),
                 contexts: parsed_contexts,
@@ -1078,6 +1083,7 @@ fn dispatch_record(
         }
         #[cfg(not(feature = "browser"))]
         {
+            let _ = parsed_contexts;
             Err("browser recording requires the `browser` feature in this build".to_string())
         }
     } else {

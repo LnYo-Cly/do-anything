@@ -165,6 +165,43 @@ fn record_cli_rejects_missing_or_conflicting_sources() {
     );
     assert_eq!(bad_ctx_spec.status.code(), Some(2));
 
+    let dup_ctx_name = run_da_in(
+        temp.path(),
+        &[
+            "record",
+            "--context",
+            "reg=incognito:http://127.0.0.1:8080/a",
+            "--context",
+            "reg=incognito:http://127.0.0.1:8080/b",
+        ],
+    );
+    assert_eq!(dup_ctx_name.status.code(), Some(2));
+
+    let dup_ctx_profile = run_da_in(
+        temp.path(),
+        &[
+            "record",
+            "--context",
+            "a=profile:corp|http://127.0.0.1:8080/a",
+            "--context",
+            "b=profile:corp|http://127.0.0.1:8080/b",
+        ],
+    );
+    assert_eq!(dup_ctx_profile.status.code(), Some(2));
+
+    #[cfg(not(feature = "browser"))]
+    {
+        let valid_ctx_no_browser = run_da_in(
+            temp.path(),
+            &[
+                "record",
+                "--context",
+                "reg=incognito:http://127.0.0.1:8080/reg",
+            ],
+        );
+        assert_eq!(valid_ctx_no_browser.status.code(), Some(4));
+    }
+
     let net_from_events_conflict = run_da_in(
         temp.path(),
         &[

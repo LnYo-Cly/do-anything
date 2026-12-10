@@ -106,6 +106,231 @@ pub(crate) fn validate_record_context_name(raw: &str) -> Result<String, String> 
     Ok(trimmed.to_string())
 }
 
+/// Parsed specification for one `--context <NAME>=<SPEC>` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextRecordSpec {
+    pub name: String,
+    pub url: String,
+    pub connect: Option<String>,
+    pub profile: Option<String>,
+    pub incognito: bool,
+}
+
+/// Parses one `--context <NAME>=<SPEC>` CLI flag.
+///
+/// Supported `<SPEC>` forms:
+/// - `connect+incognito:<ENDPOINT>|<URL>`
+/// - `connect:<ENDPOINT>|<URL>`
+/// - `profile:<PROFILE>|<URL>`
+/// - `incognito:<URL>`
+/// - `<URL>` (`http://`, `https://`, or `file://`)
+pub fn parse_context_spec(raw: &str) -> Result<ContextRecordSpec, String> {
+    let Some((raw_name, raw_spec)) = raw.split_once('=') else {
+        return Err(format!(
+            "invalid `--context` value `{raw}`: expected `<NAME>=<SPEC>` (for example `reg=incognito:https://example.test` or `platform_a=connect:http://127.0.0.1:9222|https://platform.test`)"
+        ));
+    };
+    let name = validate_record_context_name(raw_name)?;
+    let spec = raw_spec.trim();
+    if spec.is_empty() {
+        return Err(format!(
+            "invalid `--context` value `{raw}`: missing specification after `{name}=`"
+        ));
+    }
+
+    if let Some(rest) = spec.strip_prefix("connect+incognito:") {
+        let (endpoint, url) = split_pipe_spec(raw, "connect+incognito:<ENDPOINT>|<URL>", rest)?;
+        validate_connect_endpoint(endpoint)?;
+        validate_record_url(raw, url)?;
+        return Ok(ContextRecordSpec {
+            name,
+            url: url.to_string(),
+            connect: Some(endpoint.to_string()),
+            profile: None,
+            incognito: true,
+        });
+    }
+
+    if let Some(rest) = spec.strip_prefix("connect:") {
+        let (endpoint, url) = split_pipe_spec(raw, "connect:<ENDPOINT>|<URL>", rest)?;
+        validate_connect_endpoint(endpoint)?;
+        validate_record_url(raw, url)?;
+        return Ok(ContextRecordSpec {
+            name,
+            url: url.to_string(),
+            connect: Some(endpoint.to_string()),
+            profile: None,
+            incognito: false,
+        });
+    }
+
+    if let Some(rest) = spec.strip_prefix("profile:") {
+        let (profile, url) = split_pipe_spec(raw, "profile:<PROFILE>|<URL>", rest)?;
+        validate_record_profile_name(profile)?;
+        validate_record_url(raw, url)?;
+        return Ok(ContextRecordSpec {
+            name,
+            url: url.to_string(),
+            connect: None,
+            profile: Some(profile.to_string()),
+            incognito: false,
+        });
+    }
+
+    if let Some(url) = spec.strip_prefix("incognito:") {
+        let url = url.trim();
+        validate_record_url(raw, url)?;
+        return Ok(ContextRecordSpec {
+            name,
+            url: url.to_string(),
+            connect: None,
+            profile: None,
+            incognito: true,
+        });
+    }
+
+    validate_record_url(raw, spec)?;
+    Ok(ContextRecordSpec {
+        name,
+        url: spec.to_string(),
+        connect: None,
+        profile: None,
+        incognito: false,
+    })
+}
+
+/// Validates cross-context invariants across all parsed `--context` flags:
+/// unique names, valid endpoints/URLs, no `incognito` + `profile`, and no
+/// duplicate persistent `profile` names (which share an exclusive file lock).
+pub fn validate_context_specs(specs: &[ContextRecordSpec]) -> Result<(), String> {
+    let mut seen_names = BTreeSet::new();
+    let mut seen_profiles = BTreeSet::new();
+    for spec in specs {
+        let clean = validate_record_context_name(&spec.name)?;
+        if !seen_names.insert(clean.clone()) {
+            return Err(format!("duplicate `--context` name `{clean}`"));
+        }
+        if spec.incognito && spec.profile.is_some() {
+            return Err(format!(
+                "context `{clean}` cannot combine `incognito` with `profile`"
+            ));
+        }
+        if let Some(connect) = spec.connect.as_deref() {
+            validate_connect_endpoint(connect)?;
+        }
+        if let Some(profile) = spec.profile.as_deref() {
+            validate_record_profile_name(profile)?;
+            if !seen_profiles.insert(profile.to_string()) {
+                return Err(format!(
+                    "duplicate persistent `profile:{profile}` across `--context` flags: each named profile holds an exclusive browser lock"
+                ));
+            }
+        }
+        validate_record_url(&spec.name, spec.url.trim())?;
+    }
+    Ok(())
+}
+
+fn split_pipe_spec<'a>(
+    raw: &str,
+    expected: &str,
+    rest: &'a str,
+) -> Result<(&'a str, &'a str), String> {
+    let Some((left, right)) = rest.split_once('|') else {
+        return Err(format!(
+            "invalid `--context` value `{raw}`: expected `{expected}`"
+        ));
+    };
+    let left = left.trim();
+    let right = right.trim();
+    if left.is_empty() || right.is_empty() {
+        return Err(format!(
+            "invalid `--context` value `{raw}`: expected non-empty parts in `{expected}`"
+        ));
+    }
+    Ok((left, right))
+}
+
+fn validate_record_url(raw: &str, url: &str) -> Result<(), String> {
+    if url.is_empty() {
+        return Err(format!(
+            "invalid `--context` value `{raw}`: starting URL must not be empty"
+        ));
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with("file://")) {
+        return Err(format!(
+            "invalid `--context` value `{raw}`: URL `{url}` must start with `http://`, `https://`, or `file://` (or use `incognito:<URL>`, `connect:<ENDPOINT>|<URL>`, `connect+incognito:<ENDPOINT>|<URL>`, or `profile:<PROFILE>|<URL>`)"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_record_profile_name(profile: &str) -> Result<(), String> {
+    if profile.is_empty()
+        || profile.contains("..")
+        || !profile
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+    {
+        return Err(format!(
+            "invalid `--context` profile name `{profile}`: use ASCII letters, digits, `_`, `-`, or `.` without `..`"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_connect_endpoint(endpoint: &str) -> Result<(), String> {
+    #[cfg(feature = "browser")]
+    {
+        crate::drivers::browser::connect::ConnectTarget::parse(endpoint).map(|_| ())
+    }
+    #[cfg(not(feature = "browser"))]
+    {
+        let trimmed = endpoint.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(());
+        }
+        let Some(rest) = trimmed.strip_prefix("http://") else {
+            return Err(format!(
+                "invalid arguments: `connect` must be `http://<host>:<port>` with a loopback host, got `{endpoint}`"
+            ));
+        };
+        let authority = rest.strip_suffix('/').unwrap_or(rest);
+        if authority.is_empty()
+            || authority
+                .chars()
+                .any(|ch| matches!(ch, '/' | '?' | '#' | '@'))
+        {
+            return Err(format!(
+                "invalid arguments: `connect` must be `http://<host>:<port>` with no path, got `{endpoint}`"
+            ));
+        }
+        let Some((host, port_raw)) = (if let Some(after) = authority.strip_prefix("[::1]:") {
+            Some(("[::1]", after))
+        } else {
+            authority.rsplit_once(':')
+        }) else {
+            return Err(format!(
+                "invalid arguments: `connect` must name a host and a port, got `{endpoint}`"
+            ));
+        };
+        if !matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+            return Err(format!(
+                "invalid arguments: `connect` must use a loopback host: `127.0.0.1`, `localhost` or `[::1]`; got `{host}`"
+            ));
+        }
+        let port = port_raw.parse::<u16>().map_err(|err| {
+            format!("invalid arguments: `connect` has no usable port `{port_raw}`: {err}")
+        })?;
+        if port == 0 {
+            return Err(
+                "invalid arguments: `connect` must use a port between 1 and 65535".to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
 fn fnv1a_utf16(text: &str, seed: u32) -> String {
     let mut hash = seed;
     for unit in text.encode_utf16() {
@@ -313,6 +538,83 @@ impl RecordedLocator {
             args.insert("text".to_string(), json!(text));
         } else {
             return Err("recorded browser event had no usable locator".to_string());
+        }
+
+        if let Some(nth) = self.nth {
+            args.insert("nth".to_string(), json!(nth));
+        }
+        Ok(args)
+    }
+
+    fn name_matches_extracted_value(
+        &self,
+        candidate: &str,
+        sensitive: bool,
+        extracted_value: Option<&str>,
+        value_hash: Option<&str>,
+    ) -> bool {
+        let trimmed = candidate.trim();
+        if let Some(val) = extracted_value.map(str::trim).filter(|s| !s.is_empty())
+            && trimmed == val
+        {
+            return true;
+        }
+        if let Some(expected_hash) = value_hash.map(str::trim).filter(|s| !s.is_empty())
+            && fingerprint_value(trimmed).as_deref() == Some(expected_hash)
+        {
+            return true;
+        }
+        if let Some(txt) = non_empty(&self.text)
+            && trimmed == txt
+        {
+            return true;
+        }
+        let _ = sensitive;
+        false
+    }
+
+    /// Chooses a structural `browser.read` locator that never bakes dynamic or
+    /// sensitive live `innerText` into a `text:` or value-derived `name:` selector.
+    ///
+    /// Priority: `testid`, then stable CSS anchor (`#id`, `[data-test-id=]`,
+    /// `[data-test=]`), then `(role, name)` only when `name` is demonstrably not
+    /// the extracted/sensitive value, then general `css`. Refuses falling back to
+    /// `text:`.
+    pub fn to_browser_read_args(
+        &self,
+        sensitive: bool,
+        extracted_value: Option<&str>,
+        value_hash: Option<&str>,
+    ) -> Result<Map<String, Value>, String> {
+        let mut args = Map::new();
+        let name_is_value = |candidate: &str| {
+            self.name_matches_extracted_value(candidate, sensitive, extracted_value, value_hash)
+        };
+
+        if let Some(testid) = non_empty(&self.testid) {
+            args.insert("testid".to_string(), json!(testid));
+        } else if let Some(css) = non_empty(&self.css)
+            && is_stable_css_anchor(css)
+        {
+            args.insert("css".to_string(), json!(css));
+        } else if let (Some(role), Some(name)) = (non_empty(&self.role), non_empty(&self.name))
+            && !name_is_value(name)
+            && (!sensitive || self.css.as_deref().map(str::trim).is_none_or(str::is_empty))
+        {
+            args.insert("role".to_string(), json!(role));
+            args.insert("name".to_string(), json!(name));
+        } else if let Some(css) = non_empty(&self.css) {
+            args.insert("css".to_string(), json!(css));
+        } else if let (Some(role), Some(name)) = (non_empty(&self.role), non_empty(&self.name))
+            && !name_is_value(name)
+        {
+            args.insert("role".to_string(), json!(role));
+            args.insert("name".to_string(), json!(name));
+        } else {
+            return Err(
+                "recorded `read`/`copy` event had no structural locator (`testid`, `css`, or non-value `role`+`name`)"
+                    .to_string(),
+            );
         }
 
         if let Some(nth) = self.nth {
@@ -689,7 +991,13 @@ struct PendingCopy {
     promoted_var: Option<String>,
 }
 
-fn infer_var_hint(locator: &RecordedLocator, explicit: Option<&str>) -> Option<String> {
+fn infer_var_hint(
+    locator: &RecordedLocator,
+    explicit: Option<&str>,
+    sensitive: bool,
+    extracted_value: Option<&str>,
+    value_hash: Option<&str>,
+) -> Option<String> {
     if let Some(name) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(name.to_string());
     }
@@ -702,8 +1010,10 @@ fn infer_var_hint(locator: &RecordedLocator, explicit: Option<&str>) -> Option<S
     {
         return Some(id.to_string());
     }
-    if let Some(name) = non_empty(&locator.name)
+    if !sensitive
+        && let Some(name) = non_empty(&locator.name)
         && name.len() <= 32
+        && !locator.name_matches_extracted_value(name, sensitive, extracted_value, value_hash)
     {
         return Some(name.to_string());
     }
@@ -720,7 +1030,14 @@ fn promote_pending_copy(
     if let Some(existing) = pending_copies[idx].promoted_var.clone() {
         return Some(existing);
     }
-    let mut args = pending_copies[idx].locator.to_browser_args(false).ok()?;
+    let mut args = pending_copies[idx]
+        .locator
+        .to_browser_read_args(
+            pending_copies[idx].sensitive,
+            pending_copies[idx].value.as_deref(),
+            pending_copies[idx].value_hash.as_deref(),
+        )
+        .ok()?;
     let save_expr = if let Some(attr) = non_empty(&pending_copies[idx].attribute) {
         args.insert("attribute".to_string(), json!(attr));
         "$.value".to_string()
@@ -730,6 +1047,9 @@ fn promote_pending_copy(
     let hint = infer_var_hint(
         &pending_copies[idx].locator,
         pending_copies[idx].hint.as_deref(),
+        pending_copies[idx].sensitive,
+        pending_copies[idx].value.as_deref(),
+        pending_copies[idx].value_hash.as_deref(),
     );
     let var_name = vars.allocate(hint.as_deref());
     let mut save = BTreeMap::new();
@@ -1148,14 +1468,24 @@ pub fn synthesize_recording(
                         "recorded `read` event requires a `locator` unless `field` is `\"url\"`"
                             .to_string()
                     })?;
-                    let mut args = loc.to_browser_args(false)?;
+                    let mut args = loc.to_browser_read_args(
+                        is_sensitive,
+                        non_empty(value),
+                        computed_hash.as_deref(),
+                    )?;
                     let save_expr = if let Some(attr) = non_empty(attribute) {
                         args.insert("attribute".to_string(), json!(attr));
                         "$.value".to_string()
                     } else {
                         "$.text".to_string()
                     };
-                    let hint = infer_var_hint(loc, var_name.as_deref());
+                    let hint = infer_var_hint(
+                        loc,
+                        var_name.as_deref(),
+                        is_sensitive,
+                        non_empty(value),
+                        computed_hash.as_deref(),
+                    );
                     let chosen_var = vars.allocate(hint.as_deref());
                     let mut save = BTreeMap::new();
                     save.insert(chosen_var.clone(), save_expr);
@@ -2128,6 +2458,141 @@ mod tests {
         assert!(
             err.contains("incognito") && err.contains("profile"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn browser_read_and_promoted_copy_never_leak_secrets_or_bake_dynamic_text_locators() {
+        let secret_tok = "TOK-SECRET-9988";
+        let secret_hash = fingerprint_value(secret_tok).expect("secret hash");
+        let events = vec![
+            RecordedEvent::Open {
+                url: "http://127.0.0.1:8080/auth".to_string(),
+                connect: None,
+                profile: None,
+                context: None,
+                incognito: false,
+            },
+            // Case 1: sensitive `<div id="auth-token" role="status">TOK-SECRET-9988</div>`
+            // even if a caller supplied text/name derived from innerText, must pick `#auth-token`.
+            RecordedEvent::Read {
+                locator: Some(RecordedLocator {
+                    role: Some("status".to_string()),
+                    name: Some(secret_tok.to_string()),
+                    text: Some(secret_tok.to_string()),
+                    css: Some("#auth-token".to_string()),
+                    ..Default::default()
+                }),
+                var_name: Some("auth_token".to_string()),
+                field: Some("text".to_string()),
+                attribute: None,
+                value: None,
+                value_hash: Some(secret_hash.clone()),
+                sensitive: true,
+            },
+            // Case 2: sensitive `<div aria-label="Auth Token">TOK-SECRET-9988</div>` via copy-paste
+            // without testid/role/#id must emit structural CSS, never `text: "TOK-SECRET-9988"`.
+            RecordedEvent::Copy {
+                locator: RecordedLocator {
+                    name: Some("Auth Token".to_string()),
+                    text: Some(secret_tok.to_string()),
+                    css: Some("div > div:nth-of-type(2)".to_string()),
+                    ..Default::default()
+                },
+                value: None,
+                value_hash: Some(secret_hash.clone()),
+                attribute: None,
+                hint: Some("copied_secret".to_string()),
+                sensitive: true,
+            },
+            RecordedEvent::Fill {
+                locator: RecordedLocator {
+                    css: Some("#paste-secret".to_string()),
+                    ..Default::default()
+                },
+                value: String::new(),
+                sensitive: true,
+                secret_hint: Some("paste_secret".to_string()),
+                value_hash: Some(secret_hash),
+            },
+            // Case 3: non-sensitive dynamic `<span class="verify-code">AUTH-998877</span>`
+            // must use structural CSS instead of `text: "AUTH-998877"` so future runs replay.
+            RecordedEvent::Read {
+                locator: Some(RecordedLocator {
+                    text: Some("AUTH-998877".to_string()),
+                    css: Some("main > span".to_string()),
+                    ..Default::default()
+                }),
+                var_name: Some("verify_code".to_string()),
+                field: Some("text".to_string()),
+                attribute: None,
+                value: Some("AUTH-998877".to_string()),
+                value_hash: None,
+                sensitive: false,
+            },
+            // Case 4: sensitive `<div role="status">` with non-stable CSS and secret-like `name`
+            // (even without `value` or `value_hash`) must fall back to `css`, never leaking `name`
+            // into selector or variable name.
+            RecordedEvent::Read {
+                locator: Some(RecordedLocator {
+                    role: Some("status".to_string()),
+                    name: Some("RAW-CRED-4455".to_string()),
+                    css: Some("section > div:nth-of-type(3)".to_string()),
+                    ..Default::default()
+                }),
+                var_name: None,
+                field: Some("text".to_string()),
+                attribute: None,
+                value: None,
+                value_hash: None,
+                sensitive: true,
+            },
+        ];
+
+        let res = synthesize_recording("Safe Read Locators", &events).expect("synthesize");
+        assert!(
+            !res.yaml.contains(secret_tok),
+            "plaintext secret leaked into YAML:\n{}",
+            res.yaml
+        );
+        assert!(
+            !res.yaml.contains("RAW-CRED-4455") && !res.yaml.contains("raw_cred_4455"),
+            "sensitive locator.name leaked into YAML:\n{}",
+            res.yaml
+        );
+        assert!(
+            !res.yaml.contains("AUTH-998877"),
+            "dynamic live innerText must not be baked into browser.read locator:\n{}",
+            res.yaml
+        );
+        assert!(res.yaml.contains("css: \"#auth-token\""), "{}", res.yaml);
+        assert!(
+            res.yaml.contains("css: \"main > span\""),
+            "expected structural css for dynamic span:\n{}",
+            res.yaml
+        );
+        assert!(
+            res.yaml.contains("css: \"section > div:nth-of-type(3)\""),
+            "expected structural css fallback for sensitive role element:\n{}",
+            res.yaml
+        );
+
+        // Case 5: a Read event with ONLY a `text` locator has no structural anchor and must error.
+        let text_only = vec![RecordedEvent::Read {
+            locator: Some(RecordedLocator {
+                text: Some("DYNAMIC-ONLY-999".to_string()),
+                ..Default::default()
+            }),
+            var_name: Some("dyn_code".to_string()),
+            field: Some("text".to_string()),
+            attribute: None,
+            value: Some("DYNAMIC-ONLY-999".to_string()),
+            value_hash: None,
+            sensitive: false,
+        }];
+        assert!(
+            synthesize_recording("Text Only Read", &text_only).is_err(),
+            "read with only dynamic text locator must be rejected"
         );
     }
 }

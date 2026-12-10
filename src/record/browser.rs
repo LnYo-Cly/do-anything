@@ -6,7 +6,7 @@
 //! / `Alt+Shift+U` extraction into `save:`, copy-to-paste/navigation `${var}`
 //! correlation, and optional credential-stripped `--capture-network` JSONL capture.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -23,9 +23,10 @@ use crate::drivers::browser::cdp::{CdpError, Connection, Deadline};
 use crate::drivers::browser::connect::{CONNECT_TIMEOUT, ConnectTarget};
 use crate::drivers::browser::launch::Launched;
 
+pub use super::{ContextRecordSpec, parse_context_spec, validate_context_specs};
 use super::{
     DEFAULT_CONTEXT_NAME, RecordResult, RecordedEvent, RecordedLocator, identifier_tokens,
-    synthesize_recording, urls_canonically_equal, validate_record_context_name, write_yaml_output,
+    synthesize_recording, urls_canonically_equal, write_yaml_output,
 };
 
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -35,6 +36,7 @@ const DEFAULT_WIDTH: u32 = 1280;
 const DEFAULT_HEIGHT: u32 = 800;
 const MAX_PENDING_NETWORK_ENTRIES: usize = 2048;
 const MAX_CAPTURED_POST_DATA_BYTES: usize = 4096;
+const MAX_POST_DATA_PARSE_BYTES: usize = 1024 * 1024;
 
 fn resolve_launch_timeout() -> Duration {
     std::env::var(LAUNCH_TIMEOUT_ENV)
@@ -43,176 +45,6 @@ fn resolve_launch_timeout() -> Duration {
         .filter(|&ms| ms > 0)
         .map(Duration::from_millis)
         .unwrap_or(LAUNCH_TIMEOUT)
-}
-
-/// Parsed specification for one `--context <NAME>=<SPEC>` entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContextRecordSpec {
-    pub name: String,
-    pub url: String,
-    pub connect: Option<String>,
-    pub profile: Option<String>,
-    pub incognito: bool,
-}
-
-/// Parses one `--context <NAME>=<SPEC>` CLI flag.
-///
-/// Supported `<SPEC>` forms:
-/// - `connect+incognito:<ENDPOINT>|<URL>`
-/// - `connect:<ENDPOINT>|<URL>`
-/// - `profile:<PROFILE>|<URL>`
-/// - `incognito:<URL>`
-/// - `<URL>` (`http://`, `https://`, or `file://`)
-pub fn parse_context_spec(raw: &str) -> Result<ContextRecordSpec, String> {
-    let Some((raw_name, raw_spec)) = raw.split_once('=') else {
-        return Err(format!(
-            "invalid `--context` value `{raw}`: expected `<NAME>=<SPEC>` (for example `reg=incognito:https://example.test` or `platform_a=connect:http://127.0.0.1:9222|https://platform.test`)"
-        ));
-    };
-    let name = validate_record_context_name(raw_name)?;
-    let spec = raw_spec.trim();
-    if spec.is_empty() {
-        return Err(format!(
-            "invalid `--context` value `{raw}`: missing specification after `{name}=`"
-        ));
-    }
-
-    if let Some(rest) = spec.strip_prefix("connect+incognito:") {
-        let (endpoint, url) = split_pipe_spec(raw, "connect+incognito:<ENDPOINT>|<URL>", rest)?;
-        let _ = ConnectTarget::parse(endpoint)?;
-        validate_record_url(raw, url)?;
-        return Ok(ContextRecordSpec {
-            name,
-            url: url.to_string(),
-            connect: Some(endpoint.to_string()),
-            profile: None,
-            incognito: true,
-        });
-    }
-
-    if let Some(rest) = spec.strip_prefix("connect:") {
-        let (endpoint, url) = split_pipe_spec(raw, "connect:<ENDPOINT>|<URL>", rest)?;
-        let _ = ConnectTarget::parse(endpoint)?;
-        validate_record_url(raw, url)?;
-        return Ok(ContextRecordSpec {
-            name,
-            url: url.to_string(),
-            connect: Some(endpoint.to_string()),
-            profile: None,
-            incognito: false,
-        });
-    }
-
-    if let Some(rest) = spec.strip_prefix("profile:") {
-        let (profile, url) = split_pipe_spec(raw, "profile:<PROFILE>|<URL>", rest)?;
-        validate_profile_name(profile)?;
-        validate_record_url(raw, url)?;
-        return Ok(ContextRecordSpec {
-            name,
-            url: url.to_string(),
-            connect: None,
-            profile: Some(profile.to_string()),
-            incognito: false,
-        });
-    }
-
-    if let Some(url) = spec.strip_prefix("incognito:") {
-        let url = url.trim();
-        validate_record_url(raw, url)?;
-        return Ok(ContextRecordSpec {
-            name,
-            url: url.to_string(),
-            connect: None,
-            profile: None,
-            incognito: true,
-        });
-    }
-
-    validate_record_url(raw, spec)?;
-    Ok(ContextRecordSpec {
-        name,
-        url: spec.to_string(),
-        connect: None,
-        profile: None,
-        incognito: false,
-    })
-}
-
-fn split_pipe_spec<'a>(
-    raw: &str,
-    expected: &str,
-    rest: &'a str,
-) -> Result<(&'a str, &'a str), String> {
-    let Some((left, right)) = rest.split_once('|') else {
-        return Err(format!(
-            "invalid `--context` value `{raw}`: expected `{expected}`"
-        ));
-    };
-    let left = left.trim();
-    let right = right.trim();
-    if left.is_empty() || right.is_empty() {
-        return Err(format!(
-            "invalid `--context` value `{raw}`: expected non-empty parts in `{expected}`"
-        ));
-    }
-    Ok((left, right))
-}
-
-fn validate_record_url(raw: &str, url: &str) -> Result<(), String> {
-    if url.is_empty() {
-        return Err(format!(
-            "invalid `--context` value `{raw}`: starting URL must not be empty"
-        ));
-    }
-    if !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with("file://")) {
-        return Err(format!(
-            "invalid `--context` value `{raw}`: URL `{url}` must start with `http://`, `https://`, or `file://` (or use `incognito:<URL>`, `connect:<ENDPOINT>|<URL>`, `connect+incognito:<ENDPOINT>|<URL>`, or `profile:<PROFILE>|<URL>`)"
-        ));
-    }
-    Ok(())
-}
-
-fn validate_profile_name(profile: &str) -> Result<(), String> {
-    if profile.is_empty()
-        || profile.contains("..")
-        || !profile
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
-    {
-        return Err(format!(
-            "invalid `--context` profile name `{profile}`: use ASCII letters, digits, `_`, `-`, or `.` without `..`"
-        ));
-    }
-    Ok(())
-}
-
-fn validate_context_specs(specs: &[ContextRecordSpec]) -> Result<(), String> {
-    let mut seen_names = BTreeSet::new();
-    let mut seen_profiles = BTreeSet::new();
-    for spec in specs {
-        let clean = validate_record_context_name(&spec.name)?;
-        if !seen_names.insert(clean.clone()) {
-            return Err(format!("duplicate `--context` name `{clean}`"));
-        }
-        if spec.incognito && spec.profile.is_some() {
-            return Err(format!(
-                "context `{clean}` cannot combine `incognito` with `profile`"
-            ));
-        }
-        if let Some(connect) = spec.connect.as_deref() {
-            let _ = ConnectTarget::parse(connect)?;
-        }
-        if let Some(profile) = spec.profile.as_deref() {
-            validate_profile_name(profile)?;
-            if !seen_profiles.insert(profile.to_string()) {
-                return Err(format!(
-                    "duplicate persistent `profile:{profile}` across `--context` flags: each named profile holds an exclusive browser lock"
-                ));
-            }
-        }
-        validate_record_url(&spec.name, spec.url.trim())?;
-    }
-    Ok(())
 }
 
 /// Options controlling a live browser recording session.
@@ -422,28 +254,6 @@ const RECORDER_JS: &str = r#"(function () {
     }
     return segs.join(' > ') || tag;
   };
-  var extractLocator = function (el) {
-    var tag = el.tagName ? el.tagName.toLowerCase() : 'div';
-    var ty = tag === 'input' ? String(el.type || 'text').toLowerCase() : '';
-    var testid = norm(el.getAttribute('data-testid') || '');
-    var role = inferredRole(el, tag);
-    var ariaName = norm(el.getAttribute('aria-label') || '');
-    var lbl = labelFor(el);
-    var isButtonInput = tag === 'input' && (ty === 'submit' || ty === 'button' || ty === 'reset');
-    var isForm = (tag === 'input' && !isButtonInput) || tag === 'textarea' || tag === 'select';
-    var txt = (tag === 'input' || tag === 'textarea' || tag === 'select') ? '' : norm(el.innerText || el.textContent || '');
-    if (txt.length > 80) txt = '';
-    var accName = ariaName || lbl || (isButtonInput ? norm(el.getAttribute('value') || '') : (isForm ? '' : txt));
-    var css = buildCss(el);
-    return {
-      testid: testid || null,
-      role: role || null,
-      name: accName || null,
-      text: txt || null,
-      css: css || null,
-      nth: null
-    };
-  };
   var sensitiveTokens = { pin: 1, otp: 1, cvv: 1, cvc: 1, pwd: 1 };
   var hasSensitiveToken = function (raw) {
     var spaced = String(raw || '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase();
@@ -472,6 +282,29 @@ const RECORDER_JS: &str = r#"(function () {
       labelFor(el);
     if (/password|passwd|passcode|secret|token/i.test(hint)) return true;
     return hasSensitiveToken(hint);
+  };
+  var extractLocator = function (el, structuralOnly) {
+    var tag = el.tagName ? el.tagName.toLowerCase() : 'div';
+    var ty = tag === 'input' ? String(el.type || 'text').toLowerCase() : '';
+    var testid = norm(el.getAttribute('data-testid') || '');
+    var role = inferredRole(el, tag);
+    var ariaName = norm(el.getAttribute('aria-label') || '');
+    var lbl = labelFor(el);
+    var isButtonInput = tag === 'input' && (ty === 'submit' || ty === 'button' || ty === 'reset');
+    var isForm = (tag === 'input' && !isButtonInput) || tag === 'textarea' || tag === 'select';
+    var omitText = Boolean(structuralOnly) || isSensitiveElement(el);
+    var txt = (omitText || tag === 'input' || tag === 'textarea' || tag === 'select') ? '' : norm(el.innerText || el.textContent || '');
+    if (txt.length > 80) txt = '';
+    var accName = ariaName || lbl || (omitText ? '' : (isButtonInput ? norm(el.getAttribute('value') || '') : (isForm ? '' : txt)));
+    var css = buildCss(el);
+    return {
+      testid: testid || null,
+      role: role || null,
+      name: accName || null,
+      text: txt || null,
+      css: css || null,
+      nth: null
+    };
   };
   var readableValueOf = function (el) {
     if (!el || el.nodeType !== 1) return '';
@@ -563,7 +396,7 @@ const RECORDER_JS: &str = r#"(function () {
       var rawVal = readableValueOf(target);
       emit({
         kind: 'read',
-        locator: extractLocator(target),
+        locator: extractLocator(target, true),
         var_name: hintForElement(target),
         field: 'text',
         value: sens ? null : (rawVal || null),
@@ -658,7 +491,7 @@ const RECORDER_JS: &str = r#"(function () {
     var sens = isSensitiveElement(sourceEl);
     emit({
       kind: 'copy',
-      locator: extractLocator(sourceEl),
+      locator: extractLocator(sourceEl, true),
       value: sens ? null : copied,
       value_hash: fingerprintValue(copied),
       hint: hintForElement(sourceEl),
@@ -874,18 +707,51 @@ fn redact_query_pairs(query: &str) -> String {
         .join("&")
 }
 
-fn redact_sensitive_url_query(url: &str) -> String {
-    let Some((before_q, after_q)) = url.split_once('?') else {
+fn redact_url_userinfo(url: &str) -> String {
+    let Some(scheme_idx) = url.find("://") else {
         return url.to_string();
     };
-    let (query, fragment) = match after_q.split_once('#') {
-        Some((q, f)) => (q, Some(f)),
-        None => (after_q, None),
+    let after_scheme = &url[scheme_idx + 3..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let Some(at_idx) = authority.rfind('@') else {
+        return url.to_string();
     };
-    let redacted_q = redact_query_pairs(query);
+    let prefix = &url[..scheme_idx + 3];
+    let host_and_rest = &after_scheme[at_idx + 1..];
+    format!("{prefix}{SECRET_MARKER}@{host_and_rest}")
+}
+
+fn redact_url_fragment(fragment: &str) -> String {
+    if let Some((prefix, query)) = fragment.split_once('?') {
+        let clean_prefix = if prefix.contains('=') {
+            redact_query_pairs(prefix)
+        } else {
+            prefix.to_string()
+        };
+        format!("{clean_prefix}?{}", redact_query_pairs(query))
+    } else if fragment.contains('=') {
+        redact_query_pairs(fragment)
+    } else {
+        fragment.to_string()
+    }
+}
+
+fn redact_sensitive_url(url: &str) -> String {
+    let without_userinfo = redact_url_userinfo(url);
+    let (before_hash, fragment) = match without_userinfo.split_once('#') {
+        Some((b, f)) => (b, Some(redact_url_fragment(f))),
+        None => (without_userinfo.as_str(), None),
+    };
+    let base = match before_hash.split_once('?') {
+        Some((path, query)) => format!("{path}?{}", redact_query_pairs(query)),
+        None => before_hash.to_string(),
+    };
     match fragment {
-        Some(f) => format!("{before_q}?{redacted_q}#{f}"),
-        None => format!("{before_q}?{redacted_q}"),
+        Some(f) => format!("{base}#{f}"),
+        None => base,
     }
 }
 
@@ -920,33 +786,90 @@ fn truncate_utf8(raw: &str, max_bytes: usize) -> &str {
     &raw[..end]
 }
 
+fn bound_redacted_body(redacted: String) -> String {
+    if redacted.len() <= MAX_CAPTURED_POST_DATA_BYTES {
+        return redacted;
+    }
+    format!(
+        "{}...[truncated]",
+        truncate_utf8(&redacted, MAX_CAPTURED_POST_DATA_BYTES)
+    )
+}
+
+fn redact_key_value_lines(raw: &str) -> String {
+    raw.split('\n')
+        .map(|line| {
+            let (clean_line, has_cr) = match line.strip_suffix('\r') {
+                Some(stripped) => (stripped, true),
+                None => (line, false),
+            };
+            let redacted = if let Some((k, _v)) = clean_line.split_once('=') {
+                if is_sensitive_param_key(k) {
+                    format!("{k}={SECRET_MARKER}")
+                } else {
+                    redact_query_pairs(clean_line)
+                }
+            } else {
+                clean_line.to_string()
+            };
+            if has_cr {
+                format!("{redacted}\r")
+            } else {
+                redacted
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn redact_sensitive_post_data(raw: &str) -> String {
-    let bounded = truncate_utf8(raw, MAX_CAPTURED_POST_DATA_BYTES);
-    let trimmed = bounded.trim();
-    if bounded.contains("Content-Disposition:") {
+    if raw.is_empty() {
+        return String::new();
+    }
+    if raw.contains("Content-Disposition:") {
         return "[multipart/form-data omitted]".to_string();
     }
-    if (trimmed.starts_with('{') || trimmed.starts_with('['))
-        && let Ok(mut parsed) = serde_json::from_str::<Value>(trimmed)
-    {
-        redact_json_sensitive_keys(&mut parsed);
-        if let Ok(serialized) = serde_json::to_string(&parsed) {
-            return serialized;
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if trimmed.len() > MAX_POST_DATA_PARSE_BYTES {
+            return "[json body omitted: exceeds parse limit]".to_string();
         }
+        return match serde_json::from_str::<Value>(trimmed) {
+            Ok(mut parsed) => {
+                redact_json_sensitive_keys(&mut parsed);
+                match serde_json::to_string(&parsed) {
+                    Ok(serialized) => bound_redacted_body(serialized),
+                    Err(_) => "[json body omitted]".to_string(),
+                }
+            }
+            Err(_) => "[unparseable json body omitted]".to_string(),
+        };
     }
-    if bounded.contains('=') && !bounded.contains('\n') {
-        return redact_query_pairs(bounded);
+    if raw.contains('=') {
+        if raw.len() > MAX_POST_DATA_PARSE_BYTES {
+            return "[body omitted: exceeds parse limit]".to_string();
+        }
+        let redacted = if raw.contains('\n') {
+            redact_key_value_lines(raw)
+        } else {
+            redact_query_pairs(raw)
+        };
+        return bound_redacted_body(redacted);
     }
-    bounded.to_string()
+    if raw.len() > MAX_CAPTURED_POST_DATA_BYTES {
+        return "[body omitted: exceeds size limit]".to_string();
+    }
+    raw.to_string()
 }
 
 /// Strips credential headers (`Cookie`, `Set-Cookie`, `Authorization`,
-/// `Proxy-Authorization`, token/secret/auth headers), redacts sensitive query
-/// and body fields, and applies [`Secrets`] redaction across the entry.
+/// `Proxy-Authorization`, token/secret/auth headers), redacts sensitive URL
+/// userinfo/query/fragments and body fields, and applies [`Secrets`] redaction
+/// across the entry.
 pub(crate) fn sanitize_network_entry(entry: &mut CapturedNetworkEntry, secrets: &Secrets) {
     entry.request_headers = sanitize_headers(&entry.request_headers);
     entry.response_headers = sanitize_headers(&entry.response_headers);
-    entry.url = secrets.redact(&redact_sensitive_url_query(&entry.url));
+    entry.url = secrets.redact(&redact_sensitive_url(&entry.url));
     if let Some(body) = entry.post_data.as_deref() {
         entry.post_data = Some(secrets.redact(&redact_sensitive_post_data(body)));
     }
@@ -1972,8 +1895,13 @@ pub fn record_browser(options: &BrowserRecordOptions) -> Result<RecordResult, St
                     ctx.tabs.retain(|t| t.target_id != target_id);
                     if ctx.tabs.is_empty() {
                         ctx.closed = true;
+                        ctx.active_tab_id.clear();
                     } else if ctx.active_tab_id == target_id {
-                        ctx.active_tab_id = ctx.tabs[0].target_id.clone();
+                        // Leave `active_tab_id` empty so the next event on any
+                        // surviving tab emits `browser.switch_tab` (required on
+                        // `da run` replay because `BrowserSession` does not
+                        // auto-switch after a popup calls `window.close()`).
+                        ctx.active_tab_id.clear();
                     }
                 }
                 DeferredClose::Detached {
@@ -1984,8 +1912,9 @@ pub fn record_browser(options: &BrowserRecordOptions) -> Result<RecordResult, St
                     ctx.tabs.retain(|t| t.session_id != session_id);
                     if ctx.tabs.is_empty() {
                         ctx.closed = true;
+                        ctx.active_tab_id.clear();
                     } else if !ctx.tabs.iter().any(|t| t.target_id == ctx.active_tab_id) {
-                        ctx.active_tab_id = ctx.tabs[0].target_id.clone();
+                        ctx.active_tab_id.clear();
                     }
                 }
             }
@@ -3175,6 +3104,378 @@ mod tests {
                 .count()
                 >= 2,
             "expected COPY-TOKEN-8844 submitted during both live recording and zero-token replay: {vals:?}"
+        );
+    }
+
+    #[test]
+    fn network_capture_redacts_large_json_multiline_bodies_userinfo_and_url_fragments() {
+        let secrets = Secrets::new();
+
+        // 1. Valid JSON POST body > 4096 bytes with sensitive keys both early and after byte 4096.
+        let padding = "x".repeat(5000);
+        let large_json = format!(
+            r#"{{"password":"EarlySecret!1","email":"alice@example.com","blob":"{padding}","nested":{{"refresh_token":"LateSecret!2"}}}}"#
+        );
+        assert!(large_json.len() > MAX_CAPTURED_POST_DATA_BYTES);
+        let mut large_entry = CapturedNetworkEntry {
+            timestamp_ms: 1,
+            context: "reg".to_string(),
+            target_id: "t-1".to_string(),
+            method: "POST".to_string(),
+            url: "https://alice:UserPass!9@api.example/cb?state=ok&token=QueryTok99#access_token=FragTok88&ok=1".to_string(),
+            resource_type: Some("Fetch".to_string()),
+            status: Some(200),
+            mime_type: Some("application/json".to_string()),
+            request_headers: BTreeMap::new(),
+            response_headers: BTreeMap::new(),
+            post_data: Some(large_json),
+        };
+        sanitize_network_entry(&mut large_entry, &secrets);
+        assert!(
+            !large_entry.url.contains("UserPass!9")
+                && !large_entry.url.contains("alice:")
+                && large_entry.url.starts_with("https://***@api.example/cb"),
+            "URL userinfo must be stripped: {}",
+            large_entry.url
+        );
+        assert!(
+            !large_entry.url.contains("QueryTok99")
+                && large_entry.url.contains("token=***")
+                && large_entry.url.contains("state=ok"),
+            "URL query secret must be redacted: {}",
+            large_entry.url
+        );
+        assert!(
+            !large_entry.url.contains("FragTok88")
+                && large_entry.url.contains("#access_token=***&ok=1"),
+            "URL fragment secret must be redacted: {}",
+            large_entry.url
+        );
+        let body = large_entry.post_data.as_deref().unwrap_or("");
+        assert!(
+            !body.contains("EarlySecret!1") && !body.contains("LateSecret!2"),
+            "large JSON body leaked plaintext secret: {body}"
+        );
+        assert!(body.contains("\"password\":\"***\""), "{body}");
+        assert!(body.contains("alice@example.com"), "{body}");
+        assert!(body.ends_with("...[truncated]"), "{body}");
+
+        // 2. Unparseable / CDP-truncated JSON body must fail closed.
+        let truncated_json = r#"{"password":"TruncatedSecret!3","blob":"unterminated"#;
+        let mut bad_json_entry = CapturedNetworkEntry {
+            timestamp_ms: 2,
+            context: "reg".to_string(),
+            target_id: "t-1".to_string(),
+            method: "POST".to_string(),
+            url: "https://app.example/#/callback?id_token=JwtSecret77&step=done".to_string(),
+            resource_type: Some("Fetch".to_string()),
+            status: Some(200),
+            mime_type: Some("application/json".to_string()),
+            request_headers: BTreeMap::new(),
+            response_headers: BTreeMap::new(),
+            post_data: Some(truncated_json.to_string()),
+        };
+        sanitize_network_entry(&mut bad_json_entry, &secrets);
+        assert!(
+            !bad_json_entry.url.contains("JwtSecret77")
+                && bad_json_entry
+                    .url
+                    .contains("#/callback?id_token=***&step=done"),
+            "SPA hash-route query secret must be redacted: {}",
+            bad_json_entry.url
+        );
+        assert_eq!(
+            bad_json_entry.post_data.as_deref(),
+            Some("[unparseable json body omitted]")
+        );
+
+        // 3. Multiline `text/plain` `key=value` body and bare OAuth2 fragment without `?`.
+        let mut multiline_entry = CapturedNetworkEntry {
+            timestamp_ms: 3,
+            context: "reg".to_string(),
+            target_id: "t-1".to_string(),
+            method: "POST".to_string(),
+            url: "https://app.example/cb#access_token=BareFragSecret&state=42".to_string(),
+            resource_type: Some("XHR".to_string()),
+            status: Some(200),
+            mime_type: Some("text/plain".to_string()),
+            request_headers: BTreeMap::new(),
+            response_headers: BTreeMap::new(),
+            post_data: Some(
+                "username=alice\r\npassword=Sec&Ret123\r\ncardCvv=789\r\nnote=ok".to_string(),
+            ),
+        };
+        sanitize_network_entry(&mut multiline_entry, &secrets);
+        assert!(
+            !multiline_entry.url.contains("BareFragSecret")
+                && multiline_entry.url.ends_with("#access_token=***&state=42"),
+            "bare fragment secret must be redacted: {}",
+            multiline_entry.url
+        );
+        let ml_body = multiline_entry.post_data.as_deref().unwrap_or("");
+        assert!(
+            !ml_body.contains("Sec") && !ml_body.contains("Ret123") && !ml_body.contains("789"),
+            "multiline key=value body leaked secret: {ml_body}"
+        );
+        assert!(
+            ml_body.contains("username=alice")
+                && ml_body.contains("password=***")
+                && ml_body.contains("cardCvv=***")
+                && ml_body.contains("note=ok"),
+            "{ml_body}"
+        );
+    }
+
+    #[test]
+    fn live_cdp_records_self_closing_popup_and_sensitive_read_without_leaks_and_replays() {
+        let launched = match Launched::launch_with_mode_and_profile(
+            true,
+            800,
+            600,
+            Deadline::after(resolve_launch_timeout()),
+            false,
+            None,
+        ) {
+            Ok(browser) => browser,
+            Err(err) => {
+                if std::env::var("DA_TEST_BROWSER").as_deref() == Ok("1") {
+                    panic!("Chrome launch failed under DA_TEST_BROWSER=1: {err}");
+                }
+                return;
+            }
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind self-closing popup server");
+        let port = listener.local_addr().expect("port").port();
+        listener.set_nonblocking(true).expect("nonblocking");
+        let main_loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let approvals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let finished_codes = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let loads_clone = Arc::clone(&main_loads);
+        let approvals_clone = Arc::clone(&approvals);
+        let codes_clone = Arc::clone(&finished_codes);
+        let stop_clone = Arc::clone(&stop_server);
+
+        thread::spawn(move || {
+            let popup_html = r#"<!doctype html><html><head><title>Self Closing Popup</title></head><body>
+<button id="approve-close" data-testid="approve-close" type="button" style="position:fixed;left:20px;top:20px;width:160px;height:36px;" onclick="var x=new XMLHttpRequest();x.open('GET','/approved',false);x.send();window.close();">Approve and Close</button>
+</body></html>"#;
+
+            while !stop_clone.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = io::BufReader::new(stream.try_clone().expect("clone"));
+                        let mut req_line = String::new();
+                        let _ = reader.read_line(&mut req_line);
+                        loop {
+                            let mut hdr = String::new();
+                            match reader.read_line(&mut hdr) {
+                                Ok(0) => break,
+                                Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+                                Ok(_) => {}
+                                Err(_) => break,
+                            }
+                        }
+                        let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                        let (body, ctype): (String, &str) = if path.starts_with("/popup") {
+                            (popup_html.to_string(), "text/html; charset=utf-8")
+                        } else if path.starts_with("/approved") {
+                            approvals_clone.fetch_add(1, Ordering::SeqCst);
+                            (r#"{"ok":true}"#.to_string(), "application/json")
+                        } else if path.starts_with("/finish") {
+                            if let Some(code) = path.split("code=").nth(1)
+                                && let Ok(mut guard) = codes_clone.lock()
+                            {
+                                guard.push(code.to_string());
+                            }
+                            (r#"{"ok":true}"#.to_string(), "application/json")
+                        } else if path.starts_with("/main") {
+                            let load_num = loads_clone.fetch_add(1, Ordering::SeqCst) + 1;
+                            let dyn_code = format!("DYNAMIC-RUN-{load_num}");
+                            let main_html = format!(
+                                r#"<!doctype html><html><head><title>Opener Main</title></head><body>
+<span class="verify-code" style="position:fixed;left:20px;top:20px;width:220px;height:30px;display:block;background:#eef;">{dyn_code}</span>
+<div id="auth-token" role="status" style="position:fixed;left:20px;top:60px;width:220px;height:30px;background:#fee;">TOK-SECRET-9988</div>
+<div aria-label="Auth Token" style="position:fixed;left:20px;top:100px;width:220px;height:30px;background:#efe;">TOK-ARIA-7766</div>
+<button id="open-popup" data-testid="open-popup" type="button" style="position:fixed;left:20px;top:145px;width:160px;height:36px;" onclick="window.open('/popup', '_blank');">Open Popup</button>
+<input id="code-out" data-testid="code-out" type="text" style="position:fixed;left:20px;top:195px;width:220px;height:32px;" />
+<button id="finish-main" data-testid="finish-main" type="button" style="position:fixed;left:20px;top:240px;width:160px;height:36px;" onclick="var x=new XMLHttpRequest();x.open('GET','/finish?code='+encodeURIComponent(document.getElementById('code-out').value),false);x.send();">Finish</button>
+</body></html>"#
+                            );
+                            (main_html, "text/html; charset=utf-8")
+                        } else {
+                            (String::new(), "text/plain")
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let endpoint = format!("http://127.0.0.1:{}", launched.port());
+        let ws_url = launched.websocket_url().to_string();
+        let main_url = format!("http://127.0.0.1:{port}/main");
+
+        let rec_opts = BrowserRecordOptions {
+            url: main_url,
+            connect: Some(endpoint),
+            case_name: Some("Live Self Closing Popup And Safe Read".to_string()),
+            headless: true,
+            max_events: Some(8),
+            timeout_ms: Some(15_000),
+            quiet: true,
+            ..Default::default()
+        };
+        let handle = thread::spawn(move || record_browser(&rec_opts));
+
+        let mut driver = Connection::connect(&ws_url, Deadline::after(Duration::from_secs(10)))
+            .expect("driver connect");
+        let main_sid = wait_for_recorder_ready(&mut driver, "/main", "#open-popup");
+
+        // 1. Alt+Shift+E on dynamic `<span class="verify-code">DYNAMIC-RUN-1</span>` (event #1).
+        dispatch_alt_shift_key(&mut driver, &main_sid, "E", "KeyE", 69);
+        dispatch_trusted_click(&mut driver, &main_sid, 80.0, 35.0);
+        // 2. Alt+Shift+E on sensitive `<div id="auth-token" role="status">` (event #2).
+        dispatch_alt_shift_key(&mut driver, &main_sid, "E", "KeyE", 69);
+        dispatch_trusted_click(&mut driver, &main_sid, 80.0, 75.0);
+        // 3. Alt+Shift+E on sensitive `<div aria-label="Auth Token">` (event #3).
+        dispatch_alt_shift_key(&mut driver, &main_sid, "E", "KeyE", 69);
+        dispatch_trusted_click(&mut driver, &main_sid, 80.0, 115.0);
+        // 4. Open popup tab (event #4).
+        dispatch_trusted_click(&mut driver, &main_sid, 80.0, 162.0);
+        let popup_sid = wait_for_recorder_ready(&mut driver, "/popup", "#approve-close");
+        // 5. Click `#approve-close` inside popup -> calls `/approved` and `window.close()` (event #5).
+        dispatch_trusted_click(&mut driver, &popup_sid, 80.0, 36.0);
+
+        // Wait until the popup target is destroyed and recorder observes `Target.targetDestroyed`.
+        let close_deadline = Instant::now();
+        while close_deadline.elapsed() < Duration::from_secs(5) {
+            let popup_still_open = driver
+                .call(
+                    "Target.getTargets",
+                    json!({}),
+                    None,
+                    Deadline::after(Duration::from_secs(2)),
+                )
+                .ok()
+                .and_then(|v| v.get("targetInfos").and_then(Value::as_array).cloned())
+                .unwrap_or_default()
+                .iter()
+                .any(|info| {
+                    info.get("url")
+                        .and_then(Value::as_str)
+                        .is_some_and(|u| u.contains("/popup"))
+                });
+            if !popup_still_open {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        thread::sleep(Duration::from_millis(120));
+
+        // 6-8. Back on `/main` after popup self-closed: click `#code-out`, type dynamic code, click `#finish-main`.
+        dispatch_trusted_click(&mut driver, &main_sid, 80.0, 210.0);
+        driver
+            .call(
+                "Input.insertText",
+                json!({ "text": "DYNAMIC-RUN-1" }),
+                Some(&main_sid),
+                Deadline::after(Duration::from_secs(5)),
+            )
+            .expect("insert dynamic code");
+        dispatch_trusted_click(&mut driver, &main_sid, 80.0, 256.0);
+
+        let result = handle
+            .join()
+            .expect("recorder thread")
+            .expect("self-closing popup record_browser should succeed");
+
+        assert!(
+            !result.yaml.contains("TOK-SECRET-9988") && !result.yaml.contains("TOK-ARIA-7766"),
+            "sensitive extracted element text leaked into recorded YAML:\n{}",
+            result.yaml
+        );
+        assert!(
+            !result.yaml.contains("DYNAMIC-RUN-1"),
+            "dynamic live innerText must not be baked into browser.read locator or literal paste:\n{}",
+            result.yaml
+        );
+        assert!(
+            result.yaml.contains("css: \"#auth-token\""),
+            "sensitive #auth-token with role=status must use #auth-token CSS:\n{}",
+            result.yaml
+        );
+        assert!(
+            result.yaml.contains("url_contains: \"/popup\"")
+                && result.yaml.contains("url_contains: \"/main\""),
+            "closing active popup must emit browser.switch_tab to /popup AND back to /main:\n{}",
+            result.yaml
+        );
+
+        // Zero-token replay on real headless Chrome — `/main` now serves `DYNAMIC-RUN-2`!
+        let parsed = case::parse(&result.yaml).expect("parse self-closing popup yaml");
+        let loaded = LoadedCase::new(PathBuf::from("recorded-self-closing-popup.yaml"), parsed);
+        let mut reg = Registry::new();
+        crate::drivers::register(&mut reg).expect("register drivers");
+        let mut secrets = Secrets::new();
+        let preflight_errors = runner::preflight(std::slice::from_ref(&loaded), &reg, &mut secrets);
+        assert!(
+            preflight_errors.is_empty(),
+            "self-closing popup YAML failed preflight: {preflight_errors:?}\nyaml:\n{}",
+            result.yaml
+        );
+
+        let bus = EventBus::new();
+        let filters = Filters::default();
+        let outcome = runner::run(
+            std::slice::from_ref(&loaded),
+            &reg,
+            &bus,
+            None,
+            &filters,
+            &mut secrets,
+            1,
+        );
+
+        stop_server.store(true, Ordering::SeqCst);
+        let _ = launched.shutdown();
+
+        match outcome {
+            RunOutcome::Completed(report) => {
+                let summary = report.summary();
+                assert_eq!(
+                    summary.cases_passed, 1,
+                    "replayed self-closing popup YAML must pass 100%:\nreport: {report:#?}\nyaml:\n{}",
+                    result.yaml
+                );
+                assert_eq!(summary.cases_failed, 0);
+                assert_eq!(summary.cases_errored, 0);
+            }
+            other => panic!("expected Completed replay outcome, got: {other:?}"),
+        }
+
+        assert!(
+            approvals.load(Ordering::SeqCst) >= 2,
+            "expected /approved during both recording and replay, got {}",
+            approvals.load(Ordering::SeqCst)
+        );
+        let codes = finished_codes.lock().expect("lock finished_codes");
+        assert!(
+            codes.iter().any(|c| c == "DYNAMIC-RUN-1")
+                && codes.iter().any(|c| c == "DYNAMIC-RUN-2"),
+            "expected DYNAMIC-RUN-1 (record) and DYNAMIC-RUN-2 (dynamic replay) in /finish requests: {codes:?}"
         );
     }
 }
