@@ -7264,3 +7264,157 @@ fn unnamed_icon_hints_temporal_input_typing_and_select_click_guidance() {
         &registry,
     );
 }
+
+#[test]
+fn browser_read_reads_dynamic_textarea_and_text_input_values_without_exposing_passwords() {
+    use do_anything::core::registry::Registry;
+    use do_anything::drivers;
+    use do_anything::session::{self, SessionRequest, StepInput};
+
+    let Some(_guard) = chrome_guard() else {
+        return;
+    };
+
+    let html = r#"<!doctype html><html><head><title>Read Dynamic Inputs</title></head><body>
+  <textarea id="ta-dyn" aria-label="Copy Source"></textarea>
+  <input id="in-dyn" type="text" aria-label="Text Field" />
+  <input id="dt-dyn" type="date" aria-label="Event Date" value="2025-07-04" />
+  <input id="pw-dyn" type="password" aria-label="Secret Password" value="s3cr3t-pw" />
+  <input id="sub-dyn" type="submit" value="Go" />
+  <div id="plain-div">  static body text  </div>
+  <script>
+    document.getElementById('ta-dyn').value = '  dynamic textarea copy  ';
+    document.getElementById('in-dyn').value = '  dynamic text value  ';
+    document.getElementById('pw-dyn').value = 's3cr3t-pw-live';
+  </script>
+</body></html>"#;
+
+    let page_server = PageServer::start(BTreeMap::from([(
+        "/read-inputs".to_string(),
+        html.to_string(),
+    )]));
+    let dir = TempDir::new("browser-read-dynamic-inputs");
+    let sessions_dir = dir.path().join("sessions");
+
+    let mut registry = Registry::new();
+    drivers::register(&mut registry).expect("register drivers");
+    drivers::register_observers(&mut registry).expect("register observers");
+
+    let start = session::handle(
+        SessionRequest::Start {
+            sessions_dir: sessions_dir.clone(),
+            idle_timeout_ms: 60_000,
+            observe: Vec::new(),
+            model_hook: None,
+            model: None,
+            plugins: Vec::new(),
+            preview_frames: false,
+        },
+        &registry,
+    );
+    let session_id = start.payload["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_string();
+
+    let step = |action: &str, with_val: Value| {
+        session::handle(
+            SessionRequest::Step {
+                sessions_dir: sessions_dir.clone(),
+                id: session_id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                step: StepInput::Flags {
+                    action: action.to_string(),
+                    with_raw: Some(with_val.to_string()),
+                    args: Vec::new(),
+                    save: Vec::new(),
+                },
+            },
+            &registry,
+        )
+    };
+
+    let open = step(
+        "browser.open",
+        json!({
+            "url": page_server.url("/read-inputs"),
+            "headless": true,
+            "width": 800,
+            "height": 600
+        }),
+    );
+    assert_eq!(open.payload["ok"], true, "{}", open.payload);
+
+    let snap = session::handle(
+        SessionRequest::Snapshot {
+            sessions_dir: sessions_dir.clone(),
+            id: session_id.clone(),
+            scope_ref: None,
+            max_depth: None,
+            max_nodes: Some(100),
+        },
+        &registry,
+    );
+    assert_eq!(snap.payload["ok"], true, "{}", snap.payload);
+    let tree = snap.payload["snapshot"]["tree"]
+        .as_array()
+        .expect("tree array");
+    let ta_ref = find_ref_by_role_and_name(tree, "textbox", "Copy Source")
+        .expect("textarea ref in snapshot");
+
+    let read_ta_ref = step("browser.read", json!({ "ref": ta_ref }));
+    assert_eq!(read_ta_ref.payload["ok"], true, "{}", read_ta_ref.payload);
+    assert_eq!(
+        read_ta_ref.payload["step"]["result"]["text"], "dynamic textarea copy",
+        "browser.read by ref must return JS-populated textarea.value: {}",
+        read_ta_ref.payload
+    );
+
+    let read_ta_css = step("browser.read", json!({ "css": "#ta-dyn" }));
+    assert_eq!(read_ta_css.payload["ok"], true, "{}", read_ta_css.payload);
+    assert_eq!(
+        read_ta_css.payload["step"]["result"]["text"],
+        "dynamic textarea copy"
+    );
+
+    let read_in = step("browser.read", json!({ "css": "#in-dyn" }));
+    assert_eq!(read_in.payload["ok"], true, "{}", read_in.payload);
+    assert_eq!(
+        read_in.payload["step"]["result"]["text"],
+        "dynamic text value"
+    );
+
+    let read_dt = step("browser.read", json!({ "css": "#dt-dyn" }));
+    assert_eq!(read_dt.payload["ok"], true, "{}", read_dt.payload);
+    assert_eq!(read_dt.payload["step"]["result"]["text"], "2025-07-04");
+
+    // Negative controls: password input must fail closed to "", submit button stays "",
+    // and non-input elements keep trimmed textContent.
+    let read_pw = step("browser.read", json!({ "css": "#pw-dyn" }));
+    assert_eq!(read_pw.payload["ok"], true, "{}", read_pw.payload);
+    assert_eq!(
+        read_pw.payload["step"]["result"]["text"], "",
+        "password input must never expose .value via browser.read: {}",
+        read_pw.payload
+    );
+    assert!(!read_pw.payload.to_string().contains("s3cr3t"));
+
+    let read_sub = step("browser.read", json!({ "css": "#sub-dyn" }));
+    assert_eq!(read_sub.payload["ok"], true, "{}", read_sub.payload);
+    assert_eq!(read_sub.payload["step"]["result"]["text"], "");
+
+    let read_div = step("browser.read", json!({ "css": "#plain-div" }));
+    assert_eq!(read_div.payload["ok"], true, "{}", read_div.payload);
+    assert_eq!(
+        read_div.payload["step"]["result"]["text"],
+        "static body text"
+    );
+
+    let _ = session::handle(
+        SessionRequest::Stop {
+            sessions_dir,
+            id: session_id,
+        },
+        &registry,
+    );
+}

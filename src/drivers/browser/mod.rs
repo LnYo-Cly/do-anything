@@ -3228,6 +3228,44 @@ const FOCUS_BODY: &str = "if (!el || !el.isConnected) return false; el.focus(); 
 const TEXT_BODY: &str =
     "if (!el) return ''; return String(el.textContent === null ? '' : el.textContent).trim();";
 
+/// The body of a `browser.read` text read, run with the located element as `el`.
+///
+/// For `<textarea>` and allowlisted non-secret `<input>` types, reads live `.value`
+/// so dynamically populated form controls return their current text instead of an
+/// empty `textContent`. `<input type="password">` and `<input type="hidden">` fail
+/// closed to `""` and never expose `.value`.
+const READ_TEXT_BODY: &str = r#"if (!el) return '';
+var tag = el.tagName ? el.tagName.toUpperCase() : '';
+if (tag === 'TEXTAREA') {
+  return String(el.value === undefined || el.value === null ? '' : el.value).trim();
+}
+if (tag === 'INPUT') {
+  var attrType = String(el.getAttribute ? (el.getAttribute('type') || '') : '').toLowerCase();
+  var propType = String(el.type || '').toLowerCase();
+  if (attrType === 'password' || attrType === 'hidden' || propType === 'password' || propType === 'hidden') {
+    return '';
+  }
+  if (
+    propType === 'text' ||
+    propType === 'search' ||
+    propType === 'email' ||
+    propType === 'url' ||
+    propType === 'tel' ||
+    propType === 'number' ||
+    propType === 'date' ||
+    propType === 'time' ||
+    propType === 'datetime-local' ||
+    propType === 'month' ||
+    propType === 'week' ||
+    propType === 'color' ||
+    propType === 'range'
+  ) {
+    return String(el.value === undefined || el.value === null ? '' : el.value).trim();
+  }
+  return '';
+}
+return String(el.textContent === null ? '' : el.textContent).trim();"#;
+
 /// The body of a visibility read, run with the located element as `el`.
 static VISIBLE_BODY: LazyLock<String> = LazyLock::new(|| {
     let helpers = FRAME_HELPERS_JS.as_str();
@@ -12268,7 +12306,7 @@ fn read_located(
     let text = session.run_on(
         target_desc,
         located,
-        TEXT_BODY,
+        READ_TEXT_BODY,
         "read the text of",
         deadline,
         dialog,

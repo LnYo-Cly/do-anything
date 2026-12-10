@@ -4122,4 +4122,257 @@ mod ai_tests {
 
         let _ = session::handle(SessionRequest::Stop { sessions_dir, id }, &registry);
     }
+
+    #[test]
+    fn builtin_ai_act_feeds_bounded_step_results_into_history_and_omits_empty_results() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use do_anything::session::model_hook::CoordMode;
+
+        static READ_CALLS: AtomicUsize = AtomicUsize::new(0);
+        READ_CALLS.store(0, Ordering::SeqCst);
+
+        struct ReadFakeSession;
+
+        impl Session for ReadFakeSession {
+            fn close(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn detach(&mut self) -> Result<Option<Value>, String> {
+                Ok(Some(json!({ "alive": true })))
+            }
+
+            fn snapshot(
+                &mut self,
+                _scope_ref: Option<&str>,
+                _max_depth: Option<usize>,
+                _max_nodes: Option<usize>,
+            ) -> Result<Option<Value>, String> {
+                Ok(Some(json!({
+                    "title": "Copy Fixture",
+                    "tree": [
+                        { "ref": "e1", "role": "textbox", "name": "Source" },
+                        { "ref": "e2", "role": "textbox", "name": "Target" }
+                    ]
+                })))
+            }
+
+            fn snapshot_after_step(&mut self) -> Result<Option<Value>, String> {
+                self.snapshot(None, None, None)
+            }
+        }
+
+        let mut registry = Registry::new();
+        registry
+            .register_session(SessionDefinition {
+                kind: "browser",
+                reattach: |_handle| Ok(Box::new(ReadFakeSession)),
+                dispose_handle: |_| Ok(()),
+            })
+            .unwrap();
+        registry
+            .register(StepDefinition {
+                name: "browser.open",
+                description: "fake open",
+                args_schema: json!({ "type": "object" }),
+                validate: |_| Ok(()),
+                check_retry: disallow_retry,
+                lint_warnings: no_lint_warnings,
+                run: |_args, sessions| {
+                    sessions
+                        .get_or_create("browser", || Ok(ReadFakeSession))
+                        .map_err(StepError::Environment)?;
+                    Ok(json!({}))
+                },
+            })
+            .unwrap();
+        registry
+            .register(StepDefinition {
+                name: "browser.read",
+                description: "fake read",
+                args_schema: json!({
+                    "type": "object",
+                    "properties": { "ref": { "type": "string" } }
+                }),
+                validate: |_| Ok(()),
+                check_retry: disallow_retry,
+                lint_warnings: no_lint_warnings,
+                run: |_args, _sessions| {
+                    let n = READ_CALLS.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        Ok(json!({ "text": "copied-phrase-alpha-42" }))
+                    } else {
+                        Ok(json!({ "text": "Z".repeat(2500) }))
+                    }
+                },
+            })
+            .unwrap();
+        registry
+            .register(StepDefinition {
+                name: "browser.type",
+                description: "fake type",
+                args_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "ref": { "type": "string" },
+                        "text": { "type": "string" }
+                    }
+                }),
+                validate: |_| Ok(()),
+                check_retry: disallow_retry,
+                lint_warnings: no_lint_warnings,
+                run: |_args, _sessions| Ok(json!({})),
+            })
+            .unwrap();
+
+        let dir = TempDir::new("act-history-result");
+        let sessions_dir = dir.path().join("sessions");
+        let server = MockModelServer::start();
+
+        let started = session::handle(
+            SessionRequest::Start {
+                sessions_dir: sessions_dir.clone(),
+                idle_timeout_ms: 60_000,
+                observe: Vec::new(),
+                model_hook: None,
+                model: Some(BuiltinModelSpec {
+                    model: "qwen3-vl-8b".to_string(),
+                    adapter: Some("omlx".to_string()),
+                    endpoint: Some(server.endpoint("/v1")),
+                    api_key_env: None,
+                    reasoning_effort: None,
+                    coord_mode: Some(CoordMode::Auto),
+                }),
+                plugins: Vec::new(),
+                preview_frames: false,
+            },
+            &registry,
+        );
+        assert_eq!(started.exit_code, ExitCode::Success, "{}", started.payload);
+        let id = started.payload["session_id"].as_str().unwrap().to_string();
+
+        let opened = session::handle(
+            SessionRequest::Step {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                step: StepInput::Flags {
+                    action: "browser.open".to_string(),
+                    with_raw: Some("{}".to_string()),
+                    args: Vec::new(),
+                    save: Vec::new(),
+                },
+            },
+            &registry,
+        );
+        assert_eq!(opened.exit_code, ExitCode::Success, "{}", opened.payload);
+
+        // Turn 1: browser.read -> returns {"text":"copied-phrase-alpha-42"}
+        server.push_reply(MockReply::chat_json(
+            "qwen3-vl-8b",
+            json!({
+                "status": "continue",
+                "summary": "Read source textarea",
+                "action": { "kind": "step", "use": "browser.read", "with": { "ref": "e1" } },
+                "confidence": 0.9
+            }),
+        ));
+        // Turn 2: browser.type -> returns {} (result omitted in history)
+        server.push_reply(MockReply::chat_json(
+            "qwen3-vl-8b",
+            json!({
+                "status": "continue",
+                "summary": "Type copied text",
+                "action": { "kind": "step", "use": "browser.type", "with": { "ref": "e2", "text": "copied-phrase-alpha-42" } },
+                "confidence": 0.9
+            }),
+        ));
+        // Turn 3: browser.read -> returns oversized 2500-char text (must be bounded in history)
+        server.push_reply(MockReply::chat_json(
+            "qwen3-vl-8b",
+            json!({
+                "status": "continue",
+                "summary": "Read huge text",
+                "action": { "kind": "step", "use": "browser.read", "with": { "ref": "e1" } },
+                "confidence": 0.9
+            }),
+        ));
+        // Turn 4: done
+        server.push_reply(MockReply::chat_json(
+            "qwen3-vl-8b",
+            json!({
+                "status": "done",
+                "summary": "Finished copying",
+                "reason": "Copied text observed and typed",
+                "action": null,
+                "confidence": 0.98
+            }),
+        ));
+
+        let acted = session::handle(
+            SessionRequest::Act(ActRequest {
+                sessions_dir: sessions_dir.clone(),
+                id: id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                goal: "Copy text from Source into Target".to_string(),
+                max_steps: 5,
+                evidence: None,
+                screenshot: false,
+                som: false,
+                coord_mode: None,
+                hook_override: None,
+                model_override: None,
+                reasoning_effort_override: None,
+                timeout_ms: 5_000,
+            }),
+            &registry,
+        );
+        assert_eq!(acted.exit_code, ExitCode::Success, "{}", acted.payload);
+        assert_eq!(acted.payload["status"], "done");
+        assert_eq!(acted.payload["steps_taken"], 3);
+
+        let reqs = server.take_requests();
+        assert_eq!(reqs.len(), 4);
+
+        // Extract the embedded JSON user payload from each OpenAI chat completion request.
+        let extract_history = |body: &str| -> Vec<Value> {
+            let parsed: Value = serde_json::from_str(body).expect("valid openai request");
+            let user_text = parsed["messages"][1]["content"]
+                .as_str()
+                .expect("text user message");
+            let payload: Value = serde_json::from_str(user_text).expect("act_step payload json");
+            payload["history"]
+                .as_array()
+                .expect("history array")
+                .clone()
+        };
+
+        let h2 = extract_history(&reqs[1].body);
+        assert_eq!(h2.len(), 1);
+        assert_eq!(
+            h2[0]["result"]["text"], "copied-phrase-alpha-42",
+            "Turn 2 must see turn 1 browser.read result in history: {h2:?}"
+        );
+
+        let h3 = extract_history(&reqs[2].body);
+        assert_eq!(h3.len(), 2);
+        assert!(
+            h3[1].get("result").is_none(),
+            "Empty {{}} result from browser.type must be omitted from history: {h3:?}"
+        );
+
+        let h4 = extract_history(&reqs[3].body);
+        assert_eq!(h4.len(), 3);
+        let huge_text = h4[2]["result"]["text"]
+            .as_str()
+            .expect("truncated text string in history");
+        assert!(
+            huge_text.ends_with("...") && huge_text.chars().count() <= 520,
+            "Oversized browser.read result must be bounded in history (len={}): {huge_text}",
+            huge_text.chars().count()
+        );
+
+        let _ = session::handle(SessionRequest::Stop { sessions_dir, id }, &registry);
+    }
 }
