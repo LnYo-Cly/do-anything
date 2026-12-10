@@ -4242,10 +4242,11 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
         } else {
             None
         };
-        if std::mem::take(&mut prev_step_expects_change)
-            && let (Some(prev_fp), Some(curr_fp)) = (prev_obs_fp, curr_obs_fp)
-        {
-            if curr_fp == prev_fp {
+        let expected_change = std::mem::take(&mut prev_step_expects_change);
+        if let (Some(prev_fp), Some(curr_fp)) = (prev_obs_fp, curr_obs_fp) {
+            if curr_fp != prev_fp {
+                consecutive_unchanged = 0;
+            } else if expected_change {
                 consecutive_unchanged += 1;
                 if let Some(last_obj) = history.last_mut().and_then(Value::as_object_mut) {
                     last_obj.insert("page_changed".to_string(), Value::Bool(false));
@@ -4256,8 +4257,6 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
                     };
                     last_obj.insert("note".to_string(), Value::String(note.to_string()));
                 }
-            } else {
-                consecutive_unchanged = 0;
             }
         }
 

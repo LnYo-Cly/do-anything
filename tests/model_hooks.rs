@@ -3149,7 +3149,21 @@ mod ai_tests {
             "retry-4104"
         );
         assert_eq!(dt_loc.payload["usage"]["prompt_tokens"], 34);
-        let _ = server.take_requests();
+        let bbox_reqs = server.take_requests();
+        assert_eq!(bbox_reqs.len(), 2);
+        assert!(
+            bbox_reqs[0]
+                .body
+                .contains("genuinely absent from the screenshot")
+                && !bbox_reqs[0].body.contains("already verified in Stage 1"),
+            "Stage-1 bbox-1000 prompt must use full-frame refusal wording: {}",
+            bbox_reqs[0].body
+        );
+        assert!(
+            bbox_reqs[1].body.contains("already verified in Stage 1"),
+            "Stage-2 bbox-1000 prompt must use zoomed-crop refusal wording: {}",
+            bbox_reqs[1].body
+        );
 
         // 1b. Two-stage `deep_think` locate under `CoordMode::Pixels` and `CoordMode::BboxPixels`:
         // Stage 2 receives 2x raster dimensions (`900x480` for `450x240` logical crop), accepts
@@ -3217,8 +3231,21 @@ mod ai_tests {
         let px_reqs = server.take_requests();
         assert_eq!(px_reqs.len(), 2);
         assert!(
+            px_reqs[0]
+                .body
+                .contains("genuinely absent from the screenshot")
+                && !px_reqs[0].body.contains("already verified in Stage 1"),
+            "Stage-1 pixel prompt must use full-frame refusal wording: {}",
+            px_reqs[0].body
+        );
+        assert!(
             px_reqs[1].body.contains(&format!("{img_w}x{img_h}")),
             "Stage-2 pixel prompt must match 2x raster dimensions {img_w}x{img_h}: {}",
+            px_reqs[1].body
+        );
+        assert!(
+            px_reqs[1].body.contains("already verified in Stage 1"),
+            "Stage-2 pixel prompt must use zoomed-crop refusal wording: {}",
             px_reqs[1].body
         );
 
@@ -3261,7 +3288,21 @@ mod ai_tests {
             "{}",
             dt_bpx.payload
         );
-        let _ = server.take_requests();
+        let bpx_reqs = server.take_requests();
+        assert_eq!(bpx_reqs.len(), 2);
+        assert!(
+            bpx_reqs[0]
+                .body
+                .contains("genuinely absent from the screenshot")
+                && !bpx_reqs[0].body.contains("already verified in Stage 1"),
+            "Stage-1 bbox-pixels prompt must use full-frame refusal wording: {}",
+            bpx_reqs[0].body
+        );
+        assert!(
+            bpx_reqs[1].body.contains("already verified in Stage 1"),
+            "Stage-2 bbox-pixels prompt must use zoomed-crop refusal wording: {}",
+            bpx_reqs[1].body
+        );
 
         // 1c. `act` without `--screenshot` on a `bbox-1000`-auto model must NOT prompt `0..1000` or `bbox`.
         server.push_reply(MockReply::chat_json(
@@ -4378,13 +4419,13 @@ mod ai_tests {
 
     #[test]
     fn builtin_ai_act_annotates_unchanged_page_repeated_errors_and_invalid_kind_hint() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         use do_anything::session::model_hook::CoordMode;
 
-        static PAGE_MUTATED: AtomicBool = AtomicBool::new(false);
+        static PAGE_STATE: AtomicUsize = AtomicUsize::new(0);
         static FAIL_COUNT: AtomicUsize = AtomicUsize::new(0);
-        PAGE_MUTATED.store(false, Ordering::SeqCst);
+        PAGE_STATE.store(0, Ordering::SeqCst);
         FAIL_COUNT.store(0, Ordering::SeqCst);
 
         struct StagnationFakeSession;
@@ -4404,10 +4445,10 @@ mod ai_tests {
                 _max_depth: Option<usize>,
                 _max_nodes: Option<usize>,
             ) -> Result<Option<Value>, String> {
-                let label = if PAGE_MUTATED.load(Ordering::SeqCst) {
-                    "Submitted"
-                } else {
-                    "Idle"
+                let label = match PAGE_STATE.load(Ordering::SeqCst) {
+                    0 => "Idle",
+                    1 => "AsyncUpdated",
+                    _ => "Submitted",
                 };
                 Ok(Some(json!({
                     "title": label,
@@ -4461,7 +4502,7 @@ mod ai_tests {
                 lint_warnings: no_lint_warnings,
                 run: |args, _sessions| match args.get("ref").and_then(Value::as_str) {
                     Some("e2") => {
-                        PAGE_MUTATED.store(true, Ordering::SeqCst);
+                        PAGE_STATE.store(2, Ordering::SeqCst);
                         Ok(json!({}))
                     }
                     Some("e3") => {
@@ -4485,7 +4526,13 @@ mod ai_tests {
                 validate: |_| Ok(()),
                 check_retry: disallow_retry,
                 lint_warnings: no_lint_warnings,
-                run: |_args, _sessions| Ok(json!({ "text": "status-idle" })),
+                run: |args, _sessions| {
+                    if args.get("ref").and_then(Value::as_str) == Some("e_async") {
+                        PAGE_STATE.store(1, Ordering::SeqCst);
+                        return Ok(json!({ "text": "status-updated" }));
+                    }
+                    Ok(json!({ "text": "status-idle" }))
+                },
             })
             .unwrap();
 
@@ -4561,7 +4608,7 @@ mod ai_tests {
                 "confidence": 0.8
             }),
         ));
-        // Turn 4: read-only browser.read -> must NOT emit page_changed: false.
+        // Turn 4: read-only browser.read (snapshot stays Idle) -> must NOT emit page_changed: false.
         server.push_reply(MockReply::chat_json(
             "qwen3-vl-8b",
             json!({
@@ -4571,7 +4618,27 @@ mod ai_tests {
                 "confidence": 0.9
             }),
         ));
-        // Turn 5 & 6: two identical occluded click failures on e3 -> turn 7 sees strategy-switch note.
+        // Turn 5: read-only browser.read while page updates asynchronously -> resets consecutive_unchanged.
+        server.push_reply(MockReply::chat_json(
+            "qwen3-vl-8b",
+            json!({
+                "status": "continue",
+                "summary": "Read after async update",
+                "action": { "kind": "step", "use": "browser.read", "with": { "ref": "e_async" } },
+                "confidence": 0.9
+            }),
+        ));
+        // Turn 6: no-op click on the newly updated page -> starts fresh at streak 1 (`did not change`, not `Stop repeating`).
+        server.push_reply(MockReply::chat_json(
+            "qwen3-vl-8b",
+            json!({
+                "status": "continue",
+                "summary": "No-op click after async update",
+                "action": { "kind": "step", "use": "browser.click", "with": { "ref": "e1" } },
+                "confidence": 0.8
+            }),
+        ));
+        // Turn 7 & 8: two identical occluded click failures on e3 -> turn 9 sees strategy-switch note.
         server.push_reply(MockReply::chat_json(
             "qwen3-vl-8b",
             json!({
@@ -4590,7 +4657,7 @@ mod ai_tests {
                 "confidence": 0.7
             }),
         ));
-        // Turn 7: real click on e2 mutates snapshot -> Turn 8 sees NO page_changed: false.
+        // Turn 9: real click on e2 mutates snapshot -> Turn 10 sees NO page_changed: false.
         server.push_reply(MockReply::chat_json(
             "qwen3-vl-8b",
             json!({
@@ -4600,7 +4667,7 @@ mod ai_tests {
                 "confidence": 0.95
             }),
         ));
-        // Turn 8: done.
+        // Turn 10: done.
         server.push_reply(MockReply::chat_json(
             "qwen3-vl-8b",
             json!({
@@ -4618,7 +4685,7 @@ mod ai_tests {
                 id: id.clone(),
                 base_directory: dir.path().to_path_buf(),
                 goal: "Submit form".to_string(),
-                max_steps: 10,
+                max_steps: 12,
                 evidence: None,
                 screenshot: false,
                 som: false,
@@ -4635,7 +4702,7 @@ mod ai_tests {
         assert_eq!(FAIL_COUNT.load(Ordering::SeqCst), 2);
 
         let reqs = server.take_requests();
-        assert_eq!(reqs.len(), 8);
+        assert_eq!(reqs.len(), 10);
 
         let extract_history = |body: &str| -> Vec<Value> {
             let parsed: Value = serde_json::from_str(body).expect("valid openai request");
@@ -4691,24 +4758,45 @@ mod ai_tests {
             h5[3]
         );
 
-        // Turn 7 sees strategy-switch note on the second identical occluded error (and none on the first).
+        // Turn 6 sees async-updated browser.read without page_changed=false, and streak resets.
+        let h6 = extract_history(&reqs[5].body);
+        assert_eq!(h6[4]["result"]["text"], "status-updated", "{:?}", h6[4]);
+        assert!(h6[4].get("page_changed").is_none(), "{:?}", h6[4]);
+
+        // Turn 7 sees first-level stagnation note (`did not change`, NOT `Stop repeating`) after async reset.
         let h7 = extract_history(&reqs[6].body);
-        assert!(h7[4].get("note").is_none(), "{:?}", h7[4]);
+        assert_eq!(h7[5]["page_changed"], false, "{:?}", h7[5]);
         assert!(
             h7[5]["note"]
                 .as_str()
                 .unwrap_or("")
-                .contains("Switch strategy"),
-            "second identical failure must emit Switch strategy note: {:?}",
+                .contains("did not change")
+                && !h7[5]["note"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Stop repeating"),
+            "async page update during read-only turn must reset stagnation streak: {:?}",
             h7[5]
         );
 
-        // Turn 8 sees NO page_changed=false after real mutating click changed snapshot title.
-        let h8 = extract_history(&reqs[7].body);
+        // Turn 9 sees strategy-switch note on the second identical occluded error (and none on the first).
+        let h9 = extract_history(&reqs[8].body);
+        assert!(h9[6].get("note").is_none(), "{:?}", h9[6]);
         assert!(
-            h8[6].get("page_changed").is_none(),
+            h9[7]["note"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Switch strategy"),
+            "second identical failure must emit Switch strategy note: {:?}",
+            h9[7]
+        );
+
+        // Turn 10 sees NO page_changed=false after real mutating click changed snapshot title.
+        let h10 = extract_history(&reqs[9].body);
+        assert!(
+            h10[8].get("page_changed").is_none(),
             "mutating click that changed snapshot must not set page_changed=false: {:?}",
-            h8[6]
+            h10[8]
         );
 
         let _ = session::handle(SessionRequest::Stop { sessions_dir, id }, &registry);
