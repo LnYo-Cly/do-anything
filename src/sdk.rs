@@ -466,6 +466,7 @@ impl Da {
             case_sha256: Some(crate::core::sha256::hex(yaml.as_bytes())),
             overridden_vars: Vec::new(),
             source_yaml: Some(yaml.to_string()),
+            data_row: None,
         };
         self.run_loaded(vec![loaded])
     }
@@ -667,6 +668,7 @@ impl Da {
                 retries: self.retries,
                 cancel: self.cancel.clone(),
                 failure_handler: None,
+                completion_sink: None,
             },
         );
         Ok(RunResult {
@@ -1051,6 +1053,7 @@ impl CaseBuilder {
             case_sha256,
             overridden_vars: Vec::new(),
             source_yaml: Some(yaml),
+            data_row: None,
         })
     }
 }

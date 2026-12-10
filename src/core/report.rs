@@ -443,6 +443,8 @@ pub struct RunReport {
     pub bailed: bool,
     /// Selected cases that were never started because of `--bail` or interruption.
     pub not_run: usize,
+    /// Data-expanded rows skipped because `--resume` found a passed entry in `--checkpoint`.
+    pub skipped_resumed: usize,
     /// Optional aggregated usage counters when opt-in assisted execution ran.
     pub usage: Option<UsageTotals>,
 }
@@ -454,6 +456,8 @@ pub struct Summary {
     pub cases: usize,
     /// Cases that the filters excluded from this run.
     pub filtered: usize,
+    /// Data-expanded rows skipped because `--resume` found a passed checkpoint entry.
+    pub skipped_resumed: usize,
     /// Cases that passed.
     pub cases_passed: usize,
     /// Passed cases that succeeded only after one or more `--retries` attempts (subset of `cases_passed`).
@@ -482,6 +486,7 @@ impl RunReport {
         let mut summary = Summary {
             cases: self.cases.len(),
             filtered: self.filtered,
+            skipped_resumed: self.skipped_resumed,
             not_run: self.not_run,
             ..Summary::default()
         };
@@ -707,6 +712,7 @@ mod tests {
             interrupted: false,
             bailed: false,
             not_run: 0,
+            skipped_resumed: 0,
             usage: None,
         }
     }
@@ -764,6 +770,7 @@ mod tests {
             interrupted: false,
             bailed: false,
             not_run: 0,
+            skipped_resumed: 0,
             usage: None,
         };
 
@@ -799,6 +806,7 @@ mod tests {
             interrupted: false,
             bailed: false,
             not_run: 0,
+            skipped_resumed: 0,
             usage: None,
         };
 

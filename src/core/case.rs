@@ -320,6 +320,8 @@ pub struct LoadedCase {
     pub overridden_vars: Vec<String>,
     /// Optional in-memory YAML source for programmatic or inline cases not backed by a file on disk.
     pub source_yaml: Option<String>,
+    /// Data-row identity when this case was expanded from `--data`.
+    pub data_row: Option<crate::core::data::DataRowMeta>,
 }
 
 impl LoadedCase {
@@ -331,6 +333,7 @@ impl LoadedCase {
             case_sha256: None,
             overridden_vars: Vec::new(),
             source_yaml: None,
+            data_row: None,
         }
     }
 }
@@ -3384,6 +3387,7 @@ pub fn load_file(path: &Path) -> Result<LoadedCase, CaseError> {
         case_sha256: Some(crate::core::sha256::hex(text.as_bytes())),
         overridden_vars: Vec::new(),
         source_yaml: None,
+        data_row: None,
     })
 }
 
@@ -3410,6 +3414,7 @@ pub fn load_file_suite(path: &Path) -> Result<LoadedFile, CaseError> {
             case_sha256: sha.clone(),
             overridden_vars: Vec::new(),
             source_yaml: None,
+            data_row: None,
         })
         .collect();
     Ok(LoadedFile {

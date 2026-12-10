@@ -126,21 +126,40 @@ pub fn render_run_summary_markdown(
                 "FAIL"
             };
             md.push_str(&format!("## do-anything Summary — {verdict}\n\n"));
-            md.push_str(
-                "| Cases | Passed | Flaky | Failed | Errors | Filtered | Not run | Duration |\n",
-            );
-            md.push_str("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
-            md.push_str(&format!(
-                "| {} | {} | {} | {} | {} | {} | {} | {} ms |\n",
-                summary.cases,
-                summary.cases_passed,
-                summary.cases_flaky,
-                summary.cases_failed,
-                summary.cases_errored,
-                summary.filtered,
-                summary.not_run,
-                millis(report.duration),
-            ));
+            if summary.skipped_resumed > 0 {
+                md.push_str(
+                    "| Cases | Passed | Flaky | Failed | Errors | Filtered | Skipped (resumed) | Not run | Duration |\n",
+                );
+                md.push_str("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+                md.push_str(&format!(
+                    "| {} | {} | {} | {} | {} | {} | {} | {} | {} ms |\n",
+                    summary.cases,
+                    summary.cases_passed,
+                    summary.cases_flaky,
+                    summary.cases_failed,
+                    summary.cases_errored,
+                    summary.filtered,
+                    summary.skipped_resumed,
+                    summary.not_run,
+                    millis(report.duration),
+                ));
+            } else {
+                md.push_str(
+                    "| Cases | Passed | Flaky | Failed | Errors | Filtered | Not run | Duration |\n",
+                );
+                md.push_str("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+                md.push_str(&format!(
+                    "| {} | {} | {} | {} | {} | {} | {} | {} ms |\n",
+                    summary.cases,
+                    summary.cases_passed,
+                    summary.cases_flaky,
+                    summary.cases_failed,
+                    summary.cases_errored,
+                    summary.filtered,
+                    summary.not_run,
+                    millis(report.duration),
+                ));
+            }
 
             let projects = project_summaries(report);
             if !projects.is_empty() {
@@ -834,6 +853,9 @@ fn text_report(outcome: &RunOutcome, secrets: &Secrets) -> Rendered {
     if summary.cases_flaky > 0 {
         case_counts.push_str(&format!(", {} flaky", summary.cases_flaky));
     }
+    if summary.skipped_resumed > 0 {
+        case_counts.push_str(&format!(", {} skipped (resumed)", summary.skipped_resumed));
+    }
     if summary.not_run > 0 {
         case_counts.push_str(&format!(", {} not run", summary.not_run));
     }
@@ -1149,6 +1171,12 @@ fn summary_value(summary: &Summary, duration: std::time::Duration) -> Value {
     let mut object = Map::new();
     object.insert("cases".to_string(), json!(summary.cases));
     object.insert("filtered".to_string(), json!(summary.filtered));
+    if summary.skipped_resumed > 0 {
+        object.insert(
+            "skipped_resumed".to_string(),
+            json!(summary.skipped_resumed),
+        );
+    }
     object.insert("cases_passed".to_string(), json!(summary.cases_passed));
     if summary.cases_flaky > 0 {
         object.insert("cases_flaky".to_string(), json!(summary.cases_flaky));
@@ -2077,6 +2105,7 @@ mod tests {
             interrupted: false,
             bailed: false,
             not_run: 0,
+            skipped_resumed: 0,
             usage: None,
         })
     }
@@ -2151,6 +2180,7 @@ mod tests {
             interrupted: false,
             bailed: false,
             not_run: 0,
+            skipped_resumed: 0,
             usage: None,
         })
     }
