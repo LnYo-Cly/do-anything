@@ -1163,6 +1163,7 @@ fn preview_driver_kind(action: &str) -> Option<&'static str> {
         | "browser.set_cookies"
         | "browser.switch_tab"
         | "browser.switch_context"
+        | "browser.close_context"
         | "browser.scroll"
         | "browser.hover"
         | "browser.drag" => Some("browser"),
@@ -6508,6 +6509,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(final_meta["step_seq"], json!(2));
+
+        // Multi-context switch and close actions map to the browser visual surface so
+        // closing the active context refreshes preview to any remaining fallback context.
+        assert_eq!(
+            preview_driver_kind("browser.switch_context"),
+            Some("browser")
+        );
+        assert_eq!(
+            preview_driver_kind("browser.close_context"),
+            Some("browser")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

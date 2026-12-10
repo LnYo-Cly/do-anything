@@ -1,6 +1,6 @@
 # End-to-End RPA Workflow Roadmap: Multi-Context Browser, Cross-Context Recording, Data-Driven Batch Execution, and AI Flow Optimization
 
-Decision: `dec_75947F89AB607506089DE27A92` (`proposed` — awaiting review acceptance).
+Decision: `dec_75947F89AB607506089DE27A92` (`in_effect`).
 
 ## Overview
 

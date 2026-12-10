@@ -4583,8 +4583,12 @@ impl BrowserSession {
     fn reattach(handle: &Value) -> Result<Self, String> {
         let parsed: DetachedBrowserHandle = serde_json::from_value(handle.clone())
             .map_err(|error| format!("invalid browser session handle: {error}"))?;
+        Self::reattach_parsed(parsed, &std::env::temp_dir())
+    }
+
+    fn reattach_parsed(parsed: DetachedBrowserHandle, temp_root: &Path) -> Result<Self, String> {
         let (origin, port, websocket_url, target_id, profile_name) =
-            match validate_detached_handle(&parsed, &std::env::temp_dir())? {
+            match validate_detached_handle(&parsed, temp_root)? {
                 ValidatedHandle::Launched {
                     pid,
                     profile,
@@ -4637,10 +4641,17 @@ impl BrowserSession {
             };
             let mut dialog = DialogContext::fail_fast();
             for origin in &parsed.clipboard_origins {
-                grant_clipboard_permissions(&mut connection, &scope, origin, deadline, &mut dialog)
-                    .map_err(|failure| {
-                        failure.describe("could not restore browser clipboard permissions")
-                    })?;
+                grant_clipboard_permissions(
+                    &mut connection,
+                    &scope,
+                    origin,
+                    parsed.browser_context_id.as_deref(),
+                    deadline,
+                    &mut dialog,
+                )
+                .map_err(|failure| {
+                    failure.describe("could not restore browser clipboard permissions")
+                })?;
             }
             enable_focus_emulation(&mut connection, &scope, deadline, &mut dialog).map_err(
                 |failure| failure.describe("could not restore focus emulation for clipboard"),
@@ -4958,6 +4969,9 @@ impl BrowserSession {
             let mut perm_params = json!({ "permissions": emu.permissions });
             if let Some(origin) = &emu.permissions_origin {
                 perm_params["origin"] = json!(origin);
+            }
+            if let Some(bc_id) = &self.browser_context_id {
+                perm_params["browserContextId"] = json!(bc_id);
             }
             let connection = self.connection_mut()?;
             browser_call(
@@ -8741,6 +8755,16 @@ impl BrowserSession {
         }
         Ok(files)
     }
+
+    /// Drops transport and ownership metadata without sending `Browser.close`,
+    /// closing tabs, disposing incognito contexts, or touching external PIDs
+    /// and profiles. Used to abort a partial multi-context reattach safely so
+    /// live sessions stay consistent with `state.json`.
+    fn disarm_without_closing(&mut self) {
+        self.connection = None;
+        self.origin = None;
+        self.browser_context_id = None;
+    }
 }
 
 impl Session for BrowserSession {
@@ -9156,13 +9180,23 @@ impl BrowserSessionPool {
         Some(removed)
     }
 
+    fn disarm_without_closing(&mut self) {
+        self.creation_order.clear();
+        self.active_order.clear();
+        self.active = None;
+        let contexts = std::mem::take(&mut self.contexts);
+        for (_, mut ctx) in contexts {
+            ctx.disarm_without_closing();
+        }
+    }
+
     fn reattach_boxed(handle: &Value) -> Result<Box<dyn Session>, String> {
         Self::reattach(handle).map(|pool| Box::new(pool) as Box<dyn Session>)
     }
 
     fn reattach(handle: &Value) -> Result<Self, String> {
         if handle.get("schema").and_then(Value::as_str) == Some(BROWSER_POOL_HANDLE_SCHEMA) {
-            let parsed: DetachedBrowserPoolHandle = serde_json::from_value(handle.clone())
+            let mut parsed: DetachedBrowserPoolHandle = serde_json::from_value(handle.clone())
                 .map_err(|error| format!("invalid browser pool session handle: {error}"))?;
             if parsed.contexts.is_empty() {
                 return Err("browser pool session handle has no `contexts`".to_string());
@@ -9188,16 +9222,26 @@ impl BrowserSessionPool {
                     ordered.push(name.clone());
                 }
             }
+            // Validate every context handle upfront before opening any network
+            // connection so an invalid entry fails closed without touching
+            // healthy earlier contexts.
+            let temp_root = std::env::temp_dir();
+            for name in &ordered {
+                if let Some(ctx_handle) = parsed.contexts.get(name) {
+                    validate_detached_handle(ctx_handle, &temp_root)
+                        .map_err(|err| format!("invalid browser context `{name}` handle: {err}"))?;
+                }
+            }
             let mut pool = Self::new();
             for name in ordered {
-                if let Some(ctx_handle) = parsed.contexts.get(&name) {
-                    let raw = serde_json::to_value(ctx_handle).map_err(|error| {
-                        format!("could not prepare browser context `{name}` handle: {error}")
-                    })?;
-                    match BrowserSession::reattach(&raw) {
+                if let Some(ctx_handle) = parsed.contexts.remove(&name) {
+                    match BrowserSession::reattach_parsed(ctx_handle, &temp_root) {
                         Ok(session) => pool.insert_and_activate(name, session),
                         Err(err) => {
-                            let _ = pool.close();
+                            // Never call `pool.close()` here: `state.json` on disk
+                            // remains untouched on reattach failure, so live
+                            // already-reattached contexts must remain intact.
+                            pool.disarm_without_closing();
                             return Err(format!(
                                 "could not reattach browser context `{name}`: {err}"
                             ));
@@ -15028,6 +15072,7 @@ fn grant_clipboard_permissions(
     connection: &mut Connection,
     scope: &PageScope,
     origin: &str,
+    browser_context_id: Option<&str>,
     deadline: Deadline,
     dialog: &mut DialogContext,
 ) -> Result<(), PageFailure> {
@@ -15036,6 +15081,9 @@ fn grant_clipboard_permissions(
     });
     if !origin.is_empty() && origin != "null" {
         perm_params["origin"] = json!(origin);
+    }
+    if let Some(bc_id) = browser_context_id {
+        perm_params["browserContextId"] = json!(bc_id);
     }
     browser_call(
         connection,
@@ -15113,16 +15161,23 @@ fn ensure_clipboard_ready(
         )));
     }
     let origin = info.get("origin").and_then(Value::as_str).unwrap_or("");
+    let browser_context_id = session.browser_context_id.clone();
     {
         let connection = session.connection_mut()?;
-        grant_clipboard_permissions(connection, &scope, origin, deadline, dialog).map_err(
-            |failure| {
-                failure.step(
-                    "could not grant browser clipboard permissions",
-                    timeout_or_execution,
-                )
-            },
-        )?;
+        grant_clipboard_permissions(
+            connection,
+            &scope,
+            origin,
+            browser_context_id.as_deref(),
+            deadline,
+            dialog,
+        )
+        .map_err(|failure| {
+            failure.step(
+                "could not grant browser clipboard permissions",
+                timeout_or_execution,
+            )
+        })?;
     }
     if !session
         .clipboard_origins
@@ -20493,6 +20548,440 @@ mod tests {
         drop(sessions);
         srv1.join().expect("srv1 join");
         srv2.join().expect("srv2 join");
+    }
+
+    #[test]
+    fn incognito_grant_permissions_includes_browser_context_id_for_emulation_clipboard_and_reattach()
+     {
+        use std::sync::{Arc, Mutex};
+
+        let recorded_grants: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_clone = Arc::clone(&recorded_grants);
+        let (ws_url, server) = spawn_mock_cdp(move |mut socket| {
+            loop {
+                match socket.read() {
+                    Ok(tungstenite::Message::Text(frame)) => {
+                        let cmd: Value = serde_json::from_str(frame.as_str()).expect("valid json");
+                        let id = cmd["id"].clone();
+                        let method = cmd["method"].as_str().unwrap_or("");
+                        let reply = match method {
+                            "Browser.grantPermissions" => {
+                                recorded_clone
+                                    .lock()
+                                    .expect("lock grants")
+                                    .push(cmd["params"].clone());
+                                json!({ "id": id, "result": {} })
+                            }
+                            "Target.attachToTarget" => {
+                                json!({ "id": id, "result": { "sessionId": "s-incog" } })
+                            }
+                            "Page.enable"
+                            | "Runtime.enable"
+                            | "Network.enable"
+                            | "Target.setDiscoverTargets"
+                            | "Emulation.setFocusEmulationEnabled" => {
+                                json!({ "id": id, "result": {} })
+                            }
+                            "Target.getTargets" => json!({
+                                "id": id,
+                                "result": {
+                                    "targetInfos": [{
+                                        "targetId": "t-incog",
+                                        "type": "page",
+                                        "url": "http://127.0.0.1:8080/page",
+                                        "title": "Page"
+                                    }]
+                                }
+                            }),
+                            other => {
+                                panic!("unexpected CDP method in grantPermissions mock: {other}")
+                            }
+                        };
+                        socket
+                            .send(tungstenite::Message::text(reply.to_string()))
+                            .expect("send reply");
+                    }
+                    Ok(tungstenite::Message::Close(_)) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let deadline = Deadline::after(Duration::from_secs(3));
+        let mut dialog = DialogContext::fail_fast();
+        let conn = Connection::connect(&ws_url, deadline).expect("connect mock cdp");
+        let mut sess = mock_session(conn, "t-incog", "s-incog");
+        sess.emulation.permissions = vec!["geolocation".to_string()];
+        sess.emulation.permissions_origin = Some("http://127.0.0.1:8080".to_string());
+
+        // 1. Default context (browser_context_id = None): omits browserContextId.
+        sess.apply_emulation(deadline, &mut dialog)
+            .expect("apply_emulation default context");
+        {
+            let scope = sess.scope();
+            let c = sess.connection_mut().expect("conn");
+            grant_clipboard_permissions(
+                c,
+                &scope,
+                "http://127.0.0.1:8080",
+                None,
+                deadline,
+                &mut dialog,
+            )
+            .map_err(|failure| failure.describe("grant clipboard default context"))
+            .expect("grant clipboard default context");
+        }
+
+        // 2. Incognito context (browser_context_id = Some): includes browserContextId.
+        sess.incognito = true;
+        sess.browser_context_id = Some("bc-incognito-1".to_string());
+        sess.apply_emulation(deadline, &mut dialog)
+            .expect("apply_emulation incognito context");
+        {
+            let scope = sess.scope();
+            let c = sess.connection_mut().expect("conn");
+            grant_clipboard_permissions(
+                c,
+                &scope,
+                "http://127.0.0.1:8080",
+                Some("bc-incognito-1"),
+                deadline,
+                &mut dialog,
+            )
+            .map_err(|failure| failure.describe("grant clipboard incognito context"))
+            .expect("grant clipboard incognito context");
+        }
+        sess.disarm_without_closing();
+        drop(sess);
+        server.join().expect("server 1 join");
+
+        let grants = recorded_grants.lock().expect("lock grants").clone();
+        assert_eq!(
+            grants.len(),
+            4,
+            "expected 4 grantPermissions calls: {grants:?}"
+        );
+        assert!(
+            grants[0].get("browserContextId").is_none(),
+            "{:?}",
+            grants[0]
+        );
+        assert!(
+            grants[1].get("browserContextId").is_none(),
+            "{:?}",
+            grants[1]
+        );
+        assert_eq!(grants[2]["browserContextId"], "bc-incognito-1");
+        assert_eq!(grants[2]["permissions"], json!(["geolocation"]));
+        assert_eq!(grants[3]["browserContextId"], "bc-incognito-1");
+        assert_eq!(
+            grants[3]["permissions"],
+            json!(["clipboardReadWrite", "clipboardSanitizedWrite"])
+        );
+
+        // 3. Reattach of a detached launched incognito handle restores BOTH clipboard_origins
+        //    and emulation permissions with `browserContextId`.
+        let reattach_grants: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let reattach_clone = Arc::clone(&reattach_grants);
+        let listener =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind reattach listener");
+        let port = listener.local_addr().expect("port").port();
+        let reattach_ws = format!("ws://127.0.0.1:{port}/devtools/browser/mock");
+        let reattach_srv = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept reattach");
+            let _ = stream.set_nodelay(true);
+            let mut socket = tungstenite::accept(stream).expect("ws handshake");
+            loop {
+                match socket.read() {
+                    Ok(tungstenite::Message::Text(frame)) => {
+                        let cmd: Value = serde_json::from_str(frame.as_str()).expect("valid json");
+                        let id = cmd["id"].clone();
+                        let method = cmd["method"].as_str().unwrap_or("");
+                        let reply = match method {
+                            "Target.attachToTarget" => {
+                                json!({ "id": id, "result": { "sessionId": "s-incog" } })
+                            }
+                            "Page.enable"
+                            | "Runtime.enable"
+                            | "Network.enable"
+                            | "Target.setDiscoverTargets"
+                            | "Emulation.setFocusEmulationEnabled" => {
+                                json!({ "id": id, "result": {} })
+                            }
+                            "Target.getTargets" => json!({
+                                "id": id,
+                                "result": {
+                                    "targetInfos": [{
+                                        "targetId": "t-incog",
+                                        "type": "page",
+                                        "url": "http://127.0.0.1:8080/page",
+                                        "title": "Page"
+                                    }]
+                                }
+                            }),
+                            "Browser.grantPermissions" => {
+                                reattach_clone
+                                    .lock()
+                                    .expect("lock reattach grants")
+                                    .push(cmd["params"].clone());
+                                json!({ "id": id, "result": {} })
+                            }
+                            other => panic!("unexpected CDP method during reattach: {other}"),
+                        };
+                        socket
+                            .send(tungstenite::Message::text(reply.to_string()))
+                            .expect("send reply");
+                    }
+                    Ok(tungstenite::Message::Close(_)) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let owned_profile = std::env::temp_dir()
+            .join(format!("{}-9998-0", launch::PROFILE_PREFIX))
+            .to_string_lossy()
+            .into_owned();
+        let handle = json!({
+            "mode": "launched",
+            "websocket_url": reattach_ws,
+            "target_id": "t-incog",
+            "port": port,
+            "pid": 4242,
+            "profile": owned_profile,
+            "incognito": true,
+            "browser_context_id": "bc-incognito-reattach",
+            "headless": true,
+            "width": 1280,
+            "height": 800,
+            "connect": null,
+            "testid_attribute": DEFAULT_TESTID_ATTRIBUTE,
+            "tabs": ["t-incog"],
+            "clipboard_origins": ["http://127.0.0.1:8080"],
+            "emulation": {
+                "permissions": ["geolocation"],
+                "permissions_origin": "http://127.0.0.1:8080"
+            }
+        });
+        let mut reattached =
+            BrowserSession::reattach(&handle).expect("incognito reattach must succeed");
+        assert_eq!(
+            reattached.browser_context_id.as_deref(),
+            Some("bc-incognito-reattach")
+        );
+        reattached.disarm_without_closing();
+        drop(reattached);
+        reattach_srv.join().expect("reattach server join");
+
+        let restored = reattach_grants
+            .lock()
+            .expect("lock reattach grants")
+            .clone();
+        assert_eq!(
+            restored.len(),
+            2,
+            "reattach must grant clipboard and emulation permissions: {restored:?}"
+        );
+        assert_eq!(restored[0]["browserContextId"], "bc-incognito-reattach");
+        assert_eq!(
+            restored[0]["permissions"],
+            json!(["clipboardReadWrite", "clipboardSanitizedWrite"])
+        );
+        assert_eq!(restored[1]["browserContextId"], "bc-incognito-reattach");
+        assert_eq!(restored[1]["permissions"], json!(["geolocation"]));
+    }
+
+    #[test]
+    fn browser_session_pool_reattach_validates_all_handles_before_connecting_and_preserves_live_contexts_on_partial_failure()
+     {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // (a) Pool handle with valid ctx1 + invalid ctx2 must fail BEFORE opening any TCP/WS
+        //     connection to ctx1.
+        let listener_a = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind listener_a");
+        let port_a = listener_a.local_addr().expect("port_a").port();
+        listener_a.set_nonblocking(true).expect("nonblocking");
+
+        let invalid_pool = json!({
+            "schema": BROWSER_POOL_HANDLE_SCHEMA,
+            "active_context": "ctx1",
+            "creation_order": ["ctx1", "ctx2"],
+            "active_order": ["ctx1", "ctx2"],
+            "contexts": {
+                "ctx1": {
+                    "mode": "connected",
+                    "websocket_url": format!("ws://127.0.0.1:{port_a}/devtools/browser/ctx1"),
+                    "target_id": "t-1",
+                    "port": port_a,
+                    "pid": null,
+                    "profile": null,
+                    "headless": true,
+                    "width": 1280,
+                    "height": 800,
+                    "connect": format!("http://127.0.0.1:{port_a}"),
+                    "testid_attribute": DEFAULT_TESTID_ATTRIBUTE,
+                    "tabs": ["t-1"]
+                },
+                "ctx2": {
+                    "mode": "launched",
+                    "websocket_url": format!("ws://127.0.0.1:{port_a}/devtools/browser/ctx2"),
+                    "target_id": "t-2",
+                    "port": port_a,
+                    "pid": 4242,
+                    "profile": std::env::temp_dir().join("not-da-profile").to_string_lossy(),
+                    "headless": true,
+                    "width": 1280,
+                    "height": 800,
+                    "connect": null,
+                    "testid_attribute": DEFAULT_TESTID_ATTRIBUTE,
+                    "tabs": ["t-2"]
+                }
+            }
+        });
+        let err_a = match BrowserSessionPool::reattach(&invalid_pool) {
+            Ok(_) => panic!("pool with invalid ctx2 handle must fail closed"),
+            Err(err) => err,
+        };
+        assert!(
+            err_a.contains("ctx2") && err_a.contains("refusing"),
+            "{err_a}"
+        );
+        assert!(
+            matches!(listener_a.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "pool reattach must validate every handle before connecting to ctx1"
+        );
+
+        // (b) When ctx1 connects cleanly and ctx2 fails during reattach, ctx1 must NOT receive
+        //     Browser.close, Target.closeTarget, or Target.disposeBrowserContext.
+        let saw_attach = Arc::new(AtomicBool::new(false));
+        let saw_destructive = Arc::new(AtomicBool::new(false));
+        let attach_flag = Arc::clone(&saw_attach);
+        let destructive_flag = Arc::clone(&saw_destructive);
+
+        let listener_live =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind listener_live");
+        let port_live = listener_live.local_addr().expect("port_live").port();
+        let srv_live = std::thread::spawn(move || {
+            let (stream, _) = listener_live.accept().expect("accept ctx1");
+            let _ = stream.set_nodelay(true);
+            let mut socket = tungstenite::accept(stream).expect("ws handshake ctx1");
+            loop {
+                match socket.read() {
+                    Ok(tungstenite::Message::Text(frame)) => {
+                        let cmd: Value = serde_json::from_str(frame.as_str()).expect("valid json");
+                        let id = cmd["id"].clone();
+                        let method = cmd["method"].as_str().unwrap_or("");
+                        let reply = match method {
+                            "Target.attachToTarget" => {
+                                attach_flag.store(true, Ordering::SeqCst);
+                                json!({ "id": id, "result": { "sessionId": "s-live-1" } })
+                            }
+                            "Page.enable"
+                            | "Runtime.enable"
+                            | "Network.enable"
+                            | "Target.setDiscoverTargets" => json!({ "id": id, "result": {} }),
+                            "Target.getTargets" => json!({
+                                "id": id,
+                                "result": {
+                                    "targetInfos": [{
+                                        "targetId": "t-live-1",
+                                        "type": "page",
+                                        "url": "http://127.0.0.1/live",
+                                        "title": "Live"
+                                    }]
+                                }
+                            }),
+                            "Browser.close"
+                            | "Target.closeTarget"
+                            | "Target.disposeBrowserContext" => {
+                                destructive_flag.store(true, Ordering::SeqCst);
+                                json!({ "id": id, "result": {} })
+                            }
+                            other => panic!("unexpected CDP method on live ctx1: {other}"),
+                        };
+                        let _ = socket.send(tungstenite::Message::text(reply.to_string()));
+                    }
+                    Ok(tungstenite::Message::Close(_)) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        // Reserve a second mock CDP listener that rejects `Target.attachToTarget` immediately so
+        // ctx2 fails deterministically and fast without waiting for connect retry timeout.
+        let listener_fail =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind listener_fail");
+        let port_fail = listener_fail.local_addr().expect("port_fail").port();
+        let srv_fail = std::thread::spawn(move || {
+            let (stream, _) = listener_fail.accept().expect("accept ctx2");
+            let _ = stream.set_nodelay(true);
+            let mut socket = tungstenite::accept(stream).expect("ws handshake ctx2");
+            if let Ok(tungstenite::Message::Text(frame)) = socket.read() {
+                let cmd: Value = serde_json::from_str(frame.as_str()).expect("valid json");
+                let reply = json!({
+                    "id": cmd["id"],
+                    "error": { "code": -32000, "message": "No target with given id found" }
+                });
+                let _ = socket.send(tungstenite::Message::text(reply.to_string()));
+            }
+            while socket.read().is_ok() {}
+        });
+
+        let partial_pool = json!({
+            "schema": BROWSER_POOL_HANDLE_SCHEMA,
+            "active_context": "ctx2",
+            "creation_order": ["ctx1", "ctx2"],
+            "active_order": ["ctx1", "ctx2"],
+            "contexts": {
+                "ctx1": {
+                    "mode": "connected",
+                    "websocket_url": format!("ws://127.0.0.1:{port_live}/devtools/browser/ctx1"),
+                    "target_id": "t-live-1",
+                    "port": port_live,
+                    "pid": null,
+                    "profile": null,
+                    "incognito": true,
+                    "browser_context_id": "bc-live-1",
+                    "headless": true,
+                    "width": 1280,
+                    "height": 800,
+                    "connect": format!("http://127.0.0.1:{port_live}"),
+                    "testid_attribute": DEFAULT_TESTID_ATTRIBUTE,
+                    "tabs": ["t-live-1"]
+                },
+                "ctx2": {
+                    "mode": "connected",
+                    "websocket_url": format!("ws://127.0.0.1:{port_fail}/devtools/browser/ctx2"),
+                    "target_id": "t-gone-2",
+                    "port": port_fail,
+                    "pid": null,
+                    "profile": null,
+                    "headless": true,
+                    "width": 1280,
+                    "height": 800,
+                    "connect": format!("http://127.0.0.1:{port_fail}"),
+                    "testid_attribute": DEFAULT_TESTID_ATTRIBUTE,
+                    "tabs": ["t-gone-2"]
+                }
+            }
+        });
+
+        let err_b = match BrowserSessionPool::reattach(&partial_pool) {
+            Ok(_) => panic!("pool with missing ctx2 target must fail reattach"),
+            Err(err) => err,
+        };
+        assert!(err_b.contains("ctx2"), "{err_b}");
+        srv_live.join().expect("srv_live join");
+        srv_fail.join().expect("srv_fail join");
+        assert!(
+            saw_attach.load(Ordering::SeqCst),
+            "ctx1 must have attached before ctx2 failed"
+        );
+        assert!(
+            !saw_destructive.load(Ordering::SeqCst),
+            "partial pool reattach failure must never send Browser.close, Target.closeTarget, or Target.disposeBrowserContext to already-reattached ctx1"
+        );
     }
 }
 

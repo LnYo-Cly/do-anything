@@ -7865,3 +7865,234 @@ steps:
     );
     assert_eq!(stopped.payload["ok"], true, "{}", stopped.payload);
 }
+
+#[test]
+fn incognito_context_grants_permissions_and_clipboard_across_reattach() {
+    use do_anything::core::case;
+    use do_anything::core::events::EventBus;
+    use do_anything::core::filter::Filters;
+    use do_anything::core::registry::Registry;
+    use do_anything::core::runner;
+    use do_anything::core::secrets::Secrets;
+    use do_anything::drivers;
+    use do_anything::session::{self, SessionRequest, StepInput};
+
+    let Some(_guard) = chrome_guard() else {
+        return;
+    };
+
+    let mut registry = Registry::new();
+    drivers::register(&mut registry).expect("register all drivers");
+
+    let perm_html = r##"<!doctype html>
+<html>
+<head><title>Incognito Permissions</title></head>
+<body>
+  <div id="geo-state">pending</div>
+  <button id="check-geo" onclick="navigator.permissions.query({name:'geolocation'}).then(p => { const el = document.getElementById('geo-state'); el.textContent = 'geo=' + p.state; el.setAttribute('data-rechecked', '1'); });">Check</button>
+  <script>
+    navigator.permissions.query({name:'geolocation'}).then(p => {
+      const el = document.getElementById('geo-state');
+      el.textContent = 'geo=' + p.state;
+      el.setAttribute('data-ready', '1');
+    });
+  </script>
+</body>
+</html>"##;
+    let other_html = r##"<!doctype html>
+<html>
+<head><title>Other Context</title></head>
+<body><div id="other">ready</div></body>
+</html>"##;
+
+    let page_server = PageServer::start(BTreeMap::from([
+        ("/perm".to_string(), perm_html.to_string()),
+        ("/other".to_string(), other_html.to_string()),
+    ]));
+
+    // Part A: `da run` with `incognito: true`, `permissions: ["geolocation"]`, and clipboard round-trip.
+    let yaml_case = format!(
+        r##"name: Incognito permissions and clipboard
+steps:
+  - browser.open:
+      context: reg
+      incognito: true
+      url: "{perm_url}"
+      headless: true
+      permissions:
+        - geolocation
+  - browser.wait:
+      css: "#geo-state[data-ready='1']"
+  - browser.read:
+      css: "#geo-state"
+    expect:
+      - path: $.text
+        equals: "geo=granted"
+  - browser.set_clipboard:
+      text: "INCOG-CLIP-42"
+  - browser.read_clipboard: {{}}
+    expect:
+      - path: $.text
+        equals: "INCOG-CLIP-42"
+"##,
+        perm_url = page_server.url("/perm"),
+    );
+
+    let dir = TempDir::new("browser-incognito-perms-clipboard");
+    let case_path = dir.write("incog_perms.yaml", &yaml_case);
+    let parsed_case = case::load_file(&case_path).expect("load incognito perms case");
+    let mut secrets = Secrets::new();
+    let preflight_errors =
+        runner::preflight(std::slice::from_ref(&parsed_case), &registry, &mut secrets);
+    assert!(
+        preflight_errors.is_empty(),
+        "preflight errors: {preflight_errors:?}"
+    );
+    let run_outcome = runner::run(
+        &[parsed_case],
+        &registry,
+        &EventBus::new(),
+        None,
+        &Filters::default(),
+        &mut secrets,
+        1,
+    );
+    assert!(
+        run_outcome.is_ok(),
+        "incognito permissions + clipboard case must pass: {run_outcome:?}"
+    );
+
+    // Part B: `da session` multi-context detach/reattach preserves incognito clipboard & geolocation
+    // permissions AND refreshes live preview on `browser.close_context`.
+    let sessions_dir = dir.path().join("sessions");
+    let started = session::handle(
+        SessionRequest::Start {
+            sessions_dir: sessions_dir.clone(),
+            idle_timeout_ms: 60_000,
+            observe: Vec::new(),
+            model_hook: None,
+            model: None,
+            plugins: Vec::new(),
+            preview_frames: true,
+        },
+        &registry,
+    );
+    assert_eq!(started.payload["ok"], true, "{}", started.payload);
+    let sid = started.payload["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_string();
+
+    let step = |action: &str, with_val: Value| {
+        session::handle(
+            SessionRequest::Step {
+                sessions_dir: sessions_dir.clone(),
+                id: sid.clone(),
+                base_directory: dir.path().to_path_buf(),
+                step: StepInput::Flags {
+                    action: action.to_string(),
+                    with_raw: Some(with_val.to_string()),
+                    args: Vec::new(),
+                    save: Vec::new(),
+                },
+            },
+            &registry,
+        )
+    };
+
+    let open_reg = step(
+        "browser.open",
+        json!({
+            "context": "reg",
+            "incognito": true,
+            "url": page_server.url("/perm"),
+            "headless": true,
+            "permissions": ["geolocation"]
+        }),
+    );
+    assert_eq!(open_reg.payload["ok"], true, "{}", open_reg.payload);
+
+    let set_clip = step(
+        "browser.set_clipboard",
+        json!({ "text": "REATTACH-CLIP-99" }),
+    );
+    assert_eq!(set_clip.payload["ok"], true, "{}", set_clip.payload);
+
+    let open_other = step(
+        "browser.open",
+        json!({
+            "context": "platform_a",
+            "url": page_server.url("/other"),
+            "headless": true
+        }),
+    );
+    assert_eq!(open_other.payload["ok"], true, "{}", open_other.payload);
+
+    // Reattach in a fresh `session::handle` call and switch back to incognito `reg`.
+    let sw = step("browser.switch_context", json!({ "context": "reg" }));
+    assert_eq!(sw.payload["ok"], true, "{}", sw.payload);
+
+    let read_clip = step("browser.read_clipboard", json!({}));
+    assert_eq!(read_clip.payload["ok"], true, "{}", read_clip.payload);
+    assert_eq!(
+        read_clip.payload["step"]["result"]["text"],
+        json!("REATTACH-CLIP-99")
+    );
+
+    let recheck = step("browser.click", json!({ "css": "#check-geo" }));
+    assert_eq!(recheck.payload["ok"], true, "{}", recheck.payload);
+    let wait_recheck = step(
+        "browser.wait",
+        json!({ "css": "#geo-state[data-rechecked='1']" }),
+    );
+    assert_eq!(wait_recheck.payload["ok"], true, "{}", wait_recheck.payload);
+    let read_geo = step("browser.read", json!({ "css": "#geo-state" }));
+    assert_eq!(read_geo.payload["ok"], true, "{}", read_geo.payload);
+    assert_eq!(
+        read_geo.payload["step"]["result"]["text"],
+        json!("geo=granted")
+    );
+
+    // Closing active `reg` falls back to `platform_a` and updates preview cleanly.
+    let close_reg = step("browser.close_context", json!({ "context": "reg" }));
+    assert_eq!(close_reg.payload["ok"], true, "{}", close_reg.payload);
+    assert_eq!(
+        close_reg.payload["step"]["result"]["active_context"],
+        json!("platform_a")
+    );
+    assert!(
+        close_reg.payload.get("preview_error").is_none(),
+        "preview update on close_context must not error: {}",
+        close_reg.payload
+    );
+    assert!(
+        close_reg.payload.get("preview_path").is_some(),
+        "preview must refresh to fallback context on close_context: {}",
+        close_reg.payload
+    );
+    let preview_meta: Value = serde_json::from_str(
+        &fs::read_to_string(sessions_dir.join(&sid).join("preview.json"))
+            .expect("read preview.json"),
+    )
+    .expect("parse preview.json");
+    assert_eq!(preview_meta["action"], json!("browser.close_context"));
+    assert_eq!(preview_meta["title"], json!("Other Context"));
+
+    // Closing the final remaining context must also succeed cleanly with no preview error.
+    let close_last = step("browser.close_context", json!({ "context": "platform_a" }));
+    assert_eq!(close_last.payload["ok"], true, "{}", close_last.payload);
+    assert!(
+        close_last.payload.get("preview_error").is_none(),
+        "closing final context must not error preview: {}",
+        close_last.payload
+    );
+
+    let stopped = session::handle(
+        SessionRequest::Stop {
+            sessions_dir,
+            id: sid,
+        },
+        &registry,
+    );
+    assert_eq!(stopped.payload["ok"], true, "{}", stopped.payload);
+}
