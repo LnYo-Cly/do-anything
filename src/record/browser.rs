@@ -1,22 +1,31 @@
 //! Live CDP browser interaction recorder for `da record`.
+//!
+//! Supports single-context (`--url`) and simultaneous multi-context
+//! (`--context <NAME>=<SPEC>`) recording, automatic `browser.switch_context`
+//! and opener-owned `browser.switch_tab` instrumentation, explicit `Alt+Shift+E`
+//! / `Alt+Shift+U` extraction into `save:`, copy-to-paste/navigation `${var}`
+//! correlation, and optional credential-stripped `--capture-network` JSONL capture.
 
-use std::io::{self, IsTerminal, Read, Write};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{self, BufWriter, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::core::secrets::{MARKER as SECRET_MARKER, Secrets};
 use crate::drivers::browser::cdp::{CdpError, Connection, Deadline};
 use crate::drivers::browser::connect::{CONNECT_TIMEOUT, ConnectTarget};
 use crate::drivers::browser::launch::Launched;
 
 use super::{
-    RecordResult, RecordedEvent, RecordedLocator, synthesize_recording, urls_canonically_equal,
-    write_yaml_output,
+    DEFAULT_CONTEXT_NAME, RecordResult, RecordedEvent, RecordedLocator, identifier_tokens,
+    synthesize_recording, urls_canonically_equal, validate_record_context_name, write_yaml_output,
 };
 
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -24,6 +33,8 @@ const LAUNCH_TIMEOUT_ENV: &str = "DA_BROWSER_LAUNCH_TIMEOUT_MS";
 const POLL_SLEEP: Duration = Duration::from_millis(25);
 const DEFAULT_WIDTH: u32 = 1280;
 const DEFAULT_HEIGHT: u32 = 800;
+const MAX_PENDING_NETWORK_ENTRIES: usize = 2048;
+const MAX_CAPTURED_POST_DATA_BYTES: usize = 4096;
 
 fn resolve_launch_timeout() -> Duration {
     std::env::var(LAUNCH_TIMEOUT_ENV)
@@ -34,14 +45,186 @@ fn resolve_launch_timeout() -> Duration {
         .unwrap_or(LAUNCH_TIMEOUT)
 }
 
+/// Parsed specification for one `--context <NAME>=<SPEC>` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextRecordSpec {
+    pub name: String,
+    pub url: String,
+    pub connect: Option<String>,
+    pub profile: Option<String>,
+    pub incognito: bool,
+}
+
+/// Parses one `--context <NAME>=<SPEC>` CLI flag.
+///
+/// Supported `<SPEC>` forms:
+/// - `connect+incognito:<ENDPOINT>|<URL>`
+/// - `connect:<ENDPOINT>|<URL>`
+/// - `profile:<PROFILE>|<URL>`
+/// - `incognito:<URL>`
+/// - `<URL>` (`http://`, `https://`, or `file://`)
+pub fn parse_context_spec(raw: &str) -> Result<ContextRecordSpec, String> {
+    let Some((raw_name, raw_spec)) = raw.split_once('=') else {
+        return Err(format!(
+            "invalid `--context` value `{raw}`: expected `<NAME>=<SPEC>` (for example `reg=incognito:https://example.test` or `platform_a=connect:http://127.0.0.1:9222|https://platform.test`)"
+        ));
+    };
+    let name = validate_record_context_name(raw_name)?;
+    let spec = raw_spec.trim();
+    if spec.is_empty() {
+        return Err(format!(
+            "invalid `--context` value `{raw}`: missing specification after `{name}=`"
+        ));
+    }
+
+    if let Some(rest) = spec.strip_prefix("connect+incognito:") {
+        let (endpoint, url) = split_pipe_spec(raw, "connect+incognito:<ENDPOINT>|<URL>", rest)?;
+        let _ = ConnectTarget::parse(endpoint)?;
+        validate_record_url(raw, url)?;
+        return Ok(ContextRecordSpec {
+            name,
+            url: url.to_string(),
+            connect: Some(endpoint.to_string()),
+            profile: None,
+            incognito: true,
+        });
+    }
+
+    if let Some(rest) = spec.strip_prefix("connect:") {
+        let (endpoint, url) = split_pipe_spec(raw, "connect:<ENDPOINT>|<URL>", rest)?;
+        let _ = ConnectTarget::parse(endpoint)?;
+        validate_record_url(raw, url)?;
+        return Ok(ContextRecordSpec {
+            name,
+            url: url.to_string(),
+            connect: Some(endpoint.to_string()),
+            profile: None,
+            incognito: false,
+        });
+    }
+
+    if let Some(rest) = spec.strip_prefix("profile:") {
+        let (profile, url) = split_pipe_spec(raw, "profile:<PROFILE>|<URL>", rest)?;
+        validate_profile_name(profile)?;
+        validate_record_url(raw, url)?;
+        return Ok(ContextRecordSpec {
+            name,
+            url: url.to_string(),
+            connect: None,
+            profile: Some(profile.to_string()),
+            incognito: false,
+        });
+    }
+
+    if let Some(url) = spec.strip_prefix("incognito:") {
+        let url = url.trim();
+        validate_record_url(raw, url)?;
+        return Ok(ContextRecordSpec {
+            name,
+            url: url.to_string(),
+            connect: None,
+            profile: None,
+            incognito: true,
+        });
+    }
+
+    validate_record_url(raw, spec)?;
+    Ok(ContextRecordSpec {
+        name,
+        url: spec.to_string(),
+        connect: None,
+        profile: None,
+        incognito: false,
+    })
+}
+
+fn split_pipe_spec<'a>(
+    raw: &str,
+    expected: &str,
+    rest: &'a str,
+) -> Result<(&'a str, &'a str), String> {
+    let Some((left, right)) = rest.split_once('|') else {
+        return Err(format!(
+            "invalid `--context` value `{raw}`: expected `{expected}`"
+        ));
+    };
+    let left = left.trim();
+    let right = right.trim();
+    if left.is_empty() || right.is_empty() {
+        return Err(format!(
+            "invalid `--context` value `{raw}`: expected non-empty parts in `{expected}`"
+        ));
+    }
+    Ok((left, right))
+}
+
+fn validate_record_url(raw: &str, url: &str) -> Result<(), String> {
+    if url.is_empty() {
+        return Err(format!(
+            "invalid `--context` value `{raw}`: starting URL must not be empty"
+        ));
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with("file://")) {
+        return Err(format!(
+            "invalid `--context` value `{raw}`: URL `{url}` must start with `http://`, `https://`, or `file://` (or use `incognito:<URL>`, `connect:<ENDPOINT>|<URL>`, `connect+incognito:<ENDPOINT>|<URL>`, or `profile:<PROFILE>|<URL>`)"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_profile_name(profile: &str) -> Result<(), String> {
+    if profile.is_empty()
+        || profile.contains("..")
+        || !profile
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+    {
+        return Err(format!(
+            "invalid `--context` profile name `{profile}`: use ASCII letters, digits, `_`, `-`, or `.` without `..`"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_context_specs(specs: &[ContextRecordSpec]) -> Result<(), String> {
+    let mut seen_names = BTreeSet::new();
+    let mut seen_profiles = BTreeSet::new();
+    for spec in specs {
+        let clean = validate_record_context_name(&spec.name)?;
+        if !seen_names.insert(clean.clone()) {
+            return Err(format!("duplicate `--context` name `{clean}`"));
+        }
+        if spec.incognito && spec.profile.is_some() {
+            return Err(format!(
+                "context `{clean}` cannot combine `incognito` with `profile`"
+            ));
+        }
+        if let Some(connect) = spec.connect.as_deref() {
+            let _ = ConnectTarget::parse(connect)?;
+        }
+        if let Some(profile) = spec.profile.as_deref() {
+            validate_profile_name(profile)?;
+            if !seen_profiles.insert(profile.to_string()) {
+                return Err(format!(
+                    "duplicate persistent `profile:{profile}` across `--context` flags: each named profile holds an exclusive browser lock"
+                ));
+            }
+        }
+        validate_record_url(&spec.name, spec.url.trim())?;
+    }
+    Ok(())
+}
+
 /// Options controlling a live browser recording session.
 #[derive(Debug, Clone)]
 pub struct BrowserRecordOptions {
     pub url: String,
+    pub contexts: Vec<ContextRecordSpec>,
     pub case_name: Option<String>,
     pub out_path: Option<PathBuf>,
     pub connect: Option<String>,
     pub profile: Option<String>,
+    pub capture_network: Option<PathBuf>,
     pub headless: bool,
     pub width: u32,
     pub height: u32,
@@ -55,10 +238,12 @@ impl Default for BrowserRecordOptions {
     fn default() -> Self {
         Self {
             url: String::new(),
+            contexts: Vec::new(),
             case_name: None,
             out_path: None,
             connect: None,
             profile: None,
+            capture_network: None,
             headless: false,
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
@@ -78,6 +263,8 @@ struct JsRecordedMessage {
     #[serde(default)]
     value: Option<String>,
     #[serde(default)]
+    value_hash: Option<String>,
+    #[serde(default)]
     label: Option<String>,
     #[serde(default)]
     key: Option<String>,
@@ -89,11 +276,22 @@ struct JsRecordedMessage {
     sensitive: bool,
     #[serde(default)]
     secret_hint: Option<String>,
+    #[serde(default)]
+    var_name: Option<String>,
+    #[serde(default)]
+    field: Option<String>,
+    #[serde(default)]
+    attribute: Option<String>,
+    #[serde(default)]
+    hint: Option<String>,
+    #[serde(default)]
+    ts: Option<f64>,
 }
 
 /// Capture script injected via `Page.addScriptToEvaluateOnNewDocument` and
 /// `Runtime.evaluate`. Uses `window.__da_record` (installed by `Runtime.addBinding`)
-/// to report normalized interactive clicks, input fills, selects, and action keys.
+/// to report normalized interactive clicks, input fills, selects, action keys,
+/// explicit `Alt+Shift+E`/`Alt+Shift+U` extractions, and `copy` events.
 const RECORDER_JS: &str = r#"(function () {
   if (window.__daRecorderInstalled) return;
   window.__daRecorderInstalled = true;
@@ -104,6 +302,19 @@ const RECORDER_JS: &str = r#"(function () {
   };
   var norm = function (s) {
     return String(s === null || s === undefined ? '' : s).replace(/\s+/g, ' ').trim();
+  };
+  var fnv1a = function (s, seed) {
+    var h = seed >>> 0;
+    for (var i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return ('00000000' + h.toString(16)).slice(-8);
+  };
+  var fingerprintValue = function (raw) {
+    var t = String(raw === null || raw === undefined ? '' : raw).trim();
+    if (t.length < 6) return null;
+    return 'v1:' + t.length + ':' + fnv1a(t, 0x811c9dc5) + fnv1a(t, 0x050c5d1f);
   };
   var isInteractive = function (el) {
     if (!el || el.nodeType !== 1) return false;
@@ -123,6 +334,13 @@ const RECORDER_JS: &str = r#"(function () {
       cur = cur.parentElement;
     }
     return (start && start.nodeType === 1) ? start : null;
+  };
+  var nearestElement = function (node) {
+    var cur = node;
+    while (cur && cur.nodeType !== 1) {
+      cur = cur.parentElement || cur.parentNode;
+    }
+    return (cur && cur.nodeType === 1) ? cur : null;
   };
   var labelFor = function (el) {
     if (el.labels && el.labels.length > 0) {
@@ -235,25 +453,125 @@ const RECORDER_JS: &str = r#"(function () {
     }
     return false;
   };
-  var isSensitiveInput = function (el) {
+  var isPasswordOrHidden = function (el) {
+    if (!el || !el.tagName) return false;
+    if (el.tagName.toLowerCase() !== 'input') return false;
     var ty = String(el.type || '').toLowerCase();
-    if (ty === 'password') return true;
+    var attrTy = String(el.getAttribute('type') || '').toLowerCase();
+    return ty === 'password' || ty === 'hidden' || attrTy === 'password' || attrTy === 'hidden';
+  };
+  var isSensitiveElement = function (el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (isPasswordOrHidden(el)) return true;
     var ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
     if (ac.indexOf('password') >= 0 || ac.indexOf('one-time-code') >= 0 || ac.indexOf('cc-') >= 0) return true;
-    var hint = String(el.name || '') + ' ' + String(el.id || '') + ' ' + String(el.getAttribute('aria-label') || '') + ' ' + labelFor(el);
+    var hint = String(el.getAttribute('name') || '') + ' ' +
+      String(el.id || '') + ' ' +
+      String(el.getAttribute('data-testid') || '') + ' ' +
+      String(el.getAttribute('aria-label') || '') + ' ' +
+      labelFor(el);
     if (/password|passwd|passcode|secret|token/i.test(hint)) return true;
     return hasSensitiveToken(hint);
+  };
+  var readableValueOf = function (el) {
+    if (!el || el.nodeType !== 1) return '';
+    if (isPasswordOrHidden(el)) return '';
+    var tag = el.tagName ? el.tagName.toLowerCase() : '';
+    if (tag === 'input' || tag === 'textarea') {
+      return String(el.value === undefined || el.value === null ? '' : el.value).trim();
+    }
+    return norm(el.innerText || el.textContent || '');
+  };
+  var hintForElement = function (el) {
+    if (!el || el.nodeType !== 1) return null;
+    var h = norm(
+      el.getAttribute('data-testid') ||
+      el.id ||
+      el.getAttribute('name') ||
+      el.getAttribute('aria-label') ||
+      labelFor(el) ||
+      ''
+    );
+    return h || null;
+  };
+  var nowTs = function () {
+    if (window.performance && typeof window.performance.now === 'function' && typeof window.performance.timeOrigin === 'number') {
+      return window.performance.timeOrigin + window.performance.now();
+    }
+    return Date.now();
   };
   var emit = function (payload) {
     try {
       if (typeof window.__da_record === 'function') {
+        payload.ts = nowTs();
         window.__da_record(JSON.stringify(payload));
       }
     } catch (e) {}
   };
 
+  var pickerActive = false;
+  var pickerBadge = null;
+  var pickerBox = null;
+  var clearPickerOverlay = function () {
+    pickerActive = false;
+    if (pickerBadge && pickerBadge.parentNode) pickerBadge.parentNode.removeChild(pickerBadge);
+    if (pickerBox && pickerBox.parentNode) pickerBox.parentNode.removeChild(pickerBox);
+    pickerBadge = null;
+    pickerBox = null;
+  };
+  var showPickerOverlay = function () {
+    pickerActive = true;
+    var root = document.body || document.documentElement;
+    if (!root) return;
+    if (!pickerBadge) {
+      pickerBadge = document.createElement('div');
+      pickerBadge.id = '__da_record_picker_badge';
+      pickerBadge.textContent = 'DA Extract: click element to save (Esc / Alt+Shift+E to cancel)';
+      pickerBadge.style.cssText = 'position:fixed;top:8px;right:8px;z-index:2147483647;background:#1d4ed8;color:#fff;font:12px/1.4 sans-serif;padding:6px 10px;border-radius:6px;pointer-events:none;box-shadow:0 2px 8px rgba(0,0,0,0.25);';
+      root.appendChild(pickerBadge);
+    }
+    if (!pickerBox) {
+      pickerBox = document.createElement('div');
+      pickerBox.id = '__da_record_picker_hl';
+      pickerBox.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;z-index:2147483646;border:2px solid #2563eb;background:rgba(37,99,235,0.12);pointer-events:none;display:none;box-sizing:border-box;';
+      root.appendChild(pickerBox);
+    }
+  };
+
+  document.addEventListener('mousemove', function (ev) {
+    if (!pickerActive || !pickerBox) return;
+    var el = nearestElement(ev.target);
+    if (!el || el === pickerBadge || el === pickerBox) return;
+    var rect = el.getBoundingClientRect();
+    pickerBox.style.display = 'block';
+    pickerBox.style.left = rect.left + 'px';
+    pickerBox.style.top = rect.top + 'px';
+    pickerBox.style.width = rect.width + 'px';
+    pickerBox.style.height = rect.height + 'px';
+  }, true);
+
   document.addEventListener('click', function (ev) {
     if (!ev.isTrusted) return;
+    if (pickerActive) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+      var target = nearestElement(ev.target);
+      clearPickerOverlay();
+      if (!target) return;
+      var sens = isSensitiveElement(target);
+      var rawVal = readableValueOf(target);
+      emit({
+        kind: 'read',
+        locator: extractLocator(target),
+        var_name: hintForElement(target),
+        field: 'text',
+        value: sens ? null : (rawVal || null),
+        value_hash: fingerprintValue(rawVal),
+        sensitive: sens
+      });
+      return;
+    }
     var el = nearestInteractive(ev.target);
     if (!el) return;
     var tag = el.tagName ? el.tagName.toLowerCase() : '';
@@ -277,12 +595,14 @@ const RECORDER_JS: &str = r#"(function () {
     } else if (tag !== 'textarea' && !el.isContentEditable) {
       return;
     }
-    var sens = isSensitiveInput(el);
+    var sens = isSensitiveElement(el);
     var hint = norm(el.getAttribute('name') || el.id || el.getAttribute('aria-label') || labelFor(el) || '');
+    var rawVal = el.isContentEditable ? String(el.innerText || '') : String(el.value || '');
     emit({
       kind: 'fill',
       locator: extractLocator(el),
-      value: sens ? '' : (el.isContentEditable ? String(el.innerText || '') : String(el.value || '')),
+      value: sens ? '' : rawVal,
+      value_hash: fingerprintValue(rawVal),
       sensitive: sens,
       secret_hint: hint || null
     });
@@ -304,8 +624,82 @@ const RECORDER_JS: &str = r#"(function () {
     }
   }, true);
 
+  document.addEventListener('copy', function (ev) {
+    if (!ev.isTrusted) return;
+    var sourceEl = null;
+    var copied = '';
+    var active = document.activeElement;
+    if (active && active.nodeType === 1) {
+      var activeTag = active.tagName ? active.tagName.toLowerCase() : '';
+      if ((activeTag === 'input' || activeTag === 'textarea') && !isPasswordOrHidden(active)) {
+        var start = typeof active.selectionStart === 'number' ? active.selectionStart : 0;
+        var end = typeof active.selectionEnd === 'number' ? active.selectionEnd : 0;
+        if (end > start) {
+          sourceEl = active;
+          copied = String(active.value || '').slice(start, end).trim();
+        }
+      }
+    }
+    if (!copied && window.getSelection) {
+      var sel = window.getSelection();
+      if (sel && !sel.isCollapsed) {
+        copied = norm(sel.toString());
+        sourceEl = nearestElement(sel.anchorNode) || nearestElement(ev.target);
+      }
+    }
+    if (!copied) {
+      var fallback = nearestElement(ev.target);
+      if (fallback && !isPasswordOrHidden(fallback)) {
+        sourceEl = fallback;
+        copied = readableValueOf(fallback);
+      }
+    }
+    if (!sourceEl || isPasswordOrHidden(sourceEl) || copied.length < 6) return;
+    var sens = isSensitiveElement(sourceEl);
+    emit({
+      kind: 'copy',
+      locator: extractLocator(sourceEl),
+      value: sens ? null : copied,
+      value_hash: fingerprintValue(copied),
+      hint: hintForElement(sourceEl),
+      sensitive: sens
+    });
+  }, true);
+
   document.addEventListener('keydown', function (ev) {
     if (!ev.isTrusted) return;
+    var keyLower = String(ev.key || '').toLowerCase();
+    if (ev.altKey && ev.shiftKey && (ev.code === 'KeyE' || keyLower === 'e')) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (pickerActive) {
+        clearPickerOverlay();
+      } else {
+        showPickerOverlay();
+      }
+      return;
+    }
+    if (ev.altKey && ev.shiftKey && (ev.code === 'KeyU' || keyLower === 'u')) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (pickerActive) clearPickerOverlay();
+      var href = String(window.location && window.location.href ? window.location.href : '');
+      emit({
+        kind: 'read',
+        var_name: 'page_url',
+        field: 'url',
+        value: href || null,
+        value_hash: fingerprintValue(href),
+        sensitive: false
+      });
+      return;
+    }
+    if (pickerActive && ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      clearPickerOverlay();
+      return;
+    }
     if (ev.key === 'Enter' || ev.key === 'Escape') {
       var tag = ev.target && ev.target.tagName ? ev.target.tagName.toLowerCase() : '';
       if (ev.key === 'Enter' && (tag === 'button' || tag === 'a')) return;
@@ -314,76 +708,556 @@ const RECORDER_JS: &str = r#"(function () {
   }, true);
 })();"#;
 
-/// Launches or attaches to Chrome/Edge, records real DOM interactions over CDP,
-/// and exports a coalesced, secret-safe, `da lint`-clean YAML case.
-pub fn record_browser(options: &BrowserRecordOptions) -> Result<RecordResult, String> {
-    if options.url.trim().is_empty() {
-        return Err("`--url` is required for browser recording".to_string());
-    }
-    if options.connect.is_some() && options.profile.is_some() {
-        return Err("`--connect` cannot be combined with `--profile`".to_string());
-    }
-
-    let launch_deadline = Deadline::after(resolve_launch_timeout());
-    let mut launched: Option<Launched> = None;
-    let ws_url = if let Some(connect_raw) = options.connect.as_deref() {
-        let target = ConnectTarget::parse(connect_raw)?;
-        let endpoint = target.resolve()?;
-        endpoint.websocket_url(CONNECT_TIMEOUT)?
-    } else {
-        let browser = Launched::launch_with_mode_and_profile(
-            options.headless,
-            options.width,
-            options.height,
-            launch_deadline,
-            false,
-            options.profile.as_deref(),
-        )?;
-        let url = browser.websocket_url().to_string();
-        launched = Some(browser);
-        url
-    };
-
-    let outcome = record_browser_on_ws(&ws_url, options, launched.is_some());
-
-    if let Some(browser) = launched
-        && !options.keep_open
-    {
-        let _ = browser.shutdown();
-    }
-
-    outcome
+/// One sanitized network request/response entry written to `--capture-network`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapturedNetworkEntry {
+    pub timestamp_ms: u64,
+    pub context: String,
+    pub target_id: String,
+    pub method: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub request_headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub response_headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_data: Option<String>,
 }
 
-fn record_browser_on_ws(
-    ws_url: &str,
-    options: &BrowserRecordOptions,
-    owns_browser: bool,
-) -> Result<RecordResult, String> {
-    let setup_deadline = Deadline::after(Duration::from_secs(15));
-    let mut conn = Connection::connect(ws_url, setup_deadline)
-        .map_err(|err| format!("could not connect to Chrome DevTools WebSocket: {err}"))?;
+struct NetworkCaptureWriter {
+    path: PathBuf,
+    writer: BufWriter<File>,
+    secrets: Secrets,
+    count: usize,
+}
 
-    let created = conn
-        .call(
-            "Target.createTarget",
-            json!({ "url": "about:blank" }),
+impl NetworkCaptureWriter {
+    fn create(path: PathBuf, secrets: Secrets) -> Result<Self, String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|err| {
+                format!(
+                    "could not create directory for `--capture-network` `{}`: {err}",
+                    parent.display()
+                )
+            })?;
+        }
+        let file = File::create(&path).map_err(|err| {
+            format!(
+                "could not open `--capture-network` output `{}`: {err}",
+                path.display()
+            )
+        })?;
+        Ok(Self {
+            path,
+            writer: BufWriter::new(file),
+            secrets,
+            count: 0,
+        })
+    }
+
+    fn write_entry(&mut self, mut entry: CapturedNetworkEntry) -> Result<(), String> {
+        sanitize_network_entry(&mut entry, &self.secrets);
+        let value = serde_json::to_value(&entry)
+            .map_err(|err| format!("could not serialize network capture entry: {err}"))?;
+        let redacted = self.secrets.redact_json(&value);
+        let line = serde_json::to_string(&redacted)
+            .map_err(|err| format!("could not format network capture JSONL: {err}"))?;
+        writeln!(self.writer, "{line}").map_err(|err| {
+            format!(
+                "could not write to `--capture-network` `{}`: {err}",
+                self.path.display()
+            )
+        })?;
+        self.count += 1;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(PathBuf, usize), String> {
+        self.writer.flush().map_err(|err| {
+            format!(
+                "could not flush `--capture-network` `{}`: {err}",
+                self.path.display()
+            )
+        })?;
+        Ok((self.path, self.count))
+    }
+}
+
+fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "cookie" | "set-cookie" | "authorization" | "proxy-authorization"
+    ) || lower.contains("cookie")
+        || lower.contains("auth")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower.contains("session")
+}
+
+fn is_sensitive_param_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    if [
+        "password",
+        "passwd",
+        "passcode",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "api-key",
+        "private_key",
+        "authorization",
+        "cookie",
+        "session_id",
+        "sessionid",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return true;
+    }
+    identifier_tokens(key)
+        .iter()
+        .any(|tok| matches!(tok.as_str(), "pwd" | "pin" | "otp" | "cvv" | "cvc" | "auth"))
+}
+
+fn sanitize_headers(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut clean = BTreeMap::new();
+    for (k, v) in raw {
+        if !is_sensitive_header_name(k) {
+            clean.insert(k.clone(), v.clone());
+        }
+    }
+    clean
+}
+
+fn parse_cdp_headers(value: Option<&Value>) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::new();
+    if let Some(obj) = value.and_then(Value::as_object) {
+        for (k, v) in obj {
+            if is_sensitive_header_name(k) {
+                continue;
+            }
+            let rendered = match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            headers.insert(k.clone(), rendered);
+        }
+    }
+    headers
+}
+
+fn redact_query_pairs(query: &str) -> String {
+    query
+        .split('&')
+        .map(|pair| {
+            if let Some((k, _v)) = pair.split_once('=')
+                && is_sensitive_param_key(k)
+            {
+                return format!("{k}={SECRET_MARKER}");
+            }
+            pair.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn redact_sensitive_url_query(url: &str) -> String {
+    let Some((before_q, after_q)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let (query, fragment) = match after_q.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (after_q, None),
+    };
+    let redacted_q = redact_query_pairs(query);
+    match fragment {
+        Some(f) => format!("{before_q}?{redacted_q}#{f}"),
+        None => format!("{before_q}?{redacted_q}"),
+    }
+}
+
+fn redact_json_sensitive_keys(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if is_sensitive_param_key(k) {
+                    *v = Value::String(SECRET_MARKER.to_string());
+                } else {
+                    redact_json_sensitive_keys(v);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                redact_json_sensitive_keys(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn truncate_utf8(raw: &str, max_bytes: usize) -> &str {
+    if raw.len() <= max_bytes {
+        return raw;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    &raw[..end]
+}
+
+fn redact_sensitive_post_data(raw: &str) -> String {
+    let bounded = truncate_utf8(raw, MAX_CAPTURED_POST_DATA_BYTES);
+    let trimmed = bounded.trim();
+    if bounded.contains("Content-Disposition:") {
+        return "[multipart/form-data omitted]".to_string();
+    }
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(mut parsed) = serde_json::from_str::<Value>(trimmed)
+    {
+        redact_json_sensitive_keys(&mut parsed);
+        if let Ok(serialized) = serde_json::to_string(&parsed) {
+            return serialized;
+        }
+    }
+    if bounded.contains('=') && !bounded.contains('\n') {
+        return redact_query_pairs(bounded);
+    }
+    bounded.to_string()
+}
+
+/// Strips credential headers (`Cookie`, `Set-Cookie`, `Authorization`,
+/// `Proxy-Authorization`, token/secret/auth headers), redacts sensitive query
+/// and body fields, and applies [`Secrets`] redaction across the entry.
+pub(crate) fn sanitize_network_entry(entry: &mut CapturedNetworkEntry, secrets: &Secrets) {
+    entry.request_headers = sanitize_headers(&entry.request_headers);
+    entry.response_headers = sanitize_headers(&entry.response_headers);
+    entry.url = secrets.redact(&redact_sensitive_url_query(&entry.url));
+    if let Some(body) = entry.post_data.as_deref() {
+        entry.post_data = Some(secrets.redact(&redact_sensitive_post_data(body)));
+    }
+    for v in entry.request_headers.values_mut() {
+        *v = secrets.redact(v);
+    }
+    for v in entry.response_headers.values_mut() {
+        *v = secrets.redact(v);
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn now_epoch_ms_f64() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
+}
+
+struct RecordedTab {
+    target_id: String,
+    session_id: String,
+    url: String,
+    title: String,
+    last_nav_url: String,
+    awaiting_initial_nav: bool,
+    created_at: Instant,
+    last_user_action: Option<Instant>,
+}
+
+struct RecordedContext {
+    name: String,
+    spec: ContextRecordSpec,
+    launched: Option<Box<Launched>>,
+    conn: Connection,
+    browser_context_id: Option<String>,
+    tabs: Vec<RecordedTab>,
+    active_tab_id: String,
+    pending_network: BTreeMap<(String, String), CapturedNetworkEntry>,
+    closed: bool,
+    cleaned_up: bool,
+}
+
+impl RecordedContext {
+    fn open(
+        spec: ContextRecordSpec,
+        options: &BrowserRecordOptions,
+        enable_network: bool,
+    ) -> Result<Self, String> {
+        let launch_deadline = Deadline::after(resolve_launch_timeout());
+        let mut launched: Option<Box<Launched>> = None;
+        let ws_url = if let Some(connect_raw) = spec.connect.as_deref() {
+            let target = ConnectTarget::parse(connect_raw)?;
+            let endpoint = target.resolve()?;
+            endpoint.websocket_url(CONNECT_TIMEOUT)?
+        } else {
+            let browser = Launched::launch_with_mode_and_profile(
+                options.headless,
+                options.width,
+                options.height,
+                launch_deadline,
+                false,
+                spec.profile.as_deref(),
+            )?;
+            let url = browser.websocket_url().to_string();
+            launched = Some(Box::new(browser));
+            url
+        };
+
+        match Self::attach_initial(spec, &ws_url, launched.take(), enable_network) {
+            Ok(ctx) => Ok(ctx),
+            Err((err, leftover_browser)) => {
+                if let Some(browser) = leftover_browser {
+                    let _ = browser.shutdown();
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn attach_initial(
+        spec: ContextRecordSpec,
+        ws_url: &str,
+        launched: Option<Box<Launched>>,
+        enable_network: bool,
+    ) -> Result<Self, (String, Option<Box<Launched>>)> {
+        let setup_deadline = Deadline::after(Duration::from_secs(15));
+        let mut conn = match Connection::connect(ws_url, setup_deadline) {
+            Ok(conn) => conn,
+            Err(err) => {
+                return Err((
+                    format!(
+                        "could not connect to Chrome DevTools WebSocket for context `{}`: {err}",
+                        spec.name
+                    ),
+                    launched,
+                ));
+            }
+        };
+
+        let browser_context_id = if spec.incognito {
+            match conn.call(
+                "Target.createBrowserContext",
+                json!({}),
+                None,
+                setup_deadline,
+            ) {
+                Ok(created_ctx) => match created_ctx
+                    .get("browserContextId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    Some(id) => Some(id.to_string()),
+                    None => {
+                        return Err((
+                            format!(
+                                "Target.createBrowserContext returned no browserContextId for context `{}`",
+                                spec.name
+                            ),
+                            launched,
+                        ));
+                    }
+                },
+                Err(err) => {
+                    return Err((
+                        format!(
+                            "Target.createBrowserContext failed for context `{}`: {err}",
+                            spec.name
+                        ),
+                        launched,
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+
+        let create_params = match &browser_context_id {
+            Some(bc_id) => json!({ "url": "about:blank", "browserContextId": bc_id }),
+            None => json!({ "url": "about:blank" }),
+        };
+        let target_id = match conn.call("Target.createTarget", create_params, None, setup_deadline)
+        {
+            Ok(created) => match created.get("targetId").and_then(Value::as_str) {
+                Some(id) => id.to_string(),
+                None => {
+                    cleanup_failed_open(&mut conn, None, browser_context_id.as_deref());
+                    return Err((
+                        format!(
+                            "Target.createTarget returned no targetId for context `{}`",
+                            spec.name
+                        ),
+                        launched,
+                    ));
+                }
+            },
+            Err(err) => {
+                cleanup_failed_open(&mut conn, None, browser_context_id.as_deref());
+                return Err((
+                    format!(
+                        "Target.createTarget failed for context `{}`: {err}",
+                        spec.name
+                    ),
+                    launched,
+                ));
+            }
+        };
+
+        let session_id =
+            match attach_recorder_tab(&mut conn, &target_id, enable_network, setup_deadline) {
+                Ok(sid) => sid,
+                Err(err) => {
+                    cleanup_failed_open(&mut conn, Some(&target_id), browser_context_id.as_deref());
+                    return Err((err, launched));
+                }
+            };
+
+        let _ = conn.call(
+            "Target.setDiscoverTargets",
+            json!({ "discover": true }),
             None,
             setup_deadline,
-        )
-        .map_err(|err| format!("Target.createTarget failed: {err}"))?;
-    let target_id = created
-        .get("targetId")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Target.createTarget returned no targetId".to_string())?
-        .to_string();
+        );
 
+        if let Err(err) = conn.call(
+            "Page.navigate",
+            json!({ "url": spec.url }),
+            Some(&session_id),
+            setup_deadline,
+        ) {
+            cleanup_failed_open(&mut conn, Some(&target_id), browser_context_id.as_deref());
+            return Err((format!("Page.navigate failed: {err}"), launched));
+        }
+
+        let _ = conn.call(
+            "Runtime.evaluate",
+            json!({ "expression": RECORDER_JS }),
+            Some(&session_id),
+            setup_deadline,
+        );
+
+        let initial_tab = RecordedTab {
+            target_id: target_id.clone(),
+            session_id,
+            url: spec.url.clone(),
+            title: String::new(),
+            last_nav_url: spec.url.clone(),
+            awaiting_initial_nav: true,
+            created_at: Instant::now(),
+            last_user_action: None,
+        };
+
+        Ok(Self {
+            name: spec.name.clone(),
+            spec,
+            launched,
+            conn,
+            browser_context_id,
+            tabs: vec![initial_tab],
+            active_tab_id: target_id,
+            pending_network: BTreeMap::new(),
+            closed: false,
+            cleaned_up: false,
+        })
+    }
+
+    fn tab_index_by_session(&self, session_id: &str) -> Option<usize> {
+        self.tabs.iter().position(|t| t.session_id == session_id)
+    }
+
+    fn owns_target(&self, target_id: &str) -> bool {
+        self.tabs.iter().any(|t| t.target_id == target_id)
+    }
+
+    fn flush_pending_network(&mut self, writer: &mut NetworkCaptureWriter) {
+        let pending = std::mem::take(&mut self.pending_network);
+        for (_, entry) in pending {
+            let _ = writer.write_entry(entry);
+        }
+    }
+
+    fn cleanup(&mut self, keep_open: bool) {
+        if self.cleaned_up {
+            return;
+        }
+        self.cleaned_up = true;
+        if keep_open {
+            return;
+        }
+        if let Some(browser) = self.launched.take() {
+            let _ = browser.shutdown();
+            return;
+        }
+        // Connected external browser: close only recorder-owned tabs and
+        // dispose any recorder-created incognito BrowserContext; never send
+        // `Browser.close`.
+        let close_deadline = Deadline::after(Duration::from_secs(2));
+        for tab in &self.tabs {
+            let _ = self.conn.call(
+                "Target.closeTarget",
+                json!({ "targetId": tab.target_id }),
+                None,
+                close_deadline,
+            );
+        }
+        if let Some(bc_id) = self.browser_context_id.take() {
+            let _ = self.conn.call(
+                "Target.disposeBrowserContext",
+                json!({ "browserContextId": bc_id }),
+                None,
+                close_deadline,
+            );
+        }
+    }
+}
+
+fn cleanup_failed_open(
+    conn: &mut Connection,
+    target_id: Option<&str>,
+    browser_context_id: Option<&str>,
+) {
+    let dl = Deadline::after(Duration::from_secs(2));
+    if let Some(tid) = target_id {
+        let _ = conn.call("Target.closeTarget", json!({ "targetId": tid }), None, dl);
+    }
+    if let Some(bc_id) = browser_context_id {
+        let _ = conn.call(
+            "Target.disposeBrowserContext",
+            json!({ "browserContextId": bc_id }),
+            None,
+            dl,
+        );
+    }
+}
+
+fn attach_recorder_tab(
+    conn: &mut Connection,
+    target_id: &str,
+    enable_network: bool,
+    deadline: Deadline,
+) -> Result<String, String> {
     let attached = conn
         .call(
             "Target.attachToTarget",
             json!({ "targetId": target_id, "flatten": true }),
             None,
-            setup_deadline,
+            deadline,
         )
         .map_err(|err| format!("Target.attachToTarget failed: {err}"))?;
     let session_id = attached
@@ -392,63 +1266,261 @@ fn record_browser_on_ws(
         .ok_or_else(|| "Target.attachToTarget returned no sessionId".to_string())?
         .to_string();
 
-    conn.call("Page.enable", json!({}), Some(&session_id), setup_deadline)
+    conn.call("Page.enable", json!({}), Some(&session_id), deadline)
         .map_err(|err| format!("Page.enable failed: {err}"))?;
-    conn.call(
-        "Runtime.enable",
-        json!({}),
-        Some(&session_id),
-        setup_deadline,
-    )
-    .map_err(|err| format!("Runtime.enable failed: {err}"))?;
-    let _ = conn.call(
-        "Target.setDiscoverTargets",
-        json!({ "discover": true }),
-        None,
-        setup_deadline,
-    );
+    conn.call("Runtime.enable", json!({}), Some(&session_id), deadline)
+        .map_err(|err| format!("Runtime.enable failed: {err}"))?;
+    if enable_network {
+        conn.call("Network.enable", json!({}), Some(&session_id), deadline)
+            .map_err(|err| format!("Network.enable failed: {err}"))?;
+    }
     conn.call(
         "Runtime.addBinding",
         json!({ "name": "__da_record" }),
         Some(&session_id),
-        setup_deadline,
+        deadline,
     )
     .map_err(|err| format!("Runtime.addBinding failed: {err}"))?;
     conn.call(
         "Page.addScriptToEvaluateOnNewDocument",
         json!({ "source": RECORDER_JS }),
         Some(&session_id),
-        setup_deadline,
+        deadline,
     )
     .map_err(|err| format!("Page.addScriptToEvaluateOnNewDocument failed: {err}"))?;
+    Ok(session_id)
+}
 
-    conn.call(
-        "Page.navigate",
-        json!({ "url": options.url }),
-        Some(&session_id),
-        setup_deadline,
-    )
-    .map_err(|err| format!("Page.navigate failed: {err}"))?;
+/// Coordinates all live browser contexts and owned tabs during a `da record` run.
+struct RecordedTargetRegistry {
+    contexts: Vec<RecordedContext>,
+    multi_context: bool,
+    active_context: Option<String>,
+    keep_open: bool,
+}
 
-    let _ = conn.call(
-        "Runtime.evaluate",
-        json!({ "expression": RECORDER_JS }),
-        Some(&session_id),
-        setup_deadline,
-    );
+impl RecordedTargetRegistry {
+    fn open_all(
+        specs: Vec<ContextRecordSpec>,
+        multi_context: bool,
+        options: &BrowserRecordOptions,
+        enable_network: bool,
+    ) -> Result<Self, String> {
+        let mut registry = Self {
+            contexts: Vec::with_capacity(specs.len()),
+            multi_context,
+            active_context: None,
+            keep_open: options.keep_open,
+        };
+        for spec in specs {
+            match RecordedContext::open(spec, options, enable_network) {
+                Ok(ctx) => {
+                    if multi_context {
+                        registry.active_context = Some(ctx.name.clone());
+                    }
+                    registry.contexts.push(ctx);
+                }
+                Err(err) => {
+                    // Always tear down already-opened contexts in reverse order on startup error.
+                    registry.shutdown(false);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(registry)
+    }
 
-    let mut events = vec![RecordedEvent::Open {
-        url: options.url.clone(),
-        connect: options.connect.clone(),
-        profile: options.profile.clone(),
-    }];
+    fn any_owns_target(&self, target_id: &str) -> bool {
+        self.contexts.iter().any(|c| c.owns_target(target_id))
+    }
+
+    fn all_closed(&self) -> bool {
+        self.contexts.iter().all(|c| c.closed || c.tabs.is_empty())
+    }
+
+    fn emit_switch_if_needed(
+        &mut self,
+        ctx_idx: usize,
+        tab_idx: usize,
+        events: &mut Vec<RecordedEvent>,
+    ) {
+        let ctx_name = self.contexts[ctx_idx].name.clone();
+        if self.multi_context && self.active_context.as_deref() != Some(ctx_name.as_str()) {
+            events.push(RecordedEvent::SwitchContext {
+                context: ctx_name.clone(),
+            });
+            self.active_context = Some(ctx_name);
+        }
+        let ctx = &mut self.contexts[ctx_idx];
+        let target_id = ctx.tabs[tab_idx].target_id.clone();
+        if ctx.active_tab_id != target_id {
+            events.push(select_tab_switch_event(&ctx.tabs, tab_idx));
+            ctx.active_tab_id = target_id;
+        }
+    }
+
+    fn flush_all_network(&mut self, writer: &mut NetworkCaptureWriter) {
+        for ctx in &mut self.contexts {
+            ctx.flush_pending_network(writer);
+        }
+    }
+
+    fn shutdown(&mut self, keep_open: bool) {
+        for ctx in self.contexts.iter_mut().rev() {
+            ctx.cleanup(keep_open);
+        }
+    }
+}
+
+impl Drop for RecordedTargetRegistry {
+    fn drop(&mut self) {
+        self.shutdown(self.keep_open);
+    }
+}
+
+fn select_tab_switch_event(tabs: &[RecordedTab], tab_idx: usize) -> RecordedEvent {
+    let tab = &tabs[tab_idx];
+    if let Some(url_hint) = unique_tab_url_hint(tabs, tab_idx) {
+        return RecordedEvent::SwitchTab {
+            url_contains: Some(url_hint),
+            title_contains: None,
+            index: None,
+        };
+    }
+    let title = tab.title.trim();
+    if !title.is_empty()
+        && tabs
+            .iter()
+            .enumerate()
+            .all(|(i, other)| i == tab_idx || !other.title.contains(title))
+    {
+        return RecordedEvent::SwitchTab {
+            url_contains: None,
+            title_contains: Some(title.to_string()),
+            index: None,
+        };
+    }
+    RecordedEvent::SwitchTab {
+        url_contains: None,
+        title_contains: None,
+        index: Some(tab_idx as u64),
+    }
+}
+
+fn unique_tab_url_hint(tabs: &[RecordedTab], tab_idx: usize) -> Option<String> {
+    let url = tabs[tab_idx].url.trim();
+    if url.is_empty() || url == "about:blank" {
+        return None;
+    }
+    // Prefer the path without query parameters so dynamic query tokens do not
+    // make `browser.switch_tab` brittle across runs.
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    let candidate = if let Some(scheme_end) = without_query.find("://") {
+        let after_scheme = &without_query[scheme_end + 3..];
+        match after_scheme.find('/') {
+            Some(slash) if slash + 1 < after_scheme.len() => &after_scheme[slash..],
+            _ => without_query,
+        }
+    } else {
+        without_query
+    };
+    if !candidate.is_empty()
+        && candidate != "/"
+        && tabs
+            .iter()
+            .enumerate()
+            .all(|(i, other)| i == tab_idx || !other.url.contains(candidate))
+    {
+        return Some(candidate.to_string());
+    }
+    if tabs
+        .iter()
+        .enumerate()
+        .all(|(i, other)| i == tab_idx || !other.url.contains(without_query))
+    {
+        return Some(without_query.to_string());
+    }
+    None
+}
+
+/// Launches or attaches to Chrome/Edge (single-context or multi-context),
+/// records real DOM interactions and optional sanitized network traces over CDP,
+/// and exports a coalesced, secret-safe, `da lint`-clean YAML case.
+pub fn record_browser(options: &BrowserRecordOptions) -> Result<RecordResult, String> {
+    let multi_context = !options.contexts.is_empty();
+    let specs = if multi_context {
+        if !options.url.trim().is_empty() || options.connect.is_some() || options.profile.is_some()
+        {
+            return Err(
+                "`--context` cannot be combined with top-level `--url`, `--connect`, or `--profile`"
+                    .to_string(),
+            );
+        }
+        validate_context_specs(&options.contexts)?;
+        options.contexts.clone()
+    } else {
+        if options.url.trim().is_empty() {
+            return Err("`--url` or `--context` is required for browser recording".to_string());
+        }
+        if options.connect.is_some() && options.profile.is_some() {
+            return Err("`--connect` cannot be combined with `--profile`".to_string());
+        }
+        vec![ContextRecordSpec {
+            name: DEFAULT_CONTEXT_NAME.to_string(),
+            url: options.url.clone(),
+            connect: options.connect.clone(),
+            profile: options.profile.clone(),
+            incognito: false,
+        }]
+    };
+
+    // Open `--capture-network` writer fail-closed before launching any browsers.
+    let mut net_writer = match options.capture_network.as_ref() {
+        Some(path) => Some(NetworkCaptureWriter::create(path.clone(), Secrets::new())?),
+        None => None,
+    };
+
+    let mut registry =
+        RecordedTargetRegistry::open_all(specs, multi_context, options, net_writer.is_some())?;
+
+    let mut events: Vec<RecordedEvent> = Vec::new();
+    for ctx in &registry.contexts {
+        events.push(RecordedEvent::Open {
+            url: ctx.spec.url.clone(),
+            connect: ctx.spec.connect.clone(),
+            profile: ctx.spec.profile.clone(),
+            context: if multi_context {
+                Some(ctx.name.clone())
+            } else {
+                None
+            },
+            incognito: ctx.spec.incognito,
+        });
+    }
 
     if !options.quiet {
-        let _ = writeln!(
-            io::stderr(),
-            "Recording browser at {}. Close the tab/browser or press Enter to finish...",
-            options.url
-        );
+        if multi_context {
+            let summary: Vec<String> = registry
+                .contexts
+                .iter()
+                .map(|c| {
+                    let mode = if c.spec.incognito { " (incognito)" } else { "" };
+                    format!("{}{mode}={}", c.name, c.spec.url)
+                })
+                .collect();
+            let _ = writeln!(
+                io::stderr(),
+                "Recording {} browser contexts [{}]. Use Alt+Shift+E to extract text, Alt+Shift+U to capture URL. Press Enter or close tabs to finish...",
+                registry.contexts.len(),
+                summary.join(", ")
+            );
+        } else {
+            let _ = writeln!(
+                io::stderr(),
+                "Recording browser at {}. Use Alt+Shift+E to extract text, Alt+Shift+U to capture URL. Close the tab/browser or press Enter to finish...",
+                options.url
+            );
+        }
     }
 
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -466,9 +1538,29 @@ fn record_browser_on_ws(
     let started = Instant::now();
     let max_duration = options.timeout_ms.map(Duration::from_millis);
     let mut captured_interactions = 0usize;
-    let mut last_nav_url = options.url.clone();
-    let mut awaiting_initial_nav = true;
-    let mut last_user_action: Option<Instant> = None;
+
+    enum TickAction {
+        Interaction {
+            session_id: String,
+            event: Box<RecordedEvent>,
+        },
+        FrameNavigated {
+            session_id: String,
+            url: String,
+        },
+    }
+
+    struct TickItem {
+        ctx_idx: usize,
+        sort_ts: f64,
+        seq: usize,
+        action: TickAction,
+    }
+
+    enum DeferredClose {
+        TargetDestroyed { ctx_idx: usize, target_id: String },
+        Detached { ctx_idx: usize, session_id: String },
+    }
 
     loop {
         if stop_flag.load(Ordering::SeqCst) {
@@ -484,120 +1576,436 @@ fn record_browser_on_ws(
         {
             break;
         }
-
-        match conn.poll_messages() {
-            Ok(()) => {}
-            Err(CdpError::Transport(_) | CdpError::Aborted { .. }) => break,
-            Err(_) => {}
+        if registry.all_closed() {
+            break;
         }
 
-        let messages = conn.take_messages();
-        let mut target_closed = false;
-        for msg in messages {
-            let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
-            let msg_session = msg.get("sessionId").and_then(Value::as_str);
-            match method {
-                "Runtime.bindingCalled" if msg_session == Some(session_id.as_str()) => {
-                    let params = msg.get("params");
-                    let name = params
-                        .and_then(|p| p.get("name"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if name == "__da_record"
-                        && let Some(payload_str) = params
-                            .and_then(|p| p.get("payload"))
+        // 1. Drain all contexts first so cross-context interactions arriving in
+        //    the same poll tick are ordered by their true event timestamp rather
+        //    than by context index (`0..ctx_count`).
+        let mut tick_items: Vec<TickItem> = Vec::new();
+        let mut deferred_closes: Vec<DeferredClose> = Vec::new();
+        let mut seq = 0usize;
+
+        let ctx_count = registry.contexts.len();
+        for ctx_idx in 0..ctx_count {
+            if registry.contexts[ctx_idx].closed {
+                continue;
+            }
+            let poll_res = registry.contexts[ctx_idx].conn.poll_messages();
+            if matches!(
+                poll_res,
+                Err(CdpError::Transport(_) | CdpError::Aborted { .. })
+            ) {
+                registry.contexts[ctx_idx].closed = true;
+                continue;
+            }
+            let messages = registry.contexts[ctx_idx].conn.take_messages();
+            for msg in messages {
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                let msg_session = msg.get("sessionId").and_then(Value::as_str);
+                match method {
+                    "Target.targetCreated" => {
+                        let Some(info) = msg.get("params").and_then(|p| p.get("targetInfo")) else {
+                            continue;
+                        };
+                        if info.get("type").and_then(Value::as_str) != Some("page") {
+                            continue;
+                        }
+                        let Some(new_tid) = info.get("targetId").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let Some(opener_id) = info.get("openerId").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        if !registry.contexts[ctx_idx].owns_target(opener_id)
+                            || registry.any_owns_target(new_tid)
+                        {
+                            continue;
+                        }
+                        if let Some(expected_bc) =
+                            registry.contexts[ctx_idx].browser_context_id.as_deref()
+                            && info.get("browserContextId").and_then(Value::as_str)
+                                != Some(expected_bc)
+                        {
+                            continue;
+                        }
+                        let new_url = info
+                            .get("url")
                             .and_then(Value::as_str)
-                        && let Some(ev) = parse_js_event(payload_str)
-                    {
-                        if matches!(
-                            ev,
-                            RecordedEvent::Click { .. }
-                                | RecordedEvent::Press { .. }
-                                | RecordedEvent::Select { .. }
+                            .unwrap_or("")
+                            .to_string();
+                        let new_title = info
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let attach_dl = Deadline::after(Duration::from_secs(5));
+                        if let Ok(new_sid) = attach_recorder_tab(
+                            &mut registry.contexts[ctx_idx].conn,
+                            new_tid,
+                            net_writer.is_some(),
+                            attach_dl,
                         ) {
-                            last_user_action = Some(Instant::now());
-                        }
-                        captured_interactions += 1;
-                        if !options.quiet {
-                            let _ = writeln!(
-                                io::stderr(),
-                                "  [{}] recorded {}",
-                                captured_interactions,
-                                describe_event(&ev)
+                            let _ = registry.contexts[ctx_idx].conn.call(
+                                "Runtime.evaluate",
+                                json!({ "expression": RECORDER_JS }),
+                                Some(&new_sid),
+                                attach_dl,
                             );
+                            registry.contexts[ctx_idx].tabs.push(RecordedTab {
+                                target_id: new_tid.to_string(),
+                                session_id: new_sid,
+                                url: new_url.clone(),
+                                title: new_title,
+                                last_nav_url: new_url,
+                                awaiting_initial_nav: true,
+                                created_at: Instant::now(),
+                                last_user_action: Some(Instant::now()),
+                            });
                         }
-                        events.push(ev);
+                    }
+                    "Target.targetInfoChanged" => {
+                        if let Some(info) = msg.get("params").and_then(|p| p.get("targetInfo"))
+                            && let Some(tid) = info.get("targetId").and_then(Value::as_str)
+                            && let Some(tab) = registry.contexts[ctx_idx]
+                                .tabs
+                                .iter_mut()
+                                .find(|t| t.target_id == tid)
+                        {
+                            if let Some(u) = info.get("url").and_then(Value::as_str)
+                                && !u.is_empty()
+                            {
+                                tab.url = u.to_string();
+                            }
+                            if let Some(t) = info.get("title").and_then(Value::as_str) {
+                                tab.title = t.to_string();
+                            }
+                        }
+                    }
+                    "Runtime.bindingCalled" => {
+                        let Some(sid) = msg_session else { continue };
+                        let params = msg.get("params");
+                        let name = params
+                            .and_then(|p| p.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if name == "__da_record"
+                            && let Some(payload_str) = params
+                                .and_then(|p| p.get("payload"))
+                                .and_then(Value::as_str)
+                            && let Some((ev, ts)) = parse_js_event(payload_str)
+                        {
+                            tick_items.push(TickItem {
+                                ctx_idx,
+                                sort_ts: ts.unwrap_or_else(now_epoch_ms_f64),
+                                seq,
+                                action: TickAction::Interaction {
+                                    session_id: sid.to_string(),
+                                    event: Box::new(ev),
+                                },
+                            });
+                            seq += 1;
+                        }
+                    }
+                    "Page.frameNavigated" => {
+                        let Some(sid) = msg_session else { continue };
+                        let frame = msg.get("params").and_then(|p| p.get("frame"));
+                        let is_main = frame
+                            .and_then(|f| f.get("parentId"))
+                            .is_none_or(Value::is_null);
+                        if is_main
+                            && let Some(nav_url) =
+                                frame.and_then(|f| f.get("url")).and_then(Value::as_str)
+                            && !nav_url.is_empty()
+                            && nav_url != "about:blank"
+                        {
+                            tick_items.push(TickItem {
+                                ctx_idx,
+                                sort_ts: now_epoch_ms_f64(),
+                                seq,
+                                action: TickAction::FrameNavigated {
+                                    session_id: sid.to_string(),
+                                    url: nav_url.to_string(),
+                                },
+                            });
+                            seq += 1;
+                        }
+                    }
+                    "Target.targetDestroyed" => {
+                        if let Some(destroyed) = msg
+                            .get("params")
+                            .and_then(|p| p.get("targetId"))
+                            .and_then(Value::as_str)
+                        {
+                            deferred_closes.push(DeferredClose::TargetDestroyed {
+                                ctx_idx,
+                                target_id: destroyed.to_string(),
+                            });
+                        }
+                    }
+                    "Target.detachedFromTarget" => {
+                        if let Some(detached) = msg
+                            .get("params")
+                            .and_then(|p| p.get("sessionId"))
+                            .and_then(Value::as_str)
+                        {
+                            deferred_closes.push(DeferredClose::Detached {
+                                ctx_idx,
+                                session_id: detached.to_string(),
+                            });
+                        }
+                    }
+                    "Network.requestWillBeSent" => {
+                        if net_writer.is_none() {
+                            continue;
+                        }
+                        let Some(sid) = msg_session else { continue };
+                        let Some(tab_idx) = registry.contexts[ctx_idx].tab_index_by_session(sid)
+                        else {
+                            continue;
+                        };
+                        let Some(params) = msg.get("params") else {
+                            continue;
+                        };
+                        let Some(req_id) = params.get("requestId").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let Some(req) = params.get("request") else {
+                            continue;
+                        };
+                        let method_str = req
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .unwrap_or("GET")
+                            .to_string();
+                        let url_str = req
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        if url_str.is_empty() || url_str.starts_with("data:") {
+                            continue;
+                        }
+                        let resource_type = params
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let request_headers = parse_cdp_headers(req.get("headers"));
+                        let post_data = req
+                            .get("postData")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let ctx = &mut registry.contexts[ctx_idx];
+                        if ctx.pending_network.len() >= MAX_PENDING_NETWORK_ENTRIES
+                            && let Some(oldest_key) = ctx.pending_network.keys().next().cloned()
+                            && let Some(evicted) = ctx.pending_network.remove(&oldest_key)
+                            && let Some(w) = net_writer.as_mut()
+                        {
+                            let _ = w.write_entry(evicted);
+                        }
+                        ctx.pending_network.insert(
+                            (sid.to_string(), req_id.to_string()),
+                            CapturedNetworkEntry {
+                                timestamp_ms: now_epoch_ms(),
+                                context: ctx.name.clone(),
+                                target_id: ctx.tabs[tab_idx].target_id.clone(),
+                                method: method_str,
+                                url: url_str,
+                                resource_type,
+                                status: None,
+                                mime_type: None,
+                                request_headers,
+                                response_headers: BTreeMap::new(),
+                                post_data,
+                            },
+                        );
+                    }
+                    "Network.responseReceived" => {
+                        let Some(writer) = net_writer.as_mut() else {
+                            continue;
+                        };
+                        let Some(sid) = msg_session else { continue };
+                        let Some(params) = msg.get("params") else {
+                            continue;
+                        };
+                        let Some(req_id) = params.get("requestId").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        if let Some(mut entry) = registry.contexts[ctx_idx]
+                            .pending_network
+                            .remove(&(sid.to_string(), req_id.to_string()))
+                        {
+                            if let Some(resp) = params.get("response") {
+                                entry.status = resp.get("status").and_then(Value::as_u64);
+                                entry.mime_type = resp
+                                    .get("mimeType")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string);
+                                entry.response_headers = parse_cdp_headers(resp.get("headers"));
+                            }
+                            let _ = writer.write_entry(entry);
+                        }
+                    }
+                    "Network.loadingFailed" => {
+                        let Some(writer) = net_writer.as_mut() else {
+                            continue;
+                        };
+                        let Some(sid) = msg_session else { continue };
+                        let Some(req_id) = msg
+                            .get("params")
+                            .and_then(|p| p.get("requestId"))
+                            .and_then(Value::as_str)
+                        else {
+                            continue;
+                        };
+                        if let Some(entry) = registry.contexts[ctx_idx]
+                            .pending_network
+                            .remove(&(sid.to_string(), req_id.to_string()))
+                        {
+                            let _ = writer.write_entry(entry);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 2. Process all interactive/navigation events in true chronological order.
+        tick_items.sort_by(|a, b| {
+            a.sort_ts
+                .total_cmp(&b.sort_ts)
+                .then_with(|| a.seq.cmp(&b.seq))
+        });
+        for item in tick_items {
+            match item.action {
+                TickAction::Interaction { session_id, event } => {
+                    let event = *event;
+                    let Some(tab_idx) =
+                        registry.contexts[item.ctx_idx].tab_index_by_session(&session_id)
+                    else {
+                        continue;
+                    };
+                    registry.emit_switch_if_needed(item.ctx_idx, tab_idx, &mut events);
+                    if matches!(
+                        event,
+                        RecordedEvent::Click { .. }
+                            | RecordedEvent::Press { .. }
+                            | RecordedEvent::Select { .. }
+                    ) {
+                        registry.contexts[item.ctx_idx].tabs[tab_idx].last_user_action =
+                            Some(Instant::now());
+                    }
+                    captured_interactions += 1;
+                    if !options.quiet {
+                        let prefix = if multi_context {
+                            format!("[{}] ", registry.contexts[item.ctx_idx].name)
+                        } else {
+                            String::new()
+                        };
+                        let _ = writeln!(
+                            io::stderr(),
+                            "  [{}] {prefix}recorded {}",
+                            captured_interactions,
+                            describe_event(&event)
+                        );
+                    }
+                    events.push(event);
+                    if let Some(max) = options.max_events
+                        && captured_interactions >= max
+                    {
+                        break;
                     }
                 }
-                "Page.frameNavigated" if msg_session == Some(session_id.as_str()) => {
-                    let frame = msg.get("params").and_then(|p| p.get("frame"));
-                    let is_main = frame
-                        .and_then(|f| f.get("parentId"))
-                        .is_none_or(Value::is_null);
-                    if is_main
-                        && let Some(nav_url) =
-                            frame.and_then(|f| f.get("url")).and_then(Value::as_str)
-                        && !nav_url.is_empty()
-                        && nav_url != "about:blank"
-                    {
-                        if awaiting_initial_nav
-                            && (urls_canonically_equal(&last_nav_url, nav_url)
-                                || started.elapsed() < Duration::from_secs(3))
+                TickAction::FrameNavigated { session_id, url } => {
+                    let Some(tab_idx) =
+                        registry.contexts[item.ctx_idx].tab_index_by_session(&session_id)
+                    else {
+                        continue;
+                    };
+                    let should_emit = {
+                        let tab = &mut registry.contexts[item.ctx_idx].tabs[tab_idx];
+                        tab.url = url.clone();
+                        if tab.awaiting_initial_nav
+                            && (urls_canonically_equal(&tab.last_nav_url, &url)
+                                || tab.created_at.elapsed() < Duration::from_secs(3))
                         {
-                            awaiting_initial_nav = false;
-                            last_nav_url = nav_url.to_string();
-                        } else if urls_canonically_equal(&last_nav_url, nav_url) {
-                            // Ignore duplicate canonical navigations.
-                        } else if last_user_action
+                            tab.awaiting_initial_nav = false;
+                            tab.last_nav_url = url.clone();
+                            false
+                        } else if urls_canonically_equal(&tab.last_nav_url, &url) {
+                            false
+                        } else if tab
+                            .last_user_action
                             .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
                         {
                             // Navigation resulted from a recorded click/submit/key press;
                             // emitting `browser.open` would abort POSTs or replay extra GETs.
-                            last_nav_url = nav_url.to_string();
+                            tab.last_nav_url = url.clone();
+                            false
                         } else {
-                            last_nav_url = nav_url.to_string();
-                            events.push(RecordedEvent::Navigate {
-                                url: nav_url.to_string(),
-                            });
+                            tab.last_nav_url = url.clone();
+                            true
                         }
+                    };
+                    if should_emit {
+                        registry.emit_switch_if_needed(item.ctx_idx, tab_idx, &mut events);
+                        let nav_ctx = if multi_context {
+                            Some(registry.contexts[item.ctx_idx].name.clone())
+                        } else {
+                            None
+                        };
+                        events.push(RecordedEvent::Navigate {
+                            url,
+                            context: nav_ctx,
+                        });
                     }
                 }
-                "Target.targetDestroyed" => {
-                    let destroyed = msg
-                        .get("params")
-                        .and_then(|p| p.get("targetId"))
-                        .and_then(Value::as_str);
-                    if destroyed == Some(target_id.as_str()) {
-                        target_closed = true;
-                    }
-                }
-                "Target.detachedFromTarget" => {
-                    let detached = msg
-                        .get("params")
-                        .and_then(|p| p.get("sessionId"))
-                        .and_then(Value::as_str);
-                    if detached == Some(session_id.as_str()) {
-                        target_closed = true;
-                    }
-                }
-                _ => {}
             }
         }
-        if target_closed {
+
+        // 3. Apply tab closes/detaches after draining events emitted just prior to close.
+        for close in deferred_closes {
+            match close {
+                DeferredClose::TargetDestroyed { ctx_idx, target_id } => {
+                    let ctx = &mut registry.contexts[ctx_idx];
+                    ctx.tabs.retain(|t| t.target_id != target_id);
+                    if ctx.tabs.is_empty() {
+                        ctx.closed = true;
+                    } else if ctx.active_tab_id == target_id {
+                        ctx.active_tab_id = ctx.tabs[0].target_id.clone();
+                    }
+                }
+                DeferredClose::Detached {
+                    ctx_idx,
+                    session_id,
+                } => {
+                    let ctx = &mut registry.contexts[ctx_idx];
+                    ctx.tabs.retain(|t| t.session_id != session_id);
+                    if ctx.tabs.is_empty() {
+                        ctx.closed = true;
+                    } else if !ctx.tabs.iter().any(|t| t.target_id == ctx.active_tab_id) {
+                        ctx.active_tab_id = ctx.tabs[0].target_id.clone();
+                    }
+                }
+            }
+        }
+
+        if registry.all_closed() {
             break;
         }
         thread::sleep(POLL_SLEEP);
     }
 
-    if !owns_browser && !options.keep_open {
-        let close_deadline = Deadline::after(Duration::from_secs(2));
-        let _ = conn.call(
-            "Target.closeTarget",
-            json!({ "targetId": target_id }),
-            None,
-            close_deadline,
-        );
-    }
+    let (network_capture_path, captured_requests) = if let Some(mut writer) = net_writer.take() {
+        registry.flush_all_network(&mut writer);
+        let (path, count) = writer.finish()?;
+        (Some(path), count)
+    } else {
+        (None, 0)
+    };
+
+    registry.shutdown(options.keep_open);
 
     let default_name = options
         .out_path
@@ -610,6 +2018,8 @@ fn record_browser_on_ws(
         options.case_name.as_deref().unwrap_or(default_name),
         &events,
     )?;
+    result.network_capture_path = network_capture_path;
+    result.captured_requests = captured_requests;
     if let Some(dest) = options.out_path.as_deref() {
         write_yaml_output(dest, &result.yaml)?;
         result.output_path = Some(dest.to_path_buf());
@@ -617,30 +2027,58 @@ fn record_browser_on_ws(
     Ok(result)
 }
 
-fn parse_js_event(payload: &str) -> Option<RecordedEvent> {
+fn parse_js_event(payload: &str) -> Option<(RecordedEvent, Option<f64>)> {
     let msg: JsRecordedMessage = serde_json::from_str(payload).ok()?;
-    match msg.kind.as_str() {
-        "click" => Some(RecordedEvent::Click {
+    let ts = msg.ts;
+    let ev = match msg.kind.as_str() {
+        "click" => RecordedEvent::Click {
             locator: msg.locator,
             tag: msg.tag,
             input_type: msg.input_type,
-        }),
-        "fill" => Some(RecordedEvent::Fill {
+        },
+        "fill" => RecordedEvent::Fill {
             locator: msg.locator,
             value: msg.value.unwrap_or_default(),
             sensitive: msg.sensitive,
             secret_hint: msg.secret_hint,
-        }),
-        "select" => Some(RecordedEvent::Select {
+            value_hash: msg.value_hash,
+        },
+        "select" => RecordedEvent::Select {
             locator: msg.locator,
             value: msg.value,
             label: msg.label,
-        }),
-        "press" => Some(RecordedEvent::Press {
+        },
+        "press" => RecordedEvent::Press {
             key: msg.key.unwrap_or_default(),
-        }),
-        _ => None,
-    }
+        },
+        "read" => {
+            let field = msg.field.unwrap_or_else(|| "text".to_string());
+            let locator = if field.eq_ignore_ascii_case("url") {
+                None
+            } else {
+                Some(msg.locator)
+            };
+            RecordedEvent::Read {
+                locator,
+                var_name: msg.var_name,
+                field: Some(field),
+                attribute: msg.attribute,
+                value: msg.value,
+                value_hash: msg.value_hash,
+                sensitive: msg.sensitive,
+            }
+        }
+        "copy" => RecordedEvent::Copy {
+            locator: msg.locator,
+            value: msg.value,
+            value_hash: msg.value_hash,
+            attribute: msg.attribute,
+            hint: msg.hint,
+            sensitive: msg.sensitive,
+        },
+        _ => return None,
+    };
+    Some((ev, ts))
 }
 
 fn describe_event(ev: &RecordedEvent) -> String {
@@ -677,6 +2115,23 @@ fn describe_event(ev: &RecordedEvent) -> String {
             label.as_deref().or(value.as_deref()).unwrap_or("")
         ),
         RecordedEvent::Press { key } => format!("press {key}"),
+        RecordedEvent::Read {
+            var_name, field, ..
+        } => format!(
+            "extract {} ({})",
+            var_name.as_deref().unwrap_or("captured"),
+            field.as_deref().unwrap_or("text")
+        ),
+        RecordedEvent::Copy { locator, .. } => format!(
+            "copy {}",
+            locator
+                .testid
+                .as_deref()
+                .or(locator.css.as_deref())
+                .unwrap_or("<selection>")
+        ),
+        RecordedEvent::SwitchContext { context } => format!("switch_context {context}"),
+        RecordedEvent::SwitchTab { .. } => "switch_tab".to_string(),
         _ => "event".to_string(),
     }
 }
@@ -799,6 +2254,39 @@ mod tests {
         .expect("mouseReleased");
     }
 
+    fn dispatch_alt_shift_key(conn: &mut Connection, sid: &str, key: &str, code: &str, vkey: i64) {
+        let dl = Deadline::after(Duration::from_secs(5));
+        // CDP modifiers bitmask: Alt = 1, Shift = 8 -> Alt+Shift = 9.
+        conn.call(
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "rawKeyDown",
+                "modifiers": 9,
+                "key": key,
+                "code": code,
+                "windowsVirtualKeyCode": vkey,
+                "nativeVirtualKeyCode": vkey
+            }),
+            Some(sid),
+            dl,
+        )
+        .expect("alt+shift rawKeyDown");
+        conn.call(
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "keyUp",
+                "modifiers": 9,
+                "key": key,
+                "code": code,
+                "windowsVirtualKeyCode": vkey,
+                "nativeVirtualKeyCode": vkey
+            }),
+            Some(sid),
+            dl,
+        )
+        .expect("alt+shift keyUp");
+    }
+
     fn wait_for_recorder_ready(
         driver: &mut Connection,
         url_match: &str,
@@ -853,6 +2341,116 @@ mod tests {
             thread::sleep(Duration::from_millis(50));
         }
         panic!("recorder tab did not load `{url_match}` with `{require_element}`");
+    }
+
+    #[test]
+    fn parses_all_context_spec_variants_and_rejects_malformed_or_duplicate_specs() {
+        let incog =
+            parse_context_spec("reg=incognito:https://reg.example/start").expect("incognito spec");
+        assert_eq!(incog.name, "reg");
+        assert!(incog.incognito);
+        assert_eq!(incog.connect, None);
+        assert_eq!(incog.profile, None);
+        assert_eq!(incog.url, "https://reg.example/start");
+
+        let conn_incog =
+            parse_context_spec("reg=connect+incognito:http://127.0.0.1:9222|https://reg.example")
+                .expect("connect+incognito spec");
+        assert!(conn_incog.incognito);
+        assert_eq!(conn_incog.connect.as_deref(), Some("http://127.0.0.1:9222"));
+        assert_eq!(conn_incog.url, "https://reg.example");
+
+        let conn =
+            parse_context_spec("platform_a=connect:http://127.0.0.1:9222|http://127.0.0.1:8080/p")
+                .expect("connect spec");
+        assert!(!conn.incognito);
+        assert_eq!(conn.connect.as_deref(), Some("http://127.0.0.1:9222"));
+
+        let prof =
+            parse_context_spec("work=profile:corp-1|https://corp.example").expect("profile spec");
+        assert!(!prof.incognito);
+        assert_eq!(prof.profile.as_deref(), Some("corp-1"));
+
+        let plain =
+            parse_context_spec("browser_b=http://127.0.0.1:8080/records").expect("plain url spec");
+        assert!(!plain.incognito);
+        assert_eq!(plain.connect, None);
+        assert_eq!(plain.profile, None);
+
+        // Reject malformed specs.
+        assert!(parse_context_spec("missing-equals").is_err());
+        assert!(parse_context_spec("bad name=https://example.test").is_err());
+        assert!(parse_context_spec("a=connect:http://127.0.0.1:9222").is_err());
+        assert!(parse_context_spec("a=connect:http://192.168.1.5:9222|https://x.test").is_err());
+        assert!(parse_context_spec("a=profile:../escape|https://x.test").is_err());
+        assert!(parse_context_spec("a=bogus:https://x.test").is_err());
+
+        // Reject duplicate context names and duplicate profiles.
+        assert!(validate_context_specs(&[incog.clone(), incog]).is_err());
+        let prof2 =
+            parse_context_spec("work2=profile:corp-1|https://corp.example/2").expect("profile 2");
+        assert!(validate_context_specs(&[prof, prof2]).is_err());
+    }
+
+    #[test]
+    fn network_capture_strips_credentials_and_redacts_sensitive_params_and_secrets() {
+        let mut secrets = Secrets::new();
+        secrets.record("TopSecretBearer99");
+        let mut entry = CapturedNetworkEntry {
+            timestamp_ms: 1_700_000_000_000,
+            context: "platform_a".to_string(),
+            target_id: "t-1".to_string(),
+            method: "POST".to_string(),
+            url: "https://api.example/v1/auth?code=AUTH-123&access_token=tok_live_1&hint=TopSecretBearer99#frag".to_string(),
+            resource_type: Some("Fetch".to_string()),
+            status: Some(200),
+            mime_type: Some("application/json".to_string()),
+            request_headers: BTreeMap::from([
+                ("Accept".to_string(), "application/json".to_string()),
+                ("Authorization".to_string(), "Bearer TopSecretBearer99".to_string()),
+                ("Cookie".to_string(), "sid=abc123".to_string()),
+                ("Proxy-Authorization".to_string(), "Basic secret".to_string()),
+                ("X-Api-Key".to_string(), "sk-12345".to_string()),
+                ("X-Csrf-Token".to_string(), "csrf-xyz".to_string()),
+            ]),
+            response_headers: BTreeMap::from([
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("Set-Cookie".to_string(), "session=supersecret; HttpOnly".to_string()),
+            ]),
+            post_data: Some(
+                r#"{"email":"alice@example.com","password":"pw123","nested":{"api_key":"k9","ok":"yes"}}"#
+                    .to_string(),
+            ),
+        };
+        sanitize_network_entry(&mut entry, &secrets);
+
+        assert!(!entry.request_headers.contains_key("Authorization"));
+        assert!(!entry.request_headers.contains_key("Cookie"));
+        assert!(!entry.request_headers.contains_key("Proxy-Authorization"));
+        assert!(!entry.request_headers.contains_key("X-Api-Key"));
+        assert!(!entry.request_headers.contains_key("X-Csrf-Token"));
+        assert_eq!(
+            entry.request_headers.get("Accept").map(String::as_str),
+            Some("application/json")
+        );
+        assert!(!entry.response_headers.contains_key("Set-Cookie"));
+        assert_eq!(
+            entry
+                .response_headers
+                .get("Content-Type")
+                .map(String::as_str),
+            Some("application/json")
+        );
+        assert!(entry.url.contains("code=AUTH-123"), "{}", entry.url);
+        assert!(entry.url.contains("access_token=***"), "{}", entry.url);
+        assert!(!entry.url.contains("tok_live_1"), "{}", entry.url);
+        assert!(!entry.url.contains("TopSecretBearer99"), "{}", entry.url);
+        let body = entry.post_data.as_deref().unwrap_or("");
+        assert!(body.contains("alice@example.com"), "{body}");
+        assert!(!body.contains("pw123"), "{body}");
+        assert!(!body.contains("k9"), "{body}");
+        assert!(body.contains("\"password\":\"***\""), "{body}");
+        assert!(body.contains("\"api_key\":\"***\""), "{body}");
     }
 
     #[test]
@@ -1042,6 +2640,541 @@ mod tests {
         assert!(
             !replayed_post.contains("tos=yes"),
             "replayed POST should keep tos unchecked after two recorded clicks: {replayed_post}"
+        );
+    }
+
+    #[test]
+    fn live_cdp_records_multi_context_incognito_extraction_network_and_replays() {
+        let launched = match Launched::launch_with_mode_and_profile(
+            true,
+            800,
+            600,
+            Deadline::after(resolve_launch_timeout()),
+            false,
+            None,
+        ) {
+            Ok(browser) => browser,
+            Err(err) => {
+                if std::env::var("DA_TEST_BROWSER").as_deref() == Ok("1") {
+                    panic!("Chrome launch failed under DA_TEST_BROWSER=1: {err}");
+                }
+                return;
+            }
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind multi-ctx test server");
+        let port = listener.local_addr().expect("port").port();
+        listener.set_nonblocking(true).expect("nonblocking");
+        let saved_codes = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let codes_clone = Arc::clone(&saved_codes);
+        let stop_clone = Arc::clone(&stop_server);
+
+        thread::spawn(move || {
+            let reg_html = r#"<!doctype html><html><head><title>Reg Window</title></head><body>
+<input id="code-in" data-testid="code-input" type="text" style="position:fixed;left:20px;top:20px;width:220px;height:32px;" />
+<button id="submit-code" data-testid="submit-code" type="button" style="position:fixed;left:20px;top:70px;width:140px;height:36px;" onclick="fetch('/api/record?code=' + encodeURIComponent(document.getElementById('code-in').value), { headers: { 'Authorization': 'Bearer super-secret-hdr', 'X-Api-Key': 'api-key-99' } }).then(() => { document.getElementById('status').textContent = 'saved'; document.getElementById('done-reg').style.display = 'block'; });">Submit Code</button>
+<button id="done-reg" data-testid="done-reg" type="button" style="display:none;position:fixed;left:20px;top:120px;width:140px;height:36px;">Finish</button>
+<div id="status" style="position:fixed;left:20px;top:170px;">idle</div>
+</body></html>"#;
+            let plat_html = r#"<!doctype html><html><head><title>Platform A</title></head><body>
+<button id="gen-btn" data-testid="gen-auth" type="button" style="position:fixed;left:20px;top:20px;width:140px;height:36px;" onclick="document.getElementById('auth-code').textContent = 'AUTH-LIVE-2026';">Generate</button>
+<div id="auth-code" data-testid="auth-code" style="position:fixed;left:20px;top:75px;width:200px;height:32px;background:#eef;">pending</div>
+</body></html>"#;
+
+            while !stop_clone.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = io::BufReader::new(stream.try_clone().expect("clone"));
+                        let mut req_line = String::new();
+                        let _ = reader.read_line(&mut req_line);
+                        loop {
+                            let mut hdr = String::new();
+                            match reader.read_line(&mut hdr) {
+                                Ok(0) => break,
+                                Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+                                Ok(_) => {}
+                                Err(_) => break,
+                            }
+                        }
+                        let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                        let (body, ctype, extra_hdr) = if path.starts_with("/platform") {
+                            (
+                                plat_html,
+                                "text/html; charset=utf-8",
+                                "Set-Cookie: plat_sess=secret_cookie_val; Path=/\r\n",
+                            )
+                        } else if path.starts_with("/api/record") {
+                            if let Some(code) = path.split("code=").nth(1)
+                                && let Ok(mut guard) = codes_clone.lock()
+                            {
+                                guard.push(code.to_string());
+                            }
+                            (
+                                r#"{"ok":true}"#,
+                                "application/json",
+                                "Set-Cookie: api_sess=another_secret; Path=/\r\n",
+                            )
+                        } else {
+                            (reg_html, "text/html; charset=utf-8", "")
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let endpoint = format!("http://127.0.0.1:{}", launched.port());
+        let ws_url = launched.websocket_url().to_string();
+        let reg_url = format!("http://127.0.0.1:{port}/reg");
+        let plat_url = format!("http://127.0.0.1:{port}/platform");
+        let net_file = std::env::temp_dir().join(format!("da-record-net-{}.jsonl", now_epoch_ms()));
+
+        let rec_opts = BrowserRecordOptions {
+            contexts: vec![
+                parse_context_spec(&format!("reg=connect+incognito:{endpoint}|{reg_url}"))
+                    .expect("reg spec"),
+                parse_context_spec(&format!("platform_a=connect:{endpoint}|{plat_url}"))
+                    .expect("plat spec"),
+            ],
+            case_name: Some("Live Multi Context RPA".to_string()),
+            capture_network: Some(net_file.clone()),
+            headless: true,
+            max_events: Some(7),
+            timeout_ms: Some(15_000),
+            quiet: true,
+            ..Default::default()
+        };
+        let handle = thread::spawn(move || record_browser(&rec_opts));
+
+        let mut driver = Connection::connect(&ws_url, Deadline::after(Duration::from_secs(10)))
+            .expect("driver connect");
+        let reg_sid = wait_for_recorder_ready(&mut driver, "/reg", "#code-in");
+        let plat_sid = wait_for_recorder_ready(&mut driver, "/platform", "#gen-btn");
+
+        // 1. In `platform_a` (active): click Generate -> sets #auth-code to AUTH-LIVE-2026.
+        dispatch_trusted_click(&mut driver, &plat_sid, 60.0, 36.0);
+        // 2. Press Alt+Shift+E to enter extraction picker, then click #auth-code to emit `Read`!
+        dispatch_alt_shift_key(&mut driver, &plat_sid, "E", "KeyE", 69);
+        dispatch_trusted_click(&mut driver, &plat_sid, 60.0, 90.0);
+        // 3. Press Alt+Shift+U to capture current page URL (`save: page_url: $.url`).
+        dispatch_alt_shift_key(&mut driver, &plat_sid, "U", "KeyU", 85);
+
+        // 4. Switch user activity to `reg` (incognito): click #code-in, type extracted value, click Submit.
+        dispatch_trusted_click(&mut driver, &reg_sid, 80.0, 36.0);
+        driver
+            .call(
+                "Input.insertText",
+                json!({ "text": "AUTH-LIVE-2026" }),
+                Some(&reg_sid),
+                Deadline::after(Duration::from_secs(5)),
+            )
+            .expect("insertText auth code");
+        dispatch_trusted_click(&mut driver, &reg_sid, 70.0, 86.0);
+        // Wait for async fetch('/api/record') to complete before clicking #done-reg (event #7).
+        let wait_done = Instant::now();
+        while wait_done.elapsed() < Duration::from_secs(5) {
+            let ready = driver
+                .call(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": "document.getElementById('done-reg').style.display === 'block'",
+                        "returnByValue": true
+                    }),
+                    Some(&reg_sid),
+                    Deadline::after(Duration::from_secs(2)),
+                )
+                .ok()
+                .and_then(|v| v.pointer("/result/value").and_then(Value::as_bool))
+                .unwrap_or(false);
+            if ready {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        dispatch_trusted_click(&mut driver, &reg_sid, 70.0, 136.0);
+
+        let result = handle
+            .join()
+            .expect("recorder thread")
+            .expect("multi-context record_browser should succeed");
+
+        assert!(result.yaml.contains("context: \"reg\""), "{}", result.yaml);
+        assert!(result.yaml.contains("incognito: true"), "{}", result.yaml);
+        assert!(
+            result.yaml.contains("context: \"platform_a\""),
+            "{}",
+            result.yaml
+        );
+        assert!(
+            result.yaml.contains("- browser.read:"),
+            "Alt+Shift+E must synthesize browser.read:\n{}",
+            result.yaml
+        );
+        assert!(
+            result.yaml.contains("auth_code: \"$.text\""),
+            "Alt+Shift+E must emit save mapping:\n{}",
+            result.yaml
+        );
+        assert!(
+            result.yaml.contains("page_url: \"$.url\""),
+            "Alt+Shift+U must synthesize URL save:\n{}",
+            result.yaml
+        );
+        assert!(
+            result.yaml.contains("- browser.switch_context:"),
+            "interacting with reg after platform_a must emit browser.switch_context:\n{}",
+            result.yaml
+        );
+        assert!(
+            result.yaml.contains("text: \"${auth_code}\""),
+            "downstream Fill matching extracted auth_code must correlate to ${{auth_code}}:\n{}",
+            result.yaml
+        );
+
+        // Verify `--capture-network` JSONL exists, recorded multi-context entries, and stripped ALL credentials!
+        assert!(
+            result.captured_requests >= 2,
+            "expected captured network requests >= 2, got {}",
+            result.captured_requests
+        );
+        let net_raw = fs::read_to_string(&net_file).expect("read network jsonl");
+        let _ = fs::remove_file(&net_file);
+        assert!(
+            net_raw.contains("\"context\":\"reg\"")
+                && net_raw.contains("\"context\":\"platform_a\""),
+            "network JSONL must tag both contexts:\n{net_raw}"
+        );
+        assert!(
+            !net_raw.contains("super-secret-hdr")
+                && !net_raw.contains("api-key-99")
+                && !net_raw.contains("secret_cookie_val")
+                && !net_raw.contains("another_secret"),
+            "credential headers leaked into network capture JSONL:\n{net_raw}"
+        );
+
+        // Replay the recorded multi-context YAML through the real zero-token `da` runner!
+        let parsed = case::parse(&result.yaml).expect("parse recorded multi-ctx yaml");
+        let loaded = LoadedCase::new(PathBuf::from("recorded-multi-ctx.yaml"), parsed);
+        let mut reg = Registry::new();
+        crate::drivers::register(&mut reg).expect("register drivers");
+        let mut secrets = Secrets::new();
+        let preflight_errors = runner::preflight(std::slice::from_ref(&loaded), &reg, &mut secrets);
+        assert!(
+            preflight_errors.is_empty(),
+            "multi-context recorded YAML failed preflight: {preflight_errors:?}\nyaml:\n{}",
+            result.yaml
+        );
+
+        let bus = EventBus::new();
+        let filters = Filters::default();
+        let outcome = runner::run(
+            std::slice::from_ref(&loaded),
+            &reg,
+            &bus,
+            None,
+            &filters,
+            &mut secrets,
+            1,
+        );
+
+        stop_server.store(true, Ordering::SeqCst);
+        let _ = launched.shutdown();
+
+        match outcome {
+            RunOutcome::Completed(report) => {
+                let summary = report.summary();
+                assert_eq!(
+                    summary.cases_passed, 1,
+                    "replayed multi-context YAML must pass 100%:\nreport: {report:#?}\nyaml:\n{}",
+                    result.yaml
+                );
+                assert_eq!(summary.cases_failed, 0);
+                assert_eq!(summary.cases_errored, 0);
+            }
+            other => panic!("expected Completed replay outcome, got: {other:?}"),
+        }
+
+        let recorded_api_codes = saved_codes.lock().expect("lock saved_codes");
+        assert!(
+            recorded_api_codes
+                .iter()
+                .filter(|c| c.as_str() == "AUTH-LIVE-2026")
+                .count()
+                >= 2,
+            "expected AUTH-LIVE-2026 submitted both during live recording and zero-token replay: {recorded_api_codes:?}"
+        );
+    }
+
+    #[test]
+    fn live_cdp_records_popup_switch_tab_and_copy_to_paste_correlation_and_replays() {
+        let launched = match Launched::launch_with_mode_and_profile(
+            true,
+            800,
+            600,
+            Deadline::after(resolve_launch_timeout()),
+            false,
+            None,
+        ) {
+            Ok(browser) => browser,
+            Err(err) => {
+                if std::env::var("DA_TEST_BROWSER").as_deref() == Ok("1") {
+                    panic!("Chrome launch failed under DA_TEST_BROWSER=1: {err}");
+                }
+                return;
+            }
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind popup test server");
+        let port = listener.local_addr().expect("port").port();
+        listener.set_nonblocking(true).expect("nonblocking");
+        let submitted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let subs_clone = Arc::clone(&submitted);
+        let stop_clone = Arc::clone(&stop_server);
+
+        thread::spawn(move || {
+            let main_html = r#"<!doctype html><html><head><title>Main Page</title></head><body>
+<button id="open-popup" data-testid="open-popup" type="button" style="position:fixed;left:20px;top:20px;width:140px;height:36px;" onclick="window.open('/popup', '_blank');">Open Popup</button>
+<input id="paste-in" data-testid="paste-in" type="text" style="position:fixed;left:20px;top:75px;width:260px;height:32px;" />
+<button id="go-btn" data-testid="go-btn" type="button" style="position:fixed;left:20px;top:125px;width:140px;height:36px;" onclick="fetch('/submit?val=' + encodeURIComponent(document.getElementById('paste-in').value)).then(() => { document.getElementById('done-main').style.display = 'block'; });">Go</button>
+<button id="done-main" data-testid="done-main" type="button" style="display:none;position:fixed;left:20px;top:175px;width:140px;height:36px;">Done</button>
+</body></html>"#;
+            let popup_html = r#"<!doctype html><html><head><title>Auth Popup</title></head><body>
+<input id="copy-src" data-testid="copy-src" type="text" value="COPY-TOKEN-8844" style="position:fixed;left:20px;top:20px;width:240px;height:32px;" />
+</body></html>"#;
+
+            while !stop_clone.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = io::BufReader::new(stream.try_clone().expect("clone"));
+                        let mut req_line = String::new();
+                        let _ = reader.read_line(&mut req_line);
+                        loop {
+                            let mut hdr = String::new();
+                            match reader.read_line(&mut hdr) {
+                                Ok(0) => break,
+                                Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+                                Ok(_) => {}
+                                Err(_) => break,
+                            }
+                        }
+                        let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                        let (body, ctype) = if path.starts_with("/popup") {
+                            (popup_html, "text/html; charset=utf-8")
+                        } else if path.starts_with("/submit") {
+                            if let Some(val) = path.split("val=").nth(1)
+                                && let Ok(mut guard) = subs_clone.lock()
+                            {
+                                guard.push(val.to_string());
+                            }
+                            (r#"{"ok":true}"#, "application/json")
+                        } else {
+                            (main_html, "text/html; charset=utf-8")
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let endpoint = format!("http://127.0.0.1:{}", launched.port());
+        let ws_url = launched.websocket_url().to_string();
+        let main_url = format!("http://127.0.0.1:{port}/main");
+
+        let rec_opts = BrowserRecordOptions {
+            url: main_url.clone(),
+            connect: Some(endpoint),
+            case_name: Some("Live Popup Copy Paste".to_string()),
+            headless: true,
+            max_events: Some(7),
+            timeout_ms: Some(15_000),
+            quiet: true,
+            ..Default::default()
+        };
+        let handle = thread::spawn(move || record_browser(&rec_opts));
+
+        let mut driver = Connection::connect(&ws_url, Deadline::after(Duration::from_secs(10)))
+            .expect("driver connect");
+        let main_sid = wait_for_recorder_ready(&mut driver, "/main", "#open-popup");
+
+        // 1. Click Open Popup -> spawns opener-owned `/popup` tab.
+        dispatch_trusted_click(&mut driver, &main_sid, 70.0, 36.0);
+        let popup_sid = wait_for_recorder_ready(&mut driver, "/popup", "#copy-src");
+
+        // 2. Click #copy-src inside popup, select its full value, and fire a real trusted Copy command!
+        dispatch_trusted_click(&mut driver, &popup_sid, 80.0, 36.0);
+        driver
+            .call(
+                "Runtime.evaluate",
+                json!({ "expression": "document.getElementById('copy-src').select()" }),
+                Some(&popup_sid),
+                Deadline::after(Duration::from_secs(5)),
+            )
+            .expect("select copy-src");
+        driver
+            .call(
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": "rawKeyDown",
+                    "modifiers": 2,
+                    "key": "c",
+                    "code": "KeyC",
+                    "windowsVirtualKeyCode": 67,
+                    "commands": ["copy"]
+                }),
+                Some(&popup_sid),
+                Deadline::after(Duration::from_secs(5)),
+            )
+            .expect("trusted copy keyDown");
+        driver
+            .call(
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": "keyUp",
+                    "modifiers": 2,
+                    "key": "c",
+                    "code": "KeyC",
+                    "windowsVirtualKeyCode": 67
+                }),
+                Some(&popup_sid),
+                Deadline::after(Duration::from_secs(5)),
+            )
+            .expect("trusted copy keyUp");
+
+        // 3. Back on `/main` tab: click #paste-in, insert the copied string, click Go, then click Done.
+        dispatch_trusted_click(&mut driver, &main_sid, 80.0, 90.0);
+        driver
+            .call(
+                "Input.insertText",
+                json!({ "text": "COPY-TOKEN-8844" }),
+                Some(&main_sid),
+                Deadline::after(Duration::from_secs(5)),
+            )
+            .expect("insert copied text");
+        dispatch_trusted_click(&mut driver, &main_sid, 70.0, 140.0);
+        let wait_done = Instant::now();
+        while wait_done.elapsed() < Duration::from_secs(5) {
+            let ready = driver
+                .call(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": "document.getElementById('done-main').style.display === 'block'",
+                        "returnByValue": true
+                    }),
+                    Some(&main_sid),
+                    Deadline::after(Duration::from_secs(2)),
+                )
+                .ok()
+                .and_then(|v| v.pointer("/result/value").and_then(Value::as_bool))
+                .unwrap_or(false);
+            if ready {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        dispatch_trusted_click(&mut driver, &main_sid, 70.0, 190.0);
+
+        let result = handle
+            .join()
+            .expect("recorder thread")
+            .expect("popup copy-paste record_browser should succeed");
+
+        assert!(
+            result.yaml.contains("- browser.switch_tab:"),
+            "popup tab interaction must synthesize browser.switch_tab:\n{}",
+            result.yaml
+        );
+        assert!(
+            result.yaml.contains("url_contains: \"/popup\""),
+            "popup switch_tab must target /popup:\n{}",
+            result.yaml
+        );
+        assert!(
+            result.yaml.contains("- browser.read:") && result.yaml.contains("copy_src: \"$.text\""),
+            "copied value pasted downstream must promote into browser.read + save:\n{}",
+            result.yaml
+        );
+        assert!(
+            result.yaml.contains("text: \"${copy_src}\""),
+            "pasted input must reference ${{copy_src}}:\n{}",
+            result.yaml
+        );
+        assert!(
+            !result.yaml.contains("COPY-TOKEN-8844"),
+            "copied literal must be replaced by ${{copy_src}}:\n{}",
+            result.yaml
+        );
+
+        // Replay zero-token on real headless Chrome!
+        let parsed = case::parse(&result.yaml).expect("parse popup copy-paste yaml");
+        let loaded = LoadedCase::new(PathBuf::from("recorded-popup-copy.yaml"), parsed);
+        let mut reg = Registry::new();
+        crate::drivers::register(&mut reg).expect("register drivers");
+        let mut secrets = Secrets::new();
+        let preflight_errors = runner::preflight(std::slice::from_ref(&loaded), &reg, &mut secrets);
+        assert!(
+            preflight_errors.is_empty(),
+            "popup copy-paste YAML failed preflight: {preflight_errors:?}\nyaml:\n{}",
+            result.yaml
+        );
+
+        let bus = EventBus::new();
+        let filters = Filters::default();
+        let outcome = runner::run(
+            std::slice::from_ref(&loaded),
+            &reg,
+            &bus,
+            None,
+            &filters,
+            &mut secrets,
+            1,
+        );
+
+        stop_server.store(true, Ordering::SeqCst);
+        let _ = launched.shutdown();
+
+        match outcome {
+            RunOutcome::Completed(report) => {
+                let summary = report.summary();
+                assert_eq!(
+                    summary.cases_passed, 1,
+                    "replayed popup copy-paste YAML must pass 100%:\nreport: {report:#?}\nyaml:\n{}",
+                    result.yaml
+                );
+            }
+            other => panic!("expected Completed replay outcome, got: {other:?}"),
+        }
+
+        let vals = submitted.lock().expect("lock submitted");
+        assert!(
+            vals.iter()
+                .filter(|v| v.as_str() == "COPY-TOKEN-8844")
+                .count()
+                >= 2,
+            "expected COPY-TOKEN-8844 submitted during both live recording and zero-token replay: {vals:?}"
         );
     }
 }

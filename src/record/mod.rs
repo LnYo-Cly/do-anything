@@ -72,6 +72,65 @@ pub struct RecordedDesktopLocator {
     pub nth: Option<u64>,
 }
 
+const MIN_CORRELATION_LEN: usize = 6;
+const MAX_CONTEXT_NAME_LEN: usize = 64;
+const DEFAULT_CONTEXT_NAME: &str = "default";
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+/// Validates a named recording browser context (`^[A-Za-z0-9_-]+$`, max 64 chars).
+pub(crate) fn validate_record_context_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("browser context name must not be empty".to_string());
+    }
+    if trimmed.len() > MAX_CONTEXT_NAME_LEN {
+        return Err(format!(
+            "browser context name `{trimmed}` exceeds {MAX_CONTEXT_NAME_LEN} characters"
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!(
+            "browser context name `{trimmed}` must contain only ASCII letters, digits, `_`, or `-`"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn fnv1a_utf16(text: &str, seed: u32) -> String {
+    let mut hash = seed;
+    for unit in text.encode_utf16() {
+        hash ^= u32::from(unit);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    format!("{hash:08x}")
+}
+
+/// Computes a deterministic non-reversible fingerprint over UTF-16 code units
+/// matching `RECORDER_JS`'s `fingerprintValue` helper. Returns `None` for
+/// short values (`< 6` UTF-16 code units) so trivial words never correlate.
+pub(crate) fn fingerprint_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let utf16_len = trimmed.encode_utf16().count();
+    if utf16_len < MIN_CORRELATION_LEN {
+        return None;
+    }
+    Some(format!(
+        "v1:{utf16_len}:{}{}",
+        fnv1a_utf16(trimmed, 0x811c_9dc5),
+        fnv1a_utf16(trimmed, 0x050c_5d1f),
+    ))
+}
+
 /// One normalized interaction event captured by browser, desktop, or JSONL stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -82,9 +141,26 @@ pub enum RecordedEvent {
         connect: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        incognito: bool,
+    },
+    SwitchContext {
+        context: String,
+    },
+    SwitchTab {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url_contains: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title_contains: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u64>,
     },
     Navigate {
         url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<String>,
     },
     Click {
         locator: RecordedLocator,
@@ -100,6 +176,8 @@ pub enum RecordedEvent {
         sensitive: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         secret_hint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value_hash: Option<String>,
     },
     Select {
         locator: RecordedLocator,
@@ -110,6 +188,35 @@ pub enum RecordedEvent {
     },
     Press {
         key: String,
+    },
+    Read {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locator: Option<RecordedLocator>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        var_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attribute: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value_hash: Option<String>,
+        #[serde(default)]
+        sensitive: bool,
+    },
+    Copy {
+        locator: RecordedLocator,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attribute: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
+        #[serde(default)]
+        sensitive: bool,
     },
     DesktopLaunch {
         command: String,
@@ -158,6 +265,8 @@ pub enum RecordedEvent {
 pub struct SynthesizedStep {
     pub action: String,
     pub args: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub save: BTreeMap<String, String>,
 }
 
 /// Summary returned by [`synthesize_recording`] and the CLI recorder entry points.
@@ -170,6 +279,10 @@ pub struct RecordResult {
     pub required_env_vars: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_capture_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub captured_requests: usize,
 }
 
 impl RecordedLocator {
@@ -307,23 +420,63 @@ impl RecordedDesktopLocator {
 /// Collapses noisy recorded events into a minimal deterministic sequence.
 pub fn coalesce_events(events: &[RecordedEvent]) -> Vec<RecordedEvent> {
     let mut out: Vec<RecordedEvent> = Vec::new();
-    let mut last_url: Option<String> = None;
+    let mut last_url_by_context: BTreeMap<String, String> = BTreeMap::new();
+    let mut active_context = DEFAULT_CONTEXT_NAME.to_string();
+    let mut committed_context = DEFAULT_CONTEXT_NAME.to_string();
 
     for event in events {
         match event {
-            RecordedEvent::Open { url, .. } => {
-                last_url = Some(url.clone());
+            RecordedEvent::Open { url, context, .. } => {
+                let ctx_name = non_empty(context)
+                    .unwrap_or(DEFAULT_CONTEXT_NAME)
+                    .to_string();
+                active_context = ctx_name.clone();
+                committed_context = ctx_name.clone();
+                last_url_by_context.insert(ctx_name, url.clone());
                 out.push(event.clone());
             }
-            RecordedEvent::Navigate { url } => {
+            RecordedEvent::SwitchContext { context } => {
+                let trimmed = context.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(RecordedEvent::SwitchContext { context: prev }) = out.last() {
+                    if prev == trimmed {
+                        continue;
+                    }
+                    let _ = out.pop();
+                    if committed_context == trimmed {
+                        active_context = trimmed.to_string();
+                        continue;
+                    }
+                } else if active_context == trimmed {
+                    continue;
+                }
+                active_context = trimmed.to_string();
+                out.push(RecordedEvent::SwitchContext {
+                    context: trimmed.to_string(),
+                });
+            }
+            RecordedEvent::SwitchTab { .. } => {
+                if out.last() == Some(event) {
+                    continue;
+                }
+                last_url_by_context.remove(&active_context);
+                committed_context = active_context.clone();
+                out.push(event.clone());
+            }
+            RecordedEvent::Navigate { url, context } => {
+                let ctx_name = non_empty(context).unwrap_or(&active_context).to_string();
                 if url == "about:blank"
-                    || last_url
-                        .as_deref()
+                    || last_url_by_context
+                        .get(&ctx_name)
                         .is_some_and(|prev| urls_canonically_equal(prev, url))
                 {
                     continue;
                 }
-                last_url = Some(url.clone());
+                active_context = ctx_name.clone();
+                committed_context = ctx_name.clone();
+                last_url_by_context.insert(ctx_name, url.clone());
                 out.push(event.clone());
             }
             RecordedEvent::Fill {
@@ -331,6 +484,7 @@ pub fn coalesce_events(events: &[RecordedEvent]) -> Vec<RecordedEvent> {
                 value,
                 sensitive,
                 secret_hint,
+                value_hash,
             } => {
                 let key = locator.identity_key();
                 if let Some(prev) = out.last_mut() {
@@ -340,12 +494,14 @@ pub fn coalesce_events(events: &[RecordedEvent]) -> Vec<RecordedEvent> {
                             value: prev_val,
                             sensitive: prev_sens,
                             secret_hint: prev_hint,
+                            value_hash: prev_hash,
                         } if !key.is_empty() && prev_loc.identity_key() == key => {
                             *prev_val = value.clone();
                             *prev_sens = *prev_sens || *sensitive;
                             if prev_hint.is_none() && secret_hint.is_some() {
                                 *prev_hint = secret_hint.clone();
                             }
+                            *prev_hash = value_hash.clone();
                             continue;
                         }
                         RecordedEvent::Click {
@@ -356,6 +512,7 @@ pub fn coalesce_events(events: &[RecordedEvent]) -> Vec<RecordedEvent> {
                         _ => {}
                     }
                 }
+                committed_context = active_context.clone();
                 out.push(event.clone());
             }
             RecordedEvent::Select { locator, .. } => {
@@ -376,6 +533,7 @@ pub fn coalesce_events(events: &[RecordedEvent]) -> Vec<RecordedEvent> {
                 {
                     let _ = out.pop();
                 }
+                committed_context = active_context.clone();
                 out.push(event.clone());
             }
             RecordedEvent::Click {
@@ -398,6 +556,20 @@ pub fn coalesce_events(events: &[RecordedEvent]) -> Vec<RecordedEvent> {
                 {
                     continue;
                 }
+                committed_context = active_context.clone();
+                out.push(event.clone());
+            }
+            RecordedEvent::Copy { locator, .. } => {
+                let key = locator.identity_key();
+                if let Some(RecordedEvent::Copy {
+                    locator: prev_loc, ..
+                }) = out.last()
+                    && !key.is_empty()
+                    && prev_loc.identity_key() == key
+                {
+                    let _ = out.pop();
+                }
+                committed_context = active_context.clone();
                 out.push(event.clone());
             }
             RecordedEvent::DesktopType { locator, .. } => {
@@ -408,9 +580,13 @@ pub fn coalesce_events(events: &[RecordedEvent]) -> Vec<RecordedEvent> {
                 {
                     let _ = out.pop();
                 }
+                committed_context = active_context.clone();
                 out.push(event.clone());
             }
-            _ => out.push(event.clone()),
+            _ => {
+                committed_context = active_context.clone();
+                out.push(event.clone());
+            }
         }
     }
     out
@@ -456,6 +632,237 @@ impl SecretEnvAllocator {
     }
 }
 
+struct VarNameAllocator {
+    used: BTreeSet<String>,
+    auto_counter: usize,
+}
+
+impl VarNameAllocator {
+    fn new() -> Self {
+        Self {
+            used: BTreeSet::new(),
+            auto_counter: 0,
+        }
+    }
+
+    fn allocate(&mut self, preferred: Option<&str>) -> String {
+        let base = preferred
+            .map(sanitize_var_ident)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                self.auto_counter += 1;
+                format!("captured_{}", self.auto_counter)
+            });
+        let mut candidate = base.clone();
+        let mut suffix = 2usize;
+        while !self.used.insert(candidate.clone()) {
+            candidate = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        candidate
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct OpenedContextMeta {
+    connect: Option<String>,
+    profile: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct AvailableVar {
+    var_name: String,
+    value: Option<String>,
+    value_hash: Option<String>,
+    sensitive: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PendingCopy {
+    insert_step_idx: usize,
+    locator: RecordedLocator,
+    value: Option<String>,
+    value_hash: Option<String>,
+    attribute: Option<String>,
+    hint: Option<String>,
+    sensitive: bool,
+    promoted_var: Option<String>,
+}
+
+fn infer_var_hint(locator: &RecordedLocator, explicit: Option<&str>) -> Option<String> {
+    if let Some(name) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(name.to_string());
+    }
+    if let Some(tid) = non_empty(&locator.testid) {
+        return Some(tid.to_string());
+    }
+    if let Some(css) = non_empty(&locator.css)
+        && let Some(id) = css.strip_prefix('#')
+        && !looks_like_generated_id(css)
+    {
+        return Some(id.to_string());
+    }
+    if let Some(name) = non_empty(&locator.name)
+        && name.len() <= 32
+    {
+        return Some(name.to_string());
+    }
+    None
+}
+
+fn promote_pending_copy(
+    pending_copies: &mut [PendingCopy],
+    idx: usize,
+    steps: &mut Vec<SynthesizedStep>,
+    vars: &mut VarNameAllocator,
+    available_vars: &mut Vec<AvailableVar>,
+) -> Option<String> {
+    if let Some(existing) = pending_copies[idx].promoted_var.clone() {
+        return Some(existing);
+    }
+    let mut args = pending_copies[idx].locator.to_browser_args(false).ok()?;
+    let save_expr = if let Some(attr) = non_empty(&pending_copies[idx].attribute) {
+        args.insert("attribute".to_string(), json!(attr));
+        "$.value".to_string()
+    } else {
+        "$.text".to_string()
+    };
+    let hint = infer_var_hint(
+        &pending_copies[idx].locator,
+        pending_copies[idx].hint.as_deref(),
+    );
+    let var_name = vars.allocate(hint.as_deref());
+    let mut save = BTreeMap::new();
+    save.insert(var_name.clone(), save_expr);
+    let insert_at = pending_copies[idx].insert_step_idx.min(steps.len());
+    steps.insert(
+        insert_at,
+        SynthesizedStep {
+            action: "browser.read".to_string(),
+            args,
+            save,
+        },
+    );
+    for copy in pending_copies.iter_mut() {
+        if copy.insert_step_idx >= insert_at {
+            copy.insert_step_idx += 1;
+        }
+    }
+    pending_copies[idx].promoted_var = Some(var_name.clone());
+    available_vars.push(AvailableVar {
+        var_name: var_name.clone(),
+        value: pending_copies[idx].value.clone(),
+        value_hash: pending_copies[idx].value_hash.clone(),
+        sensitive: pending_copies[idx].sensitive,
+    });
+    Some(var_name)
+}
+
+fn correlate_exact_value(
+    raw_value: &str,
+    raw_hash: Option<&str>,
+    available_vars: &mut Vec<AvailableVar>,
+    pending_copies: &mut [PendingCopy],
+    steps: &mut Vec<SynthesizedStep>,
+    vars: &mut VarNameAllocator,
+) -> Option<String> {
+    let trimmed = raw_value.trim();
+    if trimmed.contains("${") {
+        return None;
+    }
+    let computed_hash = raw_hash
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| fingerprint_value(trimmed));
+    let can_match_text = trimmed.encode_utf16().count() >= MIN_CORRELATION_LEN;
+
+    if !can_match_text && computed_hash.is_none() {
+        return None;
+    }
+
+    for av in available_vars.iter().rev() {
+        let hash_hit = computed_hash
+            .as_deref()
+            .is_some_and(|h| av.value_hash.as_deref() == Some(h));
+        let text_hit = can_match_text
+            && !av.sensitive
+            && av.value.as_deref().is_some_and(|v| v.trim() == trimmed);
+        if hash_hit || text_hit {
+            return Some(av.var_name.clone());
+        }
+    }
+
+    for idx in (0..pending_copies.len()).rev() {
+        let copy = &pending_copies[idx];
+        let hash_hit = computed_hash
+            .as_deref()
+            .is_some_and(|h| copy.value_hash.as_deref() == Some(h));
+        let text_hit = can_match_text
+            && !copy.sensitive
+            && copy.value.as_deref().is_some_and(|v| v.trim() == trimmed);
+        if hash_hit || text_hit {
+            return promote_pending_copy(pending_copies, idx, steps, vars, available_vars);
+        }
+    }
+    None
+}
+
+fn correlate_url_value(
+    raw_url: &str,
+    available_vars: &mut Vec<AvailableVar>,
+    pending_copies: &mut [PendingCopy],
+    steps: &mut Vec<SynthesizedStep>,
+    vars: &mut VarNameAllocator,
+) -> String {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.contains("${") {
+        return raw_url.to_string();
+    }
+    // 1. Exact full-URL match (works for both plaintext and fingerprint-matched URLs).
+    if let Some(var_name) =
+        correlate_exact_value(trimmed, None, available_vars, pending_copies, steps, vars)
+    {
+        return format!("${{{var_name}}}");
+    }
+
+    // 2. Substring match for non-sensitive captured tokens/codes embedded inside a URL
+    //    (for example `https://example.test/verify?code=AUTH-XYZ-99` -> `...?code=${auth_code}`).
+    for av in available_vars.iter().rev() {
+        if av.sensitive {
+            continue;
+        }
+        if let Some(needle) = av.value.as_deref().map(str::trim)
+            && needle.encode_utf16().count() >= MIN_CORRELATION_LEN
+            && !needle.contains("${")
+            && trimmed.contains(needle)
+        {
+            return trimmed.replace(needle, &format!("${{{}}}", av.var_name));
+        }
+    }
+
+    for idx in (0..pending_copies.len()).rev() {
+        if pending_copies[idx].sensitive {
+            continue;
+        }
+        let needle_opt = pending_copies[idx]
+            .value
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| n.encode_utf16().count() >= MIN_CORRELATION_LEN && !n.contains("${"))
+            .map(str::to_string);
+        if let Some(needle) = needle_opt
+            && trimmed.contains(&needle)
+            && let Some(var_name) =
+                promote_pending_copy(pending_copies, idx, steps, vars, available_vars)
+        {
+            return trimmed.replace(&needle, &format!("${{{var_name}}}"));
+        }
+    }
+
+    raw_url.to_string()
+}
+
 /// Converts raw recorded events into coalesced, secret-safe, `parse_case`-verified YAML.
 pub fn synthesize_recording(
     case_name: &str,
@@ -468,7 +875,12 @@ pub fn synthesize_recording(
     };
     let coalesced = coalesce_events(events);
     let mut secrets = SecretEnvAllocator::new();
+    let mut vars = VarNameAllocator::new();
     let mut steps: Vec<SynthesizedStep> = Vec::new();
+    let mut available_vars: Vec<AvailableVar> = Vec::new();
+    let mut pending_copies: Vec<PendingCopy> = Vec::new();
+    let mut opened_contexts: BTreeMap<String, OpenedContextMeta> = BTreeMap::new();
+    let mut active_context: Option<String> = None;
 
     for event in &coalesced {
         match event {
@@ -476,25 +888,126 @@ pub fn synthesize_recording(
                 url,
                 connect,
                 profile,
+                context,
+                incognito,
             } => {
-                let mut args = Map::new();
-                args.insert("url".to_string(), json!(url));
-                if let Some(connect) = non_empty(connect) {
-                    args.insert("connect".to_string(), json!(connect));
-                } else if let Some(profile) = non_empty(profile) {
-                    args.insert("profile".to_string(), json!(profile));
+                if *incognito && non_empty(profile).is_some() {
+                    return Err(
+                        "recorded `open` event cannot combine `incognito: true` with `profile`"
+                            .to_string(),
+                    );
                 }
+                let validated_ctx = match non_empty(context) {
+                    Some(name) => Some(validate_record_context_name(name)?),
+                    None => None,
+                };
+                let ctx_key = validated_ctx
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_CONTEXT_NAME.to_string());
+                let resolved_url = correlate_url_value(
+                    url,
+                    &mut available_vars,
+                    &mut pending_copies,
+                    &mut steps,
+                    &mut vars,
+                );
+                let mut args = Map::new();
+                if let Some(ctx_name) = &validated_ctx {
+                    args.insert("context".to_string(), json!(ctx_name));
+                }
+                if *incognito {
+                    args.insert("incognito".to_string(), json!(true));
+                }
+                args.insert("url".to_string(), json!(resolved_url));
+                let connect_val = non_empty(connect).map(str::to_string);
+                let profile_val = non_empty(profile).map(str::to_string);
+                if let Some(connect_str) = &connect_val {
+                    args.insert("connect".to_string(), json!(connect_str));
+                } else if let Some(profile_str) = &profile_val {
+                    args.insert("profile".to_string(), json!(profile_str));
+                }
+                opened_contexts.insert(
+                    ctx_key,
+                    OpenedContextMeta {
+                        connect: connect_val,
+                        profile: profile_val,
+                    },
+                );
+                active_context = validated_ctx;
                 steps.push(SynthesizedStep {
                     action: "browser.open".to_string(),
                     args,
+                    save: BTreeMap::new(),
                 });
             }
-            RecordedEvent::Navigate { url } => {
+            RecordedEvent::SwitchContext { context } => {
+                let ctx_name = validate_record_context_name(context)?;
+                active_context = Some(ctx_name.clone());
                 let mut args = Map::new();
-                args.insert("url".to_string(), json!(url));
+                args.insert("context".to_string(), json!(ctx_name));
+                steps.push(SynthesizedStep {
+                    action: "browser.switch_context".to_string(),
+                    args,
+                    save: BTreeMap::new(),
+                });
+            }
+            RecordedEvent::SwitchTab {
+                url_contains,
+                title_contains,
+                index,
+            } => {
+                let mut args = Map::new();
+                if let Some(u) = non_empty(url_contains) {
+                    args.insert("url_contains".to_string(), json!(u));
+                }
+                if let Some(t) = non_empty(title_contains) {
+                    args.insert("title_contains".to_string(), json!(t));
+                }
+                if let Some(i) = index {
+                    args.insert("index".to_string(), json!(i));
+                }
+                steps.push(SynthesizedStep {
+                    action: "browser.switch_tab".to_string(),
+                    args,
+                    save: BTreeMap::new(),
+                });
+            }
+            RecordedEvent::Navigate { url, context } => {
+                let explicit_ctx = match non_empty(context) {
+                    Some(name) => Some(validate_record_context_name(name)?),
+                    None => None,
+                };
+                let effective_ctx = explicit_ctx.or_else(|| active_context.clone());
+                let ctx_key = effective_ctx
+                    .as_deref()
+                    .unwrap_or(DEFAULT_CONTEXT_NAME)
+                    .to_string();
+                let resolved_url = correlate_url_value(
+                    url,
+                    &mut available_vars,
+                    &mut pending_copies,
+                    &mut steps,
+                    &mut vars,
+                );
+                let mut args = Map::new();
+                if let Some(ctx_name) = &effective_ctx
+                    && ctx_name != DEFAULT_CONTEXT_NAME
+                {
+                    args.insert("context".to_string(), json!(ctx_name));
+                }
+                args.insert("url".to_string(), json!(resolved_url));
+                if let Some(meta) = opened_contexts.get(&ctx_key) {
+                    if let Some(connect_str) = &meta.connect {
+                        args.insert("connect".to_string(), json!(connect_str));
+                    } else if let Some(profile_str) = &meta.profile {
+                        args.insert("profile".to_string(), json!(profile_str));
+                    }
+                }
+                active_context = effective_ctx;
                 steps.push(SynthesizedStep {
                     action: "browser.open".to_string(),
                     args,
+                    save: BTreeMap::new(),
                 });
             }
             RecordedEvent::Click { locator, .. } => {
@@ -502,6 +1015,7 @@ pub fn synthesize_recording(
                 steps.push(SynthesizedStep {
                     action: "browser.click".to_string(),
                     args,
+                    save: BTreeMap::new(),
                 });
             }
             RecordedEvent::Fill {
@@ -509,18 +1023,31 @@ pub fn synthesize_recording(
                 value,
                 sensitive,
                 secret_hint,
+                value_hash,
             } => {
                 let mut args = locator.to_browser_args(true)?;
-                let is_secret =
-                    *sensitive || locator_looks_sensitive(locator, secret_hint.as_deref());
-                let final_value = if is_secret {
-                    let hint = secret_hint
-                        .as_deref()
-                        .or(locator.name.as_deref())
-                        .or(locator.testid.as_deref());
-                    secrets.allocate(&locator.identity_key(), hint)
+                let correlated = correlate_exact_value(
+                    value,
+                    value_hash.as_deref(),
+                    &mut available_vars,
+                    &mut pending_copies,
+                    &mut steps,
+                    &mut vars,
+                );
+                let final_value = if let Some(var_name) = correlated {
+                    format!("${{{var_name}}}")
                 } else {
-                    value.clone()
+                    let is_secret =
+                        *sensitive || locator_looks_sensitive(locator, secret_hint.as_deref());
+                    if is_secret {
+                        let hint = secret_hint
+                            .as_deref()
+                            .or(locator.name.as_deref())
+                            .or(locator.testid.as_deref());
+                        secrets.allocate(&locator.identity_key(), hint)
+                    } else {
+                        value.clone()
+                    }
                 };
                 if args.contains_key("text") {
                     args.insert("value".to_string(), json!(final_value));
@@ -530,6 +1057,7 @@ pub fn synthesize_recording(
                 steps.push(SynthesizedStep {
                     action: "browser.type".to_string(),
                     args,
+                    save: BTreeMap::new(),
                 });
             }
             RecordedEvent::Select {
@@ -548,6 +1076,7 @@ pub fn synthesize_recording(
                 steps.push(SynthesizedStep {
                     action: "browser.select".to_string(),
                     args,
+                    save: BTreeMap::new(),
                 });
             }
             RecordedEvent::Press { key } => {
@@ -559,7 +1088,119 @@ pub fn synthesize_recording(
                 steps.push(SynthesizedStep {
                     action: "browser.press".to_string(),
                     args,
+                    save: BTreeMap::new(),
                 });
+            }
+            RecordedEvent::Read {
+                locator,
+                var_name,
+                field,
+                attribute,
+                value,
+                value_hash,
+                sensitive,
+            } => {
+                let normalized_field = field
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("text")
+                    .to_ascii_lowercase();
+                let is_sensitive = *sensitive
+                    || locator
+                        .as_ref()
+                        .is_some_and(|loc| locator_looks_sensitive(loc, var_name.as_deref()))
+                    || hint_looks_sensitive(var_name.as_deref());
+                let clean_val = if is_sensitive {
+                    None
+                } else {
+                    non_empty(value).map(str::to_string)
+                };
+                let computed_hash = non_empty(value_hash)
+                    .map(str::to_string)
+                    .or_else(|| non_empty(value).and_then(fingerprint_value));
+
+                if normalized_field == "url" {
+                    let chosen_var = vars.allocate(
+                        var_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .or(Some("page_url")),
+                    );
+                    let mut args = Map::new();
+                    args.insert("url_contains".to_string(), json!("://"));
+                    let mut save = BTreeMap::new();
+                    save.insert(chosen_var.clone(), "$.url".to_string());
+                    steps.push(SynthesizedStep {
+                        action: "browser.wait".to_string(),
+                        args,
+                        save,
+                    });
+                    available_vars.push(AvailableVar {
+                        var_name: chosen_var,
+                        value: clean_val,
+                        value_hash: computed_hash,
+                        sensitive: is_sensitive,
+                    });
+                } else {
+                    let loc = locator.as_ref().ok_or_else(|| {
+                        "recorded `read` event requires a `locator` unless `field` is `\"url\"`"
+                            .to_string()
+                    })?;
+                    let mut args = loc.to_browser_args(false)?;
+                    let save_expr = if let Some(attr) = non_empty(attribute) {
+                        args.insert("attribute".to_string(), json!(attr));
+                        "$.value".to_string()
+                    } else {
+                        "$.text".to_string()
+                    };
+                    let hint = infer_var_hint(loc, var_name.as_deref());
+                    let chosen_var = vars.allocate(hint.as_deref());
+                    let mut save = BTreeMap::new();
+                    save.insert(chosen_var.clone(), save_expr);
+                    steps.push(SynthesizedStep {
+                        action: "browser.read".to_string(),
+                        args,
+                        save,
+                    });
+                    available_vars.push(AvailableVar {
+                        var_name: chosen_var,
+                        value: clean_val,
+                        value_hash: computed_hash,
+                        sensitive: is_sensitive,
+                    });
+                }
+            }
+            RecordedEvent::Copy {
+                locator,
+                value,
+                value_hash,
+                attribute,
+                hint,
+                sensitive,
+            } => {
+                let is_sensitive = *sensitive || locator_looks_sensitive(locator, hint.as_deref());
+                let clean_val = if is_sensitive {
+                    None
+                } else {
+                    non_empty(value).map(str::to_string)
+                };
+                let computed_hash = non_empty(value_hash)
+                    .map(str::to_string)
+                    .or_else(|| non_empty(value).and_then(fingerprint_value));
+                if clean_val.is_some() || computed_hash.is_some() {
+                    pending_copies.push(PendingCopy {
+                        insert_step_idx: steps.len(),
+                        locator: locator.clone(),
+                        value: clean_val,
+                        value_hash: computed_hash,
+                        attribute: attribute.clone(),
+                        hint: hint.clone(),
+                        sensitive: is_sensitive,
+                        promoted_var: None,
+                    });
+                }
             }
             RecordedEvent::DesktopLaunch {
                 command,
@@ -581,6 +1222,7 @@ pub fn synthesize_recording(
                 steps.push(SynthesizedStep {
                     action: "desktop.launch".to_string(),
                     args,
+                    save: BTreeMap::new(),
                 });
             }
             RecordedEvent::DesktopAttach {
@@ -602,6 +1244,7 @@ pub fn synthesize_recording(
                 steps.push(SynthesizedStep {
                     action: "desktop.attach".to_string(),
                     args,
+                    save: BTreeMap::new(),
                 });
             }
             RecordedEvent::DesktopClick { locator } => {
@@ -609,6 +1252,7 @@ pub fn synthesize_recording(
                 steps.push(SynthesizedStep {
                     action: "desktop.click".to_string(),
                     args,
+                    save: BTreeMap::new(),
                 });
             }
             RecordedEvent::DesktopType {
@@ -639,6 +1283,7 @@ pub fn synthesize_recording(
                 steps.push(SynthesizedStep {
                     action: "desktop.type".to_string(),
                     args,
+                    save: BTreeMap::new(),
                 });
             }
             RecordedEvent::DesktopPress { key } => {
@@ -650,6 +1295,7 @@ pub fn synthesize_recording(
                 steps.push(SynthesizedStep {
                     action: "desktop.press".to_string(),
                     args,
+                    save: BTreeMap::new(),
                 });
             }
             RecordedEvent::DesktopWait { locator, state } => {
@@ -660,6 +1306,7 @@ pub fn synthesize_recording(
                 steps.push(SynthesizedStep {
                     action: "desktop.wait".to_string(),
                     args,
+                    save: BTreeMap::new(),
                 });
             }
         }
@@ -684,6 +1331,8 @@ pub fn synthesize_recording(
         step_count: steps.len(),
         required_env_vars: secrets.ordered,
         output_path: None,
+        network_capture_path: None,
+        captured_requests: 0,
     })
 }
 
@@ -757,6 +1406,16 @@ fn render_case_yaml(case_name: &str, steps: &[SynthesizedStep], env_vars: &[Stri
         } else {
             yaml.push_str(&format!("  - {}:\n", step.action));
             write_yaml_map(&mut yaml, &step.args, 6);
+        }
+        if !step.save.is_empty() {
+            yaml.push_str("    save:\n");
+            for (var_name, expr) in &step.save {
+                yaml.push_str(&format!(
+                    "      {}: {}\n",
+                    format_key(var_name),
+                    format_scalar_string(expr)
+                ));
+            }
         }
     }
     yaml
@@ -888,7 +1547,7 @@ fn hint_looks_sensitive(raw: Option<&str>) -> bool {
         .any(|tok| matches!(tok.as_str(), "pin" | "otp" | "cvv" | "cvc" | "pwd"))
 }
 
-fn identifier_tokens(raw: &str) -> Vec<String> {
+pub(crate) fn identifier_tokens(raw: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut prev_lower = false;
@@ -935,6 +1594,29 @@ fn sanitize_env_ident(raw: &str) -> String {
     }
 }
 
+fn sanitize_var_ident(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_us = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_us = false;
+        } else if !prev_us && !out.is_empty() {
+            out.push('_');
+            prev_us = true;
+        }
+    }
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+        format!("v_{trimmed}")
+    } else {
+        trimmed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -953,9 +1635,12 @@ mod tests {
                 url: "http://127.0.0.1:8080/login".to_string(),
                 connect: None,
                 profile: None,
+                context: None,
+                incognito: false,
             },
             RecordedEvent::Navigate {
                 url: "http://127.0.0.1:8080/login".to_string(),
+                context: None,
             },
             RecordedEvent::Click {
                 locator: RecordedLocator {
@@ -975,6 +1660,7 @@ mod tests {
                 value: "a".to_string(),
                 sensitive: false,
                 secret_hint: Some("email".to_string()),
+                value_hash: None,
             },
             RecordedEvent::Fill {
                 locator: RecordedLocator {
@@ -985,6 +1671,7 @@ mod tests {
                 value: "alice@example.com".to_string(),
                 sensitive: false,
                 secret_hint: Some("email".to_string()),
+                value_hash: None,
             },
             RecordedEvent::Click {
                 locator: RecordedLocator {
@@ -1015,18 +1702,22 @@ mod tests {
                 url: "https://example.test/login".to_string(),
                 connect: None,
                 profile: None,
+                context: None,
+                incognito: false,
             },
             RecordedEvent::Fill {
                 locator: loc_css("#login-password"),
                 value: "SuperSecret!123".to_string(),
                 sensitive: true,
                 secret_hint: Some("login-password".to_string()),
+                value_hash: None,
             },
             RecordedEvent::Fill {
                 locator: loc_css("#otp-code"),
                 value: "654321".to_string(),
                 sensitive: false,
                 secret_hint: Some("otp_code".to_string()),
+                value_hash: None,
             },
         ];
 
@@ -1117,30 +1808,36 @@ mod tests {
                 url: "https://shop.example.test".to_string(),
                 connect: None,
                 profile: None,
+                context: None,
+                incognito: false,
             },
             RecordedEvent::Fill {
                 locator: loc_css("#shipping-city"),
                 value: "Seattle".to_string(),
                 sensitive: false,
                 secret_hint: Some("shipping_address".to_string()),
+                value_hash: None,
             },
             RecordedEvent::Fill {
                 locator: loc_css("#shopping_cart_note"),
                 value: "Leave at door".to_string(),
                 sensitive: false,
                 secret_hint: Some("opinion_note".to_string()),
+                value_hash: None,
             },
             RecordedEvent::Fill {
                 locator: loc_css("#pinCode"),
                 value: "1234".to_string(),
                 sensitive: false,
                 secret_hint: Some("pinCode".to_string()),
+                value_hash: None,
             },
             RecordedEvent::Fill {
                 locator: loc_css("#card-cvv"),
                 value: "789".to_string(),
                 sensitive: false,
                 secret_hint: Some("card_cvv".to_string()),
+                value_hash: None,
             },
         ];
 
@@ -1164,9 +1861,12 @@ mod tests {
                 url: "http://127.0.0.1:8080".to_string(),
                 connect: None,
                 profile: None,
+                context: None,
+                incognito: false,
             },
             RecordedEvent::Navigate {
                 url: "http://127.0.0.1:8080/".to_string(),
+                context: None,
             },
             RecordedEvent::Click {
                 locator: RecordedLocator {
@@ -1211,5 +1911,223 @@ mod tests {
         assert_eq!(res.yaml.matches("#tos").count(), 2, "{}", res.yaml);
         assert_eq!(res.yaml.matches("#plan-pro").count(), 1, "{}", res.yaml);
         assert_eq!(res.step_count, 5, "{}", res.yaml);
+    }
+
+    #[test]
+    fn synthesizes_multi_context_switches_tabs_reads_and_copy_dataflow_correlation() {
+        let secret_token_hash = fingerprint_value("TOK-SECRET-9988").expect("hash >= 6 chars");
+        let events = vec![
+            RecordedEvent::Open {
+                url: "http://127.0.0.1:8080/reg".to_string(),
+                connect: None,
+                profile: None,
+                context: Some("reg".to_string()),
+                incognito: true,
+            },
+            // Redundant no-op switch to already-active context must be coalesced away.
+            RecordedEvent::SwitchContext {
+                context: "reg".to_string(),
+            },
+            RecordedEvent::Open {
+                url: "http://127.0.0.1:8080/platform".to_string(),
+                connect: Some("http://127.0.0.1:9222".to_string()),
+                profile: None,
+                context: Some("platform_a".to_string()),
+                incognito: false,
+            },
+            RecordedEvent::SwitchTab {
+                url_contains: Some("/popup".to_string()),
+                title_contains: None,
+                index: None,
+            },
+            // Copy of an auth URL (unused short copy "ok" must NOT promote).
+            RecordedEvent::Copy {
+                locator: loc_css("#short-tag"),
+                value: Some("ok".to_string()),
+                value_hash: None,
+                attribute: None,
+                hint: Some("short_tag".to_string()),
+                sensitive: false,
+            },
+            RecordedEvent::Copy {
+                locator: RecordedLocator {
+                    testid: Some("auth-link".to_string()),
+                    ..Default::default()
+                },
+                value: Some("http://127.0.0.1:8080/verify?code=AUTH-XYZ-99".to_string()),
+                value_hash: None,
+                attribute: None,
+                hint: Some("auth-link".to_string()),
+                sensitive: false,
+            },
+            // Sensitive copy carrying ONLY a fingerprint (no plaintext value!).
+            RecordedEvent::Copy {
+                locator: RecordedLocator {
+                    testid: Some("auth-token".to_string()),
+                    ..Default::default()
+                },
+                value: None,
+                value_hash: Some(secret_token_hash.clone()),
+                attribute: None,
+                hint: Some("auth-token".to_string()),
+                sensitive: true,
+            },
+            // Explicit URL extraction via Alt+Shift+U.
+            RecordedEvent::Read {
+                locator: None,
+                var_name: Some("platform_url".to_string()),
+                field: Some("url".to_string()),
+                attribute: None,
+                value: Some("http://127.0.0.1:8080/platform/popup".to_string()),
+                value_hash: None,
+                sensitive: false,
+            },
+            RecordedEvent::SwitchContext {
+                context: "reg".to_string(),
+            },
+            // Navigate using the copied URL -> promotes `#auth-link` copy BEFORE switch_context!
+            RecordedEvent::Navigate {
+                url: "http://127.0.0.1:8080/verify?code=AUTH-XYZ-99".to_string(),
+                context: None,
+            },
+            // Explicit element extraction via Alt+Shift+E.
+            RecordedEvent::Read {
+                locator: Some(RecordedLocator {
+                    testid: Some("auth-code".to_string()),
+                    ..Default::default()
+                }),
+                var_name: Some("auth_code".to_string()),
+                field: Some("text".to_string()),
+                attribute: None,
+                value: Some("AUTH-CODE-777".to_string()),
+                value_hash: None,
+                sensitive: false,
+            },
+            RecordedEvent::Open {
+                url: "http://127.0.0.1:8080/records".to_string(),
+                connect: Some("http://127.0.0.1:9223".to_string()),
+                profile: None,
+                context: Some("browser_b".to_string()),
+                incognito: false,
+            },
+            // Fill referencing explicit Read variable.
+            RecordedEvent::Fill {
+                locator: loc_css("#record-code"),
+                value: "AUTH-CODE-777".to_string(),
+                sensitive: false,
+                secret_hint: None,
+                value_hash: None,
+            },
+            // Sensitive Fill matching sensitive Copy via fingerprint -> `${auth_token}` with ZERO plaintext!
+            RecordedEvent::Fill {
+                locator: loc_css("#record-token"),
+                value: String::new(),
+                sensitive: true,
+                secret_hint: Some("record_token".to_string()),
+                value_hash: Some(secret_token_hash),
+            },
+            // Navigate inside `browser_b` must keep `context: browser_b` AND `connect: http://127.0.0.1:9223`.
+            RecordedEvent::Navigate {
+                url: "http://127.0.0.1:8080/records/done?ref=AUTH-CODE-777".to_string(),
+                context: None,
+            },
+        ];
+
+        let res = synthesize_recording("Cross Browser RPA", &events).expect("synthesize");
+        assert!(res.yaml.contains("context: \"reg\""), "{}", res.yaml);
+        assert!(res.yaml.contains("incognito: true"), "{}", res.yaml);
+        assert!(res.yaml.contains("context: \"platform_a\""), "{}", res.yaml);
+        assert!(res.yaml.contains("- browser.switch_tab:"), "{}", res.yaml);
+        assert!(
+            res.yaml.contains("- browser.switch_context:"),
+            "{}",
+            res.yaml
+        );
+        assert!(
+            res.yaml.contains("auth_link: \"$.text\""),
+            "copied auth link must promote to browser.read save:\n{}",
+            res.yaml
+        );
+        assert!(
+            res.yaml.contains("auth_token: \"$.text\""),
+            "sensitive copied token must promote to browser.read save:\n{}",
+            res.yaml
+        );
+        assert!(
+            res.yaml.contains("platform_url: \"$.url\""),
+            "Alt+Shift+U must synthesize browser.wait url_contains + save $.url:\n{}",
+            res.yaml
+        );
+        assert!(
+            res.yaml.contains("url: \"${auth_link}\""),
+            "navigated URL must correlate to ${{auth_link}}:\n{}",
+            res.yaml
+        );
+        assert!(res.yaml.contains("text: \"${auth_code}\""), "{}", res.yaml);
+        assert!(
+            res.yaml.contains("text: \"${auth_token}\""),
+            "sensitive paste matching copied token must use ${{auth_token}}, not env placeholder:\n{}",
+            res.yaml
+        );
+        assert!(
+            res.yaml
+                .contains("url: \"http://127.0.0.1:8080/records/done?ref=${auth_code}\""),
+            "substring correlation in Navigate must replace captured code:\n{}",
+            res.yaml
+        );
+        assert!(
+            !res.yaml.contains("TOK-SECRET-9988"),
+            "plaintext secret token must never appear in YAML:\n{}",
+            res.yaml
+        );
+        assert!(
+            !res.yaml.contains("short_tag"),
+            "short < 6 char copy must never promote:\n{}",
+            res.yaml
+        );
+        assert!(
+            res.required_env_vars.is_empty(),
+            "in-flow token copy-paste should not invent unused env vars: {:?}",
+            res.required_env_vars
+        );
+        // Verify promoted `browser.read` for `auth_link` appears BEFORE `browser.switch_context` to `reg`.
+        let read_pos = res
+            .yaml
+            .find("auth_link: \"$.text\"")
+            .expect("auth_link save");
+        let switch_pos = res
+            .yaml
+            .find("- browser.switch_context:")
+            .expect("switch_context");
+        assert!(
+            read_pos < switch_pos,
+            "promoted copy read must be placed at copy site before switch_context:\n{}",
+            res.yaml
+        );
+        // Verify Navigate inside `browser_b` kept `connect: "http://127.0.0.1:9223"`.
+        assert_eq!(
+            res.yaml
+                .matches("connect: \"http://127.0.0.1:9223\"")
+                .count(),
+            2,
+            "browser_b Navigate must preserve connect option for ensure_same_options:\n{}",
+            res.yaml
+        );
+    }
+
+    #[test]
+    fn rejects_incognito_combined_with_profile_in_open_event() {
+        let events = vec![RecordedEvent::Open {
+            url: "https://example.test".to_string(),
+            connect: None,
+            profile: Some("work".to_string()),
+            context: Some("reg".to_string()),
+            incognito: true,
+        }];
+        let err = synthesize_recording("Bad Incognito", &events).expect_err("must reject");
+        assert!(
+            err.contains("incognito") && err.contains("profile"),
+            "{err}"
+        );
     }
 }
