@@ -1263,7 +1263,7 @@ fn parse_act_step_action(
             }
         }
         other => Err(HookError::invalid_output(secrets.redact(&format!(
-            "model `{METHOD_ACT_STEP}` action kind `{other}` must be `step`, `locate_click`, or `locate_type`"
+            "model `{METHOD_ACT_STEP}` action kind `{other}` must be `step`, `locate_click`, or `locate_type` (to run a tool action, return `{{\"kind\":\"step\",\"use\":\"<action from available_actions>\",\"with\":{{...}}}}`, e.g. `{{\"kind\":\"step\",\"use\":\"browser.click\",\"with\":{{\"ref\":\"e1\"}}}}`)"
         )))),
     }
 }
@@ -1871,6 +1871,24 @@ mod tests {
                 &secrets,
             )
             .is_err()
+        );
+
+        let shorthand_kind = json!({
+            "status": "continue",
+            "summary": "Bad kind shorthand",
+            "action": { "kind": "click", "ref": "e1" }
+        });
+        let shorthand_err = validate_act_step_fields(
+            shorthand_kind.as_object().expect("obj"),
+            Some((800, 600)),
+            &secrets,
+        )
+        .expect_err("shorthand action kind must fail");
+        let shorthand_msg = format!("{shorthand_err:?}");
+        assert!(
+            shorthand_msg.contains(r#"\"kind\":\"step\",\"use\":\"browser.click\""#)
+                || shorthand_msg.contains(r#"{"kind":"step","use":"browser.click""#),
+            "invalid action kind error must provide concrete JSON example: {shorthand_msg}"
         );
 
         let done_resp = json!({

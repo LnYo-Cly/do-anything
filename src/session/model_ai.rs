@@ -26,10 +26,10 @@ use crate::core::session::MaskedViewportCapture;
 use crate::report::base64_encode;
 
 use super::model_hook::{
-    ActStepOutcome, ActStepParams, BuiltinModelSpec, CoordMode, DecodedLocate, ExtractOutcome,
-    ExtractParams, HookError, JudgeOutcome, JudgeParams, LocateOutcome, LocateParams,
-    METHOD_ACT_STEP, METHOD_EXTRACT, METHOD_JUDGE, METHOD_LOCATE, METHOD_SELECT_REF, ModelAudit,
-    SelectRefOutcome, SelectRefParams, build_act_step_payload, build_extract_payload,
+    ActStepOutcome, ActStepParams, BuiltinModelSpec, CoordMode, CropAnchor, DecodedLocate,
+    ExtractOutcome, ExtractParams, HookError, JudgeOutcome, JudgeParams, LocateOutcome,
+    LocateParams, METHOD_ACT_STEP, METHOD_EXTRACT, METHOD_JUDGE, METHOD_LOCATE, METHOD_SELECT_REF,
+    ModelAudit, SelectRefOutcome, SelectRefParams, build_act_step_payload, build_extract_payload,
     build_judge_payload, decode_locate_response, extract_confidence, som_legend_json,
     validate_act_step_fields_with_mode, validate_extract_fields, validate_judge_fields,
     validate_reasoning_effort, validate_select_ref_choice,
@@ -151,76 +151,29 @@ pub(crate) fn call_select_ref(
     })
 }
 
-/// Grounds a visual query on an input-masked PNG via `genai` and validates bounds.
-pub(crate) fn call_locate(
-    spec: &BuiltinModelSpec,
-    timeout_ms: u64,
-    params: LocateParams<'_>,
-    secrets: &mut Secrets,
-) -> Result<LocateOutcome, HookError> {
-    if params.width == 0 || params.height == 0 {
-        return Err(HookError::Environment(
-            "cannot call `model/locate` with a zero-sized viewport".to_string(),
-        ));
-    }
-    let requested_mode = if params.coord_mode != CoordMode::Auto {
-        params.coord_mode
+/// Returns the refusal instructions for Stage-1 full-frame vs Stage-2 zoomed-crop localization.
+fn build_locate_refusal_clause(is_zoomed_crop: bool) -> &'static str {
+    if is_zoomed_crop {
+        "Context outside this zoomed crop (such as page titles, parent headings, or sibling rows) was already verified in Stage 1; only set `found` to `false` (with null coordinates and a brief `reason`) if the requested target control itself is clearly absent from this zoomed region—do NOT refuse merely because outer page context is cropped out. Otherwise set `found` to `true` and `reason` to `null`."
     } else {
-        spec.coord_mode.unwrap_or_default()
-    };
-    let effective_mode = requested_mode.resolve_for_model(&spec.model);
-    let capture = MaskedViewportCapture {
-        png: params.masked_png.to_vec(),
-        width: params.width,
-        height: params.height,
-    };
-    let has_som = params.som_marks.is_some_and(|m| !m.is_empty());
-    let mut raw_payload = json!({
-        "session_id": params.session_id,
-        "session_kind": params.session_kind,
-        "query": params.query,
-        "coord_mode": effective_mode.as_str(),
-    });
-    let is_normalized_crop = params.crop_hint.is_some()
+        "If the requested target is genuinely absent from the screenshot, set `found` to `false`, leave coordinates `null`, and give a brief `reason`. Only set `found` to `false` when the target truly does not exist on screen; otherwise set `found` to `true` and `reason` to `null`."
+    }
+}
+
+fn build_locate_prompt_and_format(
+    effective_mode: CoordMode,
+    width: u32,
+    height: u32,
+    has_som: bool,
+    is_zoomed_crop: bool,
+    crop_anchor: Option<CropAnchor>,
+) -> (String, StructuredFormat) {
+    let is_normalized_crop = is_zoomed_crop
         && matches!(
             effective_mode,
             CoordMode::Bbox1000 | CoordMode::Norm1000 | CoordMode::Norm1
         );
-    if !is_normalized_crop && let Some(map) = raw_payload.as_object_mut() {
-        map.insert(
-            "viewport".to_string(),
-            json!({
-                "width": params.width,
-                "height": params.height,
-            }),
-        );
-    }
-    if let Some(marks) = params.som_marks
-        && !marks.is_empty()
-        && let Some(map) = raw_payload.as_object_mut()
-    {
-        map.insert("som_marks".to_string(), som_legend_json(marks, secrets));
-    }
-    if let Some(hint) = params.crop_hint
-        && let Some(map) = raw_payload.as_object_mut()
-    {
-        map.insert("crop_hint".to_string(), json!(hint));
-    }
-    if let Some(anchor) = params.crop_anchor
-        && let Some(map) = raw_payload.as_object_mut()
-    {
-        map.insert(
-            "crop_anchor".to_string(),
-            json!({
-                "x_1000": anchor.rel_x_1000,
-                "y_1000": anchor.rel_y_1000,
-                "edge_clamped": anchor.edge_clamped,
-            }),
-        );
-    }
-    let payload = secrets.redact_json(&raw_payload);
-
-    let crop_prefix = match (params.crop_hint.is_some(), params.crop_anchor) {
+    let crop_prefix = match (is_zoomed_crop, crop_anchor) {
         (true, Some(anchor)) if anchor.edge_clamped => format!(
             "This image is a zoomed high-resolution crop near a viewport edge (edge-clamped, so the target is NOT at the crop center; the coarse Stage-1 candidate is around normalized position ({}, {}) on this crop's 0..1000 grid). Measure coordinates strictly relative to THIS cropped image's edges and tightly refine the exact target around that region without drifting toward the crop center. ",
             anchor.rel_x_1000, anchor.rel_y_1000
@@ -235,10 +188,10 @@ pub(crate) fn call_locate(
     let screenshot_desc = if is_normalized_crop {
         "the attached zoomed screenshot".to_string()
     } else {
-        format!("the attached {}x{} screenshot", params.width, params.height)
+        format!("the attached {width}x{height} screenshot")
     };
-    let refusal_clause = "If the requested target is genuinely absent from the screenshot, set `found` to `false`, leave coordinates `null`, and give a brief `reason`. Only set `found` to `false` when the target truly does not exist on screen; otherwise set `found` to `true` and `reason` to `null`.";
-    let (system_prompt, response_format) = if has_som {
+    let refusal_clause = build_locate_refusal_clause(is_zoomed_crop);
+    if has_som {
         let coord_desc = match effective_mode {
             CoordMode::Bbox1000 | CoordMode::Norm1000 => {
                 "normalized 0..1000 coordinates (`bbox`: [x1, y1, x2, y2] or `x`/`y` where 0 is left/top and 1000 is right/bottom)"
@@ -332,8 +285,7 @@ pub(crate) fn call_locate(
             ),
             CoordMode::BboxPixels => (
                 format!(
-                    "{crop_prefix}You locate UI targets on the attached {}x{} screenshot (sensitive fields are masked in solid black). {refusal_clause} When found, return the tight bounding box [x1, y1, x2, y2] in pixel coordinates (0 <= x1 <= x2 <= {}, 0 <= y1 <= y2 <= {}). Reply ONLY with JSON matching {{\"found\": <boolean>, \"bbox\": [x1, y1, x2, y2] or null, \"reason\": <string or null>, \"confidence\": <number 0.0..=1.0 or null>}}.",
-                    params.width, params.height, params.width, params.height
+                    "{crop_prefix}You locate UI targets on the attached {width}x{height} screenshot (sensitive fields are masked in solid black). {refusal_clause} When found, return the tight bounding box [x1, y1, x2, y2] in pixel coordinates (0 <= x1 <= x2 <= {width}, 0 <= y1 <= y2 <= {height}). Reply ONLY with JSON matching {{\"found\": <boolean>, \"bbox\": [x1, y1, x2, y2] or null, \"reason\": <string or null>, \"confidence\": <number 0.0..=1.0 or null>}}."
                 ),
                 StructuredFormat::JsonSpec {
                     name: "locate_bbox_pixels_outcome",
@@ -362,8 +314,7 @@ pub(crate) fn call_locate(
             ),
             CoordMode::Auto | CoordMode::Pixels => (
                 format!(
-                    "{crop_prefix}You locate UI targets on the attached {}x{} screenshot (sensitive fields are masked in solid black). {refusal_clause} When found, return the target center pixel coordinates within 0 <= x < {} and 0 <= y < {}. Reply ONLY with JSON matching {{\"found\": <boolean>, \"x\": <number or null>, \"y\": <number or null>, \"reason\": <string or null>, \"confidence\": <number 0.0..=1.0 or null>}}.",
-                    params.width, params.height, params.width, params.height
+                    "{crop_prefix}You locate UI targets on the attached {width}x{height} screenshot (sensitive fields are masked in solid black). {refusal_clause} When found, return the target center pixel coordinates within 0 <= x < {width} and 0 <= y < {height}. Reply ONLY with JSON matching {{\"found\": <boolean>, \"x\": <number or null>, \"y\": <number or null>, \"reason\": <string or null>, \"confidence\": <number 0.0..=1.0 or null>}}."
                 ),
                 StructuredFormat::JsonSpec {
                     name: "locate_outcome",
@@ -382,7 +333,86 @@ pub(crate) fn call_locate(
                 },
             ),
         }
+    }
+}
+
+/// Grounds a visual query on an input-masked PNG via `genai` and validates bounds.
+pub(crate) fn call_locate(
+    spec: &BuiltinModelSpec,
+    timeout_ms: u64,
+    params: LocateParams<'_>,
+    secrets: &mut Secrets,
+) -> Result<LocateOutcome, HookError> {
+    if params.width == 0 || params.height == 0 {
+        return Err(HookError::Environment(
+            "cannot call `model/locate` with a zero-sized viewport".to_string(),
+        ));
+    }
+    let requested_mode = if params.coord_mode != CoordMode::Auto {
+        params.coord_mode
+    } else {
+        spec.coord_mode.unwrap_or_default()
     };
+    let effective_mode = requested_mode.resolve_for_model(&spec.model);
+    let capture = MaskedViewportCapture {
+        png: params.masked_png.to_vec(),
+        width: params.width,
+        height: params.height,
+    };
+    let has_som = params.som_marks.is_some_and(|m| !m.is_empty());
+    let mut raw_payload = json!({
+        "session_id": params.session_id,
+        "session_kind": params.session_kind,
+        "query": params.query,
+        "coord_mode": effective_mode.as_str(),
+    });
+    let is_zoomed_crop = params.crop_hint.is_some();
+    let is_normalized_crop = is_zoomed_crop
+        && matches!(
+            effective_mode,
+            CoordMode::Bbox1000 | CoordMode::Norm1000 | CoordMode::Norm1
+        );
+    if !is_normalized_crop && let Some(map) = raw_payload.as_object_mut() {
+        map.insert(
+            "viewport".to_string(),
+            json!({
+                "width": params.width,
+                "height": params.height,
+            }),
+        );
+    }
+    if let Some(marks) = params.som_marks
+        && !marks.is_empty()
+        && let Some(map) = raw_payload.as_object_mut()
+    {
+        map.insert("som_marks".to_string(), som_legend_json(marks, secrets));
+    }
+    if let Some(hint) = params.crop_hint
+        && let Some(map) = raw_payload.as_object_mut()
+    {
+        map.insert("crop_hint".to_string(), json!(hint));
+    }
+    if let Some(anchor) = params.crop_anchor
+        && let Some(map) = raw_payload.as_object_mut()
+    {
+        map.insert(
+            "crop_anchor".to_string(),
+            json!({
+                "x_1000": anchor.rel_x_1000,
+                "y_1000": anchor.rel_y_1000,
+                "edge_clamped": anchor.edge_clamped,
+            }),
+        );
+    }
+    let payload = secrets.redact_json(&raw_payload);
+    let (system_prompt, response_format) = build_locate_prompt_and_format(
+        effective_mode,
+        params.width,
+        params.height,
+        has_som,
+        is_zoomed_crop,
+        params.crop_anchor,
+    );
 
     let (obj, audit) = exec_structured_op(
         spec,
@@ -1517,5 +1547,46 @@ mod tests {
         assert!(desktop_prompt.contains("automation_id"));
         assert!(!desktop_prompt.contains("browser.click"));
         assert!(!desktop_prompt.contains("url_contains"));
+
+        let stage1_refusal = build_locate_refusal_clause(false);
+        assert!(stage1_refusal.contains("genuinely absent from the screenshot"));
+        assert!(!stage1_refusal.contains("Stage 1"));
+        let stage2_refusal = build_locate_refusal_clause(true);
+        assert!(stage2_refusal.contains("already verified in Stage 1"));
+        assert!(stage2_refusal.contains("do NOT refuse merely because outer page context"));
+
+        let modes = [
+            CoordMode::Bbox1000,
+            CoordMode::Norm1000,
+            CoordMode::Norm1,
+            CoordMode::BboxPixels,
+            CoordMode::Pixels,
+            CoordMode::Auto,
+        ];
+        for mode in modes {
+            for has_som in [false, true] {
+                let (stage1_prompt, _) =
+                    build_locate_prompt_and_format(mode, 900, 480, has_som, false, None);
+                assert!(
+                    stage1_prompt.contains("genuinely absent from the screenshot"),
+                    "stage1 missing full-frame refusal clause for {mode:?} (som={has_som}): {stage1_prompt}"
+                );
+                assert!(
+                    !stage1_prompt.contains("already verified in Stage 1"),
+                    "stage1 must not emit stage-2 refusal clause for {mode:?} (som={has_som}): {stage1_prompt}"
+                );
+
+                let (stage2_prompt, _) =
+                    build_locate_prompt_and_format(mode, 900, 480, has_som, true, None);
+                assert!(
+                    stage2_prompt.contains("already verified in Stage 1"),
+                    "stage2 missing crop refusal clause for {mode:?} (som={has_som}): {stage2_prompt}"
+                );
+                assert!(
+                    stage2_prompt.contains("do NOT refuse merely because outer page context"),
+                    "stage2 missing outer-context guidance for {mode:?} (som={has_som}): {stage2_prompt}"
+                );
+            }
+        }
     }
 }

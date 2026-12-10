@@ -10752,15 +10752,23 @@ fn run_type(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
     Ok(res)
 }
 
-/// Classifies whether `el` is an HTML temporal `<input>` (`date`, `time`,
-/// `datetime-local`, `month`, `week`) or a UA shadow spinbutton inside one.
-const TEMPORAL_INPUT_INSPECT_BODY: &str = r#"if (!el || el.nodeType !== 1) return { kind: 'other' };
+/// Classifies `el` (and `document.activeElement`) for `type_actionable`:
+/// - `host`: HTML temporal `<input>` (`date`, `time`, `datetime-local`, `month`, `week`)
+/// - `spinbutton`: UA shadow spinbutton inside a temporal `<input>`
+/// - `editable`: native `<input>`, `<textarea>`, `contenteditable`, or a wrapper whose
+///   focused `activeElement` is native-editable (uses fast `Input.insertText`)
+/// - `non_editable`: non-editable key-driven target such as a web terminal `<div>` or
+///   canvas widget where Chromium ignores `Input.insertText` (uses `Input.dispatchKeyEvent`)
+const TYPE_TARGET_INSPECT_BODY: &str = r#"if (!el || el.nodeType !== 1) return { kind: 'editable' };
 var temporalTypes = { date: 1, time: 1, 'datetime-local': 1, month: 1, week: 1 };
 var tag = el.tagName ? el.tagName.toUpperCase() : '';
 if (tag === 'INPUT') {
   var ty = String(el.type || '').toLowerCase();
   if (temporalTypes[ty]) return { kind: 'host', input_type: ty };
-  return { kind: 'other' };
+  return { kind: 'editable' };
+}
+if (tag === 'TEXTAREA' || el.isContentEditable) {
+  return { kind: 'editable' };
 }
 var root = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
 while (root && root.nodeType === 11 && root.host) {
@@ -10772,7 +10780,18 @@ while (root && root.nodeType === 11 && root.host) {
   }
   root = typeof host.getRootNode === 'function' ? host.getRootNode() : null;
 }
-return { kind: 'other' };"#;
+var doc = el.ownerDocument || document;
+var active = doc ? doc.activeElement : null;
+while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+  active = active.shadowRoot.activeElement;
+}
+if (active && active.nodeType === 1) {
+  var aTag = active.tagName ? active.tagName.toUpperCase() : '';
+  if (aTag === 'INPUT' || aTag === 'TEXTAREA' || active.isContentEditable) {
+    return { kind: 'editable' };
+  }
+}
+return { kind: 'non_editable' };"#;
 
 fn max_days_in_month(year: u32, month: u32) -> u32 {
     match month {
@@ -10990,24 +11009,24 @@ fn type_actionable(
         ));
     }
 
-    let temporal = session.run_on(
+    let target_info = session.run_on(
         target_desc,
         located,
-        TEMPORAL_INPUT_INSPECT_BODY,
+        TYPE_TARGET_INSPECT_BODY,
         "inspect",
         deadline,
         dialog,
     )?;
-    let temporal_kind = temporal
+    let target_kind = target_info
         .get("kind")
         .and_then(Value::as_str)
-        .unwrap_or("other");
-    let temporal_input_type = temporal
+        .unwrap_or("editable");
+    let temporal_input_type = target_info
         .get("input_type")
         .and_then(Value::as_str)
         .unwrap_or_default();
 
-    if temporal_kind == "host" || temporal_kind == "spinbutton" {
+    if target_kind == "host" || target_kind == "spinbutton" {
         if let Some(normalized) = normalize_temporal_input_value(temporal_input_type, text) {
             let script = set_temporal_input_script(&normalized);
             let res =
@@ -11034,7 +11053,7 @@ fn type_actionable(
             return Ok(attach_dialog(json!({}), dialog));
         }
 
-        if temporal_kind == "host" {
+        if target_kind == "host" {
             let expected = match temporal_input_type {
                 "date" => "YYYY-MM-DD or MM/DD/YYYY",
                 "time" => "HH:MM or H:MM AM/PM",
@@ -11054,28 +11073,15 @@ fn type_actionable(
 
         // Single-segment typing into a UA shadow spinbutton (`Month`, `Day`, `Hours`, `AM/PM`, etc.):
         // Chromium's `DateTimeFieldElement` ignores `Input.insertText` and expects key events.
-        for ch in text.chars() {
-            let key_str = ch.to_string();
-            let Ok(key) = Key::parse(&key_str) else {
-                continue;
-            };
-            session.dispatch(
-                target_desc,
-                "Input.dispatchKeyEvent",
-                key.down_params(),
-                "type into",
-                deadline,
-                dialog,
-            )?;
-            session.dispatch(
-                target_desc,
-                "Input.dispatchKeyEvent",
-                key.up_params(),
-                "type into",
-                deadline,
-                dialog,
-            )?;
-        }
+        dispatch_text_key_events(session, target_desc, text, deadline, dialog)?;
+        session.ensure_current_page_origin_allowed_with_dialog(dialog)?;
+        return Ok(attach_dialog(json!({}), dialog));
+    }
+
+    if target_kind == "non_editable" {
+        // Non-editable key-driven targets (e.g. web terminals, canvas widgets) ignore
+        // `Input.insertText` in Chromium and listen to `keydown`/`keypress`/`keyup` events.
+        dispatch_text_key_events(session, target_desc, text, deadline, dialog)?;
         session.ensure_current_page_origin_allowed_with_dialog(dialog)?;
         return Ok(attach_dialog(json!({}), dialog));
     }
@@ -11090,6 +11096,49 @@ fn type_actionable(
     )?;
     session.ensure_current_page_origin_allowed_with_dialog(dialog)?;
     Ok(attach_dialog(json!({}), dialog))
+}
+
+fn dispatch_text_key_events(
+    session: &mut BrowserSession,
+    target_desc: &str,
+    text: &str,
+    deadline: Deadline,
+    dialog: &mut DialogContext,
+) -> Result<(), StepError> {
+    for ch in text.chars() {
+        if ch == '\r' {
+            continue;
+        }
+        let parsed = match ch {
+            '\n' => Key::parse("Enter"),
+            '\t' => Key::parse("Tab"),
+            ' ' => Key::parse("Space"),
+            other => {
+                let s = other.to_string();
+                Key::parse(&s)
+            }
+        };
+        let Ok(key) = parsed else {
+            continue;
+        };
+        session.dispatch(
+            target_desc,
+            "Input.dispatchKeyEvent",
+            key.down_params(),
+            "type into",
+            deadline,
+            dialog,
+        )?;
+        session.dispatch(
+            target_desc,
+            "Input.dispatchKeyEvent",
+            key.up_params(),
+            "type into",
+            deadline,
+            dialog,
+        )?;
+    }
+    Ok(())
 }
 
 fn run_upload(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {

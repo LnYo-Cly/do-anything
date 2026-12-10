@@ -7418,3 +7418,163 @@ fn browser_read_reads_dynamic_textarea_and_text_input_values_without_exposing_pa
         &registry,
     );
 }
+
+#[test]
+fn browser_type_dispatches_key_events_on_non_editable_terminal_and_skips_generic_wrapper_hints() {
+    use do_anything::core::registry::Registry;
+    use do_anything::drivers;
+    use do_anything::session::{self, SessionRequest, StepInput};
+
+    let Some(_guard) = chrome_guard() else {
+        return;
+    };
+
+    let svg_icon = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><rect width='16' height='16' fill='black'/></svg>";
+    let html = format!(
+        r#"<!doctype html><html><head><title>Terminal & Wrapper Fixture</title><style>
+  .like {{ display: inline-block; width: 16px; height: 16px; cursor: pointer; content: url("{svg_icon}"); }}
+  #term {{ width: 320px; height: 60px; border: 1px solid #333; padding: 6px; }}
+</style></head><body>
+  <div id="term" tabindex="0" aria-label="Mock Terminal">prompt$ </div>
+  <div id="term-buf"></div>
+  <div id="term-entered"></div>
+  <input id="norm" type="text" value="hi" />
+  <div id="ce" contenteditable="true">hi</div>
+  <span class="like"></span>
+  <div id="submitRow"><button id="real-submit" type="button">Submit</button></div>
+  <script>
+    var buf = '';
+    var term = document.getElementById('term');
+    term.addEventListener('keydown', function (e) {{
+      if (e.key === 'Enter') {{
+        document.getElementById('term-entered').textContent = buf;
+      }} else if (e.key && e.key.length === 1) {{
+        buf += e.key;
+        document.getElementById('term-buf').textContent = buf;
+      }}
+    }});
+  </script>
+</body></html>"#
+    );
+
+    let page_server = PageServer::start(BTreeMap::from([("/term-fixture".to_string(), html)]));
+    let dir = TempDir::new("browser-terminal-and-generic-hints");
+    let sessions_dir = dir.path().join("sessions");
+
+    let mut registry = Registry::new();
+    drivers::register(&mut registry).expect("register drivers");
+    drivers::register_observers(&mut registry).expect("register observers");
+
+    let start = session::handle(
+        SessionRequest::Start {
+            sessions_dir: sessions_dir.clone(),
+            idle_timeout_ms: 60_000,
+            observe: Vec::new(),
+            model_hook: None,
+            model: None,
+            plugins: Vec::new(),
+            preview_frames: false,
+        },
+        &registry,
+    );
+    let session_id = start.payload["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_string();
+
+    let step = |action: &str, with_val: Value| {
+        session::handle(
+            SessionRequest::Step {
+                sessions_dir: sessions_dir.clone(),
+                id: session_id.clone(),
+                base_directory: dir.path().to_path_buf(),
+                step: StepInput::Flags {
+                    action: action.to_string(),
+                    with_raw: Some(with_val.to_string()),
+                    args: Vec::new(),
+                    save: Vec::new(),
+                },
+            },
+            &registry,
+        )
+    };
+
+    let open = step(
+        "browser.open",
+        json!({
+            "url": page_server.url("/term-fixture"),
+            "headless": true,
+            "width": 800,
+            "height": 600
+        }),
+    );
+    assert_eq!(open.payload["ok"], true, "{}", open.payload);
+
+    // 1. Typing onto a non-editable key-driven terminal <div> dispatches key events (incl. space, punctuation, Enter).
+    let type_term = step(
+        "browser.type",
+        json!({ "css": "#term", "text": "rm foo-bar_1\n" }),
+    );
+    assert_eq!(type_term.payload["ok"], true, "{}", type_term.payload);
+    let entered = step("browser.read", json!({ "css": "#term-entered" }));
+    assert_eq!(entered.payload["ok"], true, "{}", entered.payload);
+    assert_eq!(
+        entered.payload["step"]["result"]["text"], "rm foo-bar_1",
+        "non-editable terminal div must receive full key events via browser.type: {}",
+        entered.payload
+    );
+
+    // 2. Negative controls: native <input> and contenteditable keep Input.insertText cleanly.
+    let type_norm = step("browser.type", json!({ "css": "#norm", "text": " there" }));
+    assert_eq!(type_norm.payload["ok"], true, "{}", type_norm.payload);
+    let read_norm = step("browser.read", json!({ "css": "#norm" }));
+    let norm_val = read_norm.payload["step"]["result"]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        norm_val.contains("hi") && norm_val.contains("there"),
+        "native input must preserve Input.insertText: {norm_val}"
+    );
+
+    let type_ce = step("browser.type", json!({ "css": "#ce", "text": " ok" }));
+    assert_eq!(type_ce.payload["ok"], true, "{}", type_ce.payload);
+    let read_ce = step("browser.read", json!({ "css": "#ce" }));
+    let ce_val = read_ce.payload["step"]["result"]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        ce_val.contains("hi") && ce_val.contains("ok"),
+        "contenteditable div must preserve Input.insertText: {ce_val}"
+    );
+
+    // 3. Snapshot must NOT attach `hint: "submitRow"` to non-leaf generic wrapper <div id="submitRow">,
+    //    while leaf `.like` icon still receives `hint: "like"`.
+    let snap = session::handle(
+        SessionRequest::Snapshot {
+            sessions_dir: sessions_dir.clone(),
+            id: session_id.clone(),
+            scope_ref: None,
+            max_depth: None,
+            max_nodes: Some(150),
+        },
+        &registry,
+    );
+    assert_eq!(snap.payload["ok"], true, "{}", snap.payload);
+    let tree_str = snap.payload["snapshot"]["tree"].to_string();
+    assert!(
+        !tree_str.contains("\"submitRow\""),
+        "non-leaf generic wrapper #submitRow must not receive competing DOM hint: {tree_str}"
+    );
+    assert!(
+        tree_str.contains("\"hint\":\"like\""),
+        "leaf unnamed icon `.like` must keep static DOM hint: {tree_str}"
+    );
+
+    let _ = session::handle(
+        SessionRequest::Stop {
+            sessions_dir,
+            id: session_id,
+        },
+        &registry,
+    );
+}
