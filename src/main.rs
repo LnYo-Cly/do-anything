@@ -3135,10 +3135,7 @@ fn prepare_run_cases(
     let (selected_scopes, filtered, active_registry, ai_runtime) = match &options.source {
         CaseSource::Direct { paths, sources } => {
             let LoadedCases {
-                cases,
-                scopes,
-                errors,
-                ..
+                mut scopes, errors, ..
             } = load_cases(paths, sources, batch_ref, secrets);
             if !errors.is_empty() {
                 return PrepareOutcome::Rejected(errors);
@@ -3154,18 +3151,25 @@ fn prepare_run_cases(
             if !preflight_errors.is_empty() {
                 return PrepareOutcome::Rejected(preflight_errors);
             }
+            data::sanitize_row_identities_for_secrets(&mut scopes, secrets);
+            let total_cases = count_scope_cases(&scopes);
             let selected_scopes: Vec<runner::ProjectScope> = scopes
                 .iter()
                 .filter_map(|scope| filter_project_scope(scope, &options.filters))
                 .collect();
             let selected_count = count_scope_cases(&selected_scopes);
             if selected_count == 0 && !options.filters.is_empty() {
+                let all_cases: Vec<LoadedCase> = scopes
+                    .iter()
+                    .flat_map(|project| project.files.iter())
+                    .flat_map(|file| file.cases.iter().cloned())
+                    .collect();
                 return PrepareOutcome::NoMatch(filter::no_match_message(
                     &options.filters,
-                    &filter::Available::of(&cases),
+                    &filter::Available::of(&all_cases),
                 ));
             }
-            let filtered = cases.len().saturating_sub(selected_count);
+            let filtered = total_cases.saturating_sub(selected_count);
             (selected_scopes, filtered, active_registry, ai_runtime)
         }
         CaseSource::Workspace {
@@ -3175,7 +3179,9 @@ fn prepare_run_cases(
             cli_inline_vars,
         } => {
             let LoadedWorkspaceCases {
-                projects, errors, ..
+                mut projects,
+                errors,
+                ..
             } = load_workspace_cases(
                 config,
                 selected_projects,
@@ -3201,16 +3207,25 @@ fn prepare_run_cases(
             if !preflight_errors.is_empty() {
                 return PrepareOutcome::Rejected(preflight_errors);
             }
-            let total_cases = count_scope_cases(&all_scopes);
+            for entry in &mut projects {
+                data::sanitize_row_identities_for_secrets(
+                    std::slice::from_mut(&mut entry.scope),
+                    secrets,
+                );
+            }
+            let total_cases: usize = projects
+                .iter()
+                .map(|entry| count_scope_cases(std::slice::from_ref(&entry.scope)))
+                .sum();
             let selected_scopes: Vec<runner::ProjectScope> = projects
                 .iter()
                 .filter_map(|entry| filter_project_scope(&entry.scope, &entry.filters))
                 .collect();
             let selected_count = count_scope_cases(&selected_scopes);
             if selected_count == 0 {
-                let all_cases: Vec<LoadedCase> = all_scopes
+                let all_cases: Vec<LoadedCase> = projects
                     .iter()
-                    .flat_map(|project| project.files.iter())
+                    .flat_map(|entry| entry.scope.files.iter())
                     .flat_map(|file| file.cases.iter().cloned())
                     .collect();
                 let effective = projects
@@ -3600,79 +3615,71 @@ fn lint(registry: &Registry, options: LintOptions) -> ExitCode {
             identities,
         });
 
-    let (files, cases, scopes, mut errors, candidate_inputs, baseline_sources) =
-        match &options.source {
-            CaseSource::Direct { paths, sources } => {
-                let LoadedCases {
-                    files,
-                    cases,
-                    scopes,
-                    errors,
-                } = load_cases(paths, sources, batch_ref, &mut secrets);
-                (
-                    files,
-                    cases,
-                    scopes,
-                    errors,
-                    paths.clone(),
-                    VarSources {
-                        files: sources.files.clone(),
-                        inline: sources.inline.clone(),
-                    },
-                )
-            }
-            CaseSource::Workspace {
+    let (files, mut scopes, mut errors, candidate_inputs, baseline_sources) = match &options.source
+    {
+        CaseSource::Direct { paths, sources } => {
+            let LoadedCases {
+                files,
+                scopes,
+                errors,
+                ..
+            } = load_cases(paths, sources, batch_ref, &mut secrets);
+            (
+                files,
+                scopes,
+                errors,
+                paths.clone(),
+                VarSources {
+                    files: sources.files.clone(),
+                    inline: sources.inline.clone(),
+                },
+            )
+        }
+        CaseSource::Workspace {
+            config,
+            selected_projects,
+            cli_vars_files,
+            cli_inline_vars,
+        } => {
+            let LoadedWorkspaceCases {
+                files,
+                projects,
+                errors,
+            } = load_workspace_cases(
                 config,
                 selected_projects,
                 cli_vars_files,
                 cli_inline_vars,
-            } => {
-                let LoadedWorkspaceCases {
-                    files,
-                    projects,
-                    errors,
-                } = load_workspace_cases(
-                    config,
-                    selected_projects,
-                    cli_vars_files,
-                    cli_inline_vars,
-                    &options.filters,
-                    batch_ref,
-                    &mut secrets,
-                );
-                let scopes: Vec<runner::ProjectScope> =
-                    projects.into_iter().map(|entry| entry.scope).collect();
-                let cases: Vec<LoadedCase> = scopes
-                    .iter()
-                    .flat_map(|project| project.files.iter())
-                    .flat_map(|file| file.cases.iter().cloned())
-                    .collect();
-                let candidate_inputs: Vec<PathBuf> = selected_projects
-                    .iter()
-                    .filter_map(|name| config.projects.get(name))
-                    .flat_map(|p| p.paths.iter().cloned())
-                    .collect();
-                let baseline_sources =
-                    VarSources::load(cli_vars_files, cli_inline_vars).unwrap_or_default();
-                (
-                    files,
-                    cases,
-                    scopes,
-                    errors,
-                    candidate_inputs,
-                    baseline_sources,
-                )
-            }
-        };
+                &options.filters,
+                batch_ref,
+                &mut secrets,
+            );
+            let scopes: Vec<runner::ProjectScope> =
+                projects.into_iter().map(|entry| entry.scope).collect();
+            let candidate_inputs: Vec<PathBuf> = selected_projects
+                .iter()
+                .filter_map(|name| config.projects.get(name))
+                .flat_map(|p| p.paths.iter().cloned())
+                .collect();
+            let baseline_sources =
+                VarSources::load(cli_vars_files, cli_inline_vars).unwrap_or_default();
+            (files, scopes, errors, candidate_inputs, baseline_sources)
+        }
+    };
     errors.extend(runner::preflight_scopes(&scopes, registry, &mut secrets));
     let warnings = runner::preflight_warnings_scopes(&scopes, registry, &mut secrets);
+    data::sanitize_row_identities_for_secrets(&mut scopes, &secrets);
+    let cases: Vec<LoadedCase> = scopes
+        .iter()
+        .flat_map(|project| project.files.iter())
+        .flat_map(|file| file.cases.iter().cloned())
+        .collect();
 
     let mut strength_findings = Vec::new();
     if let Some(against_path) = &options.against {
         let baseline_inputs = std::slice::from_ref(against_path);
         let LoadedCases {
-            cases: baseline_cases,
-            scopes: baseline_scopes,
+            scopes: mut baseline_scopes,
             errors: baseline_errors,
             ..
         } = load_cases(baseline_inputs, &baseline_sources, batch_ref, &mut secrets);
@@ -3682,6 +3689,12 @@ fn lint(registry: &Registry, options: LintOptions) -> ExitCode {
             registry,
             &mut secrets,
         ));
+        data::sanitize_row_identities_for_secrets(&mut baseline_scopes, &secrets);
+        let baseline_cases: Vec<LoadedCase> = baseline_scopes
+            .iter()
+            .flat_map(|project| project.files.iter())
+            .flat_map(|file| file.cases.iter().cloned())
+            .collect();
 
         if errors.is_empty() {
             strength_findings = strength::compare_strength(
@@ -3728,10 +3741,9 @@ fn print_schema(registry: &Registry, format: OutputFormat) -> ExitCode {
     DaExitCode::Success.into()
 }
 
-/// The files a path list expands to, their flattened cases, and their scoped representation.
+/// The files a path list expands to and their scoped representation.
 struct LoadedCases {
     files: Vec<PathBuf>,
-    cases: Vec<LoadedCase>,
     scopes: Vec<runner::ProjectScope>,
     errors: Vec<CaseError>,
 }
@@ -3752,7 +3764,6 @@ fn load_cases(
         Err(error) => {
             return LoadedCases {
                 files: Vec::new(),
-                cases: Vec::new(),
                 scopes: Vec::new(),
                 errors: vec![error],
             };
@@ -3761,7 +3772,6 @@ fn load_cases(
     if files.is_empty() {
         return LoadedCases {
             files,
-            cases: Vec::new(),
             scopes: Vec::new(),
             errors: vec![CaseError::invalid(
                 paths.first().cloned().unwrap_or_default(),
@@ -3770,7 +3780,6 @@ fn load_cases(
         };
     }
 
-    let mut cases = Vec::with_capacity(files.len());
     let mut file_scopes = Vec::with_capacity(files.len());
     let mut errors = Vec::new();
     // The command line beats the case file, and a later source beats an earlier
@@ -3836,7 +3845,6 @@ fn load_cases(
                 if file_had_error && valid_cases.is_empty() {
                     continue;
                 }
-                cases.extend(valid_cases.iter().cloned());
                 file_scopes.push(runner::FileScope {
                     path: loaded_file.path,
                     source_yaml: None,
@@ -3864,7 +3872,6 @@ fn load_cases(
 
     LoadedCases {
         files,
-        cases,
         scopes,
         errors,
     }

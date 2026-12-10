@@ -159,6 +159,10 @@ pub fn is_auto_secret_column(name: &str) -> bool {
         "id_card",
         "id-card",
         "idcard",
+        "email",
+        "phone",
+        "mobile",
+        "authorization",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -168,27 +172,47 @@ pub fn is_auto_secret_column(name: &str) -> bool {
     identifier_tokens(name).iter().any(|tok| {
         matches!(
             tok.as_str(),
-            "pwd" | "pin" | "otp" | "cvv" | "cvc" | "auth" | "ssn" | "phone" | "mobile" | "email"
+            "pwd" | "pin" | "otp" | "cvv" | "cvc" | "auth" | "ssn"
         )
     })
 }
 
 fn identifier_tokens(raw: &str) -> Vec<String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CharKind {
+        None,
+        Lower,
+        Upper,
+        Digit,
+    }
     let mut tokens = Vec::new();
     let mut current = String::new();
-    let mut prev_is_lower_or_digit = false;
+    let mut prev = CharKind::None;
     for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() {
-            if ch.is_ascii_uppercase() && prev_is_lower_or_digit && !current.is_empty() {
+            let kind = if ch.is_ascii_lowercase() {
+                CharKind::Lower
+            } else if ch.is_ascii_uppercase() {
+                CharKind::Upper
+            } else {
+                CharKind::Digit
+            };
+            let split = matches!(
+                (prev, kind),
+                (CharKind::Lower, CharKind::Upper)
+                    | (CharKind::Lower | CharKind::Upper, CharKind::Digit)
+                    | (CharKind::Digit, CharKind::Lower | CharKind::Upper)
+            );
+            if split && !current.is_empty() {
                 tokens.push(std::mem::take(&mut current));
             }
             current.push(ch.to_ascii_lowercase());
-            prev_is_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+            prev = kind;
         } else {
             if !current.is_empty() {
                 tokens.push(std::mem::take(&mut current));
             }
-            prev_is_lower_or_digit = false;
+            prev = CharKind::None;
         }
     }
     if !current.is_empty() {
@@ -204,6 +228,9 @@ pub struct DataRowMeta {
     pub case_file: String,
     /// Original template case name prior to appending `[row ...]`.
     pub base_case_name: String,
+    /// Deterministic SHA-256 digest of `(case_file, base_case_name)` immune to
+    /// substring redaction of `case_file` or `base_case_name`.
+    pub case_id_sha256: String,
     /// 1-based dataset row index.
     pub row_index: usize,
     /// Non-secret row key value when `--row-key` names a non-secret column.
@@ -233,6 +260,63 @@ impl DataRowMeta {
             RowIdentity::Index(self.row_index)
         }
     }
+
+    /// All equivalent row identities for resume matching across secret edits
+    /// (e.g. a non-secret `--row-key` that collided with a secret on an earlier
+    /// run and was hashed as `KeySha256`, or vice versa).
+    fn matching_identities(&self) -> Vec<RowIdentity> {
+        if let Some(hash) = &self.row_key_sha256 {
+            vec![RowIdentity::KeySha256(hash.clone())]
+        } else if let Some(key) = &self.row_key {
+            vec![
+                RowIdentity::Key(key.clone()),
+                RowIdentity::KeySha256(sha256::hex(key.as_bytes())),
+            ]
+        } else {
+            vec![RowIdentity::Index(self.row_index)]
+        }
+    }
+}
+
+/// Computes the deterministic SHA-256 identity of a template case from its
+/// normalized path and base name.
+pub fn case_identity_sha256(case_file: &str, base_case_name: &str) -> String {
+    let normalized = normalize_case_file(case_file);
+    let mut payload = String::with_capacity(normalized.len() + base_case_name.len() + 1);
+    payload.push_str(&normalized);
+    payload.push('\0');
+    payload.push_str(base_case_name);
+    sha256::hex(payload.as_bytes())
+}
+
+/// Re-checks every data-expanded case's row identity against the complete
+/// `Secrets` set (including `${env:...}` secrets discovered during case
+/// loading and preflight). Any non-secret `row_key` colliding with a secret
+/// is upgraded to `row_key_sha256` and its `display_tag` / `case.name` are
+/// rewritten to `"row <idx> #<8hex>"` before execution or bundle creation.
+pub fn sanitize_row_identities_for_secrets(
+    scopes: &mut [crate::core::runner::ProjectScope],
+    secrets: &Secrets,
+) {
+    for project in scopes {
+        for file in &mut project.files {
+            for loaded in &mut file.cases {
+                let Some(meta) = loaded.data_row.as_mut() else {
+                    continue;
+                };
+                let Some(raw_key) = meta.row_key.as_deref() else {
+                    continue;
+                };
+                if secrets.redact(raw_key) != raw_key {
+                    let hash = sha256::hex(raw_key.as_bytes());
+                    meta.row_key = None;
+                    meta.row_key_sha256 = Some(hash.clone());
+                    meta.display_tag = format!("row {} #{}", meta.row_index, &hash[..8]);
+                    loaded.case.name = format!("{} [{}]", meta.base_case_name, meta.display_tag);
+                }
+            }
+        }
+    }
 }
 
 /// Pre-validated identity template for one dataset row (before binding to a specific case).
@@ -255,9 +339,12 @@ fn normalize_case_file(path: &str) -> String {
 impl PreparedRowIdentity {
     /// Binds this row identity to a specific template case.
     pub fn bind_to_case(&self, case_file: &Path, base_case_name: &str) -> DataRowMeta {
+        let normalized = normalize_case_file(&paths::display(case_file));
+        let case_id_sha256 = case_identity_sha256(&normalized, base_case_name);
         DataRowMeta {
-            case_file: normalize_case_file(&paths::display(case_file)),
+            case_file: normalized,
             base_case_name: base_case_name.to_string(),
+            case_id_sha256,
             row_index: self.row_index,
             row_key: self.row_key.clone(),
             row_key_sha256: self.row_key_sha256.clone(),
@@ -484,12 +571,16 @@ fn parse_csv_records(input: &str) -> Result<Vec<(usize, Vec<String>)>, String> {
                         let _ = chars.next();
                     }
                     line_no += 1;
-                    fields.push(std::mem::take(&mut field));
+                    if field_started || !fields.is_empty() {
+                        fields.push(std::mem::take(&mut field));
+                    }
                     break;
                 }
                 Some('\n') if !in_quotes => {
                     line_no += 1;
-                    fields.push(std::mem::take(&mut field));
+                    if field_started || !fields.is_empty() {
+                        fields.push(std::mem::take(&mut field));
+                    }
                     break;
                 }
                 Some(ch) => {
@@ -634,6 +725,8 @@ pub fn expand_case_with_dataset(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_id_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_name: Option<String>,
@@ -653,13 +746,19 @@ pub struct CheckpointEntry {
 }
 
 impl CheckpointEntry {
-    fn identity(&self) -> RowIdentity {
+    fn index_identities(&self) -> Vec<RowIdentity> {
         if let Some(hash) = &self.row_key_sha256 {
-            RowIdentity::KeySha256(hash.clone())
+            vec![RowIdentity::KeySha256(hash.clone())]
         } else if let Some(key) = &self.row_key {
-            RowIdentity::Key(key.clone())
+            // Index plaintext keys under both Key(k) and KeySha256(sha256(k))
+            // so a subsequent run that hashes `k` (e.g. after adding a secret
+            // column or colliding `${env:...}` secret) still resumes cleanly.
+            vec![
+                RowIdentity::Key(key.clone()),
+                RowIdentity::KeySha256(sha256::hex(key.as_bytes())),
+            ]
         } else {
-            RowIdentity::Index(self.row_index)
+            vec![RowIdentity::Index(self.row_index)]
         }
     }
 }
@@ -667,10 +766,14 @@ impl CheckpointEntry {
 /// Parsed checkpoint ledger used by `--resume` to skip already-passed rows.
 #[derive(Debug, Clone, Default)]
 pub struct CheckpointLedger {
-    /// Latest recorded status per `(case_file, base_case_name, row_identity)`.
-    exact_status: BTreeMap<(String, String, RowIdentity), String>,
-    /// Fallback latest recorded status for entries without `case_file`/`case_name`.
-    row_only_status: BTreeMap<RowIdentity, String>,
+    /// Latest `(seq, status)` per `(case_id_sha256, row_identity)` — immune to
+    /// substring redaction of `case_file` / `case_name`.
+    by_case_digest: BTreeMap<(String, RowIdentity), (usize, String)>,
+    /// Legacy/fallback `(seq, status)` per `(case_file, base_case_name, row_identity)`
+    /// for hand-written or pre-digest checkpoint files.
+    exact_status: BTreeMap<(String, String, RowIdentity), (usize, String)>,
+    /// Fallback latest `(seq, status)` for entries without case identity.
+    row_only_status: BTreeMap<RowIdentity, (usize, String)>,
 }
 
 impl CheckpointLedger {
@@ -687,6 +790,7 @@ impl CheckpointLedger {
             }
         };
         let mut ledger = Self::default();
+        let mut seq = 0usize;
         for (idx, line) in text.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -699,13 +803,33 @@ impl CheckpointLedger {
                     idx + 1
                 )
             })?;
-            let id = entry.identity();
-            if let (Some(file), Some(name)) = (entry.case_file, entry.case_name) {
-                ledger
-                    .exact_status
-                    .insert((normalize_case_file(&file), name, id), entry.status);
-            } else {
-                ledger.row_only_status.insert(id, entry.status);
+            seq += 1;
+            let ids = entry.index_identities();
+            let mut indexed_case_scoped = false;
+            if let Some(digest) = &entry.case_id_sha256 {
+                for id in &ids {
+                    ledger
+                        .by_case_digest
+                        .insert((digest.clone(), id.clone()), (seq, entry.status.clone()));
+                }
+                indexed_case_scoped = true;
+            }
+            if let (Some(file), Some(name)) = (&entry.case_file, &entry.case_name) {
+                let normalized = normalize_case_file(file);
+                for id in &ids {
+                    ledger.exact_status.insert(
+                        (normalized.clone(), name.clone(), id.clone()),
+                        (seq, entry.status.clone()),
+                    );
+                }
+                indexed_case_scoped = true;
+            }
+            if !indexed_case_scoped {
+                for id in ids {
+                    ledger
+                        .row_only_status
+                        .insert(id, (seq, entry.status.clone()));
+                }
             }
         }
         Ok(ledger)
@@ -713,17 +837,37 @@ impl CheckpointLedger {
 
     /// Returns whether the row identified by `meta` already completed with `status == "passed"`.
     pub fn is_passed(&self, meta: &DataRowMeta) -> bool {
-        let id = meta.identity();
-        if let Some(status) = self.exact_status.get(&(
-            meta.case_file.clone(),
-            meta.base_case_name.clone(),
-            id.clone(),
-        )) {
+        let ids = meta.matching_identities();
+        let mut latest_case_scoped: Option<(usize, &str)> = None;
+        for id in &ids {
+            if let Some((seq, status)) = self
+                .by_case_digest
+                .get(&(meta.case_id_sha256.clone(), id.clone()))
+                && latest_case_scoped.is_none_or(|(best, _)| *seq >= best)
+            {
+                latest_case_scoped = Some((*seq, status.as_str()));
+            }
+            if let Some((seq, status)) = self.exact_status.get(&(
+                meta.case_file.clone(),
+                meta.base_case_name.clone(),
+                id.clone(),
+            )) && latest_case_scoped.is_none_or(|(best, _)| *seq >= best)
+            {
+                latest_case_scoped = Some((*seq, status.as_str()));
+            }
+        }
+        if let Some((_, status)) = latest_case_scoped {
             return status == "passed";
         }
-        self.row_only_status
-            .get(&id)
-            .is_some_and(|status| status == "passed")
+        let mut latest_row_only: Option<(usize, &str)> = None;
+        for id in &ids {
+            if let Some((seq, status)) = self.row_only_status.get(id)
+                && latest_row_only.is_none_or(|(best, _)| *seq >= best)
+            {
+                latest_row_only = Some((*seq, status.as_str()));
+            }
+        }
+        latest_row_only.is_some_and(|(_, status)| status == "passed")
     }
 }
 
@@ -798,15 +942,28 @@ impl CheckpointSink {
             .collect();
         let duration_ms = u64::try_from(report.duration.as_millis()).unwrap_or(u64::MAX);
 
+        let (row_key, row_key_sha256) = if let Some(hash) = &meta.row_key_sha256 {
+            (None, Some(hash.clone()))
+        } else if let Some(raw_key) = &meta.row_key {
+            if secrets.redact(raw_key) != *raw_key {
+                (None, Some(sha256::hex(raw_key.as_bytes())))
+            } else {
+                (Some(raw_key.clone()), None)
+            }
+        } else {
+            (None, None)
+        };
+
         // Redact free-text fields without running numeric/hash/enum/timestamp
         // fields through `redact_json` (which turns JSON numbers into strings
         // when a short secret such as a 1-digit PIN matches a digit).
         CheckpointEntry {
+            case_id_sha256: Some(meta.case_id_sha256.clone()),
             case_file: Some(secrets.redact(&meta.case_file)),
             case_name: Some(secrets.redact(&meta.base_case_name)),
             row_index: meta.row_index,
-            row_key: meta.row_key.as_ref().map(|k| secrets.redact(k)),
-            row_key_sha256: meta.row_key_sha256.clone(),
+            row_key,
+            row_key_sha256,
             status: status.to_string(),
             attempts: report.attempts,
             duration_ms,
@@ -1003,6 +1160,31 @@ mod tests {
     }
 
     #[test]
+    fn skips_trailing_and_interior_blank_lines_in_csv() {
+        let multi = "a,b\n1,2\n\n3,4\r\n\r\n";
+        let rows = parse_csv(multi).expect("multi-column csv with blank lines");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].values.get("a").map(String::as_str), Some("1"));
+        assert_eq!(rows[1].values.get("a").map(String::as_str), Some("3"));
+
+        let single = "col\nval1\n\n";
+        let single_rows = parse_csv(single).expect("single-column csv with trailing blank line");
+        assert_eq!(single_rows.len(), 1);
+        assert_eq!(
+            single_rows[0].values.get("col").map(String::as_str),
+            Some("val1")
+        );
+
+        let explicit_empty = "col\n\"\"\n";
+        let explicit_rows = parse_csv(explicit_empty).expect("quoted empty single-column row");
+        assert_eq!(explicit_rows.len(), 1);
+        assert_eq!(
+            explicit_rows[0].values.get("col").map(String::as_str),
+            Some("")
+        );
+    }
+
+    #[test]
     fn rejects_malformed_csv_inputs() {
         assert!(parse_csv("").is_err());
         assert!(parse_csv("a,a\n1,2\n").is_err());
@@ -1053,11 +1235,20 @@ mod tests {
             "userSsn",
             "id_card",
             "phone",
+            "phone2",
+            "cellphone",
+            "telephone",
             "mobileNumber",
+            "mobile1",
             "email",
+            "email1",
             "userEmail",
+            "authorization",
             "vault_pin",
+            "pin2",
+            "otp1",
             "cardCvv",
+            "cvv2",
         ] {
             assert!(
                 default_policy.is_secret_column(col),
@@ -1281,12 +1472,14 @@ mod tests {
         secrets.record("1");
         secrets.record("alice@example.test");
 
-        let parsed = case::parse("name: ShortPin\nsteps:\n  - sample.call: {}\n").expect("parse");
-        let mut loaded = LoadedCase::new(PathBuf::from("./cases/signup.yaml"), parsed);
+        let parsed = case::parse("name: Step 1\nsteps:\n  - sample.call: {}\n").expect("parse");
+        let mut loaded = LoadedCase::new(PathBuf::from("./cases/step1.yaml"), parsed);
         let hash = sha256::hex(b"alice@example.test");
+        let normalized = normalize_case_file("./cases/step1.yaml");
         let meta = DataRowMeta {
-            case_file: normalize_case_file("./cases/signup.yaml"),
-            base_case_name: "ShortPin".to_string(),
+            case_id_sha256: case_identity_sha256(&normalized, "Step 1"),
+            case_file: normalized,
+            base_case_name: "Step 1".to_string(),
             row_index: 1,
             row_key: None,
             row_key_sha256: Some(hash),
@@ -1295,9 +1488,9 @@ mod tests {
         loaded.data_row = Some(meta.clone());
 
         let report = CaseReport {
-            file: PathBuf::from("./cases/signup.yaml"),
+            file: PathBuf::from("./cases/step1.yaml"),
             case_sha256: None,
-            name: "ShortPin [row 1 #hash]".to_string(),
+            name: "Step 1 [row 1 #hash]".to_string(),
             project: None,
             suite: None,
             layer: None,
@@ -1324,8 +1517,126 @@ mod tests {
             .expect("write checkpoint");
         drop(sink);
 
+        let raw_line = fs::read_to_string(&path).expect("read checkpoint line");
+        assert!(
+            raw_line.contains("\"case_file\":\"cases/step***.yaml\"")
+                && raw_line.contains("\"case_name\":\"Step ***\""),
+            "case_file/case_name stay redacted: {raw_line}"
+        );
         let ledger = CheckpointLedger::load(&path).expect("reload ledger with short secret");
-        assert!(ledger.is_passed(&meta));
+        assert!(
+            ledger.is_passed(&meta),
+            "case_id_sha256 must match even when case_file and case_name were substring-redacted"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn checkpoint_ledger_matches_across_plaintext_and_hashed_row_keys_and_never_writes_marker_key()
+    {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "da-ckpt-rowkey-transition-{}-{unique}.jsonl",
+            std::process::id()
+        ));
+        let mut secrets = Secrets::new();
+        secrets.record("u1");
+
+        let parsed = case::parse("name: Flow\nsteps:\n  - sample.call: {}\n").expect("parse");
+        let case_file = normalize_case_file("flow.yaml");
+        let case_digest = case_identity_sha256(&case_file, "Flow");
+
+        // Even if `meta` still held a plaintext `row_key` that collided with an
+        // env secret, `CheckpointSink` must hash it instead of writing `"***"`.
+        let plaintext_meta = DataRowMeta {
+            case_file: case_file.clone(),
+            base_case_name: "Flow".to_string(),
+            case_id_sha256: case_digest.clone(),
+            row_index: 1,
+            row_key: Some("u1".to_string()),
+            row_key_sha256: None,
+            display_tag: "row u1".to_string(),
+        };
+        let hashed_meta = DataRowMeta {
+            case_file,
+            base_case_name: "Flow".to_string(),
+            case_id_sha256: case_digest,
+            row_index: 1,
+            row_key: None,
+            row_key_sha256: Some(sha256::hex(b"u1")),
+            display_tag: "row 1 #hash".to_string(),
+        };
+        let mut loaded = LoadedCase::new(PathBuf::from("flow.yaml"), parsed);
+        loaded.data_row = Some(plaintext_meta.clone());
+
+        let report_pass = CaseReport {
+            file: PathBuf::from("flow.yaml"),
+            case_sha256: None,
+            name: "Flow [row 1]".to_string(),
+            project: None,
+            suite: None,
+            layer: None,
+            tags: Vec::new(),
+            overridden_vars: Vec::new(),
+            status: CaseStatus::Passed,
+            duration: Duration::from_millis(5),
+            before_each: Vec::new(),
+            steps: Vec::new(),
+            finally: Vec::new(),
+            after_each: Vec::new(),
+            error: None,
+            close_errors: Vec::new(),
+            bundle: None,
+            local_only: false,
+            local_only_reason: None,
+            attempts: 1,
+            flaky: false,
+        };
+
+        let sink = CheckpointSink::open(path.clone(), Vec::new(), SecretColumnPolicy::default())
+            .expect("open sink");
+        sink.on_case_completed(&loaded, &report_pass, &secrets, false)
+            .expect("write passed");
+        drop(sink);
+
+        let text = fs::read_to_string(&path).expect("read checkpoint");
+        assert!(
+            !text.contains("\"row_key\":\"***\""),
+            "must never write redacted marker into row_key: {text}"
+        );
+        assert!(
+            text.contains(&sha256::hex(b"u1")),
+            "colliding key must be hashed as row_key_sha256: {text}"
+        );
+
+        let ledger = CheckpointLedger::load(&path).expect("load ledger");
+        assert!(
+            ledger.is_passed(&plaintext_meta),
+            "plaintext row_key must match previously hashed passed entry"
+        );
+        assert!(
+            ledger.is_passed(&hashed_meta),
+            "hashed row_key must match previously hashed passed entry"
+        );
+
+        // Append a later `failed` entry in plaintext form (after secret no longer collides):
+        // latest sequence must win over earlier hashed `passed`.
+        let mut report_fail = report_pass;
+        report_fail.status = CaseStatus::Failed;
+        let sink2 = CheckpointSink::open(path.clone(), Vec::new(), SecretColumnPolicy::default())
+            .expect("reopen sink");
+        sink2
+            .on_case_completed(&loaded, &report_fail, &Secrets::new(), false)
+            .expect("write failed");
+        drop(sink2);
+
+        let ledger2 = CheckpointLedger::load(&path).expect("reload ledger2");
+        assert!(!ledger2.is_passed(&plaintext_meta));
+        assert!(!ledger2.is_passed(&hashed_meta));
+
         let _ = fs::remove_file(&path);
     }
 }

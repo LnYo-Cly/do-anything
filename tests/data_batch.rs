@@ -1071,3 +1071,305 @@ steps:
         stderr(&distinct_out)
     );
 }
+
+#[cfg(feature = "http")]
+#[test]
+fn resume_skips_passed_rows_when_secret_matches_case_path_and_name_substring() {
+    let server = MockBatchServer::start(None);
+    let dir = TempDir::new("data-resume-redacted-case-id");
+
+    // Both file path (`case1.yaml`) and case name (`Signup Step 1`) contain `"1"`,
+    // which collides with row 1's auto-secret `pin = 1`.
+    let case_path = dir.write(
+        "case1.yaml",
+        &format!(
+            r#"name: Signup Step 1
+steps:
+  - http.request:
+      method: POST
+      url: "{}/register"
+      json:
+        row_tag: "${{id}}"
+        pin: "${{pin}}"
+    expect:
+      - path: $.status
+        equals: 200
+      - path: $.body.ok
+        equals: true
+"#,
+            server.base_url
+        ),
+    );
+    let csv_path = dir.write("rows.csv", "id,pin\n100,1\n200,2\n\n");
+    let ckpt_path = dir.path().join("ckpt.jsonl");
+
+    let run1 = run_da(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "run",
+            case_path.to_str().expect("utf8"),
+            "--data",
+            csv_path.to_str().expect("utf8"),
+            "--checkpoint",
+            ckpt_path.to_str().expect("utf8"),
+            "--no-bundle",
+        ],
+    );
+    assert_eq!(run1.status.code(), Some(0));
+    assert_eq!(server.received_requests().len(), 2);
+
+    // Run 2 with `--resume` must skip BOTH already-passed rows (0 HTTP requests)!
+    server.clear_received();
+    let run2 = run_da(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "run",
+            case_path.to_str().expect("utf8"),
+            "--data",
+            csv_path.to_str().expect("utf8"),
+            "--checkpoint",
+            ckpt_path.to_str().expect("utf8"),
+            "--resume",
+            "--no-bundle",
+        ],
+    );
+    assert_eq!(
+        run2.status.code(),
+        Some(0),
+        "Run 2 --resume failed\nstdout: {}\nstderr: {}",
+        stdout(&run2),
+        stderr(&run2)
+    );
+    assert!(
+        server.received_requests().is_empty(),
+        "already-passed rows must NOT be re-executed when secret matches case path/name"
+    );
+    let payload2 = json_stdout(&run2);
+    assert_eq!(payload2["ok"], true);
+    assert_eq!(payload2["summary"]["cases"], 0);
+    // Note: `"2"` is registered as a secret PIN in this test, so JSON summary redacts `"2"` -> `"***"`,
+    // while `--output text` / HTTP server call count / checkpoint file independently confirm 2 skipped.
+    assert!(
+        payload2["summary"].get("skipped_resumed").is_some(),
+        "skipped_resumed must be present: {payload2}"
+    );
+}
+
+#[cfg(feature = "http")]
+#[test]
+fn resume_stays_stable_across_cross_row_secret_edits_and_env_secret_row_key_collisions() {
+    let server = MockBatchServer::start(None);
+    let dir = TempDir::new("data-rowkey-secret-collisions");
+
+    // --- Part 1: Cross-row secret collision edit across `--resume` ---
+    let flow_path = dir.write(
+        "flow.yaml",
+        &format!(
+            r#"name: Flow
+steps:
+  - http.request:
+      method: POST
+      url: "{}/register"
+      json:
+        row_tag: "${{id}}"
+        password: "${{password}}"
+    expect:
+      - path: $.body.ok
+        equals: true
+"#,
+            server.base_url
+        ),
+    );
+    // Row 2's password equals Row 1's non-secret `--row-key id` ("u1").
+    let csv_b = dir.write("rowsB.csv", "id,password\nu1,goodpass1\nu2,u1\n");
+    let ckpt_b = dir.path().join("ckptB.jsonl");
+
+    let run_b1 = run_da(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "run",
+            flow_path.to_str().expect("utf8"),
+            "--data",
+            csv_b.to_str().expect("utf8"),
+            "--row-key",
+            "id",
+            "--checkpoint",
+            ckpt_b.to_str().expect("utf8"),
+            "--no-bundle",
+        ],
+    );
+    assert_eq!(run_b1.status.code(), Some(0));
+    assert_eq!(server.received_requests().len(), 2);
+
+    // Fix row 2's password so "u1" is no longer a secret in any row; `--resume` must STILL skip BOTH rows!
+    fs::write(&csv_b, "id,password\nu1,goodpass1\nu2,goodpass2\n").expect("update rowsB.csv");
+    server.clear_received();
+    let run_b2 = run_da(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "run",
+            flow_path.to_str().expect("utf8"),
+            "--data",
+            csv_b.to_str().expect("utf8"),
+            "--row-key",
+            "id",
+            "--checkpoint",
+            ckpt_b.to_str().expect("utf8"),
+            "--resume",
+            "--no-bundle",
+        ],
+    );
+    assert_eq!(run_b2.status.code(), Some(0));
+    let payload_b2 = json_stdout(&run_b2);
+    assert_eq!(payload_b2["summary"]["cases"], 0);
+    assert_eq!(payload_b2["summary"]["skipped_resumed"], 2);
+    assert!(
+        server.received_requests().is_empty(),
+        "changing another row's secret must never cause already-passed rows to re-run"
+    );
+
+    // --- Part 2: `${env:...}` secret colliding with non-secret `--row-key` ---
+    server.clear_received();
+    server.set_fail_row_tag(Some("alpha_secret_key"));
+    let env_case = dir.write(
+        "envflow.yaml",
+        &format!(
+            r#"name: EnvFlow
+steps:
+  - http.request:
+      method: POST
+      url: "{}/register"
+      json:
+        row_tag: "${{id}}"
+        env_tok: "${{env:DA_TEST_ENV_SECRET}}"
+    expect:
+      - path: $.body.ok
+        equals: true
+"#,
+            server.base_url
+        ),
+    );
+    let csv_c = dir.write("rowsC.csv", "id\nalpha_secret_key\nbeta_row\n");
+    let ckpt_c = dir.path().join("ckptC.jsonl");
+    let bundle_c = dir.path().join("bundlesC");
+
+    // Run 1: row 1 ("alpha_secret_key") fails while colliding with `DA_TEST_ENV_SECRET`; row 2 passes.
+    let run_c1 = run_da_with_env(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "run",
+            env_case.to_str().expect("utf8"),
+            "--data",
+            csv_c.to_str().expect("utf8"),
+            "--row-key",
+            "id",
+            "--checkpoint",
+            ckpt_c.to_str().expect("utf8"),
+            "--bundle-dir",
+            bundle_c.to_str().expect("utf8"),
+        ],
+        &[("DA_TEST_ENV_SECRET", "alpha_secret_key")],
+    );
+    assert_eq!(run_c1.status.code(), Some(1));
+
+    // Verify failure bundle paths and contents NEVER contain plaintext `alpha_secret_key`.
+    let bundle_files = files_under(&bundle_c);
+    assert!(
+        !bundle_files.is_empty(),
+        "failure bundle must be written for row 1"
+    );
+    for (path, bytes) in bundle_files {
+        assert!(
+            !path.to_string_lossy().contains("alpha_secret_key"),
+            "env secret leaked into failure bundle directory/file name: {}",
+            path.display()
+        );
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("alpha_secret_key"),
+            "env secret leaked into failure bundle content: {}",
+            path.display()
+        );
+    }
+
+    // Verify checkpoint JSONL never writes `"row_key":"***"` and hashes row 1 via `row_key_sha256`.
+    let ckpt_c_text = fs::read_to_string(&ckpt_c).expect("read ckptC");
+    assert!(
+        !ckpt_c_text.contains("alpha_secret_key") && !ckpt_c_text.contains("\"row_key\":\"***\""),
+        "checkpoint leaked secret or wrote marker key: {ckpt_c_text}"
+    );
+    let c_lines: Vec<Value> = ckpt_c_text
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid ckptC jsonl"))
+        .collect();
+    assert_eq!(c_lines.len(), 2);
+    assert!(c_lines[0].get("row_key").is_none());
+    assert_eq!(
+        c_lines[0]["row_key_sha256"].as_str().map(str::len),
+        Some(64)
+    );
+    assert_eq!(c_lines[1]["row_key"], "beta_row");
+
+    // Run 2: fix row 1 on server -> `--resume` executes ONLY row 1 and records passed `row_key_sha256`.
+    server.clear_received();
+    server.set_fail_row_tag(None);
+    let run_c2 = run_da_with_env(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "run",
+            env_case.to_str().expect("utf8"),
+            "--data",
+            csv_c.to_str().expect("utf8"),
+            "--row-key",
+            "id",
+            "--checkpoint",
+            ckpt_c.to_str().expect("utf8"),
+            "--resume",
+            "--no-bundle",
+        ],
+        &[("DA_TEST_ENV_SECRET", "alpha_secret_key")],
+    );
+    assert_eq!(run_c2.status.code(), Some(0));
+    let payload_c2 = json_stdout(&run_c2);
+    assert_eq!(payload_c2["summary"]["cases"], 1);
+    assert_eq!(payload_c2["summary"]["skipped_resumed"], 1);
+    assert_eq!(server.received_requests().len(), 1);
+    assert_eq!(server.received_requests()[0]["row_tag"], "alpha_secret_key");
+
+    // Run 3: rotate `DA_TEST_ENV_SECRET` so row 1 is no longer colliding -> `--resume` must STILL skip BOTH rows!
+    server.clear_received();
+    let run_c3 = run_da_with_env(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "run",
+            env_case.to_str().expect("utf8"),
+            "--data",
+            csv_c.to_str().expect("utf8"),
+            "--row-key",
+            "id",
+            "--checkpoint",
+            ckpt_c.to_str().expect("utf8"),
+            "--resume",
+            "--no-bundle",
+        ],
+        &[("DA_TEST_ENV_SECRET", "rotated_other_secret")],
+    );
+    assert_eq!(run_c3.status.code(), Some(0));
+    let payload_c3 = json_stdout(&run_c3);
+    assert_eq!(payload_c3["summary"]["cases"], 0);
+    assert_eq!(payload_c3["summary"]["skipped_resumed"], 2);
+    assert!(server.received_requests().is_empty());
+}
