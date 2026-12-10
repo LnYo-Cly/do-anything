@@ -15,14 +15,14 @@
 //! left alone. Request headers and response bodies are never read, so cookies
 //! and tokens cannot enter an observation.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use schemars::{JsonSchema, schema_for};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::cdp::Connection;
-use super::{BrowserSession, SESSION_KIND};
+use super::{BrowserSessionPool, SESSION_KIND, validate_context_name};
 use crate::core::observer::{Observer, ObserverDefinition, ObserverError};
 use crate::core::registry::Registry;
 use crate::core::session::Sessions;
@@ -48,67 +48,105 @@ pub const MAX_COMPLETED: usize = 1_000;
 pub fn register(registry: &mut Registry) -> Result<(), String> {
     let mut args_schema = serde_json::to_value(schema_for!(NetworkArgs))
         .map_err(|error| format!("could not build the schema of `{OBSERVER_NAME}`: {error}"))?;
-    // `schemars` leaves out an empty `properties`, but an observer's arguments
-    // are always an object with named properties; `da schema` and its
-    // regression test expect the member even when there are none.
-    args_schema["properties"] = json!({});
+    if let Some(property) = args_schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .and_then(|props| props.get_mut("context"))
+        .and_then(Value::as_object_mut)
+    {
+        property.insert("type".to_string(), json!("string"));
+    }
     registry.register_observer(ObserverDefinition {
         name: OBSERVER_NAME,
-        description: "Reports the requests the page finished while the step ran.",
+        description: "Reports the requests the active (or named `context`) browser page finished while the step ran.",
         args_schema,
         validate,
         create,
     })
 }
 
-/// Arguments of `browser.network`: none.
+/// Arguments of `browser.network`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct NetworkArgs {}
+struct NetworkArgs {
+    /// Optional named browser context to observe (`^[A-Za-z0-9_-]+$`).
+    /// Defaults to the currently active context at each step.
+    #[schemars(extend("minLength" = 1, "pattern" = "^[A-Za-z0-9_-]+$"))]
+    #[serde(default)]
+    context: Option<String>,
+}
 
 fn validate(args: &Value) -> Result<(), String> {
-    serde_json::from_value::<NetworkArgs>(args.clone())
-        .map(|_| ())
-        .map_err(|error| format!("invalid arguments: {error}"))
+    if args.get("context").is_some_and(Value::is_null) {
+        return Err(
+            "invalid arguments: `context` must be a non-empty ASCII string like `reg`".to_string(),
+        );
+    }
+    let parsed: NetworkArgs = serde_json::from_value(args.clone())
+        .map_err(|error| format!("invalid arguments: {error}"))?;
+    if let Some(ctx) = &parsed.context {
+        validate_context_name(ctx)?;
+    }
+    Ok(())
 }
 
 fn create(args: &Value) -> Result<Box<dyn Observer>, ObserverError> {
     validate(args).map_err(ObserverError::InvalidArguments)?;
+    let parsed: NetworkArgs = serde_json::from_value(args.clone())
+        .map_err(|error| ObserverError::InvalidArguments(format!("invalid arguments: {error}")))?;
     Ok(Box::new(NetworkObserver {
-        dropped_baseline: 0,
+        target_context: parsed.context,
+        dropped_baselines: BTreeMap::new(),
     }))
 }
 
-/// One case's observation of the requests of its page.
+/// One case's observation of the requests of its active or named browser context.
 struct NetworkObserver {
-    /// `NetworkState::dropped` when the current step started.
-    dropped_baseline: u64,
+    /// Optional named context filter; `None` observes whichever context is active.
+    target_context: Option<String>,
+    /// Per-context `NetworkState::dropped` snapshot captured when the current step started.
+    dropped_baselines: BTreeMap<String, u64>,
 }
 
 impl Observer for NetworkObserver {
     fn start(&mut self, sessions: &mut Sessions) -> Result<(), ObserverError> {
         // There is no page before the first `browser.open`, and that step opens
         // it; nothing to record yet.
-        self.dropped_baseline = match session(sessions)? {
-            Some(session) => session.network_dropped(),
-            None => 0,
+        self.dropped_baselines = match session_pool(sessions)? {
+            Some(pool) => pool.network_dropped_all(),
+            None => BTreeMap::new(),
         };
         Ok(())
     }
 
     fn collect(&mut self, sessions: &mut Sessions) -> Result<Value, ObserverError> {
-        let Some(session) = session(sessions)? else {
+        let Some(pool) = session_pool(sessions)? else {
             return Ok(empty());
         };
-        session.poll_network().map_err(ObserverError::Environment)?;
-        Ok(session.take_network_step(self.dropped_baseline))
+        let target_name = match self.target_context.as_deref() {
+            Some(name) => name.to_string(),
+            None => match pool.active_name() {
+                Some(name) => name.to_string(),
+                None => return Ok(empty()),
+            },
+        };
+        let Some(ctx) = pool.context_mut(&target_name) else {
+            return Ok(empty());
+        };
+        let baseline = self
+            .dropped_baselines
+            .get(&target_name)
+            .copied()
+            .unwrap_or(0);
+        ctx.poll_network().map_err(ObserverError::Environment)?;
+        Ok(ctx.take_network_step(baseline))
     }
 }
 
-/// The case's browser session, when it has one yet.
-fn session(sessions: &mut Sessions) -> Result<Option<&mut BrowserSession>, ObserverError> {
+/// The case's browser session pool, when it has one yet.
+fn session_pool(sessions: &mut Sessions) -> Result<Option<&mut BrowserSessionPool>, ObserverError> {
     sessions
-        .get::<BrowserSession>(SESSION_KIND)
+        .get::<BrowserSessionPool>(SESSION_KIND)
         .map_err(ObserverError::Environment)
 }
 
@@ -575,17 +613,26 @@ mod tests {
             .expect("the network observer must be registered");
         let args_schema = &definition.args_schema;
         assert_eq!(args_schema["type"], "object");
+        assert!(
+            args_schema["properties"].get("context").is_some(),
+            "`browser.network` declares optional `context`: {args_schema}"
+        );
         assert_eq!(
-            args_schema["properties"],
-            json!({}),
-            "`browser.network` has no arguments: {args_schema}"
+            args_schema["properties"]["context"]["type"], "string",
+            "`context` must be a non-null string: {args_schema}"
         );
         assert_eq!(
             args_schema["additionalProperties"], false,
-            "`browser.network` takes no arguments: {args_schema}"
+            "`browser.network` refuses unknown arguments: {args_schema}"
         );
         assert!(jsonschema_valid(args_schema, &json!({})));
+        assert!(jsonschema_valid(args_schema, &json!({ "context": "reg" })));
         assert!(!jsonschema_valid(args_schema, &json!({ "x": 1 })));
+        assert!(validate(&json!({})).is_ok());
+        assert!(validate(&json!({ "context": "reg_1" })).is_ok());
+        assert!(validate(&json!({ "context": "" })).is_err());
+        assert!(validate(&json!({ "context": "bad/name" })).is_err());
+        assert!(validate(&json!({ "context": Value::Null })).is_err());
     }
 
     /// Whether a JSON value satisfies a schema, without a test dependency.

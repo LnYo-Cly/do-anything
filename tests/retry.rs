@@ -203,6 +203,14 @@ fn rejects_retry_on_state_changing_browser_steps_and_accepts_read_and_wait() {
         "browser.switch_tab",
         "name: Switch tab\nsteps:\n  - browser.switch_tab: {}\n    retry:\n      until:\n        - path: $.title\n          exists: true\n      timeout_ms: 500\n".to_string(),
     ));
+    rejected.push((
+        "browser.switch_context",
+        "name: Switch context\nsteps:\n  - browser.switch_context:\n      context: reg\n    retry:\n      until:\n        - path: $.title\n          exists: true\n      timeout_ms: 500\n".to_string(),
+    ));
+    rejected.push((
+        "browser.close_context",
+        "name: Close context\nsteps:\n  - browser.close_context:\n      context: reg\n    retry:\n      until:\n        - path: $.closed\n          exists: true\n      timeout_ms: 500\n".to_string(),
+    ));
 
     for (name, yaml) in rejected {
         assert_retry_rejected(&dir, name, &yaml);
