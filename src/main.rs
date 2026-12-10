@@ -439,6 +439,11 @@ struct RecordArgs {
     /// Starting URL to open and record in Chrome/Edge.
     #[arg(long, value_name = "URL")]
     url: Option<String>,
+    /// Repeatable named browser context (`<NAME>=<SPEC>`) for multi-context recording:
+    /// `<URL>`, `incognito:<URL>`, `connect:<ENDPOINT>|<URL>`, `connect+incognito:<ENDPOINT>|<URL>`,
+    /// or `profile:<PROFILE>|<URL>`. Mutually exclusive with `--url`, `--connect`, and `--profile`.
+    #[arg(long = "context", value_name = "NAME=SPEC")]
+    context: Vec<String>,
     /// Output YAML file path. Prints YAML to stdout when omitted in text mode.
     #[arg(short = 'o', long = "out", value_name = "FILE")]
     out: Option<PathBuf>,
@@ -451,6 +456,9 @@ struct RecordArgs {
     /// Named persistent browser profile under `.da/profiles/<name>`.
     #[arg(long, value_name = "NAME")]
     profile: Option<String>,
+    /// Write credential-stripped CDP network traces across all recorded browser contexts as JSONL.
+    #[arg(long = "capture-network", value_name = "FILE")]
+    capture_network: Option<PathBuf>,
     /// Launch browser headless (useful for automated tests). Defaults to headed.
     #[arg(long)]
     headless: bool,
@@ -1013,33 +1021,58 @@ fn dispatch_record(
     args: RecordArgs,
 ) -> ExitCode {
     let has_from_events = args.from_events.is_some();
-    let has_browser = args.url.is_some();
+    let has_contexts = !args.context.is_empty();
+    let has_browser = args.url.is_some() || has_contexts;
     let has_desktop =
         !args.desktop.is_empty() || args.desktop_title.is_some() || args.desktop_process.is_some();
     let mode_count =
         usize::from(has_from_events) + usize::from(has_browser) + usize::from(has_desktop);
     if mode_count == 0 {
         return usage_error(
-            "choose one recording source: `--url <URL>`, `--from-events <FILE>`, or `--desktop <CMD>` / `--desktop-title <TEXT>`",
+            "choose one recording source: `--url <URL>`, `--context <NAME>=<SPEC>`, `--from-events <FILE>`, or `--desktop <CMD>` / `--desktop-title <TEXT>`",
         );
     }
     if mode_count > 1 {
         return usage_error(
-            "cannot combine `--url`, `--from-events`, and `--desktop*` in one `da record` invocation",
+            "cannot combine `--url`/`--context`, `--from-events`, and `--desktop*` in one `da record` invocation",
+        );
+    }
+    if has_contexts && (args.url.is_some() || args.connect.is_some() || args.profile.is_some()) {
+        return usage_error(
+            "cannot combine `--context` with top-level `--url`, `--connect`, or `--profile`",
+        );
+    }
+    if args.capture_network.is_some() && !has_browser {
+        return usage_error(
+            "`--capture-network` can only be used with browser recording (`--url` or `--context`)",
         );
     }
 
     let result: Result<record::RecordResult, String> = if let Some(events_path) = args.from_events {
         record::record_from_events_file(&events_path, args.name.as_deref(), args.out.as_deref())
-    } else if let Some(url) = args.url {
+    } else if has_browser {
+        let mut parsed_contexts = Vec::with_capacity(args.context.len());
+        for raw in &args.context {
+            match record::parse_context_spec(raw) {
+                Ok(spec) => parsed_contexts.push(spec),
+                Err(message) => return usage_error(&message),
+            }
+        }
+        if !parsed_contexts.is_empty()
+            && let Err(message) = record::validate_context_specs(&parsed_contexts)
+        {
+            return usage_error(&message);
+        }
         #[cfg(feature = "browser")]
         {
             record::browser::record_browser(&record::browser::BrowserRecordOptions {
-                url,
+                url: args.url.unwrap_or_default(),
+                contexts: parsed_contexts,
                 case_name: args.name,
                 out_path: args.out,
                 connect: args.connect,
                 profile: args.profile,
+                capture_network: args.capture_network,
                 headless: args.headless,
                 max_events: args.max_events,
                 timeout_ms: args.timeout_ms,
@@ -1050,7 +1083,7 @@ fn dispatch_record(
         }
         #[cfg(not(feature = "browser"))]
         {
-            let _ = url;
+            let _ = parsed_contexts;
             Err("browser recording requires the `browser` feature in this build".to_string())
         }
     } else {
@@ -1078,7 +1111,7 @@ fn dispatch_record(
         Ok(recorded) => {
             match default_output {
                 OutputFormat::Json => {
-                    let payload = serde_json::json!({
+                    let mut payload = serde_json::json!({
                         "ok": true,
                         "case_name": recorded.case_name,
                         "raw_events": recorded.raw_events,
@@ -1087,6 +1120,18 @@ fn dispatch_record(
                         "required_env_vars": recorded.required_env_vars,
                         "yaml": recorded.yaml,
                     });
+                    if let Some(net_path) = &recorded.network_capture_path
+                        && let Some(obj) = payload.as_object_mut()
+                    {
+                        obj.insert(
+                            "network_capture_path".to_string(),
+                            serde_json::json!(net_path),
+                        );
+                        obj.insert(
+                            "captured_requests".to_string(),
+                            serde_json::json!(recorded.captured_requests),
+                        );
+                    }
                     let line =
                         serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
                     let _ = write_stdout(&format!("{line}\n"));
@@ -1099,6 +1144,13 @@ fn dispatch_record(
                             recorded.raw_events,
                             path.display()
                         ));
+                        if let Some(net_path) = &recorded.network_capture_path {
+                            let _ = write_stdout(&format!(
+                                "Captured {} network request(s) -> {}\n",
+                                recorded.captured_requests,
+                                net_path.display()
+                            ));
+                        }
                         if !recorded.required_env_vars.is_empty() {
                             let _ = write_stdout(&format!(
                                 "Masked secrets via env vars: {}\n",
