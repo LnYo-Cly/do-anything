@@ -2614,47 +2614,63 @@ mod tests {
             while !stop_clone.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut reader = io::BufReader::new(stream.try_clone().expect("clone"));
-                        let mut req_line = String::new();
-                        let _ = reader.read_line(&mut req_line);
-                        loop {
-                            let mut hdr = String::new();
-                            match reader.read_line(&mut hdr) {
-                                Ok(0) => break,
-                                Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
-                                Ok(_) => {}
-                                Err(_) => break,
+                        let codes_conn = Arc::clone(&codes_clone);
+                        thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let Ok(cloned) = stream.try_clone() else {
+                                return;
+                            };
+                            let mut reader = io::BufReader::new(cloned);
+                            let mut req_line = String::new();
+                            match reader.read_line(&mut req_line) {
+                                Ok(n) if n > 0 && !req_line.trim().is_empty() => {}
+                                _ => return,
                             }
-                        }
-                        let path = req_line.split_whitespace().nth(1).unwrap_or("/");
-                        let (body, ctype, extra_hdr) = if path.starts_with("/platform") {
-                            (
-                                plat_html,
-                                "text/html; charset=utf-8",
-                                "Set-Cookie: plat_sess=secret_cookie_val; Path=/\r\n",
-                            )
-                        } else if path.starts_with("/api/record") {
-                            if let Some(code) = path.split("code=").nth(1)
-                                && let Ok(mut guard) = codes_clone.lock()
+                            loop {
+                                let mut hdr = String::new();
+                                match reader.read_line(&mut hdr) {
+                                    Ok(0) => break,
+                                    Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+                                    Ok(_) => {}
+                                    Err(_) => break,
+                                }
+                            }
+                            let Some(path) = req_line.split_whitespace().nth(1) else {
+                                return;
+                            };
+                            let (status, body, ctype, extra_hdr) = if path.starts_with("/platform")
                             {
-                                guard.push(code.to_string());
-                            }
-                            (
-                                r#"{"ok":true}"#,
-                                "application/json",
-                                "Set-Cookie: api_sess=another_secret; Path=/\r\n",
-                            )
-                        } else {
-                            (reg_html, "text/html; charset=utf-8", "")
-                        };
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = stream.write_all(resp.as_bytes());
-                        let _ = stream.flush();
+                                (
+                                    "200 OK",
+                                    plat_html,
+                                    "text/html; charset=utf-8",
+                                    "Set-Cookie: plat_sess=secret_cookie_val; Path=/\r\n",
+                                )
+                            } else if path.starts_with("/api/record") {
+                                if let Some(code) = path.split("code=").nth(1)
+                                    && let Ok(mut guard) = codes_conn.lock()
+                                {
+                                    guard.push(code.to_string());
+                                }
+                                (
+                                    "200 OK",
+                                    r#"{"ok":true}"#,
+                                    "application/json",
+                                    "Set-Cookie: api_sess=another_secret; Path=/\r\n",
+                                )
+                            } else if path.starts_with("/reg") {
+                                ("200 OK", reg_html, "text/html; charset=utf-8", "")
+                            } else {
+                                ("404 Not Found", "", "text/plain", "")
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        });
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -2887,39 +2903,52 @@ mod tests {
             while !stop_clone.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut reader = io::BufReader::new(stream.try_clone().expect("clone"));
-                        let mut req_line = String::new();
-                        let _ = reader.read_line(&mut req_line);
-                        loop {
-                            let mut hdr = String::new();
-                            match reader.read_line(&mut hdr) {
-                                Ok(0) => break,
-                                Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
-                                Ok(_) => {}
-                                Err(_) => break,
+                        let subs_conn = Arc::clone(&subs_clone);
+                        thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let Ok(cloned) = stream.try_clone() else {
+                                return;
+                            };
+                            let mut reader = io::BufReader::new(cloned);
+                            let mut req_line = String::new();
+                            match reader.read_line(&mut req_line) {
+                                Ok(n) if n > 0 && !req_line.trim().is_empty() => {}
+                                _ => return,
                             }
-                        }
-                        let path = req_line.split_whitespace().nth(1).unwrap_or("/");
-                        let (body, ctype) = if path.starts_with("/popup") {
-                            (popup_html, "text/html; charset=utf-8")
-                        } else if path.starts_with("/submit") {
-                            if let Some(val) = path.split("val=").nth(1)
-                                && let Ok(mut guard) = subs_clone.lock()
-                            {
-                                guard.push(val.to_string());
+                            loop {
+                                let mut hdr = String::new();
+                                match reader.read_line(&mut hdr) {
+                                    Ok(0) => break,
+                                    Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+                                    Ok(_) => {}
+                                    Err(_) => break,
+                                }
                             }
-                            (r#"{"ok":true}"#, "application/json")
-                        } else {
-                            (main_html, "text/html; charset=utf-8")
-                        };
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = stream.write_all(resp.as_bytes());
-                        let _ = stream.flush();
+                            let Some(path) = req_line.split_whitespace().nth(1) else {
+                                return;
+                            };
+                            let (status, body, ctype) = if path.starts_with("/popup") {
+                                ("200 OK", popup_html, "text/html; charset=utf-8")
+                            } else if path.starts_with("/submit") {
+                                if let Some(val) = path.split("val=").nth(1)
+                                    && let Ok(mut guard) = subs_conn.lock()
+                                {
+                                    guard.push(val.to_string());
+                                }
+                                ("200 OK", r#"{"ok":true}"#, "application/json")
+                            } else if path.starts_with("/main") {
+                                ("200 OK", main_html, "text/html; charset=utf-8")
+                            } else {
+                                ("404 Not Found", "", "text/plain")
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        });
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -3112,9 +3141,11 @@ mod tests {
         let secrets = Secrets::new();
 
         // 1. Valid JSON POST body > 4096 bytes with sensitive keys both early and after byte 4096.
+        // Key names (`email`, `password` before `z_blob`, `z_nested`) preserve ordering under both
+        // `serde_json` `BTreeMap` (browser-only build) and `IndexMap` (`preserve_order`) modes.
         let padding = "x".repeat(5000);
         let large_json = format!(
-            r#"{{"password":"EarlySecret!1","email":"alice@example.com","blob":"{padding}","nested":{{"refresh_token":"LateSecret!2"}}}}"#
+            r#"{{"email":"alice@example.com","password":"EarlySecret!1","z_blob":"{padding}","z_nested":{{"refresh_token":"LateSecret!2"}}}}"#
         );
         assert!(large_json.len() > MAX_CAPTURED_POST_DATA_BYTES);
         let mut large_entry = CapturedNetworkEntry {
@@ -3259,44 +3290,58 @@ mod tests {
 
         thread::spawn(move || {
             let popup_html = r#"<!doctype html><html><head><title>Self Closing Popup</title></head><body>
-<button id="approve-close" data-testid="approve-close" type="button" style="position:fixed;left:20px;top:20px;width:160px;height:36px;" onclick="var x=new XMLHttpRequest();x.open('GET','/approved',false);x.send();window.close();">Approve and Close</button>
+<button id="approve-close" data-testid="approve-close" type="button" style="position:fixed;left:20px;top:20px;width:160px;height:36px;" onclick="var x=new XMLHttpRequest();x.open('GET','/approved',false);x.send();setTimeout(function(){window.close();},0);">Approve and Close</button>
 </body></html>"#;
 
             while !stop_clone.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut reader = io::BufReader::new(stream.try_clone().expect("clone"));
-                        let mut req_line = String::new();
-                        let _ = reader.read_line(&mut req_line);
-                        loop {
-                            let mut hdr = String::new();
-                            match reader.read_line(&mut hdr) {
-                                Ok(0) => break,
-                                Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
-                                Ok(_) => {}
-                                Err(_) => break,
+                        let loads_conn = Arc::clone(&loads_clone);
+                        let approvals_conn = Arc::clone(&approvals_clone);
+                        let codes_conn = Arc::clone(&codes_clone);
+                        thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let Ok(cloned) = stream.try_clone() else {
+                                return;
+                            };
+                            let mut reader = io::BufReader::new(cloned);
+                            let mut req_line = String::new();
+                            match reader.read_line(&mut req_line) {
+                                Ok(n) if n > 0 && !req_line.trim().is_empty() => {}
+                                _ => return,
                             }
-                        }
-                        let path = req_line.split_whitespace().nth(1).unwrap_or("/");
-                        let (body, ctype): (String, &str) = if path.starts_with("/popup") {
-                            (popup_html.to_string(), "text/html; charset=utf-8")
-                        } else if path.starts_with("/approved") {
-                            approvals_clone.fetch_add(1, Ordering::SeqCst);
-                            (r#"{"ok":true}"#.to_string(), "application/json")
-                        } else if path.starts_with("/finish") {
-                            if let Some(code) = path.split("code=").nth(1)
-                                && let Ok(mut guard) = codes_clone.lock()
+                            loop {
+                                let mut hdr = String::new();
+                                match reader.read_line(&mut hdr) {
+                                    Ok(0) => break,
+                                    Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+                                    Ok(_) => {}
+                                    Err(_) => break,
+                                }
+                            }
+                            let Some(path) = req_line.split_whitespace().nth(1) else {
+                                return;
+                            };
+                            let (status, body, ctype): (&str, String, &str) = if path
+                                .starts_with("/popup")
                             {
-                                guard.push(code.to_string());
-                            }
-                            (r#"{"ok":true}"#.to_string(), "application/json")
-                        } else if path.starts_with("/main") {
-                            let load_num = loads_clone.fetch_add(1, Ordering::SeqCst) + 1;
-                            let dyn_code = format!("DYNAMIC-RUN-{load_num}");
-                            let main_html = format!(
-                                r#"<!doctype html><html><head><title>Opener Main</title></head><body>
+                                ("200 OK", popup_html.to_string(), "text/html; charset=utf-8")
+                            } else if path.starts_with("/approved") {
+                                approvals_conn.fetch_add(1, Ordering::SeqCst);
+                                ("200 OK", r#"{"ok":true}"#.to_string(), "application/json")
+                            } else if path.starts_with("/finish") {
+                                if let Some(code) = path.split("code=").nth(1)
+                                    && let Ok(mut guard) = codes_conn.lock()
+                                {
+                                    guard.push(code.to_string());
+                                }
+                                ("200 OK", r#"{"ok":true}"#.to_string(), "application/json")
+                            } else if path.starts_with("/main") {
+                                let load_num = loads_conn.fetch_add(1, Ordering::SeqCst) + 1;
+                                let dyn_code = format!("DYNAMIC-RUN-{load_num}");
+                                let main_html = format!(
+                                    r#"<!doctype html><html><head><title>Opener Main</title></head><body>
 <span class="verify-code" style="position:fixed;left:20px;top:20px;width:220px;height:30px;display:block;background:#eef;">{dyn_code}</span>
 <div id="auth-token" role="status" style="position:fixed;left:20px;top:60px;width:220px;height:30px;background:#fee;">TOK-SECRET-9988</div>
 <div aria-label="Auth Token" style="position:fixed;left:20px;top:100px;width:220px;height:30px;background:#efe;">TOK-ARIA-7766</div>
@@ -3304,17 +3349,18 @@ mod tests {
 <input id="code-out" data-testid="code-out" type="text" style="position:fixed;left:20px;top:195px;width:220px;height:32px;" />
 <button id="finish-main" data-testid="finish-main" type="button" style="position:fixed;left:20px;top:240px;width:160px;height:36px;" onclick="var x=new XMLHttpRequest();x.open('GET','/finish?code='+encodeURIComponent(document.getElementById('code-out').value),false);x.send();">Finish</button>
 </body></html>"#
+                                );
+                                ("200 OK", main_html, "text/html; charset=utf-8")
+                            } else {
+                                ("404 Not Found", String::new(), "text/plain")
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
                             );
-                            (main_html, "text/html; charset=utf-8")
-                        } else {
-                            (String::new(), "text/plain")
-                        };
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = stream.write_all(resp.as_bytes());
-                        let _ = stream.flush();
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        });
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
