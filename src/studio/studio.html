@@ -158,7 +158,7 @@
   }
   .btn-danger:hover:not(:disabled) { background: #b91c1c; }
   .btn-sm { padding: 4px 9px; font-size: 12px; border-radius: 6px; }
-  input[type="text"], input[type="url"], select, textarea {
+  input[type="text"], input[type="url"], input[type="number"], select, textarea {
     border: 1px solid var(--border);
     border-radius: 7px;
     padding: 7px 10px;
@@ -167,9 +167,71 @@
     background: var(--surface);
     font-family: inherit;
   }
-  input[type="text"]:focus, input[type="url"]:focus, select:focus, textarea:focus {
+  input[type="text"]:focus, input[type="url"]:focus, input[type="number"]:focus, select:focus, textarea:focus {
     outline: 2px solid rgba(37, 99, 235, 0.25);
     border-color: var(--primary);
+  }
+  .diff-box {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: #0f172a;
+    color: #e2e8f0;
+    font-family: var(--mono);
+    font-size: 12px;
+    max-height: 360px;
+    overflow: auto;
+    padding: 8px 0;
+  }
+  .diff-line {
+    padding: 1px 12px;
+    white-space: pre;
+  }
+  .diff-add { background: rgba(22, 163, 74, 0.22); color: #bbf7d0; }
+  .diff-del { background: rgba(220, 38, 38, 0.22); color: #fecaca; }
+  .diff-hunk { background: rgba(37, 99, 235, 0.22); color: #bfdbfe; font-weight: 600; }
+  .metric-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+    gap: 10px;
+    margin: 12px 0;
+  }
+  .metric-card {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    background: var(--bg);
+  }
+  .metric-card .metric-label { font-size: 11px; color: var(--muted); }
+  .metric-card .metric-val { font-size: 18px; font-weight: 700; margin-top: 2px; }
+  .progress-track {
+    height: 10px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    overflow: hidden;
+    margin: 10px 0;
+  }
+  .progress-fill {
+    height: 100%;
+    width: 0%;
+    background: var(--primary);
+    transition: width 0.2s ease;
+  }
+  .status-chip {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .status-passed { background: #dcfce7; color: #166534; }
+  .status-failed, .status-error { background: #fee2e2; color: #991b1b; }
+  .status-interrupted { background: #fef3c7; color: #92400e; }
+  .suggestion-card {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-bottom: 8px;
+    background: var(--bg);
   }
   .ctx-row {
     display: grid;
@@ -486,32 +548,111 @@
     </div>
   </section>
 
-  <!-- TAB 3: AI OPTIMIZE (PHASE S2 READY) -->
+  <!-- TAB 3: AI OPTIMIZE & DIFF REVIEW -->
   <section class="tab-panel" id="tab-optimize">
     <div class="card">
-      <h2><span>③ 离线 AI 流程优化（`da optimize`）</span><span class="badge">Phase S2 将升级为页内 Diff 审核</span></h2>
-      <p class="muted">
-        当前流程与脱敏抓包已按标准格式就绪。你可以直接复制下面命令在终端运行离线优化（默认 Tier 1 干跑预览 Diff 且零实时副作用）：
+      <h2>
+        <span>③ 离线 AI 流程优化与 Diff 审核</span>
+        <span class="badge" id="optModelBadge">默认 Dry-Run，不改动磁盘</span>
+      </h2>
+      <p class="muted" style="margin-top:0">
+        调用与 <code>da optimize</code> 相同的离线门禁引擎：默认 <strong>Tier 1 安全 UI 优化</strong>（保留断言与 <code>save:</code> 变量、强制凭证卫生门禁），仅在你点击<strong>应用优化</strong>后才会写入工作区 YAML。
       </p>
-      <div class="cmd-box" id="optimizeCmdPreview"></div>
       <div class="form-row">
-        <button type="button" class="btn btn-primary btn-sm" id="copyOptCmdBtn">复制优化命令</button>
+        <label>网络抓包（可选）：<input type="text" id="optNetworkPath" placeholder="例如 network.jsonl" style="width:170px" /></label>
+        <label>失败 Trace 目录（可选）：<input type="text" id="optTraceDir" placeholder="自动关联最近失败目录" style="width:200px" /></label>
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+          <input type="checkbox" id="optTier2" />
+          启用 Tier 2（允许 API 快捷替换 <code>--allow-api-shortcuts</code>）
+        </label>
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+          <input type="checkbox" id="optVerify" />
+          应用前零 Token 实跑验证（<code>--verify</code>）
+        </label>
+      </div>
+      <div class="form-row">
+        <label>模型（留空使用启动参数 / 环境变量）：<input type="text" id="optModelInput" placeholder="如 openai::gpt-4o-mini" style="width:190px" /></label>
+        <label>Adapter：<input type="text" id="optAdapterInput" placeholder="可选" style="width:100px" /></label>
+        <label>Endpoint：<input type="text" id="optEndpointInput" placeholder="可选自定义端点" style="width:170px" /></label>
+        <label>API Key 环境变量名：<input type="text" id="optApiKeyEnvInput" placeholder="如 OPENAI_API_KEY（不填明文）" style="width:185px" /></label>
+      </div>
+      <div class="form-row" style="margin-top:14px">
+        <button type="button" class="btn btn-primary" id="runOptimizeBtn">⚡ 生成优化建议（Dry-Run）</button>
+        <button type="button" class="btn" id="applyOptimizeBtn" disabled>✅ 应用优化到工作区 YAML</button>
+        <span class="muted" id="optStatusText"></span>
       </div>
     </div>
+
+    <div class="card" id="optResultCard" style="display:none">
+      <h2>
+        <span id="optResultHeading">优化预览结果</span>
+        <span class="badge" id="optTierBadge"></span>
+      </h2>
+      <div id="optNoticeBox" class="preflight-box ok" style="display:none"></div>
+      <div class="metric-grid" id="optMetricsGrid"></div>
+      <div id="optEnvBox" style="margin-bottom:10px"></div>
+      <div id="optChangesWrap" style="margin-bottom:12px"></div>
+      <h3 style="font-size:13px;margin:10px 0 6px">Unified Diff 预览</h3>
+      <div class="diff-box" id="optDiffBox"></div>
+      <div id="optSuggestionsWrap" style="margin-top:14px"></div>
+    </div>
+
+    <details class="card">
+      <summary style="cursor:pointer;font-size:13px;font-weight:600">等效 CLI 命令（供终端 / CI 复用）</summary>
+      <div class="cmd-box" id="optimizeCmdPreview" style="margin-top:10px"></div>
+      <div class="form-row">
+        <button type="button" class="btn btn-sm" id="copyOptCmdBtn">复制优化命令</button>
+      </div>
+    </details>
   </section>
 
-  <!-- TAB 4: BATCH RUN (PHASE S2 READY) -->
+  <!-- TAB 4: LIVE ZERO-TOKEN BATCH RUN & RESUME -->
   <section class="tab-panel" id="tab-run">
     <div class="card">
-      <h2><span>④ 零 Token 批量运行与断点续跑（`da run --data`）</span><span class="badge">Phase S2 将升级为实时进度看板</span></h2>
-      <p class="muted">
-        当前工作台保存的标准 YAML 与绑定的 CSV/JSONL 已 100% 兼容 <code>da run</code> 零 Token 批量引擎，可直接复制运行：
-      </p>
-      <div class="cmd-box" id="runCmdPreview"></div>
+      <h2>
+        <span>④ 零 Token 批量运行与断点续跑</span>
+        <span class="badge">确定性执行 · 0 LLM Token</span>
+      </h2>
       <div class="form-row">
-        <button type="button" class="btn btn-primary btn-sm" id="copyRunCmdBtn">复制批量运行命令</button>
+        <label>数据集文件（可选，留空单次运行）：<input type="text" id="runDataPath" placeholder="例如 accounts.csv" style="width:180px" /></label>
+        <label>Checkpoint 文件：<input type="text" id="runCheckpointPath" value="checkpoint.jsonl" style="width:170px" /></label>
+        <label>唯一键列：<input type="text" id="runRowKeyInput" placeholder="可选 --row-key" style="width:130px" /></label>
+        <label>导出变量：<input type="text" id="runExportVarsInput" placeholder="逗号分隔" style="width:140px" /></label>
       </div>
+      <div class="form-row">
+        <label>并发数（<code>--jobs</code>）：<input type="number" id="runJobsInput" value="1" min="1" max="32" style="width:72px" /></label>
+        <label>失败重试（<code>--retries</code>）：<input type="number" id="runRetriesInput" value="0" min="0" max="5" style="width:72px" /></label>
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+          <input type="checkbox" id="runBailInput" />
+          遇错立即停止（<code>--bail</code>）
+        </label>
+      </div>
+      <div class="form-row" style="margin-top:14px">
+        <button type="button" class="btn btn-primary" id="startBatchBtn">▶ 开始零 Token 批量运行</button>
+        <button type="button" class="btn" id="resumeBatchBtn">🔁 断点续跑（跳过已通过行）</button>
+        <button type="button" class="btn btn-danger" id="stopBatchBtn" disabled>■ 停止运行</button>
+        <button type="button" class="btn btn-sm" id="refreshCkptBtn">↻ 刷新 Checkpoint</button>
+        <span class="muted" id="runActiveLabel"></span>
+      </div>
+      <div class="progress-track"><div class="progress-fill" id="runProgressBar"></div></div>
+      <div class="metric-grid" id="runMetricsGrid"></div>
     </div>
+
+    <div class="card">
+      <h2>
+        <span>逐行执行进度与失败证据</span>
+        <span class="muted" id="runRowsHint">启动批量运行或刷新 Checkpoint 查看明细</span>
+      </h2>
+      <div style="overflow-x:auto" id="runRowsTableWrap"></div>
+    </div>
+
+    <details class="card">
+      <summary style="cursor:pointer;font-size:13px;font-weight:600">等效 CLI 命令（供终端 / CI 复用）</summary>
+      <div class="cmd-box" id="runCmdPreview" style="margin-top:10px"></div>
+      <div class="form-row">
+        <button type="button" class="btn btn-sm" id="copyRunCmdBtn">复制批量运行命令</button>
+      </div>
+    </details>
   </section>
 </main>
 
@@ -532,10 +673,15 @@
     paused: false,
     activeFile: 'flow.yaml',
     networkPath: '',
+    traceDir: '',
+    checkpointPath: 'checkpoint.jsonl',
     yaml: '',
     doc: null,
     preflight: { ok: true, errors: [], unset_env_vars: [] },
     dataset: null,
+    optimizeProposal: null,
+    runProgress: null,
+    latestRunSummary: null,
     contexts: [
       { name: 'reg', mode: 'incognito', url: 'https://example.com/register', profile: '', connect: '' },
       { name: 'auth', mode: 'profile', url: 'https://example.com/auth', profile: 'browser-a', connect: '' }
@@ -562,7 +708,10 @@
     return fetch(path, opts).then(function (resp) {
       return resp.json().then(function (data) {
         if (!resp.ok && data && data.error) {
-          throw new Error(data.error);
+          var err = new Error(data.error);
+          err.payload = data;
+          err.status = resp.status;
+          throw err;
         }
         return data;
       });
@@ -595,14 +744,26 @@
         pill.classList.add('rec');
         txt.textContent = '录制中';
       }
+    } else if (state.status === 'optimizing') {
+      pill.classList.add('paused');
+      txt.textContent = 'AI 优化中';
+    } else if (state.status === 'running') {
+      pill.classList.add('rec');
+      txt.textContent = '批量运行中';
     } else {
       pill.classList.add('ok');
       txt.textContent = '就绪';
     }
-    document.getElementById('startRecBtn').disabled = state.status !== 'idle';
+    var idle = state.status === 'idle';
+    document.getElementById('startRecBtn').disabled = !idle;
     document.getElementById('pauseRecBtn').disabled = state.status !== 'recording';
     document.getElementById('pauseRecBtn').textContent = state.paused ? '▶ 继续录制' : '⏸ 暂停录制';
     document.getElementById('stopRecBtn').disabled = state.status !== 'recording';
+    document.getElementById('runOptimizeBtn').disabled = !idle;
+    document.getElementById('applyOptimizeBtn').disabled = !idle || !state.optimizeProposal || !state.optimizeProposal.optimized_yaml || state.optimizeProposal.changed === false;
+    document.getElementById('startBatchBtn').disabled = !idle;
+    document.getElementById('resumeBatchBtn').disabled = !idle;
+    document.getElementById('stopBatchBtn').disabled = state.status !== 'running';
   }
 
   function renderContexts() {
@@ -1128,6 +1289,7 @@
       }).then(function (res) {
         state.dataset = res;
         renderDataset();
+        syncBatchInputsFromDataset();
         refreshState();
         toast('已加载数据集 ' + res.path + '（' + res.row_count + ' 行）');
       }).catch(function (err) { toast('读取表格失败: ' + err.message); });
@@ -1157,27 +1319,56 @@
     api('POST', '/api/data/preview', { path: sel }).then(function (res) {
       state.dataset = res;
       renderDataset();
+      syncBatchInputsFromDataset();
       toast('已加载 ' + res.path);
     }).catch(function (err) { toast(err.message); });
   });
 
+  function syncBatchInputsFromDataset() {
+    if (state.dataset && state.dataset.path) {
+      document.getElementById('runDataPath').value = state.dataset.path;
+    }
+    var rk = document.getElementById('rowKeySelect').value;
+    if (rk) document.getElementById('runRowKeyInput').value = rk;
+    var ev = document.getElementById('exportVarsInput').value.trim();
+    if (ev) document.getElementById('runExportVarsInput').value = ev;
+  }
+
   function refreshCliPreviews() {
     var flow = state.activeFile || 'flow.yaml';
-    var netFlag = state.networkPath ? (' --network ' + state.networkPath) : '';
+    var netPath = document.getElementById('optNetworkPath').value.trim() || state.networkPath;
+    var netFlag = netPath ? (' --network ' + netPath) : '';
+    var tierFlag = document.getElementById('optTier2').checked ? ' --allow-api-shortcuts' : '';
+    var verFlag = document.getElementById('optVerify').checked ? ' --verify' : '';
     document.getElementById('optimizeCmdPreview').textContent =
-      'da optimize ' + flow + netFlag + ' --model openai/gpt-4o-mini -o ' + flow.replace(/\.ya?ml$/i, '.opt.yaml');
+      'da optimize ' + flow + netFlag + tierFlag + verFlag + ' --model openai/gpt-4o-mini -o ' + flow.replace(/\.ya?ml$/i, '.opt.yaml');
 
-    var dataPath = (state.dataset && state.dataset.path) ? state.dataset.path : 'accounts.csv';
-    var rk = document.getElementById('rowKeySelect').value;
-    var ev = document.getElementById('exportVarsInput').value.trim();
-    var runCmd = 'da run ' + flow + ' --data ' + dataPath + ' --checkpoint run.checkpoint.jsonl --resume';
+    var dataPath = document.getElementById('runDataPath').value.trim()
+      || ((state.dataset && state.dataset.path) ? state.dataset.path : 'accounts.csv');
+    var ckpt = document.getElementById('runCheckpointPath').value.trim() || 'checkpoint.jsonl';
+    var rk = document.getElementById('runRowKeyInput').value.trim() || document.getElementById('rowKeySelect').value;
+    var ev = document.getElementById('runExportVarsInput').value.trim() || document.getElementById('exportVarsInput').value.trim();
+    var runCmd = 'da run ' + flow + ' --data ' + dataPath + ' --checkpoint ' + ckpt + ' --resume';
     if (rk) runCmd += ' --row-key ' + rk;
     if (ev) runCmd += ' --export-vars ' + ev;
     document.getElementById('runCmdPreview').textContent = runCmd;
   }
 
-  document.getElementById('rowKeySelect').addEventListener('change', refreshCliPreviews);
-  document.getElementById('exportVarsInput').addEventListener('input', refreshCliPreviews);
+  document.getElementById('rowKeySelect').addEventListener('change', function () {
+    syncBatchInputsFromDataset();
+    refreshCliPreviews();
+  });
+  document.getElementById('exportVarsInput').addEventListener('input', function () {
+    syncBatchInputsFromDataset();
+    refreshCliPreviews();
+  });
+  ['optNetworkPath', 'optTraceDir', 'runDataPath', 'runCheckpointPath', 'runRowKeyInput', 'runExportVarsInput'].forEach(function (id) {
+    document.getElementById(id).addEventListener('input', refreshCliPreviews);
+  });
+  ['optTier2', 'optVerify'].forEach(function (id) {
+    document.getElementById(id).addEventListener('change', refreshCliPreviews);
+  });
+
   document.getElementById('copyOptCmdBtn').addEventListener('click', function () {
     if (navigator.clipboard) navigator.clipboard.writeText(document.getElementById('optimizeCmdPreview').textContent);
     toast('已复制 da optimize 命令');
@@ -1186,6 +1377,369 @@
     if (navigator.clipboard) navigator.clipboard.writeText(document.getElementById('runCmdPreview').textContent);
     toast('已复制 da run 批量命令');
   });
+
+  function makeMetricCard(label, value) {
+    var card = document.createElement('div');
+    card.className = 'metric-card';
+    var l = document.createElement('div');
+    l.className = 'metric-label';
+    l.textContent = label;
+    var v = document.createElement('div');
+    v.className = 'metric-val';
+    v.textContent = String(value);
+    card.appendChild(l);
+    card.appendChild(v);
+    return card;
+  }
+
+  function renderOptimizeResult(res, isError) {
+    var card = document.getElementById('optResultCard');
+    card.style.display = 'block';
+    var notice = document.getElementById('optNoticeBox');
+    var metrics = document.getElementById('optMetricsGrid');
+    var envBox = document.getElementById('optEnvBox');
+    var changesWrap = document.getElementById('optChangesWrap');
+    var diffBox = document.getElementById('optDiffBox');
+    var suggWrap = document.getElementById('optSuggestionsWrap');
+    metrics.replaceChildren();
+    envBox.replaceChildren();
+    changesWrap.replaceChildren();
+    diffBox.replaceChildren();
+    suggWrap.replaceChildren();
+
+    var payload = (isError && res && res.result) ? res.result : (res || {});
+    document.getElementById('optTierBadge').textContent =
+      payload.tier === 'tier2_api_shortcuts' ? 'Tier 2 (含 API 替换)' : 'Tier 1 (安全 UI 优化)';
+
+    if (isError) {
+      notice.style.display = 'block';
+      notice.className = 'preflight-box err';
+      notice.textContent = '优化门禁未通过：' + (res && res.error ? res.error : '未知错误');
+    } else {
+      notice.style.display = 'block';
+      notice.className = 'preflight-box ok';
+      notice.textContent = payload.summary || (payload.changed ? '已生成优化候选，审阅 Diff 后点击应用' : '当前流程已较精简，无需修改');
+    }
+
+    if (typeof payload.steps_before === 'number') {
+      metrics.appendChild(makeMetricCard('优化前步骤', payload.steps_before));
+      metrics.appendChild(makeMetricCard('优化后步骤', payload.steps_after));
+    }
+    if (payload.model) metrics.appendChild(makeMetricCard('模型', payload.model));
+    if (typeof payload.latency_ms === 'number') metrics.appendChild(makeMetricCard('耗时', payload.latency_ms + ' ms'));
+    if (payload.verified_zero_token) metrics.appendChild(makeMetricCard('零 Token 实跑', '已通过'));
+
+    var reqEnv = payload.required_env_vars || [];
+    var unsetEnv = payload.unset_env_vars || [];
+    if (reqEnv.length || unsetEnv.length) {
+      var envRow = document.createElement('div');
+      envRow.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:12px;';
+      var lbl = document.createElement('span');
+      lbl.className = 'muted';
+      lbl.textContent = '所需环境变量：';
+      envRow.appendChild(lbl);
+      reqEnv.forEach(function (name) {
+        var b = document.createElement('span');
+        var isUnset = unsetEnv.indexOf(name) !== -1;
+        b.className = 'badge' + (isUnset ? ' secret' : '');
+        b.textContent = '${env:' + name + '}' + (isUnset ? ' (当前未设置)' : '');
+        envRow.appendChild(b);
+      });
+      envBox.appendChild(envRow);
+    }
+
+    var changes = payload.changes || [];
+    if (changes.length) {
+      var chTitle = document.createElement('h3');
+      chTitle.style.cssText = 'font-size:13px;margin:8px 0 6px;';
+      chTitle.textContent = '变更清单（' + changes.length + ' 项）';
+      changesWrap.appendChild(chTitle);
+      changes.forEach(function (c) {
+        var row = document.createElement('div');
+        row.className = 'suggestion-card';
+        var kind = document.createElement('span');
+        kind.className = 'badge';
+        kind.textContent = c.kind || 'change';
+        var desc = document.createElement('span');
+        desc.style.marginLeft = '8px';
+        desc.textContent = c.description || c.rationale || JSON.stringify(c);
+        row.appendChild(kind);
+        row.appendChild(desc);
+        changesWrap.appendChild(row);
+      });
+    }
+
+    var diffText = String(payload.diff || '');
+    if (!diffText.trim()) {
+      var emptyLine = document.createElement('div');
+      emptyLine.className = 'diff-line';
+      emptyLine.textContent = '(无 YAML 文本差异)';
+      diffBox.appendChild(emptyLine);
+    } else {
+      diffText.split('\n').forEach(function (line) {
+        var div = document.createElement('div');
+        div.className = 'diff-line';
+        if (line.indexOf('+++') === 0 || line.indexOf('---') === 0 || line.indexOf('@@') === 0) {
+          div.classList.add('diff-hunk');
+        } else if (line.indexOf('+') === 0) {
+          div.classList.add('diff-add');
+        } else if (line.indexOf('-') === 0) {
+          div.classList.add('diff-del');
+        }
+        div.textContent = line;
+        diffBox.appendChild(div);
+      });
+    }
+
+    var suggs = payload.api_shortcut_suggestions || [];
+    if (suggs.length) {
+      var sTitle = document.createElement('h3');
+      sTitle.style.cssText = 'font-size:13px;margin:8px 0 6px;';
+      sTitle.textContent = '只读 API 快捷替换建议（' + suggs.length + ' 条，启用 Tier 2 后可自动改写）';
+      suggWrap.appendChild(sTitle);
+      suggs.forEach(function (s) {
+        var box = document.createElement('div');
+        box.className = 'suggestion-card';
+        var head = document.createElement('div');
+        head.style.fontWeight = '600';
+        head.textContent = (s.method || 'HTTP') + ' ' + (s.url || s.endpoint || '') +
+          (s.steps ? (' · 替代步骤 ' + JSON.stringify(s.steps)) : '');
+        var note = document.createElement('div');
+        note.className = 'muted';
+        note.style.marginTop = '4px';
+        note.textContent = s.rationale || s.summary || '';
+        box.appendChild(head);
+        box.appendChild(note);
+        suggWrap.appendChild(box);
+      });
+    }
+  }
+
+  document.getElementById('runOptimizeBtn').addEventListener('click', function () {
+    var payload = {
+      path: state.activeFile,
+      network_path: document.getElementById('optNetworkPath').value.trim() || null,
+      trace_dir: document.getElementById('optTraceDir').value.trim() || null,
+      allow_api_shortcuts: document.getElementById('optTier2').checked,
+      verify: document.getElementById('optVerify').checked,
+      model: document.getElementById('optModelInput').value.trim() || null,
+      adapter: document.getElementById('optAdapterInput').value.trim() || null,
+      endpoint: document.getElementById('optEndpointInput').value.trim() || null,
+      api_key_env: document.getElementById('optApiKeyEnvInput').value.trim() || null
+    };
+    state.status = 'optimizing';
+    state.optimizeProposal = null;
+    updateStatusPill();
+    document.getElementById('optStatusText').textContent = '正在调用离线优化与安全门禁...';
+    api('POST', '/api/optimize', payload).then(function (res) {
+      state.status = 'idle';
+      state.optimizeProposal = res;
+      document.getElementById('optStatusText').textContent = 'Dry-Run 预览已就绪（尚未写入磁盘）';
+      renderOptimizeResult(res, false);
+      updateStatusPill();
+    }).catch(function (err) {
+      state.status = 'idle';
+      state.optimizeProposal = null;
+      document.getElementById('optStatusText').textContent = '优化未通过: ' + err.message;
+      renderOptimizeResult(err.payload || { error: err.message }, true);
+      updateStatusPill();
+      toast('优化失败: ' + err.message);
+    });
+  });
+
+  document.getElementById('applyOptimizeBtn').addEventListener('click', function () {
+    if (!state.optimizeProposal || !state.optimizeProposal.optimized_yaml || state.optimizeProposal.changed === false) return;
+    var req = {
+      path: state.optimizeProposal.path || state.activeFile,
+      base_sha256: state.optimizeProposal.base_sha256 || null,
+      optimized_yaml: state.optimizeProposal.optimized_yaml || null
+    };
+    api('POST', '/api/optimize/apply', req).then(function (res) {
+      state.optimizeProposal = null;
+      state.activeFile = res.path;
+      state.yaml = res.yaml;
+      state.doc = res.document;
+      state.preflight = res.preflight;
+      document.getElementById('yamlTextarea').value = res.yaml || '';
+      document.getElementById('optStatusText').textContent = '已应用优化到 ' + res.path;
+      renderPreflight();
+      renderFlowCards();
+      updateStatusPill();
+      toast('已成功应用优化到 ' + res.path);
+    }).catch(function (err) {
+      toast('应用优化失败: ' + err.message);
+    });
+  });
+
+  function renderRunDashboard(summary) {
+    if (!summary) return;
+    var total = Number(summary.total_rows || 0);
+    var skipped = Number(summary.skipped_resumed || 0);
+    var completed = Number(summary.completed || 0);
+    var passed = Number(summary.passed || 0);
+    var failed = Number(summary.failed || 0);
+    var errored = Number(summary.errored || 0);
+    var done = skipped + completed;
+    var pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    document.getElementById('runProgressBar').style.width = pct + '%';
+
+    var activeLbl = document.getElementById('runActiveLabel');
+    if (state.status === 'running') {
+      activeLbl.textContent = (summary.active_case ? ('正在执行: ' + summary.active_case) : '准备执行...') +
+        (summary.active_step ? (' · ' + summary.active_step) : '');
+    } else if (summary.interrupted) {
+      activeLbl.textContent = '已停止（保留 Checkpoint，可一键断点续跑）';
+    } else {
+      activeLbl.textContent = '已完成（耗时 ' + Number(summary.duration_ms || 0) + ' ms）';
+    }
+
+    var grid = document.getElementById('runMetricsGrid');
+    grid.replaceChildren();
+    grid.appendChild(makeMetricCard('总行数', total));
+    grid.appendChild(makeMetricCard('续跑跳过', skipped));
+    grid.appendChild(makeMetricCard('通过', passed));
+    grid.appendChild(makeMetricCard('失败', failed));
+    grid.appendChild(makeMetricCard('错误', errored));
+    grid.appendChild(makeMetricCard('进度', pct + '%'));
+
+    var rows = summary.rows || [];
+    renderRunRowsTable(rows, false);
+  }
+
+  function renderRunRowsTable(rows, isCheckpoint) {
+    var wrap = document.getElementById('runRowsTableWrap');
+    wrap.replaceChildren();
+    if (!rows || !rows.length) {
+      var empty = document.createElement('div');
+      empty.className = 'muted';
+      empty.style.padding = '12px';
+      empty.textContent = isCheckpoint ? 'Checkpoint 暂无记录' : '暂无行执行记录';
+      wrap.appendChild(empty);
+      return;
+    }
+    var table = document.createElement('table');
+    table.className = 'data-table';
+    var thead = document.createElement('thead');
+    var hr = document.createElement('tr');
+    var headers = isCheckpoint
+      ? ['行标识', '最新状态', '尝试次数', '耗时 (ms)', '导出变量', '错误信息']
+      : ['用例 / 行', '状态', '尝试次数', '耗时 (ms)', '失败证据 / 错误'];
+    headers.forEach(function (h) {
+      var th = document.createElement('th');
+      th.textContent = h;
+      hr.appendChild(th);
+    });
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    var tbody = document.createElement('tbody');
+    rows.forEach(function (r) {
+      var tr = document.createElement('tr');
+      var tdName = document.createElement('td');
+      tdName.textContent = isCheckpoint ? String(r.display_key || '') : String(r.name || '');
+      tr.appendChild(tdName);
+
+      var tdSt = document.createElement('td');
+      var chip = document.createElement('span');
+      var st = String(r.status || 'unknown');
+      chip.className = 'status-chip status-' + (st === 'passed' || st === 'failed' || st === 'error' || st === 'interrupted' ? st : 'error');
+      chip.textContent = st;
+      tdSt.appendChild(chip);
+      tr.appendChild(tdSt);
+
+      var tdAtt = document.createElement('td');
+      tdAtt.textContent = String(r.attempts || 1);
+      tr.appendChild(tdAtt);
+
+      var tdDur = document.createElement('td');
+      tdDur.textContent = String(r.duration_ms || 0);
+      tr.appendChild(tdDur);
+
+      if (isCheckpoint) {
+        var tdExp = document.createElement('td');
+        var ex = r.exports || {};
+        var keys = Object.keys(ex);
+        tdExp.textContent = keys.length ? keys.map(function (k) { return k + '=' + ex[k]; }).join(', ') : '-';
+        tr.appendChild(tdExp);
+
+        var tdErr = document.createElement('td');
+        tdErr.textContent = r.error ? String(r.error) : '-';
+        tr.appendChild(tdErr);
+      } else {
+        var tdDetail = document.createElement('td');
+        var parts = [];
+        if (r.error) parts.push(String(r.error));
+        if (r.bundle) parts.push('trace: ' + String(r.bundle));
+        tdDetail.textContent = parts.length ? parts.join(' · ') : '-';
+        tr.appendChild(tdDetail);
+      }
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+  }
+
+  function startBatchRun(resume) {
+    var dataPath = document.getElementById('runDataPath').value.trim() || null;
+    var ckptPath = document.getElementById('runCheckpointPath').value.trim() || null;
+    var exportRaw = document.getElementById('runExportVarsInput').value.trim();
+    var exportVars = exportRaw ? exportRaw.split(',').map(function (s) { return s.trim(); }).filter(Boolean) : [];
+    var payload = {
+      path: state.activeFile,
+      data_path: dataPath,
+      checkpoint_path: dataPath ? ckptPath : null,
+      resume: Boolean(resume),
+      row_key: document.getElementById('runRowKeyInput').value.trim() || null,
+      export_vars: exportVars,
+      jobs: Number(document.getElementById('runJobsInput').value || 1),
+      retries: Number(document.getElementById('runRetriesInput').value || 0),
+      bail: document.getElementById('runBailInput').checked
+    };
+    api('POST', '/api/run/start', payload).then(function (res) {
+      if (res.status === 'completed') {
+        state.status = 'idle';
+        state.latestRunSummary = res;
+        renderRunDashboard(res);
+        toast('所有行已在 Checkpoint 中通过（跳过 ' + res.skipped_resumed + ' 行）');
+      } else {
+        state.status = 'running';
+        state.runProgress = res;
+        document.getElementById('runRowsHint').textContent = '实时推送中（零 Token 引擎）';
+        renderRunDashboard(res);
+        toast((resume ? '断点续跑已启动' : '批量运行已启动') + '（共 ' + res.scheduled_rows + ' 行待执行）');
+      }
+      updateStatusPill();
+    }).catch(function (err) {
+      toast('启动批量运行失败: ' + err.message);
+    });
+  }
+
+  document.getElementById('startBatchBtn').addEventListener('click', function () { startBatchRun(false); });
+  document.getElementById('resumeBatchBtn').addEventListener('click', function () { startBatchRun(true); });
+  document.getElementById('stopBatchBtn').addEventListener('click', function () {
+    api('POST', '/api/run/stop', {}).then(function () {
+      toast('已请求停止批量运行，正在优雅回收浏览器与 finally 钩子...');
+    }).catch(function (err) { toast(err.message); });
+  });
+
+  function loadCheckpointView() {
+    var ckpt = document.getElementById('runCheckpointPath').value.trim() || state.checkpointPath || 'checkpoint.jsonl';
+    api('GET', '/api/run/checkpoint?path=' + encodeURIComponent(ckpt)).then(function (res) {
+      document.getElementById('runRowsHint').textContent = res.exists
+        ? ('Checkpoint ' + res.path + ' · 共 ' + res.total_records + ' 条历史记录')
+        : ('Checkpoint ' + res.path + ' 尚未生成');
+      var c = res.counts || {};
+      var grid = document.getElementById('runMetricsGrid');
+      grid.replaceChildren();
+      grid.appendChild(makeMetricCard('已记录行', c.total || 0));
+      grid.appendChild(makeMetricCard('通过', c.passed || 0));
+      grid.appendChild(makeMetricCard('失败', c.failed || 0));
+      grid.appendChild(makeMetricCard('错误', c.error || 0));
+      grid.appendChild(makeMetricCard('已中断', c.interrupted || 0));
+      renderRunRowsTable(res.latest_rows || [], true);
+    }).catch(function (err) { toast('读取 Checkpoint 失败: ' + err.message); });
+  }
+  document.getElementById('refreshCkptBtn').addEventListener('click', loadCheckpointView);
 
   function loadFlow(path) {
     var url = '/api/flow' + (path ? ('?path=' + encodeURIComponent(path)) : '');
@@ -1210,11 +1764,29 @@
     state.status = s.status || 'idle';
     state.paused = Boolean(s.paused);
     if (s.active_file) state.activeFile = s.active_file;
-    if (s.network_capture_path) state.networkPath = s.network_capture_path;
+    if (s.network_capture_path) {
+      state.networkPath = s.network_capture_path;
+      if (!document.getElementById('optNetworkPath').value.trim()) {
+        document.getElementById('optNetworkPath').value = s.network_capture_path;
+      }
+    }
+    if (s.latest_trace_dir) {
+      state.traceDir = s.latest_trace_dir;
+      if (!document.getElementById('optTraceDir').value.trim()) {
+        document.getElementById('optTraceDir').value = s.latest_trace_dir;
+      }
+    }
+    if (s.latest_checkpoint_path) {
+      state.checkpointPath = s.latest_checkpoint_path;
+      document.getElementById('runCheckpointPath').value = s.latest_checkpoint_path;
+    }
 
     var caps = s.capabilities || {};
     document.getElementById('capBadge').textContent =
       '浏览器录制：已就绪' + (caps.desktop ? ' · Windows 桌面驱动：已编译' : ' · 桌面录制将在 Phase S3/S4 接入');
+    document.getElementById('optModelBadge').textContent = caps.model_label
+      ? ('已配置默认模型：' + caps.model_label)
+      : (caps.model_configured ? '已检测到环境模型配置' : '默认 Dry-Run，不改动磁盘');
 
     var fSel = document.getElementById('fileSelect');
     fSel.innerHTML = '';
@@ -1236,7 +1808,15 @@
       opt.textContent = f;
       dSel.appendChild(opt);
     });
+    if (s.run_progress && state.status === 'running') {
+      state.runProgress = s.run_progress;
+      renderRunDashboard(s.run_progress);
+    } else if (s.latest_run_summary && !state.latestRunSummary) {
+      state.latestRunSummary = s.latest_run_summary;
+      renderRunDashboard(s.latest_run_summary);
+    }
     updateStatusPill();
+    refreshCliPreviews();
   }
 
   function refreshState() {
@@ -1272,6 +1852,7 @@
         state.paused = false;
         state.activeFile = msg.path || state.activeFile;
         state.networkPath = msg.network_capture_path || '';
+        if (state.networkPath) document.getElementById('optNetworkPath').value = state.networkPath;
         state.yaml = msg.yaml || '';
         state.doc = msg.document || null;
         state.preflight = msg.preflight || state.preflight;
@@ -1287,6 +1868,39 @@
         state.paused = false;
         updateStatusPill();
         toast('录制出错: ' + (msg.error || '未知错误'));
+      } else if (msg.type === 'optimize.state') {
+        state.status = msg.status || 'idle';
+        updateStatusPill();
+      } else if (msg.type === 'flow.updated') {
+        if (msg.path === state.activeFile || !state.activeFile) {
+          state.activeFile = msg.path || state.activeFile;
+          state.yaml = msg.yaml || state.yaml;
+          state.doc = msg.document || state.doc;
+          state.preflight = msg.preflight || state.preflight;
+          document.getElementById('yamlTextarea').value = state.yaml;
+          renderPreflight();
+          renderFlowCards();
+          refreshCliPreviews();
+        }
+      } else if (msg.type === 'run.progress' && msg.progress) {
+        state.status = 'running';
+        state.runProgress = msg.progress;
+        renderRunDashboard(msg.progress);
+        updateStatusPill();
+      } else if (msg.type === 'run.finished') {
+        state.status = 'idle';
+        state.latestRunSummary = msg;
+        if (msg.latest_trace_dir) {
+          state.traceDir = msg.latest_trace_dir;
+          document.getElementById('optTraceDir').value = msg.latest_trace_dir;
+        }
+        renderRunDashboard(msg);
+        updateStatusPill();
+        toast(msg.interrupted ? '批量运行已停止' : ('批量运行完成：通过 ' + (msg.passed || 0) + '，失败 ' + (msg.failed || 0)));
+      } else if (msg.type === 'run.error') {
+        state.status = 'idle';
+        updateStatusPill();
+        toast('批量运行错误: ' + (msg.error || '未知错误'));
       }
     });
     ws.addEventListener('close', function () {
