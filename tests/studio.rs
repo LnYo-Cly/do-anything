@@ -875,7 +875,7 @@ steps:
                     "optimized_yaml": yaml,
                     "changes": [
                         {
-                            "kind": "prune_redundant_step",
+                            "category": "prune_redundant_step",
                             "description": "Dropped unnecessary click on #noop-focus"
                         }
                     ],
@@ -960,6 +960,16 @@ steps:
             ),
         );
         assert_eq!(st, 200, "POST /api/optimize failed: {body}");
+        // F2 regression check: status must already be `idle` the instant `/api/optimize` responds.
+        let (st_state, _, state_after_opt) =
+            send_http(addr, "GET", "/api/state", &[("Authorization", &auth)], None);
+        assert_eq!(st_state, 200);
+        let state_after_opt_val: Value =
+            serde_json::from_str(&state_after_opt).expect("parse state after optimize");
+        assert_eq!(
+            state_after_opt_val["status"], "idle",
+            "optimize guard must release before HTTP response flushes"
+        );
         let opt: Value = serde_json::from_str(&body).expect("parse optimize response");
         assert_eq!(opt["ok"], true);
         assert_eq!(opt["dry_run"], true);
@@ -1062,6 +1072,13 @@ steps:
             Some(&json!({ "path": "flow.yaml", "allow_api_shortcuts": false }).to_string()),
         );
         assert_eq!(st, 422, "Tier 1 violation must return 422: {body}");
+        // F2 error-path regression check: status must be `idle` immediately after 422 response.
+        let (st_state, _, state_after_err) =
+            send_http(addr, "GET", "/api/state", &[("Authorization", &auth)], None);
+        assert_eq!(st_state, 200);
+        let state_after_err_val: Value =
+            serde_json::from_str(&state_after_err).expect("parse state after optimize error");
+        assert_eq!(state_after_err_val["status"], "idle");
         assert_eq!(
             std::fs::read_to_string(dir.path().join("flow.yaml")).expect("read flow"),
             on_disk
@@ -1222,6 +1239,10 @@ steps:
         let start_val: Value = serde_json::from_str(&body).expect("parse start");
         assert_eq!(start_val["total_rows"], 3);
         assert_eq!(start_val["scheduled_rows"], 3);
+        let run1_id = start_val["run_id"]
+            .as_u64()
+            .expect("POST /api/run/start must return numeric run_id");
+        assert!(run1_id >= 1);
 
         let mut saw_progress = false;
         let mut finished_msg: Option<Value> = None;
@@ -1237,8 +1258,10 @@ steps:
             );
             let parsed: Value = serde_json::from_str(txt).expect("parse ws json");
             if parsed["type"] == "run.progress" {
+                assert_eq!(parsed["run_id"].as_u64(), Some(run1_id));
                 saw_progress = true;
             } else if parsed["type"] == "run.finished" {
+                assert_eq!(parsed["run_id"].as_u64(), Some(run1_id));
                 finished_msg = Some(parsed);
                 break;
             }
@@ -1301,6 +1324,10 @@ steps:
         let res_start: Value = serde_json::from_str(&body).expect("parse resume start");
         assert_eq!(res_start["skipped_resumed"], 2);
         assert_eq!(res_start["scheduled_rows"], 1);
+        let run2_id = res_start["run_id"]
+            .as_u64()
+            .expect("resume run must return run_id");
+        assert!(run2_id > run1_id);
 
         let mut resumed_fin: Option<Value> = None;
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -1309,6 +1336,7 @@ steps:
             let parsed: Value =
                 serde_json::from_str(msg.to_text().unwrap_or("")).expect("parse ws json");
             if parsed["type"] == "run.finished" {
+                assert_eq!(parsed["run_id"].as_u64(), Some(run2_id));
                 resumed_fin = Some(parsed);
                 break;
             }
@@ -1344,6 +1372,7 @@ steps:
         assert_eq!(fin3["status"], "completed");
         assert_eq!(fin3["skipped_resumed"], 3);
         assert_eq!(fin3["scheduled_rows"], 0);
+        assert!(fin3["run_id"].as_u64().is_some_and(|id| id > run2_id));
 
         let _ = ws.close(None);
         server.shutdown();
@@ -1454,7 +1483,7 @@ steps:
         );
         assert_eq!(st, 200, "slow batch start failed: {body}");
 
-        // Wait for first case to start, then request cooperative stop!
+        // Wait for first case to start, verify N1 (busy 409 leaves no checkpoint file), then stop!
         let mut stopped_sent = false;
         let mut fin_msg: Option<Value> = None;
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -1463,6 +1492,27 @@ steps:
             let parsed: Value =
                 serde_json::from_str(msg.to_text().unwrap_or("")).expect("parse ws");
             if !stopped_sent && parsed["type"] == "run.progress" {
+                let (busy_st, _, _) = send_http(
+                    addr,
+                    "POST",
+                    "/api/run/start",
+                    &[("Authorization", &auth)],
+                    Some(
+                        &json!({
+                            "path": "slow.yaml",
+                            "data_path": "rows.csv",
+                            "checkpoint_path": "busy_rejected.checkpoint.jsonl",
+                            "jobs": 1
+                        })
+                        .to_string(),
+                    ),
+                );
+                assert_eq!(busy_st, 409, "concurrent batch run must return 409");
+                assert!(
+                    !dir.path().join("busy_rejected.checkpoint.jsonl").exists(),
+                    "409 rejected batch start must not create checkpoint file on disk"
+                );
+
                 let (st, _, _) = send_http(
                     addr,
                     "POST",
@@ -1495,5 +1545,172 @@ steps:
         server.shutdown();
         stop_api.store(true, Ordering::SeqCst);
         let _ = api_thread.join();
+    }
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn studio_fast_batch_run_ui_never_wedges_and_preserves_results() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fast mock server");
+        let api_port = listener.local_addr().expect("fast addr").port();
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop_api = Arc::new(AtomicBool::new(false));
+        let api_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop_bg = Arc::clone(&stop_api);
+        let hits_bg = Arc::clone(&api_hits);
+        let api_thread = thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf);
+                        let body = r#"{"ok":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = TempDir::new("studio-fast-batch-ui");
+        let flow_yaml = format!(
+            r##"name: Fast Row
+vars:
+  id: ""
+steps:
+  - http.request:
+      method: GET
+      url: "http://127.0.0.1:{api_port}/fast/${{id}}"
+    expect:
+      - path: $.status
+        equals: 200
+"##
+        );
+        std::fs::write(dir.path().join("fast.yaml"), &flow_yaml).expect("write fast yaml");
+        std::fs::write(dir.path().join("one.csv"), "id\n1\n").expect("write one csv");
+
+        let mut server = StudioServer::start(
+            StudioConfig {
+                workspace: dir.path().to_path_buf(),
+                initial_file: Some("fast.yaml".into()),
+                port: 0,
+                ..StudioConfig::default()
+            },
+            full_registry(),
+        )
+        .expect("start studio server");
+        let ui_url = server.ui_url();
+
+        // Run real Studio UI in headless Chrome: execute a fast 1-row batch run TWICE back-to-back
+        // and verify status returns to "就绪" with preserved row results (F1 regression guard).
+        let smoke_yaml = format!(
+            r##"name: Studio Fast Batch UI Regression
+steps:
+  - browser.open:
+      url: "{ui_url}"
+      headless: true
+  - browser.read:
+      css: "#capBadge"
+    retry:
+      timeout_ms: 8000
+      interval_ms: 150
+      until:
+        - path: $.text
+          contains: "浏览器录制：已就绪"
+  - browser.click:
+      css: "#stepsNav button[data-tab='run']"
+  - browser.type:
+      css: "#runDataPath"
+      value: "one.csv"
+  - browser.click:
+      css: "#startBatchBtn"
+  - browser.read:
+      css: "#runRowsTableWrap"
+    retry:
+      timeout_ms: 8000
+      interval_ms: 150
+      until:
+        - path: $.text
+          contains: "Fast Row"
+  - browser.read:
+      css: "#statusText"
+    retry:
+      timeout_ms: 4000
+      interval_ms: 100
+      until:
+        - path: $.text
+          equals: "就绪"
+  - browser.click:
+      css: "#startBatchBtn"
+  - browser.read:
+      css: "#runActiveLabel"
+    retry:
+      timeout_ms: 8000
+      interval_ms: 150
+      until:
+        - path: $.text
+          contains: "已完成"
+  - browser.read:
+      css: "#statusText"
+    expect:
+      - path: $.text
+        equals: "就绪"
+  - browser.read:
+      css: "#runRowsTableWrap"
+    expect:
+      - path: $.text
+        contains: "Fast Row"
+"##
+        );
+        let parsed = case::parse(&smoke_yaml).expect("parse fast batch ui smoke");
+        let loaded = LoadedCase::new(dir.path().join("fast-batch-ui.yaml"), parsed);
+        let reg = full_registry();
+        let bus = EventBus::new();
+        let filters = Filters::default();
+        let mut secrets = Secrets::new();
+        let outcome = runner::run(
+            std::slice::from_ref(&loaded),
+            &reg,
+            &bus,
+            None,
+            &filters,
+            &mut secrets,
+            1,
+        );
+
+        server.shutdown();
+        stop_api.store(true, Ordering::SeqCst);
+        let _ = api_thread.join();
+
+        match outcome {
+            RunOutcome::Completed(report) => {
+                let summary = report.summary();
+                if summary.cases_passed == 0 {
+                    let debug_report = format!("{report:#?}");
+                    let chrome_missing = (debug_report.contains("Chrome")
+                        || debug_report.contains("Chromium")
+                        || debug_report.contains("could not find a browser"))
+                        && std::env::var("DA_TEST_BROWSER").as_deref() != Ok("1");
+                    if !chrome_missing {
+                        panic!("studio fast batch UI regression failed:\n{debug_report}");
+                    }
+                } else {
+                    assert!(
+                        api_hits.load(Ordering::SeqCst) >= 2,
+                        "expected two back-to-back batch runs to execute without wedging UI"
+                    );
+                }
+            }
+            other => panic!("unexpected studio fast batch UI outcome: {other:?}"),
+        }
     }
 }

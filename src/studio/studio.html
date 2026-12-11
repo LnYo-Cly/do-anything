@@ -682,6 +682,7 @@
     optimizeProposal: null,
     runProgress: null,
     latestRunSummary: null,
+    terminalRunIds: {},
     contexts: [
       { name: 'reg', mode: 'incognito', url: 'https://example.com/register', profile: '', connect: '' },
       { name: 'auth', mode: 'profile', url: 'https://example.com/auth', profile: 'browser-a', connect: '' }
@@ -1459,7 +1460,7 @@
         row.className = 'suggestion-card';
         var kind = document.createElement('span');
         kind.className = 'badge';
-        kind.textContent = c.kind || 'change';
+        kind.textContent = c.category || c.kind || 'change';
         var desc = document.createElement('span');
         desc.style.marginLeft = '8px';
         desc.textContent = c.description || c.rationale || JSON.stringify(c);
@@ -1679,6 +1680,16 @@
     wrap.appendChild(table);
   }
 
+  function markRunTerminal(runId) {
+    if (runId !== undefined && runId !== null) {
+      state.terminalRunIds[String(runId)] = true;
+    }
+  }
+
+  function isRunTerminal(runId) {
+    return runId !== undefined && runId !== null && Boolean(state.terminalRunIds[String(runId)]);
+  }
+
   function startBatchRun(resume) {
     var dataPath = document.getElementById('runDataPath').value.trim() || null;
     var ckptPath = document.getElementById('runCheckpointPath').value.trim() || null;
@@ -1696,16 +1707,31 @@
       bail: document.getElementById('runBailInput').checked
     };
     api('POST', '/api/run/start', payload).then(function (res) {
-      if (res.status === 'completed') {
+      if (res.status === 'completed' || res.status === 'stopped') {
+        markRunTerminal(res.run_id);
         state.status = 'idle';
         state.latestRunSummary = res;
+        if (res.latest_trace_dir) {
+          state.traceDir = res.latest_trace_dir;
+          document.getElementById('optTraceDir').value = res.latest_trace_dir;
+        }
         renderRunDashboard(res);
-        toast('所有行已在 Checkpoint 中通过（跳过 ' + res.skipped_resumed + ' 行）');
-      } else {
+        if (res.scheduled_rows === 0 && res.skipped_resumed > 0) {
+          toast('所有行已在 Checkpoint 中通过（跳过 ' + res.skipped_resumed + ' 行）');
+        } else {
+          toast(res.interrupted ? '批量运行已停止' : ('批量运行完成：通过 ' + (res.passed || 0) + '，失败 ' + (res.failed || 0)));
+        }
+      } else if (res.status === 'error') {
+        markRunTerminal(res.run_id);
+        state.status = 'idle';
+        toast('批量运行错误: ' + (res.error || '未知错误'));
+      } else if (!isRunTerminal(res.run_id)) {
         state.status = 'running';
-        state.runProgress = res;
         document.getElementById('runRowsHint').textContent = '实时推送中（零 Token 引擎）';
-        renderRunDashboard(res);
+        if (!state.runProgress || state.runProgress.run_id !== res.run_id) {
+          state.runProgress = res;
+          renderRunDashboard(res);
+        }
         toast((resume ? '断点续跑已启动' : '批量运行已启动') + '（共 ' + res.scheduled_rows + ' 行待执行）');
       }
       updateStatusPill();
@@ -1719,7 +1745,10 @@
   document.getElementById('stopBatchBtn').addEventListener('click', function () {
     api('POST', '/api/run/stop', {}).then(function () {
       toast('已请求停止批量运行，正在优雅回收浏览器与 finally 钩子...');
-    }).catch(function (err) { toast(err.message); });
+    }).catch(function (err) {
+      toast(err.message);
+      refreshState();
+    });
   });
 
   function loadCheckpointView() {
@@ -1808,6 +1837,9 @@
       opt.textContent = f;
       dSel.appendChild(opt);
     });
+    if (s.latest_run_summary && s.latest_run_summary.run_id !== undefined) {
+      markRunTerminal(s.latest_run_summary.run_id);
+    }
     if (s.run_progress && state.status === 'running') {
       state.runProgress = s.run_progress;
       renderRunDashboard(s.run_progress);
@@ -1883,11 +1915,15 @@
           refreshCliPreviews();
         }
       } else if (msg.type === 'run.progress' && msg.progress) {
-        state.status = 'running';
-        state.runProgress = msg.progress;
-        renderRunDashboard(msg.progress);
-        updateStatusPill();
+        var progRunId = msg.run_id !== undefined ? msg.run_id : msg.progress.run_id;
+        if (!isRunTerminal(progRunId)) {
+          state.status = 'running';
+          state.runProgress = msg.progress;
+          renderRunDashboard(msg.progress);
+          updateStatusPill();
+        }
       } else if (msg.type === 'run.finished') {
+        markRunTerminal(msg.run_id);
         state.status = 'idle';
         state.latestRunSummary = msg;
         if (msg.latest_trace_dir) {
@@ -1898,6 +1934,7 @@
         updateStatusPill();
         toast(msg.interrupted ? '批量运行已停止' : ('批量运行完成：通过 ' + (msg.passed || 0) + '，失败 ' + (msg.failed || 0)));
       } else if (msg.type === 'run.error') {
+        markRunTerminal(msg.run_id);
         state.status = 'idle';
         updateStatusPill();
         toast('批量运行错误: ' + (msg.error || '未知错误'));

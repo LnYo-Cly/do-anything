@@ -150,6 +150,7 @@ struct PendingOptimizeProposal {
 /// Live batch run progress snapshot kept for late-joining/refreshing UI clients.
 #[derive(Debug, Clone, Default)]
 struct RunProgressSnapshot {
+    run_id: u64,
     path: String,
     data_path: Option<String>,
     checkpoint_path: Option<String>,
@@ -168,6 +169,7 @@ struct RunProgressSnapshot {
 impl RunProgressSnapshot {
     fn to_json(&self) -> Value {
         json!({
+            "run_id": self.run_id,
             "path": self.path,
             "data_path": self.data_path,
             "checkpoint_path": self.checkpoint_path,
@@ -762,9 +764,6 @@ fn build_state_payload(shared: &StudioShared) -> Value {
     let model_configured = shared.default_model.is_some()
         || shared.default_model_hook.is_some()
         || std::env::var("DA_MODEL")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
-        || std::env::var("DA_MODEL_HOOK")
             .ok()
             .is_some_and(|v| !v.trim().is_empty());
     let model_label = if let Some(spec) = &shared.default_model {
@@ -1961,6 +1960,9 @@ fn handle_api_optimize(stream: &mut TcpStream, shared: &Arc<StudioShared>, body:
             "steps_after": resp_payload.get("steps_after").cloned().unwrap_or(Value::Null),
             "changed": resp_payload.get("changed").cloned().unwrap_or(Value::Bool(false)),
         }));
+        // Release the `"optimizing"` session lock before flushing the HTTP response so an
+        // immediate follow-up `POST /api/optimize/apply` never races with guard drop.
+        drop(_guard);
         write_http_json(stream, "200 OK", &resp_payload);
     } else {
         let http_status = match outcome.exit_code {
@@ -1985,6 +1987,7 @@ fn handle_api_optimize(stream: &mut TcpStream, shared: &Arc<StudioShared>, body:
             let mut rt = lock_mutex(&shared.runtime);
             rt.last_error = Some(err_msg.clone());
         }
+        drop(_guard);
         write_http_json(
             stream,
             http_status,
@@ -2356,7 +2359,7 @@ fn handle_api_run_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, body
     let total_rows: usize;
     let skipped_resumed: usize;
     let cases_to_run: Vec<LoadedCase>;
-    let completion_sink: Option<Arc<dyn CaseCompletionSink>>;
+    let checkpoint_to_open: Option<PathBuf>;
 
     if let Some(dp) = &data_resolved {
         let dataset = match data::load_dataset(dp) {
@@ -2477,26 +2480,7 @@ fn handle_api_run_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, body
         }
 
         if cases_to_run.is_empty() && skipped_resumed > 0 {
-            let finished = json!({
-                "ok": true,
-                "status": "completed",
-                "path": case_rel,
-                "data_path": data_rel,
-                "checkpoint_path": checkpoint_rel,
-                "total_rows": total_rows,
-                "scheduled_rows": 0,
-                "skipped_resumed": skipped_resumed,
-                "completed": 0,
-                "passed": 0,
-                "failed": 0,
-                "errored": 0,
-                "interrupted": false,
-                "bailed": false,
-                "not_run": 0,
-                "duration_ms": 0,
-                "rows": [],
-            });
-            {
+            let finished = {
                 let mut rt = lock_mutex(&shared.runtime);
                 if rt.status != "idle" {
                     write_http_json(
@@ -2506,9 +2490,32 @@ fn handle_api_run_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, body
                     );
                     return;
                 }
+                rt.next_session_id = rt.next_session_id.wrapping_add(1);
+                let run_id = rt.next_session_id;
+                let summary = json!({
+                    "ok": true,
+                    "status": "completed",
+                    "run_id": run_id,
+                    "path": case_rel,
+                    "data_path": data_rel,
+                    "checkpoint_path": checkpoint_rel,
+                    "total_rows": total_rows,
+                    "scheduled_rows": 0,
+                    "skipped_resumed": skipped_resumed,
+                    "completed": 0,
+                    "passed": 0,
+                    "failed": 0,
+                    "errored": 0,
+                    "interrupted": false,
+                    "bailed": false,
+                    "not_run": 0,
+                    "duration_ms": 0,
+                    "rows": [],
+                });
                 rt.latest_checkpoint_path = checkpoint_rel.clone();
-                rt.latest_run_summary = Some(finished.clone());
-            }
+                rt.latest_run_summary = Some(summary.clone());
+                summary
+            };
             let mut ws_evt = finished.clone();
             if let Some(obj) = ws_evt.as_object_mut() {
                 obj.insert(
@@ -2521,21 +2528,7 @@ fn handle_api_run_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, body
             return;
         }
 
-        completion_sink = if let Some(ckpt_path) = &checkpoint_resolved {
-            match CheckpointSink::open(ckpt_path.clone(), req.export_vars.clone(), secret_policy) {
-                Ok(sink) => Some(Arc::new(sink) as Arc<dyn CaseCompletionSink>),
-                Err(msg) => {
-                    write_http_json(
-                        stream,
-                        "500 Internal Server Error",
-                        &json!({ "ok": false, "error": secrets.redact(&msg) }),
-                    );
-                    return;
-                }
-            }
-        } else {
-            None
-        };
+        checkpoint_to_open = checkpoint_resolved.clone();
     } else {
         let single = vec![template];
         let preflight_errors = runner::preflight(&single, &shared.registry, &mut secrets);
@@ -2558,13 +2551,14 @@ fn handle_api_run_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, body
         total_rows = 1;
         skipped_resumed = 0;
         cases_to_run = single;
-        completion_sink = None;
+        checkpoint_to_open = None;
     }
 
     let scheduled_rows = cases_to_run.len();
     let cancel = CancelToken::new();
 
-    // Acquire single-active-session lock atomically BEFORE spawning worker thread.
+    // Acquire single-active-session lock atomically BEFORE touching disk for the checkpoint
+    // sink or spawning the worker thread, so rejected `409 Conflict` calls have zero side effects.
     let run_id = {
         let mut rt = lock_mutex(&shared.runtime);
         if rt.status != "idle" {
@@ -2579,10 +2573,8 @@ fn handle_api_run_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, body
         let id = rt.next_session_id;
         rt.status = "running".to_string();
         rt.last_error = None;
-        if checkpoint_rel.is_some() {
-            rt.latest_checkpoint_path = checkpoint_rel.clone();
-        }
         rt.run_progress = Some(RunProgressSnapshot {
+            run_id: id,
             path: case_rel.clone(),
             data_path: data_rel.clone(),
             checkpoint_path: checkpoint_rel.clone(),
@@ -2603,6 +2595,36 @@ fn handle_api_run_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, body
             handle: None,
         });
         id
+    };
+
+    let completion_sink = if let Some(ckpt_path) = checkpoint_to_open {
+        match CheckpointSink::open(ckpt_path, req.export_vars.clone(), secret_policy) {
+            Ok(sink) => {
+                if checkpoint_rel.is_some() {
+                    let mut rt = lock_mutex(&shared.runtime);
+                    if rt.active_run.as_ref().is_some_and(|r| r.id == run_id) {
+                        rt.latest_checkpoint_path = checkpoint_rel.clone();
+                    }
+                }
+                Some(Arc::new(sink) as Arc<dyn CaseCompletionSink>)
+            }
+            Err(msg) => {
+                let mut rt = lock_mutex(&shared.runtime);
+                if rt.active_run.as_ref().is_some_and(|r| r.id == run_id) {
+                    rt.status = "idle".to_string();
+                    rt.active_run = None;
+                    rt.run_progress = None;
+                }
+                write_http_json(
+                    stream,
+                    "500 Internal Server Error",
+                    &json!({ "ok": false, "error": secrets.redact(&msg) }),
+                );
+                return;
+            }
+        }
+    } else {
+        None
     };
 
     let worker_shared = Arc::clone(shared);
@@ -2720,6 +2742,7 @@ fn handle_api_run_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, body
                 };
                 ev_shared.broadcast(&json!({
                     "type": "run.progress",
+                    "run_id": run_id,
                     "phase": phase,
                     "detail": detail,
                     "progress": progress_json,
@@ -2785,6 +2808,7 @@ fn handle_api_run_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, body
                     let finished = json!({
                         "ok": ok,
                         "status": if report.interrupted { "stopped" } else { "completed" },
+                        "run_id": run_id,
                         "path": case_rel_worker,
                         "data_path": data_rel_worker,
                         "checkpoint_path": checkpoint_rel_worker,
@@ -2829,6 +2853,15 @@ fn handle_api_run_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, body
                         .map(|e| secrets.redact(&e.message))
                         .collect::<Vec<_>>()
                         .join("; ");
+                    let err_summary = json!({
+                        "ok": false,
+                        "status": "error",
+                        "run_id": run_id,
+                        "path": case_rel_worker,
+                        "data_path": data_rel_worker,
+                        "checkpoint_path": checkpoint_rel_worker,
+                        "error": msg,
+                    });
                     {
                         let mut rt = lock_mutex(&worker_shared.runtime);
                         if rt.active_run.as_ref().is_some_and(|r| r.id == run_id) {
@@ -2836,25 +2869,23 @@ fn handle_api_run_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, body
                             rt.active_run = None;
                         }
                         rt.last_error = Some(msg.clone());
+                        rt.latest_run_summary = Some(err_summary);
                     }
                     worker_shared.broadcast(&json!({
                         "type": "run.error",
+                        "run_id": run_id,
                         "ok": false,
                         "error": msg,
                     }));
                 }
                 RunOutcome::NoMatch { .. } => {
-                    {
-                        let mut rt = lock_mutex(&worker_shared.runtime);
-                        if rt.active_run.as_ref().is_some_and(|r| r.id == run_id) {
-                            rt.status = "idle".to_string();
-                            rt.active_run = None;
-                        }
-                    }
-                    worker_shared.broadcast(&json!({
-                        "type": "run.finished",
+                    let finished = json!({
                         "ok": true,
                         "status": "completed",
+                        "run_id": run_id,
+                        "path": case_rel_worker,
+                        "data_path": data_rel_worker,
+                        "checkpoint_path": checkpoint_rel_worker,
                         "total_rows": 0,
                         "scheduled_rows": 0,
                         "skipped_resumed": skipped_resumed,
@@ -2862,8 +2893,25 @@ fn handle_api_run_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, body
                         "passed": 0,
                         "failed": 0,
                         "errored": 0,
+                        "interrupted": false,
+                        "bailed": false,
+                        "not_run": 0,
+                        "duration_ms": 0,
                         "rows": [],
-                    }));
+                    });
+                    {
+                        let mut rt = lock_mutex(&worker_shared.runtime);
+                        if rt.active_run.as_ref().is_some_and(|r| r.id == run_id) {
+                            rt.status = "idle".to_string();
+                            rt.active_run = None;
+                        }
+                        rt.latest_run_summary = Some(finished.clone());
+                    }
+                    let mut ws_evt = finished;
+                    if let Some(obj) = ws_evt.as_object_mut() {
+                        obj.insert("type".to_string(), Value::String("run.finished".to_string()));
+                    }
+                    worker_shared.broadcast(&ws_evt);
                 }
             }
         });
@@ -2883,6 +2931,34 @@ fn handle_api_run_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, body
             }
             if let Some(done) = early_finished {
                 let _ = done.join();
+                let terminal = {
+                    let rt = lock_mutex(&shared.runtime);
+                    rt.latest_run_summary
+                        .as_ref()
+                        .filter(|s| s.get("run_id").and_then(Value::as_u64) == Some(run_id))
+                        .cloned()
+                };
+                if let Some(summary) = terminal {
+                    write_http_json(stream, "200 OK", &summary);
+                } else {
+                    write_http_json(
+                        stream,
+                        "200 OK",
+                        &json!({
+                            "ok": true,
+                            "status": "completed",
+                            "run_id": run_id,
+                            "path": case_rel,
+                            "data_path": data_rel,
+                            "checkpoint_path": checkpoint_rel,
+                            "total_rows": total_rows,
+                            "scheduled_rows": scheduled_rows,
+                            "skipped_resumed": skipped_resumed,
+                            "rows": [],
+                        }),
+                    );
+                }
+                return;
             }
             write_http_json(
                 stream,
@@ -2890,6 +2966,7 @@ fn handle_api_run_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, body
                 &json!({
                     "ok": true,
                     "status": "running",
+                    "run_id": run_id,
                     "path": case_rel,
                     "data_path": data_rel,
                     "checkpoint_path": checkpoint_rel,
@@ -2924,10 +3001,15 @@ fn handle_api_run_stop(stream: &mut TcpStream, shared: &StudioShared) {
         );
         return;
     };
+    let run_id = run.id;
     run.cancel.cancel();
     drop(rt);
-    shared.broadcast(&json!({ "type": "run.stopping" }));
-    write_http_json(stream, "200 OK", &json!({ "ok": true, "stopping": true }));
+    shared.broadcast(&json!({ "type": "run.stopping", "run_id": run_id }));
+    write_http_json(
+        stream,
+        "200 OK",
+        &json!({ "ok": true, "stopping": true, "run_id": run_id }),
+    );
 }
 
 fn handle_api_run_checkpoint(stream: &mut TcpStream, shared: &StudioShared, query: Option<&str>) {
