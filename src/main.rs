@@ -570,6 +570,9 @@ struct RecordArgs {
     /// Attach to an existing native desktop window owned by this process name.
     #[arg(long = "desktop-process", value_name = "NAME")]
     desktop_process: Option<String>,
+    /// Capture real point-and-click Windows desktop actions live (`F9` pause, `F10` stop, `Ctrl+Shift+E` extract).
+    #[arg(long = "desktop-live")]
+    desktop_live: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1118,13 +1121,15 @@ fn dispatch_record(
     let has_from_events = args.from_events.is_some();
     let has_contexts = !args.context.is_empty();
     let has_browser = args.url.is_some() || has_contexts;
-    let has_desktop =
-        !args.desktop.is_empty() || args.desktop_title.is_some() || args.desktop_process.is_some();
+    let has_desktop = args.desktop_live
+        || !args.desktop.is_empty()
+        || args.desktop_title.is_some()
+        || args.desktop_process.is_some();
     let mode_count =
         usize::from(has_from_events) + usize::from(has_browser) + usize::from(has_desktop);
     if mode_count == 0 {
         return usage_error(
-            "choose one recording source: `--url <URL>`, `--context <NAME>=<SPEC>`, `--from-events <FILE>`, or `--desktop <CMD>` / `--desktop-title <TEXT>`",
+            "choose one recording source: `--url <URL>`, `--context <NAME>=<SPEC>`, `--from-events <FILE>`, `--desktop-live`, or `--desktop <CMD>` / `--desktop-title <TEXT>`",
         );
     }
     if mode_count > 1 {
@@ -1181,6 +1186,27 @@ fn dispatch_record(
             let _ = parsed_contexts;
             Err("browser recording requires the `browser` feature in this build".to_string())
         }
+    } else if args.desktop_live {
+        let mut scope = record::desktop_live::DesktopScopeFilter::default();
+        if args.desktop_title.is_some() || args.desktop_process.is_some() {
+            scope
+                .allow_targets
+                .push(record::desktop_live::DesktopWindowTarget {
+                    hwnd: None,
+                    executable: args.desktop_process,
+                    title_contains: args.desktop_title,
+                });
+        }
+        record::desktop_live::record_desktop_live(&record::desktop_live::DesktopLiveOptions {
+            launch_command: args.desktop,
+            scope,
+            case_name: args.name,
+            out_path: args.out,
+            max_events: args.max_events,
+            timeout_ms: args.timeout_ms,
+            quiet: default_output == OutputFormat::Json,
+            ..record::desktop_live::DesktopLiveOptions::default()
+        })
     } else {
         #[cfg(feature = "desktop")]
         {

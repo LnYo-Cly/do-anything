@@ -53,6 +53,9 @@ use crate::record::browser::{
     BrowserRecordControl, BrowserRecordOptions, ContextRecordSpec, LiveRecordUpdate,
     record_browser_controlled, validate_context_specs,
 };
+use crate::record::desktop_live::{
+    self, DesktopLiveOptions, DesktopLiveUpdate, DesktopScopeFilter, DesktopWindowTarget,
+};
 use crate::session;
 use crate::session::live_preview::{
     HttpHead, PrefixedStream, constant_time_eq, generate_bearer_token, is_loopback_authority,
@@ -581,6 +584,7 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<StudioShared>) {
 
     match (head.method.as_str(), path) {
         ("GET", "/api/state") => handle_api_state(&mut stream, &shared),
+        ("GET", "/api/desktop/windows") => handle_api_desktop_windows(&mut stream),
         ("GET", "/api/flow") => handle_api_flow_get(&mut stream, &shared, query),
         ("PUT", "/api/flow") => handle_api_flow_put(&mut stream, &shared, &body),
         ("POST", "/api/flow/parse") => handle_api_flow_parse(&mut stream, &shared, &body),
@@ -798,6 +802,8 @@ fn build_state_payload(shared: &StudioShared) -> Value {
         "capabilities": {
             "browser": cfg!(feature = "browser"),
             "desktop": cfg!(all(windows, feature = "desktop")),
+            "desktop_live": desktop_live::is_live_desktop_supported(),
+            "desktop_live_reason": desktop_live::desktop_live_unavailable_reason(),
             "ai": cfg!(feature = "ai"),
             "optimize": true,
             "model_configured": model_configured,
@@ -810,20 +816,36 @@ fn handle_api_state(stream: &mut TcpStream, shared: &StudioShared) {
     write_http_json(stream, "200 OK", &build_state_payload(shared));
 }
 
+fn handle_api_desktop_windows(stream: &mut TcpStream) {
+    let available = desktop_live::is_live_desktop_supported();
+    let reason = desktop_live::desktop_live_unavailable_reason();
+    let windows = if available {
+        desktop_live::enumerate_visible_windows()
+    } else {
+        Vec::new()
+    };
+    write_http_json(
+        stream,
+        "200 OK",
+        &json!({
+            "ok": true,
+            "available": available,
+            "reason": reason,
+            "windows": windows,
+        }),
+    );
+}
+
 fn handle_api_flow_get(stream: &mut TcpStream, shared: &StudioShared, query: Option<&str>) {
     let requested = query
         .and_then(|q| parse_query_param(q, "path"))
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| lock_mutex(&shared.runtime).active_file.clone());
 
-    let resolved = match resolve_workspace_path(&shared.workspace, Path::new(&requested)) {
+    let resolved = match resolve_workspace_file(&shared.workspace, &requested) {
         Ok(p) => p,
-        Err(msg) => {
-            write_http_json(
-                stream,
-                "403 Forbidden",
-                &json!({ "ok": false, "error": msg }),
-            );
+        Err((status, msg)) => {
+            write_http_json(stream, status, &json!({ "ok": false, "error": msg }));
             return;
         }
     };
@@ -888,14 +910,10 @@ fn handle_api_flow_put(stream: &mut TcpStream, shared: &StudioShared, body: &Val
         .map(str::to_string)
         .unwrap_or_else(|| lock_mutex(&shared.runtime).active_file.clone());
 
-    let resolved = match resolve_workspace_path(&shared.workspace, Path::new(&requested)) {
+    let resolved = match resolve_workspace_file(&shared.workspace, &requested) {
         Ok(p) => p,
-        Err(msg) => {
-            write_http_json(
-                stream,
-                "403 Forbidden",
-                &json!({ "ok": false, "error": msg }),
-            );
+        Err((status, msg)) => {
+            write_http_json(stream, status, &json!({ "ok": false, "error": msg }));
             return;
         }
     };
@@ -1237,8 +1255,14 @@ fn handle_api_data_preview(stream: &mut TcpStream, shared: &StudioShared, body: 
 
 #[derive(Debug, Deserialize)]
 struct RecordStartRequest {
+    #[serde(default = "default_record_mode")]
+    mode: String,
     #[serde(default)]
     contexts: Vec<RecordContextInput>,
+    #[serde(default)]
+    desktop_scope: Option<String>,
+    #[serde(default)]
+    desktop_windows: Vec<DesktopWindowTarget>,
     #[serde(default)]
     out_path: Option<String>,
     #[serde(default)]
@@ -1255,6 +1279,10 @@ struct RecordStartRequest {
     max_events: Option<usize>,
     #[serde(default)]
     timeout_ms: Option<u64>,
+}
+
+fn default_record_mode() -> String {
+    "browser".to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -1285,6 +1313,21 @@ fn handle_api_record_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, b
             return;
         }
     };
+    match req.mode.trim() {
+        "" | "browser" => {}
+        "desktop" => {
+            handle_api_record_start_desktop(stream, shared, req);
+            return;
+        }
+        other => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": format!("unsupported recording mode `{other}`; expected `browser` or `desktop`") }),
+            );
+            return;
+        }
+    }
     if req.contexts.is_empty() {
         write_http_json(
             stream,
@@ -1395,14 +1438,10 @@ fn handle_api_record_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, b
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| lock_mutex(&shared.runtime).active_file.clone());
-    let out_resolved = match resolve_workspace_path(&shared.workspace, Path::new(&out_rel)) {
+    let out_resolved = match resolve_workspace_file(&shared.workspace, &out_rel) {
         Ok(p) => p,
-        Err(msg) => {
-            write_http_json(
-                stream,
-                "403 Forbidden",
-                &json!({ "ok": false, "error": msg }),
-            );
+        Err((status, msg)) => {
+            write_http_json(stream, status, &json!({ "ok": false, "error": msg }));
             return;
         }
     };
@@ -1414,14 +1453,10 @@ fn handle_api_record_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, b
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(raw) => match resolve_workspace_path(&shared.workspace, Path::new(raw)) {
+        Some(raw) => match resolve_workspace_file(&shared.workspace, raw) {
             Ok(p) => Some(p),
-            Err(msg) => {
-                write_http_json(
-                    stream,
-                    "403 Forbidden",
-                    &json!({ "ok": false, "error": msg }),
-                );
+            Err((status, msg)) => {
+                write_http_json(stream, status, &json!({ "ok": false, "error": msg }));
                 return;
             }
         },
@@ -1650,6 +1685,302 @@ fn handle_api_record_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, b
                 stream,
                 "500 Internal Server Error",
                 &json!({ "ok": false, "error": format!("could not spawn recorder thread: {err}") }),
+            );
+        }
+    }
+}
+
+fn handle_api_record_start_desktop(
+    stream: &mut TcpStream,
+    shared: &Arc<StudioShared>,
+    req: RecordStartRequest,
+) {
+    if !desktop_live::is_live_desktop_supported() {
+        write_http_json(
+            stream,
+            "400 Bad Request",
+            &json!({
+                "ok": false,
+                "error": desktop_live::desktop_live_unavailable_reason()
+                    .unwrap_or("live native desktop recording is unavailable on this build"),
+            }),
+        );
+        return;
+    }
+
+    let scope_mode = req.desktop_scope.as_deref().map(str::trim).unwrap_or("all");
+    let mut scope = DesktopScopeFilter::default();
+    // Always exclude `da studio` itself so clicking Pause / Stop never records a spurious step.
+    scope.exclude_title_substrings.push("da studio".to_string());
+    match scope_mode {
+        "" | "all" => {}
+        "selected" => {
+            if req.desktop_windows.is_empty() {
+                write_http_json(
+                    stream,
+                    "400 Bad Request",
+                    &json!({ "ok": false, "error": "`desktop_scope: \"selected\"` requires at least one entry in `desktop_windows`" }),
+                );
+                return;
+            }
+            let has_empty_entry = req.desktop_windows.iter().any(|t| {
+                t.hwnd.unwrap_or(0) == 0
+                    && t.executable
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                    && t.title_contains
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+            });
+            if has_empty_entry {
+                write_http_json(
+                    stream,
+                    "400 Bad Request",
+                    &json!({ "ok": false, "error": "every `desktop_windows` entry must specify `hwnd`, `executable`, or `title_contains`" }),
+                );
+                return;
+            }
+            scope.allow_targets = req.desktop_windows;
+        }
+        other => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": format!("invalid `desktop_scope` `{other}`; expected `all` or `selected`") }),
+            );
+            return;
+        }
+    }
+
+    let out_rel_raw = req
+        .out_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| lock_mutex(&shared.runtime).active_file.clone());
+    let (out_resolved, assets_dir) =
+        match resolve_studio_desktop_output_and_assets(&shared.workspace, &out_rel_raw) {
+            Ok(pair) => pair,
+            Err((status, msg)) => {
+                write_http_json(stream, status, &json!({ "ok": false, "error": msg }));
+                return;
+            }
+        };
+    let out_display = relative_display(&shared.workspace, &out_resolved);
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let paused_flag = Arc::new(AtomicBool::new(false));
+
+    let rec_id = {
+        let mut rt = lock_mutex(&shared.runtime);
+        if rt.status != "idle" {
+            write_http_json(
+                stream,
+                "409 Conflict",
+                &json!({ "ok": false, "error": format!("studio is busy (`{}`); stop the current session first", rt.status) }),
+            );
+            return;
+        }
+        rt.next_session_id = rt.next_session_id.wrapping_add(1);
+        let id = rt.next_session_id;
+        rt.status = "recording".to_string();
+        rt.paused = false;
+        rt.active_file = out_display.clone();
+        rt.recorded_steps.clear();
+        rt.captured_requests = 0;
+        rt.last_error = None;
+        rt.network_capture_path = None;
+        rt.active_recording = Some(ActiveRecording {
+            id,
+            stop_flag: Arc::clone(&stop_flag),
+            paused_flag: Arc::clone(&paused_flag),
+            handle: None,
+        });
+        id
+    };
+
+    let worker_shared = Arc::clone(shared);
+    let update_shared = Arc::clone(shared);
+    let out_rel_worker = out_display.clone();
+    let options = DesktopLiveOptions {
+        launch_command: Vec::new(),
+        scope,
+        case_name: req.case_name,
+        out_path: Some(out_resolved.clone()),
+        assets_dir: Some(assets_dir),
+        max_events: req.max_events,
+        timeout_ms: req.timeout_ms,
+        quiet: true,
+        stop_flag: Some(stop_flag),
+        paused_flag: Some(paused_flag),
+        on_update: Some(Arc::new(move |update: DesktopLiveUpdate| {
+            if let Some(warning) = update.warning {
+                update_shared.broadcast(&json!({
+                    "type": "record.warning",
+                    "rec_id": rec_id,
+                    "warning": warning,
+                    "step_count": update.step_count,
+                }));
+                return;
+            }
+            if let Some(summary) = update.step_summary {
+                let entry = json!({
+                    "index": update.step_count,
+                    "context": "desktop",
+                    "kind": summary.get("kind").cloned().unwrap_or_else(|| json!("desktop")),
+                    "summary": summary.get("summary").cloned().unwrap_or_else(|| json!("桌面操作")),
+                    "visual_fallback": summary.get("visual_fallback").cloned().unwrap_or(json!(false)),
+                });
+                {
+                    let mut rt = lock_mutex(&update_shared.runtime);
+                    rt.paused = update.paused;
+                    rt.recorded_steps.push(entry.clone());
+                }
+                update_shared.broadcast(&json!({
+                    "type": "record.event",
+                    "rec_id": rec_id,
+                    "step": entry,
+                    "step_count": update.step_count,
+                    "captured_requests": 0,
+                    "paused": update.paused,
+                }));
+            } else {
+                {
+                    let mut rt = lock_mutex(&update_shared.runtime);
+                    rt.paused = update.paused;
+                }
+                update_shared.broadcast(&json!({
+                    "type": "record.state",
+                    "rec_id": rec_id,
+                    "status": if update.paused { "paused" } else { "recording" },
+                    "paused": update.paused,
+                    "step_count": update.step_count,
+                    "captured_requests": 0,
+                }));
+            }
+        })),
+    };
+
+    let spawn_res = thread::Builder::new()
+        .name("da-studio-desktop-rec".to_string())
+        .spawn(move || {
+            worker_shared.broadcast(&json!({
+                "type": "record.state",
+                "rec_id": rec_id,
+                "status": "recording",
+                "mode": "desktop",
+                "paused": false,
+                "step_count": 0,
+                "captured_requests": 0,
+            }));
+
+            match desktop_live::record_desktop_live(&options) {
+                Ok(result) => {
+                    let parsed = parse_and_preflight_yaml(
+                        &result.yaml,
+                        &out_resolved,
+                        &worker_shared.registry,
+                    );
+                    {
+                        let mut rt = lock_mutex(&worker_shared.runtime);
+                        if rt.active_recording.as_ref().is_some_and(|r| r.id == rec_id) {
+                            rt.status = "idle".to_string();
+                            rt.paused = false;
+                            rt.active_recording = None;
+                        }
+                        rt.last_error = None;
+                    }
+                    worker_shared.broadcast(&json!({
+                        "type": "record.finished",
+                        "rec_id": rec_id,
+                        "ok": true,
+                        "mode": "desktop",
+                        "path": out_rel_worker,
+                        "step_count": result.step_count,
+                        "captured_requests": 0,
+                        "network_capture_path": Value::Null,
+                        "required_env_vars": result.required_env_vars,
+                        "yaml": result.yaml,
+                        "document": parsed.document,
+                        "preflight": parsed.preflight,
+                    }));
+                }
+                Err(message) => {
+                    {
+                        let mut rt = lock_mutex(&worker_shared.runtime);
+                        if rt.active_recording.as_ref().is_some_and(|r| r.id == rec_id) {
+                            rt.status = "idle".to_string();
+                            rt.paused = false;
+                            rt.active_recording = None;
+                        }
+                        rt.last_error = Some(message.clone());
+                    }
+                    worker_shared.broadcast(&json!({
+                        "type": "record.error",
+                        "rec_id": rec_id,
+                        "ok": false,
+                        "error": message,
+                    }));
+                }
+            }
+        });
+
+    match spawn_res {
+        Ok(handle) => {
+            let mut early_finished_handle = None;
+            {
+                let mut rt = lock_mutex(&shared.runtime);
+                if let Some(rec) = &mut rt.active_recording
+                    && rec.id == rec_id
+                {
+                    rec.handle = Some(handle);
+                } else {
+                    early_finished_handle = Some(handle);
+                }
+            }
+            if let Some(done) = early_finished_handle {
+                let _ = done.join();
+                let last_err = lock_mutex(&shared.runtime).last_error.clone();
+                write_http_json(
+                    stream,
+                    "200 OK",
+                    &json!({
+                        "ok": last_err.is_none(),
+                        "status": "idle",
+                        "rec_id": rec_id,
+                        "mode": "desktop",
+                        "out_path": out_display,
+                        "error": last_err,
+                    }),
+                );
+                return;
+            }
+            write_http_json(
+                stream,
+                "200 OK",
+                &json!({
+                    "ok": true,
+                    "status": "recording",
+                    "rec_id": rec_id,
+                    "mode": "desktop",
+                    "out_path": out_display,
+                }),
+            );
+        }
+        Err(err) => {
+            let mut rt = lock_mutex(&shared.runtime);
+            if rt.active_recording.as_ref().is_some_and(|r| r.id == rec_id) {
+                rt.status = "idle".to_string();
+                rt.paused = false;
+                rt.active_recording = None;
+            }
+            write_http_json(
+                stream,
+                "500 Internal Server Error",
+                &json!({ "ok": false, "error": format!("could not spawn desktop recorder thread: {err}") }),
             );
         }
     }
@@ -3020,14 +3351,10 @@ fn handle_api_run_checkpoint(stream: &mut TcpStream, shared: &StudioShared, quer
         .or_else(|| lock_mutex(&shared.runtime).latest_checkpoint_path.clone())
         .unwrap_or_else(|| "checkpoint.jsonl".to_string());
 
-    let resolved = match resolve_workspace_path(&shared.workspace, Path::new(&requested)) {
+    let resolved = match resolve_workspace_file(&shared.workspace, &requested) {
         Ok(p) => p,
-        Err(msg) => {
-            write_http_json(
-                stream,
-                "403 Forbidden",
-                &json!({ "ok": false, "error": msg }),
-            );
+        Err((status, msg)) => {
+            write_http_json(stream, status, &json!({ "ok": false, "error": msg }));
             return;
         }
     };
@@ -3273,6 +3600,76 @@ pub(crate) fn resolve_workspace_path(
         ));
     }
     Ok(canonical)
+}
+
+/// Resolves a file path strictly inside `canonical_workspace`, rejecting
+/// workspace traversal (`403 Forbidden`) as well as the workspace root itself,
+/// trailing directory separators, or any existing directory (`400 Bad Request`).
+fn resolve_workspace_file(
+    canonical_workspace: &Path,
+    raw_path: &str,
+) -> Result<PathBuf, (&'static str, String)> {
+    let trimmed = raw_path.trim();
+    let resolved = resolve_workspace_path(canonical_workspace, Path::new(trimmed))
+        .map_err(|msg| ("403 Forbidden", msg))?;
+    if trimmed.ends_with('/')
+        || trimmed.ends_with('\\')
+        || resolved == canonical_workspace
+        || resolved.is_dir()
+    {
+        return Err((
+            "400 Bad Request",
+            format!("path `{trimmed}` must name a file inside the workspace, not a directory"),
+        ));
+    }
+    Ok(resolved)
+}
+
+/// Resolves a desktop recording YAML output path and its sibling `assets/`
+/// directory strictly inside `canonical_workspace`.
+///
+/// Rejects `.` / workspace root / existing directories (`400 Bad Request`),
+/// traversal (`403 Forbidden`), and any `assets/` path (including symlinks or
+/// junctions) whose resolved target escapes `canonical_workspace` (`403 Forbidden`).
+fn resolve_studio_desktop_output_and_assets(
+    canonical_workspace: &Path,
+    raw_out_path: &str,
+) -> Result<(PathBuf, PathBuf), (&'static str, String)> {
+    let out_resolved = resolve_workspace_file(canonical_workspace, raw_out_path)?;
+    let parent = out_resolved
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            (
+                "403 Forbidden",
+                format!(
+                    "output path `{}` has no valid parent inside the workspace",
+                    raw_out_path.trim()
+                ),
+            )
+        })?;
+    if !parent.starts_with(canonical_workspace) {
+        return Err((
+            "403 Forbidden",
+            format!(
+                "parent directory for `{}` resolves outside workspace",
+                raw_out_path.trim()
+            ),
+        ));
+    }
+    let raw_assets = parent.join("assets");
+    let assets_resolved = resolve_workspace_path(canonical_workspace, &raw_assets)
+        .map_err(|msg| ("403 Forbidden", msg))?;
+    if assets_resolved.exists() && !assets_resolved.is_dir() {
+        return Err((
+            "400 Bad Request",
+            format!(
+                "visual crop directory `{}` collides with an existing non-directory file",
+                relative_display(canonical_workspace, &assets_resolved)
+            ),
+        ));
+    }
+    Ok((out_resolved, assets_resolved))
 }
 
 fn relative_display(workspace: &Path, target: &Path) -> String {
@@ -4163,6 +4560,95 @@ mod tests {
         assert!(resolve_workspace_path(&ws, &outside).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn studio_desktop_output_and_assets_sandbox_blocks_root_dirs_and_symlink_escapes() {
+        let base = std::env::temp_dir().join(format!(
+            "da-studio-desktop-assets-sandbox-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let ws_raw = base.join("ws");
+        let outside_raw = base.join("outside");
+        fs::create_dir_all(ws_raw.join("flows")).expect("create workspace + flows");
+        fs::create_dir_all(&outside_raw).expect("create outside dir");
+        let ws = fs::canonicalize(&ws_raw).expect("canonicalize ws");
+
+        // 1. Valid root & nested YAML paths derive `assets` strictly inside `ws`.
+        let (out1, assets1) =
+            resolve_studio_desktop_output_and_assets(&ws, "desk.yaml").expect("root flow");
+        assert_eq!(out1, ws.join("desk.yaml"));
+        assert_eq!(assets1, ws.join("assets"));
+        assert!(assets1.starts_with(&ws));
+
+        let (out2, assets2) =
+            resolve_studio_desktop_output_and_assets(&ws, "flows/demo.yaml").expect("nested flow");
+        assert_eq!(out2, ws.join("flows").join("demo.yaml"));
+        assert_eq!(assets2, ws.join("flows").join("assets"));
+        assert!(assets2.starts_with(&ws));
+
+        // 2. `.`, `./`, workspace root path, existing subdir, and trailing slash MUST be rejected (`400`)
+        // so `out_resolved.parent().join("assets")` can never escape to `<parent>/assets`.
+        for bad_dir in [".", "./", "flows", "newdir/", &ws.to_string_lossy()] {
+            let err = resolve_studio_desktop_output_and_assets(&ws, bad_dir).expect_err(&format!(
+                "expected directory path `{bad_dir}` to be rejected"
+            ));
+            assert_eq!(err.0, "400 Bad Request", "bad_dir={bad_dir}, err={err:?}");
+        }
+
+        // 3. Traversal rejected (`403`).
+        let err = resolve_studio_desktop_output_and_assets(&ws, "../escape.yaml")
+            .expect_err("traversal must be rejected");
+        assert_eq!(err.0, "403 Forbidden");
+
+        // 4. Existing non-directory file at `<out-dir>/assets` rejected (`400`).
+        fs::write(ws.join("flows").join("assets"), b"not a dir").expect("write colliding file");
+        let err = resolve_studio_desktop_output_and_assets(&ws, "flows/demo.yaml")
+            .expect_err("colliding assets file must be rejected");
+        assert_eq!(err.0, "400 Bad Request");
+        let _ = fs::remove_file(ws.join("flows").join("assets"));
+
+        // 5. Symlink or Windows directory junction at `<ws>/assets -> <outside>` rejected (`403`).
+        let link_path = ws_raw.join("assets");
+        let created_link = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside_raw, &link_path).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_dir(&outside_raw, &link_path).is_ok()
+                    || std::process::Command::new("cmd")
+                        .args([
+                            "/C",
+                            "mklink",
+                            "/J",
+                            &link_path.to_string_lossy(),
+                            &outside_raw.to_string_lossy(),
+                        ])
+                        .output()
+                        .is_ok_and(|o| o.status.success())
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                false
+            }
+        };
+        if cfg!(any(unix, windows)) {
+            assert!(
+                created_link,
+                "expected symlink or NTFS junction creation to succeed at {}",
+                link_path.display()
+            );
+            let err = resolve_studio_desktop_output_and_assets(&ws, "desk.yaml")
+                .expect_err("symlinked out-of-workspace assets dir must be rejected");
+            assert_eq!(err.0, "403 Forbidden", "err={err:?}");
+            // Clean up link without recursing into target.
+            let _ = fs::remove_dir(&link_path).or_else(|_| fs::remove_file(&link_path));
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

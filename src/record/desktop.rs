@@ -163,7 +163,10 @@ fn handle_desktop_command(
                 .ok_or_else(|| "usage: click <ref | ocr:<text> | image:<path>>".to_string())?;
             let (step_args, rec_loc) = resolve_desktop_target(target, sessions)?;
             run_desktop_step(registry, "desktop.click", &step_args, sessions)?;
-            events.push(RecordedEvent::DesktopClick { locator: rec_loc });
+            events.push(RecordedEvent::DesktopClick {
+                locator: rec_loc,
+                button: None,
+            });
             Ok(())
         }
         "type" => {
@@ -183,6 +186,7 @@ fn handle_desktop_command(
                 text: text.to_string(),
                 sensitive: false,
                 secret_hint: None,
+                value_hash: None,
             });
             Ok(())
         }
@@ -201,6 +205,7 @@ fn handle_desktop_command(
                 text: String::new(),
                 sensitive: true,
                 secret_hint: Some(env_var.to_string()),
+                value_hash: None,
             });
             Ok(())
         }
