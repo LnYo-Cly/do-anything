@@ -713,6 +713,11 @@ steps:
             html.contains("state.doc.vars[colName]"),
             "studio.html column binding must initialize placeholder vars for preflight"
         );
+        assert!(
+            html.contains("ctx.connect = 'auto'")
+                && html.contains("(String(c.connect || '').trim() || 'auto')"),
+            "studio.html must initialize and submit `connect: 'auto'` when switching to connect mode"
+        );
 
         // Dogfood `da` itself against `server.ui_url()` on real headless Chrome when available.
         let ui_url = server.ui_url();
@@ -738,6 +743,14 @@ steps:
     expect:
       - path: $.text
         equals: "就绪"
+  - browser.select:
+      css: "#contextList .ctx-row:first-child select"
+      value: "connect"
+  - browser.read:
+      css: "#contextList .ctx-row:first-child input:nth-of-type(3)"
+    expect:
+      - path: $.text
+        equals: "auto"
 "##
         );
         let parsed = case::parse(&smoke_yaml).expect("parse studio ui smoke case");

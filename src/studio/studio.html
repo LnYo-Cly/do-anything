@@ -634,6 +634,9 @@
       });
       modeSel.addEventListener('change', function () {
         ctx.mode = modeSel.value;
+        if ((ctx.mode === 'connect' || ctx.mode === 'connect+incognito') && !String(ctx.connect || '').trim()) {
+          ctx.connect = 'auto';
+        }
         renderContexts();
       });
 
@@ -650,7 +653,10 @@
         extraIn.placeholder = '账号配置名 (如 browser-a)';
         extraIn.addEventListener('input', function () { ctx.profile = extraIn.value; });
       } else if (ctx.mode === 'connect' || ctx.mode === 'connect+incognito') {
-        extraIn.value = ctx.connect || 'auto';
+        if (!String(ctx.connect || '').trim()) {
+          ctx.connect = 'auto';
+        }
+        extraIn.value = ctx.connect;
         extraIn.placeholder = 'http://127.0.0.1:9222 或 auto';
         extraIn.addEventListener('input', function () { ctx.connect = extraIn.value; });
       } else {
@@ -719,7 +725,9 @@
           mode: c.mode,
           url: c.url,
           profile: c.mode === 'profile' ? c.profile : null,
-          connect: (c.mode === 'connect' || c.mode === 'connect+incognito') ? c.connect : null
+          connect: (c.mode === 'connect' || c.mode === 'connect+incognito')
+            ? (String(c.connect || '').trim() || 'auto')
+            : null
         };
       }),
       out_path: document.getElementById('recOutPath').value.trim() || state.activeFile,

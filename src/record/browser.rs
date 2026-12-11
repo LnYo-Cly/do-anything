@@ -4047,9 +4047,13 @@ mod tests {
         let page_url = format!("http://127.0.0.1:{port}/hud");
         let stop_flag = Arc::new(AtomicBool::new(false));
         let paused_flag = Arc::new(AtomicBool::new(false));
+        let saw_real_click = Arc::new(AtomicBool::new(false));
+        let saw_paused_state = Arc::new(AtomicBool::new(false));
 
         let rec_stop = Arc::clone(&stop_flag);
         let rec_paused = Arc::clone(&paused_flag);
+        let cb_real_click = Arc::clone(&saw_real_click);
+        let cb_paused = Arc::clone(&saw_paused_state);
         let rec_endpoint = endpoint.clone();
         let rec_url = page_url.clone();
         let rec_handle = thread::spawn(move || {
@@ -4068,7 +4072,15 @@ mod tests {
                 Some(BrowserRecordControl {
                     stop_flag: rec_stop,
                     paused_flag: rec_paused,
-                    on_update: None,
+                    on_update: Some(Arc::new(move |u| match u {
+                        LiveRecordUpdate::Step { summary, .. } if summary.contains("real-btn") => {
+                            cb_real_click.store(true, Ordering::SeqCst);
+                        }
+                        LiveRecordUpdate::State { paused: true, .. } => {
+                            cb_paused.store(true, Ordering::SeqCst);
+                        }
+                        _ => {}
+                    })),
                     disable_stdin_stop: true,
                 }),
             )
@@ -4160,13 +4172,33 @@ mod tests {
         click_at(&mut driver, h_left + 16.0, mid_y);
         thread::sleep(Duration::from_millis(80));
 
-        // 2. Click real page button `#real-btn`: MUST be recorded!
+        // 2. Click real page button `#real-btn`: MUST be recorded! Wait deterministically
+        //    for the recorder loop to observe the step before flipping pause (prevents
+        //    timing races under parallel multi-Chrome test execution).
         click_at(&mut driver, 80.0, 38.0);
-        thread::sleep(Duration::from_millis(100));
+        let click_wait = Instant::now();
+        while !saw_real_click.load(Ordering::SeqCst)
+            && click_wait.elapsed() < Duration::from_secs(3)
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            saw_real_click.load(Ordering::SeqCst),
+            "recorder loop did not observe real-btn click within 3s"
+        );
 
-        // 3. Pause recording and click `#paused-btn`: MUST NOT be recorded!
+        // 3. Pause recording, wait for pause broadcast, and click `#paused-btn`: MUST NOT be recorded!
         paused_flag.store(true, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(160));
+        let pause_wait = Instant::now();
+        while !saw_paused_state.load(Ordering::SeqCst)
+            && pause_wait.elapsed() < Duration::from_secs(3)
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            saw_paused_state.load(Ordering::SeqCst),
+            "recorder loop did not broadcast paused state within 3s"
+        );
         click_at(&mut driver, 80.0, 98.0);
         thread::sleep(Duration::from_millis(100));
 

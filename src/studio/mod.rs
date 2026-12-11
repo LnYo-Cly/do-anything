@@ -2355,6 +2355,12 @@ fn write_expect_item(out: &mut String, exp: &StudioExpectCard, indent: usize) {
     let pad = " ".repeat(indent);
     out.push_str(&format!("{pad}- path: {}\n", yaml_scalar_str(&exp.path)));
     match &exp.expected {
+        Value::Object(map) if map.is_empty() => {
+            out.push_str(&format!("{pad}  {}: {{}}\n", exp.matcher));
+        }
+        Value::Array(arr) if arr.is_empty() => {
+            out.push_str(&format!("{pad}  {}: []\n", exp.matcher));
+        }
         Value::Object(_) | Value::Array(_) => {
             out.push_str(&format!("{pad}  {}:\n", exp.matcher));
             write_yaml_value(out, &exp.expected, indent + 4);
@@ -2622,5 +2628,40 @@ steps:
             reparsed.on_overlay[0].do_steps.len(),
             parsed.on_overlay[0].do_steps.len()
         );
+    }
+
+    #[test]
+    fn flow_document_round_trips_empty_container_expectations_losslessly() {
+        let yaml = r##"name: Empty Container Expects
+steps:
+  - http.request:
+      method: GET
+      url: "http://127.0.0.1:8080/items"
+    expect:
+      - path: $.items
+        equals: []
+      - path: $.meta
+        equals: {}
+      - path: $.errors
+        not_equals: []
+      - path: $.tags
+        not_equals: {}
+      - path: $.nested
+        contains: []
+"##;
+        let parsed = case::parse(yaml).expect("parse empty container expects");
+        let doc = case_to_studio_document(&parsed);
+        let rendered = render_flow_document_yaml(&doc);
+        assert!(
+            rendered.contains("equals: []")
+                && rendered.contains("equals: {}")
+                && rendered.contains("not_equals: []")
+                && rendered.contains("not_equals: {}")
+                && rendered.contains("contains: []"),
+            "empty array/object expectations must not degrade to null:\n{rendered}"
+        );
+        let reparsed = case::parse(&rendered)
+            .unwrap_or_else(|e| panic!("reparse empty container expects failed: {e}\n{rendered}"));
+        assert_eq!(reparsed.steps[0].expect, parsed.steps[0].expect);
     }
 }
