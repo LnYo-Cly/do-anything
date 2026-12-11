@@ -532,6 +532,7 @@ steps:
                 }
             })),
             disable_stdin_stop: true,
+            ..BrowserRecordControl::default()
         };
 
         let result = record_browser_controlled(&opts, Some(ctrl));
@@ -1968,6 +1969,279 @@ steps:
             assert!(
                 returned_idle,
                 "studio desktop recorder must return cleanly to idle after timeout"
+            );
+        }
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn studio_mixed_recording_mode_validates_capabilities_contexts_scope_and_sandbox() {
+        let dir = TempDir::new("studio-mixed-mode");
+        let mut server = StudioServer::start(
+            StudioConfig {
+                workspace: dir.path().to_path_buf(),
+                initial_file: Some("mixed.yaml".into()),
+                port: 0,
+                model_hook: None,
+                model: None,
+            },
+            full_registry(),
+        )
+        .expect("start studio server");
+        let addr = server.addr();
+        let auth = format!("Bearer {}", server.token());
+
+        // 1. UI HTML includes the mixed-recording toggle and `/api/state` exposes `mixed_live`.
+        let (st_html, _, html) = send_http(addr, "GET", "/", &[], None);
+        assert_eq!(st_html, 200);
+        assert!(html.contains("recModeMixedBtn"));
+
+        let (st, _, state_body) =
+            send_http(addr, "GET", "/api/state", &[("Authorization", &auth)], None);
+        assert_eq!(st, 200);
+        let state_json: Value = serde_json::from_str(&state_body).expect("parse state");
+        let expected_mixed = cfg!(all(windows, feature = "browser", feature = "desktop"));
+        assert_eq!(state_json["capabilities"]["mixed_live"], expected_mixed);
+
+        #[cfg(not(all(windows, feature = "browser", feature = "desktop")))]
+        {
+            let (st, _, err_body) = send_http(
+                addr,
+                "POST",
+                "/api/record/start",
+                &[("Authorization", &auth)],
+                Some(
+                    &json!({
+                        "mode": "mixed",
+                        "contexts": [{ "name": "reg", "mode": "incognito", "url": "http://127.0.0.1:8080/" }],
+                        "out_path": "mixed.yaml"
+                    })
+                    .to_string(),
+                ),
+            );
+            assert_eq!(
+                st, 400,
+                "expected 400 when mixed_live unavailable: {err_body}"
+            );
+        }
+
+        #[cfg(all(windows, feature = "browser", feature = "desktop"))]
+        {
+            let valid_ctx =
+                json!([{ "name": "reg", "mode": "incognito", "url": "http://127.0.0.1:8080/" }]);
+
+            // Empty browser contexts rejected (`400`).
+            let (st, _, _) = send_http(
+                addr,
+                "POST",
+                "/api/record/start",
+                &[("Authorization", &auth)],
+                Some(
+                    &json!({ "mode": "mixed", "contexts": [], "out_path": "mixed.yaml" })
+                        .to_string(),
+                ),
+            );
+            assert_eq!(st, 400);
+
+            // Selected desktop scope without windows rejected (`400`).
+            let (st, _, _) = send_http(
+                addr,
+                "POST",
+                "/api/record/start",
+                &[("Authorization", &auth)],
+                Some(
+                    &json!({
+                        "mode": "mixed",
+                        "contexts": valid_ctx,
+                        "desktop_scope": "selected",
+                        "desktop_windows": [],
+                        "out_path": "mixed.yaml"
+                    })
+                    .to_string(),
+                ),
+            );
+            assert_eq!(st, 400);
+
+            // Workspace traversal on `out_path` rejected (`403`).
+            let (st, _, _) = send_http(
+                addr,
+                "POST",
+                "/api/record/start",
+                &[("Authorization", &auth)],
+                Some(
+                    &json!({
+                        "mode": "mixed",
+                        "contexts": valid_ctx,
+                        "out_path": "../escape.yaml"
+                    })
+                    .to_string(),
+                ),
+            );
+            assert_eq!(st, 403);
+
+            // Workspace root `"."` and directory `out_path` / `capture_network` rejected (`400`).
+            let subdir = dir.path().join("subdir");
+            std::fs::create_dir_all(&subdir).expect("create subdir");
+            for bad_out in [".", "subdir"] {
+                let (st, _, body) = send_http(
+                    addr,
+                    "POST",
+                    "/api/record/start",
+                    &[("Authorization", &auth)],
+                    Some(
+                        &json!({
+                            "mode": "mixed",
+                            "contexts": valid_ctx,
+                            "out_path": bad_out
+                        })
+                        .to_string(),
+                    ),
+                );
+                assert_eq!(st, 400, "bad_out={bad_out}: {body}");
+            }
+            let (st, _, _) = send_http(
+                addr,
+                "POST",
+                "/api/record/start",
+                &[("Authorization", &auth)],
+                Some(
+                    &json!({
+                        "mode": "mixed",
+                        "contexts": valid_ctx,
+                        "out_path": "mixed.yaml",
+                        "capture_network": "."
+                    })
+                    .to_string(),
+                ),
+            );
+            assert_eq!(st, 400);
+
+            // Out-of-workspace NTFS junction at `<workspace>/assets` rejected (`403`) before spawn.
+            let outside_dir = TempDir::new("studio-mixed-outside-assets");
+            let ws_assets_link = dir.path().join("assets");
+            let created_link =
+                std::os::windows::fs::symlink_dir(outside_dir.path(), &ws_assets_link).is_ok()
+                    || std::process::Command::new("cmd")
+                        .args([
+                            "/C",
+                            "mklink",
+                            "/J",
+                            &ws_assets_link.to_string_lossy(),
+                            &outside_dir.path().to_string_lossy(),
+                        ])
+                        .output()
+                        .is_ok_and(|o| o.status.success());
+            assert!(created_link, "junction creation should succeed");
+            let (st, _, link_body) = send_http(
+                addr,
+                "POST",
+                "/api/record/start",
+                &[("Authorization", &auth)],
+                Some(
+                    &json!({
+                        "mode": "mixed",
+                        "contexts": valid_ctx,
+                        "out_path": "mixed.yaml"
+                    })
+                    .to_string(),
+                ),
+            );
+            let _ = std::fs::remove_dir(&ws_assets_link);
+            assert_eq!(
+                st, 403,
+                "mixed mode must reject out-of-workspace assets junction with 403: {link_body}"
+            );
+
+            // Verify Studio remained `idle` across all rejected starts.
+            let (st, _, sb) =
+                send_http(addr, "GET", "/api/state", &[("Authorization", &auth)], None);
+            assert_eq!(st, 200);
+            let sj: Value = serde_json::from_str(&sb).expect("parse state");
+            assert_eq!(sj["status"], "idle");
+
+            // Live short-timeout `mode: "mixed"` launch against a loopback page:
+            // verifies real headless Chrome launch -> managed PID exclusion barrier ->
+            // Windows desktop collector startup -> cooperative timeout teardown -> YAML write -> `idle`.
+            let page_listener = TcpListener::bind("127.0.0.1:0").expect("bind mixed loopback page");
+            let page_addr = page_listener.local_addr().expect("page addr");
+            page_listener.set_nonblocking(true).expect("nonblocking");
+            let stop_page = Arc::new(AtomicBool::new(false));
+            let stop_page_bg = Arc::clone(&stop_page);
+            let page_thread = thread::spawn(move || {
+                while !stop_page_bg.load(Ordering::SeqCst) {
+                    match page_listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = [0u8; 1024];
+                            let _ = stream.read(&mut buf);
+                            let html = "<!doctype html><html><head><title>MixedTest</title></head><body><h1>Mixed</h1></body></html>";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                                html.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                            let _ = stream.shutdown(Shutdown::Write);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let (st, _, start_body) = send_http(
+                addr,
+                "POST",
+                "/api/record/start",
+                &[("Authorization", &auth)],
+                Some(
+                    &json!({
+                        "mode": "mixed",
+                        "contexts": [{ "name": "reg", "mode": "url", "url": format!("http://{page_addr}/") }],
+                        "desktop_scope": "all",
+                        "headless": true,
+                        "show_hud": false,
+                        "out_path": "live-mixed.yaml",
+                        "timeout_ms": 600
+                    })
+                    .to_string(),
+                ),
+            );
+            assert_eq!(st, 200, "POST /api/record/start mixed failed: {start_body}");
+
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut returned_idle = false;
+            while Instant::now() < deadline {
+                let (st2, _, sb2) =
+                    send_http(addr, "GET", "/api/state", &[("Authorization", &auth)], None);
+                assert_eq!(st2, 200);
+                let sj2: Value = serde_json::from_str(&sb2).expect("parse mixed state poll");
+                if sj2["status"] == "idle" {
+                    assert!(
+                        sj2["last_error"].is_null(),
+                        "unexpected mixed recording error: {sj2}"
+                    );
+                    returned_idle = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(80));
+            }
+            stop_page.store(true, Ordering::SeqCst);
+            let _ = page_thread.join();
+            assert!(
+                returned_idle,
+                "studio mixed recorder must return cleanly to idle after timeout"
+            );
+            let live_yaml = std::fs::read_to_string(dir.path().join("live-mixed.yaml"))
+                .expect("read synthesized live-mixed.yaml");
+            assert!(
+                live_yaml.contains("browser.open:")
+                    && live_yaml.contains(&format!("http://{page_addr}/")),
+                "expected browser.open in live-mixed.yaml:\n{live_yaml}"
             );
         }
 

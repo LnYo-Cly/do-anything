@@ -6,6 +6,7 @@ pub mod browser;
 #[cfg(feature = "desktop")]
 pub mod desktop;
 pub mod desktop_live;
+pub mod mixed;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -496,6 +497,19 @@ pub enum RecordedEvent {
         #[serde(default)]
         sensitive: bool,
     },
+    DesktopCopy {
+        locator: RecordedDesktopLocator,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
+        #[serde(default)]
+        sensitive: bool,
+    },
     DesktopWait {
         locator: RecordedDesktopLocator,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -977,6 +991,19 @@ pub fn coalesce_events(events: &[RecordedEvent]) -> Vec<RecordedEvent> {
                 committed_context = active_context.clone();
                 out.push(event.clone());
             }
+            RecordedEvent::DesktopCopy { locator, .. } => {
+                let key = locator.identity_key();
+                if let Some(RecordedEvent::DesktopCopy {
+                    locator: prev_loc, ..
+                }) = out.last()
+                    && !key.is_empty()
+                    && prev_loc.identity_key() == key
+                {
+                    let _ = out.pop();
+                }
+                committed_context = active_context.clone();
+                out.push(event.clone());
+            }
             RecordedEvent::DesktopAttach { .. } => {
                 if out.last() == Some(event) {
                     continue;
@@ -1119,15 +1146,50 @@ struct AvailableVar {
 }
 
 #[derive(Debug, Clone)]
+enum PendingCopySource {
+    Browser {
+        locator: RecordedLocator,
+        attribute: Option<String>,
+    },
+    Desktop {
+        locator: RecordedDesktopLocator,
+        field: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
 struct PendingCopy {
     insert_step_idx: usize,
-    locator: RecordedLocator,
+    source: PendingCopySource,
     value: Option<String>,
     value_hash: Option<String>,
-    attribute: Option<String>,
     hint: Option<String>,
     sensitive: bool,
     promoted_var: Option<String>,
+}
+
+fn infer_desktop_var_hint(
+    locator: &RecordedDesktopLocator,
+    explicit: Option<&str>,
+    sensitive: bool,
+    extracted_value: Option<&str>,
+    value_hash: Option<&str>,
+) -> Option<String> {
+    explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| non_empty(&locator.automation_id))
+        .or_else(|| {
+            if !sensitive {
+                non_empty(&locator.name).filter(|n| {
+                    n.len() <= 32
+                        && !locator.name_matches_extracted_value(n, extracted_value, value_hash)
+                })
+            } else {
+                None
+            }
+        })
+        .map(str::to_string)
 }
 
 fn infer_var_hint(
@@ -1169,39 +1231,57 @@ fn promote_pending_copy(
     if let Some(existing) = pending_copies[idx].promoted_var.clone() {
         return Some(existing);
     }
-    let mut args = pending_copies[idx]
-        .locator
-        .to_browser_read_args(
-            pending_copies[idx].sensitive,
-            pending_copies[idx].value.as_deref(),
-            pending_copies[idx].value_hash.as_deref(),
-        )
-        .ok()?;
-    let save_expr = if let Some(attr) = non_empty(&pending_copies[idx].attribute) {
-        args.insert("attribute".to_string(), json!(attr));
-        "$.value".to_string()
-    } else {
-        "$.text".to_string()
+    let (action, args, save_expr, hint) = match &pending_copies[idx].source {
+        PendingCopySource::Browser { locator, attribute } => {
+            let mut args = locator
+                .to_browser_read_args(
+                    pending_copies[idx].sensitive,
+                    pending_copies[idx].value.as_deref(),
+                    pending_copies[idx].value_hash.as_deref(),
+                )
+                .ok()?;
+            let save_expr = if let Some(attr) = non_empty(attribute) {
+                args.insert("attribute".to_string(), json!(attr));
+                "$.value".to_string()
+            } else {
+                "$.text".to_string()
+            };
+            let hint = infer_var_hint(
+                locator,
+                pending_copies[idx].hint.as_deref(),
+                pending_copies[idx].sensitive,
+                pending_copies[idx].value.as_deref(),
+                pending_copies[idx].value_hash.as_deref(),
+            );
+            ("browser.read".to_string(), args, save_expr, hint)
+        }
+        PendingCopySource::Desktop { locator, field } => {
+            let args = locator
+                .to_desktop_read_args(
+                    pending_copies[idx].sensitive,
+                    pending_copies[idx].value.as_deref(),
+                    pending_copies[idx].value_hash.as_deref(),
+                )
+                .ok()?;
+            let save_expr = match field.as_deref().map(str::trim) {
+                Some("value") => "$.value".to_string(),
+                _ => "$.name".to_string(),
+            };
+            let hint = infer_desktop_var_hint(
+                locator,
+                pending_copies[idx].hint.as_deref(),
+                pending_copies[idx].sensitive,
+                pending_copies[idx].value.as_deref(),
+                pending_copies[idx].value_hash.as_deref(),
+            );
+            ("desktop.read".to_string(), args, save_expr, hint)
+        }
     };
-    let hint = infer_var_hint(
-        &pending_copies[idx].locator,
-        pending_copies[idx].hint.as_deref(),
-        pending_copies[idx].sensitive,
-        pending_copies[idx].value.as_deref(),
-        pending_copies[idx].value_hash.as_deref(),
-    );
     let var_name = vars.allocate(hint.as_deref());
     let mut save = BTreeMap::new();
     save.insert(var_name.clone(), save_expr);
     let insert_at = pending_copies[idx].insert_step_idx.min(steps.len());
-    steps.insert(
-        insert_at,
-        SynthesizedStep {
-            action: "browser.read".to_string(),
-            args,
-            save,
-        },
-    );
+    steps.insert(insert_at, SynthesizedStep { action, args, save });
     for copy in pending_copies.iter_mut() {
         if copy.insert_step_idx >= insert_at {
             copy.insert_step_idx += 1;
@@ -1661,10 +1741,12 @@ pub fn synthesize_recording(
                 if clean_val.is_some() || computed_hash.is_some() {
                     pending_copies.push(PendingCopy {
                         insert_step_idx: steps.len(),
-                        locator: locator.clone(),
+                        source: PendingCopySource::Browser {
+                            locator: locator.clone(),
+                            attribute: attribute.clone(),
+                        },
                         value: clean_val,
                         value_hash: computed_hash,
-                        attribute: attribute.clone(),
                         hint: hint.clone(),
                         sensitive: is_sensitive,
                         promoted_var: None,
@@ -1862,6 +1944,49 @@ pub fn synthesize_recording(
                     value_hash: computed_hash,
                     sensitive: is_sensitive,
                 });
+            }
+            RecordedEvent::DesktopCopy {
+                locator,
+                field,
+                value,
+                value_hash,
+                hint,
+                sensitive,
+            } => {
+                let is_sensitive = *sensitive
+                    || hint_looks_sensitive(hint.as_deref())
+                    || hint_looks_sensitive(locator.name.as_deref())
+                    || hint_looks_sensitive(locator.automation_id.as_deref())
+                    || locator
+                        .name
+                        .as_deref()
+                        .is_some_and(crate::core::data::is_auto_secret_column)
+                    || locator
+                        .automation_id
+                        .as_deref()
+                        .is_some_and(crate::core::data::is_auto_secret_column);
+                let clean_val = if is_sensitive {
+                    None
+                } else {
+                    non_empty(value).map(str::to_string)
+                };
+                let computed_hash = non_empty(value_hash)
+                    .map(str::to_string)
+                    .or_else(|| non_empty(value).and_then(fingerprint_value));
+                if clean_val.is_some() || computed_hash.is_some() {
+                    pending_copies.push(PendingCopy {
+                        insert_step_idx: steps.len(),
+                        source: PendingCopySource::Desktop {
+                            locator: locator.clone(),
+                            field: field.clone(),
+                        },
+                        value: clean_val,
+                        value_hash: computed_hash,
+                        hint: hint.clone(),
+                        sensitive: is_sensitive,
+                        promoted_var: None,
+                    });
+                }
             }
             RecordedEvent::DesktopWait { locator, state } => {
                 let mut args = locator.to_desktop_args()?;

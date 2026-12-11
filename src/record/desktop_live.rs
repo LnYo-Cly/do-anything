@@ -17,8 +17,8 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -164,6 +164,229 @@ impl DesktopScopeFilter {
     }
 }
 
+/// Thread-safe live exclusion registry shared between `MixedRecorder`, managed
+/// browser contexts, `da studio`, and `desktop_live` so events landing inside
+/// managed browser windows or the Studio UI are never double-recorded as
+/// `desktop.*` steps (while keeping global `F9` / `F10` hotkeys active).
+#[derive(Debug, Default)]
+pub struct LiveDesktopExclusions {
+    inner: RwLock<LiveExclusionState>,
+}
+
+#[derive(Debug, Default)]
+struct LiveExclusionState {
+    exclude_pids: BTreeSet<u32>,
+    exclude_hwnds: BTreeSet<isize>,
+    exclude_title_substrings: Vec<String>,
+}
+
+impl LiveDesktopExclusions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn exclude_pid(&self, pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.exclude_pids.insert(pid);
+    }
+
+    pub fn exclude_pids(&self, pids: &[u32]) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        for &pid in pids {
+            if pid != 0 {
+                guard.exclude_pids.insert(pid);
+            }
+        }
+    }
+
+    pub fn exclude_hwnd(&self, hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.exclude_hwnds.insert(hwnd);
+    }
+
+    pub fn exclude_title_substring(&self, needle: &str) {
+        let clean = needle.trim().to_ascii_lowercase();
+        if clean.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if !guard.exclude_title_substrings.contains(&clean) {
+            guard.exclude_title_substrings.push(clean);
+        }
+    }
+
+    /// Returns `true` when `win` is excluded from desktop capture.
+    pub fn is_excluded(&self, win: &DesktopWindowInfo) -> bool {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if guard.exclude_pids.contains(&win.pid) || guard.exclude_hwnds.contains(&win.hwnd) {
+            return true;
+        }
+        if guard.exclude_title_substrings.is_empty() {
+            return false;
+        }
+        let title_lower = win.title.to_ascii_lowercase();
+        guard
+            .exclude_title_substrings
+            .iter()
+            .any(|needle| !needle.is_empty() && title_lower.contains(needle))
+    }
+
+    /// Returns a snapshot of currently excluded PIDs (useful for diagnostics/tests).
+    pub fn excluded_pids(&self) -> Vec<u32> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard.exclude_pids.iter().copied().collect()
+    }
+}
+
+/// Evaluates both the static [`DesktopScopeFilter`] and any dynamic
+/// [`LiveDesktopExclusions`] registry against `win`.
+pub fn window_allowed_for_capture(
+    scope: &DesktopScopeFilter,
+    live_exclusions: Option<&LiveDesktopExclusions>,
+    win: &DesktopWindowInfo,
+) -> bool {
+    if live_exclusions.is_some_and(|ex| ex.is_excluded(win)) {
+        return false;
+    }
+    scope.allows_window(win)
+}
+
+/// Maximum UTF-16LE clipboard bytes decoded during transient mixed-mode correlation.
+pub const MAX_CLIPBOARD_DECODE_BYTES: usize = 65_536;
+
+/// Safely decodes a Windows `CF_UNICODETEXT` UTF-16LE byte buffer up to the
+/// first NUL code unit, bounded to [`MAX_CLIPBOARD_DECODE_BYTES`].
+pub fn decode_utf16le_clipboard_bytes(raw: &[u8]) -> Option<String> {
+    let limit = raw.len().min(MAX_CLIPBOARD_DECODE_BYTES);
+    let mut units = Vec::with_capacity(limit / 2);
+    for pair in raw[..limit].as_chunks::<2>().0 {
+        let u = u16::from_le_bytes(*pair);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    if units.is_empty() {
+        return None;
+    }
+    let decoded = String::from_utf16_lossy(&units);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Returns `true` when raw clipboard text matches high-confidence credential or
+/// secret patterns whose plaintext must never be persisted or logged.
+pub fn clipboard_text_looks_sensitive(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("bearer ")
+        || lower.starts_with("basic ")
+        || lower.starts_with("-----begin ")
+        || trimmed.starts_with("sk-")
+        || trimmed.starts_with("ghp_")
+        || trimmed.starts_with("gho_")
+        || trimmed.starts_with("github_pat_")
+        || trimmed.starts_with("AKIA")
+        || trimmed.starts_with("xoxb-")
+        || trimmed.starts_with("xoxp-")
+        || trimmed.starts_with("AIza")
+    {
+        return true;
+    }
+    // JWT shape: three dot-separated base64url segments starting with `eyJ`.
+    if trimmed.starts_with("eyJ") {
+        let mut segs = trimmed.split('.');
+        if let (Some(h), Some(p), Some(s), None) =
+            (segs.next(), segs.next(), segs.next(), segs.next())
+            && h.len() >= 10
+            && p.len() >= 10
+            && s.len() >= 10
+            && [h, p, s].iter().all(|part| {
+                part.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'=')
+            })
+        {
+            return true;
+        }
+    }
+    // URL containing inline `user:password@host` credentials.
+    if let Some(scheme_pos) = trimmed.find("://") {
+        let after_scheme = &trimmed[scheme_pos + 3..];
+        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        if let Some((userinfo, _)) = authority.split_once('@')
+            && userinfo.contains(':')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Classifies transient clipboard text into `(optional_non_sensitive_plaintext, value_hash, sensitive)`.
+///
+/// Sensitive text NEVER returns plaintext (`None`) while still computing the
+/// non-reversible fingerprint so `Ctrl+C` -> `Ctrl+V` variable correlation works
+/// without exposing secrets.
+pub fn sanitize_clipboard_text(
+    raw: &str,
+    force_sensitive: bool,
+) -> Option<(Option<String>, Option<String>, bool)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let sensitive = force_sensitive || clipboard_text_looks_sensitive(trimmed);
+    let value_hash = fingerprint_value(trimmed);
+    let plaintext = if sensitive {
+        None
+    } else {
+        Some(trimmed.to_string())
+    };
+    Some((plaintext, value_hash, sensitive))
+}
+
+/// Structured cross-app clipboard / copy / paste signal emitted when
+/// [`DesktopLiveOptions::emit_clipboard_hooks`] is enabled (Phase S4 mixed mode).
+#[derive(Debug, Clone)]
+pub enum DesktopCopyPasteSignal {
+    ClipboardChanged {
+        seq: u32,
+        text: Option<String>,
+        value_hash: Option<String>,
+        sensitive: bool,
+    },
+    Copy {
+        window: DesktopWindowInfo,
+        locator: Option<RecordedDesktopLocator>,
+        field: Option<String>,
+        value: Option<String>,
+        value_hash: Option<String>,
+        sensitive: bool,
+        hint: Option<String>,
+    },
+    Paste {
+        window: DesktopWindowInfo,
+        focused_locator: Option<RecordedDesktopLocator>,
+        focused_sensitive: bool,
+        clipboard_text: Option<String>,
+        clipboard_hash: Option<String>,
+        clipboard_sensitive: bool,
+    },
+}
+
 /// Structured non-fatal warning emitted during live desktop capture (for example
 /// UIPI `E_ACCESSDENIED` when targeting an elevated administrator window).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,10 +405,14 @@ pub struct DesktopRecordWarning {
 #[derive(Debug, Clone)]
 pub struct DesktopLiveUpdate {
     pub event: Option<RecordedEvent>,
+    pub window: Option<DesktopWindowInfo>,
     pub step_summary: Option<Value>,
     pub step_count: usize,
     pub paused: bool,
     pub warning: Option<DesktopRecordWarning>,
+    pub copy_paste: Option<DesktopCopyPasteSignal>,
+    /// When `true`, `event` replaces the previous desktop click (e.g., double-click upgrade).
+    pub replace_last_event: bool,
 }
 
 /// Configuration for [`record_desktop_live`].
@@ -195,6 +422,9 @@ pub struct DesktopLiveOptions {
     pub launch_command: Vec<String>,
     /// Window inclusion/exclusion filter.
     pub scope: DesktopScopeFilter,
+    /// Optional thread-safe live exclusion registry (used by Phase S4 `MixedRecorder`
+    /// to exclude managed browser PIDs/HWNDs dynamically).
+    pub live_exclusions: Option<Arc<LiveDesktopExclusions>>,
     /// Optional YAML `name:` override.
     pub case_name: Option<String>,
     /// Optional output YAML file path.
@@ -208,6 +438,13 @@ pub struct DesktopLiveOptions {
     pub timeout_ms: Option<u64>,
     /// Suppress stderr status prompts (for example in `--output json` mode).
     pub quiet: bool,
+    /// When `true`, skips writing `out_path` so a parent coordinator (`MixedRecorder`)
+    /// performs unified synthesis and file emission.
+    pub skip_synthesis_write: bool,
+    /// When `true`, watches Windows clipboard sequence changes in memory and emits
+    /// structured `DesktopCopyPasteSignal` updates on `Ctrl+C` / `Ctrl+V` for
+    /// cross-app variable correlation.
+    pub emit_clipboard_hooks: bool,
     /// External cooperative stop flag (also triggered by pressing `F10`).
     pub stop_flag: Option<Arc<AtomicBool>>,
     /// External pause/resume flag (also toggled by pressing `F9`).
@@ -1105,6 +1342,16 @@ pub fn summarize_desktop_event_for_ui(event: &RecordedEvent) -> Value {
                 "sensitive": sensitive,
             })
         }
+        RecordedEvent::DesktopCopy {
+            locator, sensitive, ..
+        } => {
+            let target = describe_desktop_locator(locator);
+            json!({
+                "kind": "desktop.copy",
+                "summary": format!("复制文本 <- {target}（待跨应用关联）"),
+                "sensitive": sensitive,
+            })
+        }
         _ => json!({
             "kind": "desktop",
             "summary": "桌面操作",
@@ -1185,24 +1432,68 @@ mod win_live {
     use uiautomation::core::{UIElement, UITreeWalker};
     use uiautomation::patterns::{UILegacyIAccessiblePattern, UIValuePattern};
     use uiautomation::types::{ControlType, Point};
-    use winsafe::{HWND, POINT, co};
+    use winsafe::prelude::Handle;
+    use winsafe::{HCLIPBOARD, HWND, POINT, co};
 
     use super::{
         DEFAULT_FALLBACK_CROP_HEIGHT, DEFAULT_FALLBACK_CROP_WIDTH, DEFAULT_TYPING_IDLE_COMMIT_MS,
-        DOUBLE_CLICK_MAX_MS, DOUBLE_CLICK_MAX_PX, DesktopLiveOptions, DesktopLiveUpdate,
-        DesktopRecordWarning, DesktopWindowInfo, InspectedContainer, InspectedControl,
-        RecorderHotkey, TYPING_VALUE_REFRESH_MS, TypingCommitTracker, classify_recorder_hotkey,
-        classify_shortcut_chord, crop_rgba_to_png, is_editable_desktop_control,
-        is_sensitive_desktop_control, is_typing_activity_vk, needs_visual_crop_fallback,
-        summarize_desktop_event_for_ui, synthesize_desktop_locator,
+        DOUBLE_CLICK_MAX_MS, DOUBLE_CLICK_MAX_PX, DesktopCopyPasteSignal, DesktopLiveOptions,
+        DesktopLiveUpdate, DesktopRecordWarning, DesktopWindowInfo, InspectedContainer,
+        InspectedControl, RecorderHotkey, TYPING_VALUE_REFRESH_MS, TypingCommitTracker,
+        classify_recorder_hotkey, classify_shortcut_chord, crop_rgba_to_png,
+        decode_utf16le_clipboard_bytes, is_editable_desktop_control, is_sensitive_desktop_control,
+        is_typing_activity_vk, needs_visual_crop_fallback, sanitize_clipboard_text,
+        summarize_desktop_event_for_ui, synthesize_desktop_locator, window_allowed_for_capture,
     };
     use crate::record::{
-        RecordResult, RecordedEvent, fingerprint_value, synthesize_recording, write_yaml_output,
+        RecordResult, RecordedDesktopLocator, RecordedEvent, fingerprint_value,
+        synthesize_recording, write_yaml_output,
     };
 
     const E_ACCESSDENIED_HRESULT: i32 = 0x8007_0005_u32 as i32;
     const POLL_CADENCE: Duration = Duration::from_millis(20);
     const UIA_CALL_TIMEOUT: Duration = Duration::from_millis(850);
+    const PENDING_COPY_SETTLE_TIMEOUT: Duration = Duration::from_millis(300);
+
+    struct PendingDesktopCopyCapture {
+        window: DesktopWindowInfo,
+        locator: Option<RecordedDesktopLocator>,
+        field: Option<String>,
+        sensitive: bool,
+        hint: Option<String>,
+        fallback_value: Option<String>,
+        started_at: Instant,
+    }
+
+    fn clipboard_sequence_number() -> u32 {
+        HCLIPBOARD::NULL.GetClipboardSequenceNumber()
+    }
+
+    fn read_clipboard_unicode_text() -> Option<String> {
+        let clip = HWND::NULL.OpenClipboard().ok()?;
+        let bytes = clip.GetClipboardData(co::CF::UNICODETEXT).ok()?;
+        decode_utf16le_clipboard_bytes(&bytes)
+    }
+
+    fn emit_copy_paste_signal(
+        signal: DesktopCopyPasteSignal,
+        step_count: usize,
+        paused_flag: &Arc<AtomicBool>,
+        on_update: &Option<Arc<dyn Fn(DesktopLiveUpdate) + Send + Sync>>,
+    ) {
+        if let Some(cb) = on_update {
+            cb(DesktopLiveUpdate {
+                event: None,
+                window: None,
+                step_summary: None,
+                step_count,
+                paused: paused_flag.load(Ordering::SeqCst),
+                warning: None,
+                copy_paste: Some(signal),
+                replace_last_event: false,
+            });
+        }
+    }
 
     static LIVE_DPI_INIT: Once = Once::new();
 
@@ -1887,7 +2178,13 @@ mod win_live {
                     .first()
                     .and_then(|t| t.title_contains.clone()),
             };
-            emit_event(&mut events, launch_ev, &paused_flag, &options.on_update);
+            emit_event(
+                &mut events,
+                launch_ev,
+                None,
+                &paused_flag,
+                &options.on_update,
+            );
         }
 
         if !options.quiet {
@@ -1905,6 +2202,12 @@ mod win_live {
 
         let started = Instant::now();
         let mut last_paused = paused_flag.load(Ordering::SeqCst);
+        let mut last_clipboard_seq = if options.emit_clipboard_hooks {
+            clipboard_sequence_number()
+        } else {
+            0
+        };
+        let mut pending_copy: Option<PendingDesktopCopyCapture> = None;
 
         loop {
             if stop_flag.load(Ordering::SeqCst) {
@@ -1963,6 +2266,7 @@ mod win_live {
             if is_paused != last_paused {
                 last_paused = is_paused;
                 if is_paused {
+                    pending_copy = None;
                     flush_typing_buffer(
                         &mut typing,
                         &mut worker,
@@ -1975,10 +2279,13 @@ mod win_live {
                 if let Some(cb) = &options.on_update {
                     cb(DesktopLiveUpdate {
                         event: None,
+                        window: None,
                         step_summary: None,
                         step_count: events.len(),
                         paused: is_paused,
                         warning: None,
+                        copy_paste: None,
+                        replace_last_event: false,
                     });
                 }
             }
@@ -1988,12 +2295,85 @@ mod win_live {
                 continue;
             }
 
+            // 1b. Transient in-memory clipboard sequence tracking for mixed-mode correlation.
+            if options.emit_clipboard_hooks {
+                let current_seq = clipboard_sequence_number();
+                if current_seq != last_clipboard_seq {
+                    last_clipboard_seq = current_seq;
+                    let raw_clip = read_clipboard_unicode_text();
+                    if let Some(pending) = pending_copy.take() {
+                        let source_text = raw_clip.as_deref().or(pending.fallback_value.as_deref());
+                        if let Some((text, value_hash, sensitive)) =
+                            source_text.and_then(|s| sanitize_clipboard_text(s, pending.sensitive))
+                        {
+                            emit_copy_paste_signal(
+                                DesktopCopyPasteSignal::Copy {
+                                    window: pending.window,
+                                    locator: pending.locator,
+                                    field: pending.field,
+                                    value: text,
+                                    value_hash,
+                                    sensitive,
+                                    hint: pending.hint,
+                                },
+                                events.len(),
+                                &paused_flag,
+                                &options.on_update,
+                            );
+                        }
+                    } else if let Some(raw) = raw_clip
+                        && let Some((text, value_hash, sensitive)) =
+                            sanitize_clipboard_text(&raw, false)
+                    {
+                        emit_copy_paste_signal(
+                            DesktopCopyPasteSignal::ClipboardChanged {
+                                seq: current_seq,
+                                text,
+                                value_hash,
+                                sensitive,
+                            },
+                            events.len(),
+                            &paused_flag,
+                            &options.on_update,
+                        );
+                    }
+                } else if let Some(pending) = pending_copy.as_ref()
+                    && pending.started_at.elapsed() >= PENDING_COPY_SETTLE_TIMEOUT
+                    && let Some(pending) = pending_copy.take()
+                {
+                    let raw_clip = read_clipboard_unicode_text();
+                    let source_text = raw_clip.as_deref().or(pending.fallback_value.as_deref());
+                    if let Some((text, value_hash, sensitive)) =
+                        source_text.and_then(|s| sanitize_clipboard_text(s, pending.sensitive))
+                    {
+                        emit_copy_paste_signal(
+                            DesktopCopyPasteSignal::Copy {
+                                window: pending.window,
+                                locator: pending.locator,
+                                field: pending.field,
+                                value: text,
+                                value_hash,
+                                sensitive,
+                                hint: pending.hint,
+                            },
+                            events.len(),
+                            &paused_flag,
+                            &options.on_update,
+                        );
+                    }
+                }
+            }
+
             // 2. Handle `Ctrl+Shift+E` text extraction under cursor.
             if should_extract
                 && let Ok(pt) = winsafe::GetCursorPos()
                 && let Some(top) = top_level_window_at(pt)
                 && let Some(win) = inspect_hwnd_info(top, &mut pid_cache)
-                && options.scope.allows_window(&win)
+                && window_allowed_for_capture(
+                    &options.scope,
+                    options.live_exclusions.as_deref(),
+                    &win,
+                )
             {
                 flush_typing_buffer(
                     &mut typing,
@@ -2050,6 +2430,7 @@ mod win_live {
                                     value_hash,
                                     sensitive,
                                 },
+                                Some(&win),
                                 &paused_flag,
                                 &options.on_update,
                             );
@@ -2077,7 +2458,11 @@ mod win_live {
                 let Some(win) = inspect_hwnd_info(top, &mut pid_cache) else {
                     continue;
                 };
-                if !options.scope.allows_window(&win) {
+                if !window_allowed_for_capture(
+                    &options.scope,
+                    options.live_exclusions.as_deref(),
+                    &win,
+                ) {
                     continue;
                 }
 
@@ -2106,10 +2491,13 @@ mod win_live {
                     {
                         cb(DesktopLiveUpdate {
                             event: Some(last_ev.clone()),
+                            window: Some(win.clone()),
                             step_summary: Some(summarize_desktop_event_for_ui(last_ev)),
                             step_count: events.len(),
                             paused: is_paused,
                             warning: None,
+                            copy_paste: None,
+                            replace_last_event: true,
                         });
                     }
                     continue;
@@ -2177,6 +2565,7 @@ mod win_live {
                                     locator: locator.clone(),
                                     button,
                                 },
+                                Some(&win),
                                 &paused_flag,
                                 &options.on_update,
                             );
@@ -2225,6 +2614,7 @@ mod win_live {
                                         locator: loc,
                                         button,
                                     },
+                                    Some(&win),
                                     &paused_flag,
                                     &options.on_update,
                                 );
@@ -2263,7 +2653,11 @@ mod win_live {
                 );
             }
             if let Some(win) = fg_win
-                && options.scope.allows_window(&win)
+                && window_allowed_for_capture(
+                    &options.scope,
+                    options.live_exclusions.as_deref(),
+                    &win,
+                )
             {
                 let mut refreshed_this_tick = false;
                 for &vk in &rising {
@@ -2279,6 +2673,96 @@ mod win_live {
                             &paused_flag,
                             &options.on_update,
                         );
+                        if options.emit_clipboard_hooks && chord == "Ctrl+C" {
+                            let (locator, field, sensitive, hint, fallback_value) = match worker
+                                .inspect_focused(false)
+                            {
+                                UiaInspectOutcome::Ok(snap) => {
+                                    let sens = is_sensitive_desktop_control(&snap);
+                                    let loc = synthesize_desktop_locator(&snap, None);
+                                    let (fld, val) = if let Some(v) = snap.value.as_ref() {
+                                        (
+                                            Some("value".to_string()),
+                                            if sens { None } else { Some(v.clone()) },
+                                        )
+                                    } else {
+                                        (
+                                            Some("name".to_string()),
+                                            if sens { None } else { snap.name.clone() },
+                                        )
+                                    };
+                                    let hint = snap
+                                        .automation_id
+                                        .clone()
+                                        .or_else(|| if sens { None } else { snap.name.clone() });
+                                    (loc, fld, sens, hint, val)
+                                }
+                                UiaInspectOutcome::AccessDenied => {
+                                    emit_uipi_warning(
+                                        &mut warned_uipi_hwnds,
+                                        &win,
+                                        events.len(),
+                                        is_paused,
+                                        options.quiet,
+                                        &options.on_update,
+                                    );
+                                    (None, None, false, None, None)
+                                }
+                                UiaInspectOutcome::Unavailable => (None, None, false, None, None),
+                            };
+                            pending_copy = Some(PendingDesktopCopyCapture {
+                                window: win.clone(),
+                                locator,
+                                field,
+                                sensitive,
+                                hint,
+                                fallback_value,
+                                started_at: Instant::now(),
+                            });
+                            continue;
+                        }
+                        if options.emit_clipboard_hooks && chord == "Ctrl+V" {
+                            let (focused_locator, focused_sensitive) =
+                                match worker.inspect_focused(false) {
+                                    UiaInspectOutcome::Ok(snap) => {
+                                        let sens = is_sensitive_desktop_control(&snap);
+                                        (synthesize_desktop_locator(&snap, None), sens)
+                                    }
+                                    UiaInspectOutcome::AccessDenied => {
+                                        emit_uipi_warning(
+                                            &mut warned_uipi_hwnds,
+                                            &win,
+                                            events.len(),
+                                            is_paused,
+                                            options.quiet,
+                                            &options.on_update,
+                                        );
+                                        (None, false)
+                                    }
+                                    UiaInspectOutcome::Unavailable => (None, false),
+                                };
+                            let (clipboard_text, clipboard_hash, clipboard_sensitive) =
+                                match read_clipboard_unicode_text().and_then(|raw| {
+                                    sanitize_clipboard_text(&raw, focused_sensitive)
+                                }) {
+                                    Some((t, h, s)) => (t, h, s),
+                                    None => (None, None, focused_sensitive),
+                                };
+                            emit_copy_paste_signal(
+                                DesktopCopyPasteSignal::Paste {
+                                    window: win.clone(),
+                                    focused_locator,
+                                    focused_sensitive,
+                                    clipboard_text,
+                                    clipboard_hash,
+                                    clipboard_sensitive,
+                                },
+                                events.len(),
+                                &paused_flag,
+                                &options.on_update,
+                            );
+                            continue;
+                        }
                         maybe_emit_attach(
                             &mut last_attached,
                             &win,
@@ -2289,6 +2773,7 @@ mod win_live {
                         emit_event(
                             &mut events,
                             RecordedEvent::DesktopPress { key: chord },
+                            Some(&win),
                             &paused_flag,
                             &options.on_update,
                         );
@@ -2334,6 +2819,7 @@ mod win_live {
                                             emit_event(
                                                 &mut events,
                                                 ev,
+                                                Some(&prev_win),
                                                 &paused_flag,
                                                 &options.on_update,
                                             );
@@ -2433,10 +2919,20 @@ mod win_live {
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("Recorded Desktop Flow");
-        let mut result = synthesize_recording(
-            options.case_name.as_deref().unwrap_or(default_name),
-            &events,
-        )?;
+        let case_name = options.case_name.as_deref().unwrap_or(default_name);
+        if options.skip_synthesis_write {
+            return Ok(RecordResult {
+                case_name: case_name.to_string(),
+                yaml: String::new(),
+                raw_events: events.len(),
+                step_count: 0,
+                required_env_vars: Vec::new(),
+                output_path: None,
+                network_capture_path: None,
+                captured_requests: 0,
+            });
+        }
+        let mut result = synthesize_recording(case_name, &events)?;
         if let Some(dest) = options.out_path.as_deref() {
             write_yaml_output(dest, &result.yaml)?;
             result.output_path = Some(dest.to_path_buf());
@@ -2471,7 +2967,7 @@ mod win_live {
             typing.flush_with_snapshot(focused.as_ref().map(|(hwnd, snap)| (*hwnd, snap.as_ref())))
         {
             maybe_emit_attach(last_attached, &win, events, paused_flag, on_update);
-            emit_event(events, ev, paused_flag, on_update);
+            emit_event(events, ev, Some(&win), paused_flag, on_update);
         }
     }
 
@@ -2508,6 +3004,7 @@ mod win_live {
                 title_contains: title,
                 executable: exec,
             },
+            Some(win),
             paused_flag,
             on_update,
         );
@@ -2516,6 +3013,7 @@ mod win_live {
     fn emit_event(
         events: &mut Vec<RecordedEvent>,
         event: RecordedEvent,
+        window: Option<&DesktopWindowInfo>,
         paused_flag: &Arc<AtomicBool>,
         on_update: &Option<Arc<dyn Fn(DesktopLiveUpdate) + Send + Sync>>,
     ) {
@@ -2524,10 +3022,13 @@ mod win_live {
         if let Some(cb) = on_update {
             cb(DesktopLiveUpdate {
                 event: Some(event),
+                window: window.cloned(),
                 step_summary: Some(summary),
                 step_count: events.len(),
                 paused: paused_flag.load(Ordering::SeqCst),
                 warning: None,
+                copy_paste: None,
+                replace_last_event: false,
             });
         }
     }
@@ -2572,10 +3073,13 @@ mod win_live {
         if let Some(cb) = on_update {
             cb(DesktopLiveUpdate {
                 event: None,
+                window: Some(win.clone()),
                 step_summary: None,
                 step_count,
                 paused,
                 warning: Some(warning),
+                copy_paste: None,
+                replace_last_event: false,
             });
         }
     }

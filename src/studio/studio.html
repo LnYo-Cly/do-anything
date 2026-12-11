@@ -445,6 +445,7 @@
       <div class="preset-bar" style="margin-bottom:12px">
         <button type="button" class="btn btn-sm btn-primary" id="recModeBrowserBtn">浏览器多窗口录制（含悬浮条）</button>
         <button type="button" class="btn btn-sm" id="recModeDesktopBtn">Windows 桌面原生录制（微信 / VS Code / 客户端）</button>
+        <button type="button" class="btn btn-sm" id="recModeMixedBtn">浏览器 + 桌面混合录制（防双录 + 跨应用剪贴板关联）</button>
       </div>
 
       <div id="browserRecSection">
@@ -912,15 +913,17 @@
   }
 
   function setRecordMode(mode) {
-    state.recordMode = mode === 'desktop' ? 'desktop' : 'browser';
-    var isDesktop = state.recordMode === 'desktop';
-    document.getElementById('browserRecSection').style.display = isDesktop ? 'none' : 'block';
-    document.getElementById('desktopRecSection').style.display = isDesktop ? 'block' : 'none';
-    document.getElementById('recCaptureNetWrap').style.display = isDesktop ? 'none' : 'inline-flex';
-    document.getElementById('recNetPath').style.display = isDesktop ? 'none' : 'inline-block';
-    document.getElementById('recModeBrowserBtn').classList.toggle('btn-primary', !isDesktop);
-    document.getElementById('recModeDesktopBtn').classList.toggle('btn-primary', isDesktop);
-    if (isDesktop && state.desktopLiveSupported && !state.desktopWindows.length) {
+    state.recordMode = (mode === 'desktop' || mode === 'mixed') ? mode : 'browser';
+    var showBrowser = state.recordMode === 'browser' || state.recordMode === 'mixed';
+    var showDesktop = state.recordMode === 'desktop' || state.recordMode === 'mixed';
+    document.getElementById('browserRecSection').style.display = showBrowser ? 'block' : 'none';
+    document.getElementById('desktopRecSection').style.display = showDesktop ? 'block' : 'none';
+    document.getElementById('recCaptureNetWrap').style.display = showBrowser ? 'inline-flex' : 'none';
+    document.getElementById('recNetPath').style.display = showBrowser ? 'inline-block' : 'none';
+    document.getElementById('recModeBrowserBtn').classList.toggle('btn-primary', state.recordMode === 'browser');
+    document.getElementById('recModeDesktopBtn').classList.toggle('btn-primary', state.recordMode === 'desktop');
+    document.getElementById('recModeMixedBtn').classList.toggle('btn-primary', state.recordMode === 'mixed');
+    if (showDesktop && state.desktopLiveSupported && !state.desktopWindows.length) {
       refreshDesktopWindows();
     }
   }
@@ -980,40 +983,60 @@
 
   document.getElementById('recModeBrowserBtn').addEventListener('click', function () { setRecordMode('browser'); });
   document.getElementById('recModeDesktopBtn').addEventListener('click', function () { setRecordMode('desktop'); });
+  document.getElementById('recModeMixedBtn').addEventListener('click', function () { setRecordMode('mixed'); });
   document.getElementById('refreshDesktopWinBtn').addEventListener('click', refreshDesktopWindows);
+
+  function buildBrowserContextsPayload() {
+    return state.contexts.map(function (c) {
+      return {
+        name: c.name,
+        mode: c.mode,
+        url: c.url,
+        profile: c.mode === 'profile' ? c.profile : null,
+        connect: (c.mode === 'connect' || c.mode === 'connect+incognito')
+          ? (String(c.connect || '').trim() || 'auto')
+          : null
+      };
+    });
+  }
+
+  function buildSelectedDesktopTargetsPayload() {
+    return state.desktopWindows
+      .filter(function (w) { return Boolean(state.selectedDesktopHwnds[String(w.hwnd)]); })
+      .map(function (w) {
+        return { hwnd: w.hwnd, executable: w.executable || null, title_contains: w.title || null };
+      });
+  }
 
   document.getElementById('startRecBtn').addEventListener('click', function () {
     var outPath = document.getElementById('recOutPath').value.trim() || state.activeFile;
     var caseName = document.getElementById('recCaseName').value.trim() || null;
     var payload;
     if (state.recordMode === 'desktop') {
-      var scope = document.getElementById('desktopScopeSelect').value || 'all';
-      var selectedTargets = state.desktopWindows
-        .filter(function (w) { return Boolean(state.selectedDesktopHwnds[String(w.hwnd)]); })
-        .map(function (w) {
-          return { hwnd: w.hwnd, executable: w.executable || null, title_contains: w.title || null };
-        });
       payload = {
         mode: 'desktop',
-        desktop_scope: scope,
-        desktop_windows: selectedTargets,
+        desktop_scope: document.getElementById('desktopScopeSelect').value || 'all',
+        desktop_windows: buildSelectedDesktopTargetsPayload(),
         out_path: outPath,
         case_name: caseName
+      };
+    } else if (state.recordMode === 'mixed') {
+      payload = {
+        mode: 'mixed',
+        contexts: buildBrowserContextsPayload(),
+        desktop_scope: document.getElementById('desktopScopeSelect').value || 'all',
+        desktop_windows: buildSelectedDesktopTargetsPayload(),
+        out_path: outPath,
+        case_name: caseName,
+        capture_network: document.getElementById('recCaptureNet').checked
+          ? (document.getElementById('recNetPath').value.trim() || 'network.jsonl')
+          : null,
+        show_hud: true
       };
     } else {
       payload = {
         mode: 'browser',
-        contexts: state.contexts.map(function (c) {
-          return {
-            name: c.name,
-            mode: c.mode,
-            url: c.url,
-            profile: c.mode === 'profile' ? c.profile : null,
-            connect: (c.mode === 'connect' || c.mode === 'connect+incognito')
-              ? (String(c.connect || '').trim() || 'auto')
-              : null
-          };
-        }),
+        contexts: buildBrowserContextsPayload(),
         out_path: outPath,
         case_name: caseName,
         capture_network: document.getElementById('recCaptureNet').checked
@@ -1029,7 +1052,9 @@
     waiting.style.cssText = 'padding:12px;text-align:center';
     waiting.textContent = state.recordMode === 'desktop'
       ? 'Windows 桌面原生录制已就绪（F9 暂停 / F10 结束 / Ctrl+Shift+E 提取文本）...'
-      : '浏览器启动中，请稍候...';
+      : (state.recordMode === 'mixed'
+        ? '混合录制启动中（托管浏览器窗口自动排除防双录，Ctrl+C/Ctrl+V 自动关联变量）...'
+        : '浏览器启动中，请稍候...');
     feed.appendChild(waiting);
     api('POST', '/api/record/start', payload).then(function (res) {
       if (res.status === 'idle') {
@@ -1043,7 +1068,9 @@
         state.activeFile = res.out_path || state.activeFile;
         toast(state.recordMode === 'desktop'
           ? 'Windows 桌面录制已启动（F9 暂停，F10 结束，Ctrl+Shift+E 提取文本）'
-          : '录制已启动，可直接操作浏览器并使用页面右上角悬浮条');
+          : (state.recordMode === 'mixed'
+            ? '混合录制已启动：浏览器用悬浮条、桌面用 F9/F10/Ctrl+Shift+E，跨应用 Ctrl+C/V 自动生成变量'
+            : '录制已启动，可直接操作浏览器并使用页面右上角悬浮条'));
       }
       updateStatusPill();
     }).catch(function (err) {
@@ -1953,8 +1980,11 @@
     var caps = s.capabilities || {};
     state.desktopLiveSupported = Boolean(caps.desktop_live);
     state.desktopLiveReason = caps.desktop_live_reason || '';
+    state.mixedLiveSupported = Boolean(caps.mixed_live);
     document.getElementById('capBadge').textContent =
-      '浏览器录制：已就绪' + (caps.desktop_live ? ' · Windows 桌面原生录制：已就绪' : ' · Windows 桌面录制需 Windows + desktop 特性');
+      '浏览器录制：已就绪' +
+      (caps.desktop_live ? ' · 桌面原生录制：已就绪' : ' · 桌面录制需 Windows + desktop') +
+      (caps.mixed_live ? ' · 混合录制：已就绪' : '');
     var deskBanner = document.getElementById('desktopLiveBanner');
     if (caps.desktop_live) {
       deskBanner.className = 'preflight-box ok';
