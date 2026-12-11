@@ -31,20 +31,34 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tungstenite::Message;
 
+use crate::core::bundle::FailureBundles;
 use crate::core::case::{self, Case, Expectation, LoadedCase, Observation, OverlayRule, Step};
-use crate::core::data::{self, DataFormat, DataSet, SecretColumnPolicy};
+use crate::core::data::{
+    self, CheckpointEntry, CheckpointLedger, CheckpointSink, DataFormat, DataSet,
+    SecretColumnPolicy,
+};
+use crate::core::events::{Event, EventBus};
+use crate::core::filter::Filters;
 use crate::core::paths;
 use crate::core::registry::Registry;
-use crate::core::runner;
+use crate::core::report::{CaseReport, CaseStatus, RunOutcome, StepStatus};
+use crate::core::runner::{
+    self, CancelToken, CaseCompletionSink, FileScope, ProjectScope, RecordWriters, RunConfig,
+};
 use crate::core::secrets::Secrets;
+use crate::core::sha256;
+use crate::exit::ExitCode;
+use crate::optimize::{self, OptimizeRequest};
 use crate::record::browser::{
     BrowserRecordControl, BrowserRecordOptions, ContextRecordSpec, LiveRecordUpdate,
     record_browser_controlled, validate_context_specs,
 };
+use crate::session;
 use crate::session::live_preview::{
     HttpHead, PrefixedStream, constant_time_eq, generate_bearer_token, is_loopback_authority,
     is_loopback_origin, read_http_head, write_http_json,
 };
+use crate::session::model_hook::{BuiltinModelSpec, ModelHookSpec};
 
 const STUDIO_HTML: &str = include_str!("studio.html");
 const POLL_SLICE: Duration = Duration::from_millis(25);
@@ -56,10 +70,18 @@ const MAX_PREVIEW_ROWS: usize = 8;
 const MAX_API_JSON_BODY_BYTES: usize = 256 * 1024;
 const MAX_UPLOAD_DATA_BYTES: usize = 2 * 1024 * 1024;
 const MAX_UPLOAD_JSON_BODY_BYTES: usize = 3 * 1024 * 1024;
+const MAX_CHECKPOINT_ROWS_RETURNED: usize = 500;
+const MAX_RUN_PROGRESS_ROWS: usize = 500;
+const MAX_RUN_JOBS: usize = 32;
+const MAX_RUN_RETRIES: usize = 5;
+const DEFAULT_OPTIMIZE_TIMEOUT_MS: u64 = 60_000;
+const MIN_OPTIMIZE_TIMEOUT_MS: u64 = 1_000;
+const MAX_OPTIMIZE_TIMEOUT_MS: u64 = 300_000;
 const DEFAULT_FLOW_FILENAME: &str = "flow.yaml";
+const DEFAULT_STUDIO_BUNDLE_DIR: &str = ".da/studio-failures";
 
 /// Configuration for [`StudioServer::start`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct StudioConfig {
     /// Root workspace directory for loading/saving YAML flows and datasets.
     pub workspace: PathBuf,
@@ -67,10 +89,14 @@ pub struct StudioConfig {
     pub initial_file: Option<PathBuf>,
     /// Loopback TCP port on `127.0.0.1` (`0` selects an ephemeral port).
     pub port: u16,
+    /// Optional trusted external JSON-RPC 2.0 model hook configured at startup (`--model-hook`).
+    pub model_hook: Option<ModelHookSpec>,
+    /// Optional default built-in `genai` model configured at startup (`--model`).
+    pub model: Option<BuiltinModelSpec>,
 }
 
 impl StudioConfig {
-    /// Validates workspace existence and initial file confinement.
+    /// Validates workspace existence, initial file confinement, and optional model spec.
     pub fn validate(&self) -> Result<(PathBuf, String), String> {
         if !self.workspace.is_dir() {
             return Err(format!(
@@ -91,15 +117,74 @@ impl StudioConfig {
             }
             None => DEFAULT_FLOW_FILENAME.to_string(),
         };
+        if let Some(spec) = &self.model {
+            session::validate_builtin_model(spec)?;
+        }
         Ok((canonical_ws, active_rel))
     }
 }
 
 /// Active recording handle tracked under the single-active-session mutex.
 struct ActiveRecording {
+    id: u64,
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+}
+
+/// Active zero-token batch run handle tracked under the single-active-session mutex.
+struct ActiveRun {
+    id: u64,
+    cancel: CancelToken,
+    handle: Option<JoinHandle<()>>,
+}
+
+/// Latest dry-run optimization proposal waiting for explicit user Apply.
+#[derive(Debug, Clone)]
+struct PendingOptimizeProposal {
+    target_path: String,
+    base_sha256: String,
+    optimized_yaml: String,
+}
+
+/// Live batch run progress snapshot kept for late-joining/refreshing UI clients.
+#[derive(Debug, Clone, Default)]
+struct RunProgressSnapshot {
+    run_id: u64,
+    path: String,
+    data_path: Option<String>,
+    checkpoint_path: Option<String>,
+    total_rows: usize,
+    scheduled_rows: usize,
+    skipped_resumed: usize,
+    completed: usize,
+    passed: usize,
+    failed: usize,
+    errored: usize,
+    active_case: Option<String>,
+    active_step: Option<String>,
+    rows: Vec<Value>,
+}
+
+impl RunProgressSnapshot {
+    fn to_json(&self) -> Value {
+        json!({
+            "run_id": self.run_id,
+            "path": self.path,
+            "data_path": self.data_path,
+            "checkpoint_path": self.checkpoint_path,
+            "total_rows": self.total_rows,
+            "scheduled_rows": self.scheduled_rows,
+            "skipped_resumed": self.skipped_resumed,
+            "completed": self.completed,
+            "passed": self.passed,
+            "failed": self.failed,
+            "errored": self.errored,
+            "active_case": self.active_case,
+            "active_step": self.active_step,
+            "rows": self.rows,
+        })
+    }
 }
 
 /// Mutable server state guarded by `Mutex`.
@@ -108,9 +193,16 @@ struct StudioRuntime {
     paused: bool,
     active_file: String,
     network_capture_path: Option<String>,
+    latest_trace_dir: Option<String>,
+    latest_checkpoint_path: Option<String>,
     captured_requests: usize,
     recorded_steps: Vec<Value>,
     active_recording: Option<ActiveRecording>,
+    active_run: Option<ActiveRun>,
+    next_session_id: u64,
+    last_optimize: Option<PendingOptimizeProposal>,
+    run_progress: Option<RunProgressSnapshot>,
+    latest_run_summary: Option<Value>,
     last_error: Option<String>,
 }
 
@@ -118,6 +210,8 @@ struct StudioShared {
     workspace: PathBuf,
     token: String,
     registry: Registry,
+    default_model_hook: Option<ModelHookSpec>,
+    default_model: Option<BuiltinModelSpec>,
     shutdown: AtomicBool,
     active_clients: AtomicUsize,
     runtime: Mutex<StudioRuntime>,
@@ -171,6 +265,8 @@ impl StudioServer {
             workspace,
             token,
             registry,
+            default_model_hook: config.model_hook,
+            default_model: config.model,
             shutdown: AtomicBool::new(false),
             active_clients: AtomicUsize::new(0),
             runtime: Mutex::new(StudioRuntime {
@@ -178,9 +274,16 @@ impl StudioServer {
                 paused: false,
                 active_file,
                 network_capture_path: None,
+                latest_trace_dir: None,
+                latest_checkpoint_path: None,
                 captured_requests: 0,
                 recorded_steps: Vec::new(),
                 active_recording: None,
+                active_run: None,
+                next_session_id: 0,
+                last_optimize: None,
+                run_progress: None,
+                latest_run_summary: None,
                 last_error: None,
             }),
             ws_subscribers: Mutex::new(Vec::new()),
@@ -235,21 +338,31 @@ impl StudioServer {
         })
     }
 
-    /// Stops accepting connections, stops any active recording cleanly, and joins workers.
+    /// Stops accepting connections, stops any active recording or batch run cleanly, and joins workers.
     pub fn shutdown(&mut self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
 
-        // Signal any active recording to stop and join it outside the runtime lock.
-        let active_handle = {
+        // Signal any active recording or batch run to stop and join outside the runtime lock.
+        let (rec_handle, run_handle) = {
             let mut rt = lock_mutex(&self.shared.runtime);
-            if let Some(mut rec) = rt.active_recording.take() {
+            let rec = if let Some(mut rec) = rt.active_recording.take() {
                 rec.stop_flag.store(true, Ordering::SeqCst);
                 rec.handle.take()
             } else {
                 None
-            }
+            };
+            let run = if let Some(mut run) = rt.active_run.take() {
+                run.cancel.cancel();
+                run.handle.take()
+            } else {
+                None
+            };
+            (rec, run)
         };
-        if let Some(handle) = active_handle {
+        if let Some(handle) = rec_handle {
+            let _ = handle.join();
+        }
+        if let Some(handle) = run_handle {
             let _ = handle.join();
         }
 
@@ -477,6 +590,11 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<StudioShared>) {
         ("POST", "/api/record/pause") => handle_api_record_pause(&mut stream, &shared, true),
         ("POST", "/api/record/resume") => handle_api_record_pause(&mut stream, &shared, false),
         ("POST", "/api/record/stop") => handle_api_record_stop(&mut stream, &shared),
+        ("POST", "/api/optimize") => handle_api_optimize(&mut stream, &shared, &body),
+        ("POST", "/api/optimize/apply") => handle_api_optimize_apply(&mut stream, &shared, &body),
+        ("POST", "/api/run/start") => handle_api_run_start(&mut stream, &shared, &body),
+        ("POST", "/api/run/stop") => handle_api_run_stop(&mut stream, &shared),
+        ("GET", "/api/run/checkpoint") => handle_api_run_checkpoint(&mut stream, &shared, query),
         _ => write_http_json(
             &mut stream,
             "404 Not Found",
@@ -643,6 +761,22 @@ fn handle_studio_ws(
 fn build_state_payload(shared: &StudioShared) -> Value {
     let (yaml_files, data_files) = scan_workspace_files(&shared.workspace);
     let rt = lock_mutex(&shared.runtime);
+    let model_configured = shared.default_model.is_some()
+        || shared.default_model_hook.is_some()
+        || std::env::var("DA_MODEL")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+    let model_label = if let Some(spec) = &shared.default_model {
+        Some(spec.model.clone())
+    } else if let Some(hook) = &shared.default_model_hook {
+        let name = Path::new(&hook.command)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("hook");
+        Some(format!("hook:{name}"))
+    } else {
+        None
+    };
     json!({
         "ok": true,
         "status": rt.status,
@@ -650,8 +784,13 @@ fn build_state_payload(shared: &StudioShared) -> Value {
         "workspace": paths::display(&shared.workspace),
         "active_file": rt.active_file,
         "network_capture_path": rt.network_capture_path,
+        "latest_trace_dir": rt.latest_trace_dir,
+        "latest_checkpoint_path": rt.latest_checkpoint_path,
         "captured_requests": rt.captured_requests,
         "recorded_steps": rt.recorded_steps,
+        "has_pending_optimize": rt.last_optimize.is_some(),
+        "run_progress": rt.run_progress.as_ref().map(RunProgressSnapshot::to_json),
+        "latest_run_summary": rt.latest_run_summary,
         "last_error": rt.last_error,
         "active_clients": shared.active_clients.load(Ordering::Relaxed),
         "files": yaml_files,
@@ -661,6 +800,8 @@ fn build_state_payload(shared: &StudioShared) -> Value {
             "desktop": cfg!(all(windows, feature = "desktop")),
             "ai": cfg!(feature = "ai"),
             "optimize": true,
+            "model_configured": model_configured,
+            "model_label": model_label,
         },
     })
 }
@@ -1292,7 +1433,7 @@ fn handle_api_record_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, b
 
     // Enforce single-active-session invariant atomically and register control flags
     // before spawning the worker so pause/stop and fast-exit cleanup never race.
-    {
+    let rec_id = {
         let mut rt = lock_mutex(&shared.runtime);
         if rt.status != "idle" {
             write_http_json(
@@ -1302,6 +1443,8 @@ fn handle_api_record_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, b
             );
             return;
         }
+        rt.next_session_id = rt.next_session_id.wrapping_add(1);
+        let id = rt.next_session_id;
         rt.status = "recording".to_string();
         rt.paused = false;
         rt.active_file = out_display.clone();
@@ -1312,11 +1455,13 @@ fn handle_api_record_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, b
             .as_ref()
             .map(|p| relative_display(&shared.workspace, p));
         rt.active_recording = Some(ActiveRecording {
+            id,
             stop_flag: Arc::clone(&stop_flag),
             paused_flag: Arc::clone(&paused_flag),
             handle: None,
         });
-    }
+        id
+    };
 
     let options = if specs.len() == 1 && !specs[0].incognito && specs[0].name == "default" {
         BrowserRecordOptions {
@@ -1427,11 +1572,13 @@ fn handle_api_record_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, b
                         .map(|p| relative_display(&worker_shared.workspace, p));
                     {
                         let mut rt = lock_mutex(&worker_shared.runtime);
-                        rt.status = "idle".to_string();
-                        rt.paused = false;
+                        if rt.active_recording.as_ref().is_some_and(|r| r.id == rec_id) {
+                            rt.status = "idle".to_string();
+                            rt.paused = false;
+                            rt.active_recording = None;
+                        }
                         rt.captured_requests = result.captured_requests;
                         rt.network_capture_path = net_rel.clone();
-                        rt.active_recording = None;
                         rt.last_error = None;
                     }
                     worker_shared.broadcast(&json!({
@@ -1450,9 +1597,11 @@ fn handle_api_record_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, b
                 Err(message) => {
                     {
                         let mut rt = lock_mutex(&worker_shared.runtime);
-                        rt.status = "idle".to_string();
-                        rt.paused = false;
-                        rt.active_recording = None;
+                        if rt.active_recording.as_ref().is_some_and(|r| r.id == rec_id) {
+                            rt.status = "idle".to_string();
+                            rt.paused = false;
+                            rt.active_recording = None;
+                        }
                         rt.last_error = Some(message.clone());
                     }
                     worker_shared.broadcast(&json!({
@@ -1469,7 +1618,9 @@ fn handle_api_record_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, b
             let mut early_finished_handle = None;
             {
                 let mut rt = lock_mutex(&shared.runtime);
-                if let Some(rec) = &mut rt.active_recording {
+                if let Some(rec) = &mut rt.active_recording
+                    && rec.id == rec_id
+                {
                     rec.handle = Some(handle);
                 } else {
                     early_finished_handle = Some(handle);
@@ -1490,9 +1641,11 @@ fn handle_api_record_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, b
         }
         Err(err) => {
             let mut rt = lock_mutex(&shared.runtime);
-            rt.status = "idle".to_string();
-            rt.paused = false;
-            rt.active_recording = None;
+            if rt.active_recording.as_ref().is_some_and(|r| r.id == rec_id) {
+                rt.status = "idle".to_string();
+                rt.paused = false;
+                rt.active_recording = None;
+            }
             write_http_json(
                 stream,
                 "500 Internal Server Error",
@@ -1541,6 +1694,1507 @@ fn handle_api_record_stop(stream: &mut TcpStream, shared: &StudioShared) {
     rec.stop_flag.store(true, Ordering::SeqCst);
     drop(rt);
     write_http_json(stream, "200 OK", &json!({ "ok": true, "stopping": true }));
+}
+
+/// Validates HTTP JSON payload fields for `POST /api/optimize` so untrusted HTTP
+/// callers cannot inject arbitrary external `model_hook` commands or raw `api_key`
+/// secrets over the loopback API.
+pub(crate) fn validate_optimize_http_payload(body: &Value) -> Result<(), String> {
+    if let Some(obj) = body.as_object() {
+        if let Some(hook) = obj.get("model_hook")
+            && !hook.is_null()
+        {
+            return Err(
+                "`model_hook` cannot be supplied over HTTP; configure `--model-hook` at `da studio` startup"
+                    .to_string(),
+            );
+        }
+        if let Some(raw_key) = obj.get("api_key")
+            && !raw_key.is_null()
+            && raw_key.as_str().is_none_or(|s| !s.trim().is_empty())
+        {
+            return Err(
+                "raw `api_key` is forbidden over HTTP; pass `api_key_env` naming an environment variable"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+struct OptimizeStatusGuard<'a> {
+    shared: &'a StudioShared,
+}
+
+impl Drop for OptimizeStatusGuard<'_> {
+    fn drop(&mut self) {
+        let mut reset = false;
+        {
+            let mut rt = lock_mutex(&self.shared.runtime);
+            if rt.status == "optimizing" {
+                rt.status = "idle".to_string();
+                reset = true;
+            }
+        }
+        if reset {
+            self.shared.broadcast(&json!({
+                "type": "optimize.state",
+                "status": "idle",
+            }));
+        }
+    }
+}
+
+fn non_empty_opt(body: &Value, key: &str) -> Option<String> {
+    body.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn handle_api_optimize(stream: &mut TcpStream, shared: &Arc<StudioShared>, body: &Value) {
+    if let Err(msg) = validate_optimize_http_payload(body) {
+        write_http_json(
+            stream,
+            "400 Bad Request",
+            &json!({ "ok": false, "error": msg }),
+        );
+        return;
+    }
+
+    let req_path = non_empty_opt(body, "path")
+        .unwrap_or_else(|| lock_mutex(&shared.runtime).active_file.clone());
+    let resolved_case = match resolve_workspace_path(&shared.workspace, Path::new(&req_path)) {
+        Ok(p) => p,
+        Err(msg) => {
+            write_http_json(
+                stream,
+                "403 Forbidden",
+                &json!({ "ok": false, "error": msg }),
+            );
+            return;
+        }
+    };
+    if !resolved_case.is_file() {
+        write_http_json(
+            stream,
+            "404 Not Found",
+            &json!({
+                "ok": false,
+                "error": format!("flow file `{}` does not exist; save it first", relative_display(&shared.workspace, &resolved_case))
+            }),
+        );
+        return;
+    }
+    let case_rel = relative_display(&shared.workspace, &resolved_case);
+
+    let network_path = match non_empty_opt(body, "network_path") {
+        Some(raw) => match resolve_workspace_path(&shared.workspace, Path::new(&raw)) {
+            Ok(p) => {
+                if !p.is_file() {
+                    write_http_json(
+                        stream,
+                        "400 Bad Request",
+                        &json!({ "ok": false, "error": format!("network capture file `{raw}` does not exist") }),
+                    );
+                    return;
+                }
+                Some(p)
+            }
+            Err(msg) => {
+                write_http_json(
+                    stream,
+                    "403 Forbidden",
+                    &json!({ "ok": false, "error": msg }),
+                );
+                return;
+            }
+        },
+        None => None,
+    };
+
+    let trace_dir = match non_empty_opt(body, "trace_dir") {
+        Some(raw) => match resolve_workspace_path(&shared.workspace, Path::new(&raw)) {
+            Ok(p) => {
+                if !p.is_dir() {
+                    write_http_json(
+                        stream,
+                        "400 Bad Request",
+                        &json!({ "ok": false, "error": format!("trace directory `{raw}` does not exist or is not a directory") }),
+                    );
+                    return;
+                }
+                Some(p)
+            }
+            Err(msg) => {
+                write_http_json(
+                    stream,
+                    "403 Forbidden",
+                    &json!({ "ok": false, "error": msg }),
+                );
+                return;
+            }
+        },
+        None => None,
+    };
+
+    let (model_hook, model_spec) = if let Some(model_name) = non_empty_opt(body, "model") {
+        let spec = BuiltinModelSpec {
+            model: model_name,
+            adapter: non_empty_opt(body, "adapter"),
+            endpoint: non_empty_opt(body, "endpoint"),
+            api_key_env: non_empty_opt(body, "api_key_env"),
+            reasoning_effort: non_empty_opt(body, "reasoning_effort"),
+            coord_mode: None,
+        };
+        if let Err(msg) = session::validate_builtin_model(&spec) {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": msg }),
+            );
+            return;
+        }
+        (None, Some(spec))
+    } else {
+        (
+            shared.default_model_hook.clone(),
+            shared.default_model.clone(),
+        )
+    };
+
+    let allow_api_shortcuts = body
+        .get("allow_api_shortcuts")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let verify = body.get("verify").and_then(Value::as_bool).unwrap_or(false);
+    let timeout_ms = body
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_OPTIMIZE_TIMEOUT_MS)
+        .clamp(MIN_OPTIMIZE_TIMEOUT_MS, MAX_OPTIMIZE_TIMEOUT_MS);
+
+    let baseline_bytes = match fs::read(&resolved_case) {
+        Ok(b) => b,
+        Err(err) => {
+            write_http_json(
+                stream,
+                "500 Internal Server Error",
+                &json!({ "ok": false, "error": format!("could not read `{case_rel}`: {err}") }),
+            );
+            return;
+        }
+    };
+    let base_sha256 = sha256::hex(&baseline_bytes);
+
+    // Acquire single-active-session lock atomically.
+    {
+        let mut rt = lock_mutex(&shared.runtime);
+        if rt.status != "idle" {
+            write_http_json(
+                stream,
+                "409 Conflict",
+                &json!({ "ok": false, "error": format!("studio is busy (`{}`); wait or stop the current session first", rt.status) }),
+            );
+            return;
+        }
+        rt.status = "optimizing".to_string();
+        rt.last_error = None;
+        rt.last_optimize = None;
+    }
+    let _guard = OptimizeStatusGuard { shared };
+    shared.broadcast(&json!({
+        "type": "optimize.state",
+        "status": "optimizing",
+        "path": case_rel,
+    }));
+
+    let mut secrets = Secrets::new();
+    let outcome = optimize::run_optimize(
+        OptimizeRequest {
+            case_path: resolved_case,
+            trace_dir,
+            network_path,
+            allow_api_shortcuts,
+            verify,
+            var_overrides: Vec::new(),
+            overridden_vars: Vec::new(),
+            out: None,
+            in_place: false,
+            dry_run: true,
+            timeout_ms,
+            model_hook,
+            model: model_spec,
+        },
+        &shared.registry,
+        &mut secrets,
+    );
+
+    if outcome.exit_code == ExitCode::Success {
+        let mut resp_payload = outcome.payload.clone();
+        if let Some(obj) = resp_payload.as_object_mut() {
+            obj.insert("path".to_string(), Value::String(case_rel.clone()));
+            obj.insert(
+                "base_sha256".to_string(),
+                Value::String(base_sha256.clone()),
+            );
+        }
+        if let Some(opt_yaml) = resp_payload
+            .get("optimized_yaml")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
+            let mut rt = lock_mutex(&shared.runtime);
+            rt.last_optimize = Some(PendingOptimizeProposal {
+                target_path: case_rel.clone(),
+                base_sha256,
+                optimized_yaml: opt_yaml,
+            });
+        }
+        shared.broadcast(&json!({
+            "type": "optimize.result",
+            "ok": true,
+            "path": case_rel,
+            "steps_before": resp_payload.get("steps_before").cloned().unwrap_or(Value::Null),
+            "steps_after": resp_payload.get("steps_after").cloned().unwrap_or(Value::Null),
+            "changed": resp_payload.get("changed").cloned().unwrap_or(Value::Bool(false)),
+        }));
+        // Release the `"optimizing"` session lock before flushing the HTTP response so an
+        // immediate follow-up `POST /api/optimize/apply` never races with guard drop.
+        drop(_guard);
+        write_http_json(stream, "200 OK", &resp_payload);
+    } else {
+        let http_status = match outcome.exit_code {
+            ExitCode::Usage | ExitCode::InvalidCase => "400 Bad Request",
+            ExitCode::TestFailure => "422 Unprocessable Entity",
+            _ => "500 Internal Server Error",
+        };
+        let err_msg = outcome
+            .payload
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let trimmed = outcome.text.trim();
+                if trimmed.is_empty() {
+                    "optimization failed".to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            });
+        {
+            let mut rt = lock_mutex(&shared.runtime);
+            rt.last_error = Some(err_msg.clone());
+        }
+        drop(_guard);
+        write_http_json(
+            stream,
+            http_status,
+            &json!({
+                "ok": false,
+                "error": err_msg,
+                "result": outcome.payload,
+            }),
+        );
+    }
+}
+
+fn handle_api_optimize_apply(stream: &mut TcpStream, shared: &StudioShared, body: &Value) {
+    let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let body_path = non_empty_opt(body, "path");
+    let body_yaml = body
+        .get("optimized_yaml")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let body_base_sha = non_empty_opt(body, "base_sha256");
+
+    let target_rel_raw = {
+        let rt = lock_mutex(&shared.runtime);
+        if rt.status != "idle" {
+            write_http_json(
+                stream,
+                "409 Conflict",
+                &json!({ "ok": false, "error": format!("studio is busy (`{}`); stop the active session before applying", rt.status) }),
+            );
+            return;
+        }
+        body_path
+            .or_else(|| rt.last_optimize.as_ref().map(|p| p.target_path.clone()))
+            .unwrap_or_else(|| rt.active_file.clone())
+    };
+
+    let resolved = match resolve_workspace_path(&shared.workspace, Path::new(&target_rel_raw)) {
+        Ok(p) => p,
+        Err(msg) => {
+            write_http_json(
+                stream,
+                "403 Forbidden",
+                &json!({ "ok": false, "error": msg }),
+            );
+            return;
+        }
+    };
+    let rel_display = relative_display(&shared.workspace, &resolved);
+
+    let (candidate_yaml, expected_base_sha) = {
+        let rt = lock_mutex(&shared.runtime);
+        if rt.status != "idle" {
+            write_http_json(
+                stream,
+                "409 Conflict",
+                &json!({ "ok": false, "error": format!("studio is busy (`{}`); stop the active session before applying", rt.status) }),
+            );
+            return;
+        }
+        let matching_cached = rt
+            .last_optimize
+            .as_ref()
+            .filter(|p| p.target_path == rel_display);
+        let yaml = match body_yaml {
+            Some(y) => y,
+            None => match matching_cached {
+                Some(cached) => cached.optimized_yaml.clone(),
+                None => {
+                    write_http_json(
+                        stream,
+                        "400 Bad Request",
+                        &json!({ "ok": false, "error": "no pending optimization proposal to apply; run `POST /api/optimize` first or provide `optimized_yaml`" }),
+                    );
+                    return;
+                }
+            },
+        };
+        let base_sha = body_base_sha.or_else(|| matching_cached.map(|c| c.base_sha256.clone()));
+        (yaml, base_sha)
+    };
+
+    if !force && let Some(expected_sha) = expected_base_sha {
+        if !resolved.is_file() {
+            write_http_json(
+                stream,
+                "409 Conflict",
+                &json!({
+                    "ok": false,
+                    "error": format!("`{rel_display}` was removed on disk since optimize preview; re-run optimize or pass `force: true`"),
+                }),
+            );
+            return;
+        }
+        match fs::read(&resolved) {
+            Ok(cur_bytes) => {
+                let current_sha = sha256::hex(&cur_bytes);
+                if current_sha != expected_sha {
+                    write_http_json(
+                        stream,
+                        "409 Conflict",
+                        &json!({
+                            "ok": false,
+                            "error": format!("`{rel_display}` changed on disk since optimize preview; re-run optimize or pass `force: true`"),
+                        }),
+                    );
+                    return;
+                }
+            }
+            Err(err) => {
+                write_http_json(
+                    stream,
+                    "500 Internal Server Error",
+                    &json!({ "ok": false, "error": format!("could not read `{rel_display}`: {err}") }),
+                );
+                return;
+            }
+        }
+    }
+
+    let normalized = normalize_lf(&candidate_yaml);
+    let parsed = parse_and_preflight_yaml(&normalized, &resolved, &shared.registry);
+    let preflight_ok = parsed
+        .preflight
+        .get("ok")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !preflight_ok {
+        write_http_json(
+            stream,
+            "422 Unprocessable Entity",
+            &json!({
+                "ok": false,
+                "error": "optimized YAML failed preflight validation; file was not modified",
+                "preflight": parsed.preflight,
+            }),
+        );
+        return;
+    }
+
+    if let Some(parent) = resolved.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(err) = fs::create_dir_all(parent)
+    {
+        write_http_json(
+            stream,
+            "500 Internal Server Error",
+            &json!({ "ok": false, "error": format!("could not create directory: {err}") }),
+        );
+        return;
+    }
+    if let Err(err) = fs::write(&resolved, normalized.as_bytes()) {
+        write_http_json(
+            stream,
+            "500 Internal Server Error",
+            &json!({ "ok": false, "error": format!("could not write `{rel_display}`: {err}") }),
+        );
+        return;
+    }
+
+    {
+        let mut rt = lock_mutex(&shared.runtime);
+        rt.active_file = rel_display.clone();
+        rt.last_optimize = None;
+    }
+    shared.broadcast(&json!({
+        "type": "flow.updated",
+        "path": rel_display,
+        "yaml": normalized,
+        "document": parsed.document,
+        "preflight": parsed.preflight,
+    }));
+    write_http_json(
+        stream,
+        "200 OK",
+        &json!({
+            "ok": true,
+            "path": rel_display,
+            "yaml": normalized,
+            "document": parsed.document,
+            "preflight": parsed.preflight,
+        }),
+    );
+}
+
+#[derive(Debug, Deserialize)]
+struct RunStartRequest {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    data_path: Option<String>,
+    #[serde(default)]
+    checkpoint_path: Option<String>,
+    #[serde(default)]
+    resume: bool,
+    #[serde(default)]
+    row_key: Option<String>,
+    #[serde(default)]
+    export_vars: Vec<String>,
+    #[serde(default)]
+    secret_cols: Vec<String>,
+    #[serde(default)]
+    auto_secret_cols: Option<bool>,
+    #[serde(default)]
+    jobs: Option<usize>,
+    #[serde(default)]
+    retries: Option<usize>,
+    #[serde(default)]
+    bail: bool,
+    #[serde(default)]
+    bundle_dir: Option<String>,
+}
+
+fn handle_api_run_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, body: &Value) {
+    let req: RunStartRequest = match serde_json::from_value(body.clone()) {
+        Ok(r) => r,
+        Err(err) => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": format!("invalid run request: {err}") }),
+            );
+            return;
+        }
+    };
+
+    let jobs = match req.jobs {
+        Some(0) => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": "`jobs` must be at least 1" }),
+            );
+            return;
+        }
+        Some(n) => n.min(MAX_RUN_JOBS),
+        None => 1,
+    };
+    let retries = req.retries.unwrap_or(0).min(MAX_RUN_RETRIES);
+
+    let flow_rel_raw = req
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| lock_mutex(&shared.runtime).active_file.clone());
+    let resolved_case = match resolve_workspace_path(&shared.workspace, Path::new(&flow_rel_raw)) {
+        Ok(p) => p,
+        Err(msg) => {
+            write_http_json(
+                stream,
+                "403 Forbidden",
+                &json!({ "ok": false, "error": msg }),
+            );
+            return;
+        }
+    };
+    if !resolved_case.is_file() {
+        write_http_json(
+            stream,
+            "404 Not Found",
+            &json!({ "ok": false, "error": format!("flow file `{flow_rel_raw}` does not exist") }),
+        );
+        return;
+    }
+    let case_rel = relative_display(&shared.workspace, &resolved_case);
+
+    let data_resolved = match req
+        .data_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match resolve_workspace_path(&shared.workspace, Path::new(raw)) {
+            Ok(p) => Some(p),
+            Err(msg) => {
+                write_http_json(
+                    stream,
+                    "403 Forbidden",
+                    &json!({ "ok": false, "error": msg }),
+                );
+                return;
+            }
+        },
+        None => None,
+    };
+    let data_rel = data_resolved
+        .as_deref()
+        .map(|p| relative_display(&shared.workspace, p));
+
+    let checkpoint_resolved = match req
+        .checkpoint_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match resolve_workspace_path(&shared.workspace, Path::new(raw)) {
+            Ok(p) => Some(p),
+            Err(msg) => {
+                write_http_json(
+                    stream,
+                    "403 Forbidden",
+                    &json!({ "ok": false, "error": msg }),
+                );
+                return;
+            }
+        },
+        None => None,
+    };
+    let checkpoint_rel = checkpoint_resolved
+        .as_deref()
+        .map(|p| relative_display(&shared.workspace, p));
+
+    if req.resume && (data_resolved.is_none() || checkpoint_resolved.is_none()) {
+        write_http_json(
+            stream,
+            "400 Bad Request",
+            &json!({ "ok": false, "error": "`resume: true` requires both `data_path` and `checkpoint_path`" }),
+        );
+        return;
+    }
+
+    let bundle_dir_raw = req
+        .bundle_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_STUDIO_BUNDLE_DIR);
+    let bundle_dir_resolved =
+        match resolve_workspace_path(&shared.workspace, Path::new(bundle_dir_raw)) {
+            Ok(p) => p,
+            Err(msg) => {
+                write_http_json(
+                    stream,
+                    "403 Forbidden",
+                    &json!({ "ok": false, "error": msg }),
+                );
+                return;
+            }
+        };
+
+    let auto_secret = req.auto_secret_cols.unwrap_or(true);
+    let secret_policy = match SecretColumnPolicy::new(auto_secret, &req.secret_cols) {
+        Ok(p) => p,
+        Err(msg) => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": msg }),
+            );
+            return;
+        }
+    };
+
+    let template = match case::load_file(&resolved_case) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": format!("{case_rel}: {}", err.message) }),
+            );
+            return;
+        }
+    };
+
+    let mut secrets = Secrets::new();
+    let total_rows: usize;
+    let skipped_resumed: usize;
+    let cases_to_run: Vec<LoadedCase>;
+    let checkpoint_to_open: Option<PathBuf>;
+
+    if let Some(dp) = &data_resolved {
+        let dataset = match data::load_dataset(dp) {
+            Ok(ds) => ds,
+            Err(msg) => {
+                write_http_json(
+                    stream,
+                    "400 Bad Request",
+                    &json!({ "ok": false, "error": msg }),
+                );
+                return;
+            }
+        };
+        secret_policy.register_dataset_secrets(&dataset, &mut secrets);
+        let row_key_opt = req
+            .row_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let identities =
+            match data::prepare_row_identities(&dataset, row_key_opt, &secret_policy, &secrets) {
+                Ok(ids) => ids,
+                Err(err) => {
+                    write_http_json(
+                        stream,
+                        "400 Bad Request",
+                        &json!({ "ok": false, "error": secrets.redact(&err.message) }),
+                    );
+                    return;
+                }
+            };
+
+        let mut expanded =
+            data::expand_case_with_dataset(&template, &dataset, &identities, &[], &[]);
+        // Normalize checkpoint case identity to workspace-relative path so CLI `da run`
+        // and `da studio` checkpoints remain 100% interoperable without leaking absolute paths.
+        for loaded in &mut expanded {
+            if let Some(meta) = loaded.data_row.as_mut() {
+                meta.case_file = case_rel.clone();
+                meta.case_id_sha256 = data::case_identity_sha256(&case_rel, &meta.base_case_name);
+            }
+        }
+        total_rows = expanded.len();
+
+        let preflight_errors = runner::preflight(&expanded, &shared.registry, &mut secrets);
+        if !preflight_errors.is_empty() {
+            let msgs: Vec<String> = preflight_errors
+                .iter()
+                .map(|e| secrets.redact(&e.message))
+                .collect();
+            write_http_json(
+                stream,
+                "422 Unprocessable Entity",
+                &json!({
+                    "ok": false,
+                    "error": msgs.join("; "),
+                    "errors": msgs,
+                }),
+            );
+            return;
+        }
+
+        // Re-check row keys against all `${env:...}` secrets discovered during preflight.
+        let mut scope = vec![ProjectScope {
+            name: String::new(),
+            source_file: resolved_case.clone(),
+            base_dir: resolved_case.parent().map(Path::to_path_buf),
+            vars: BTreeMap::new(),
+            hooks: case::LifecycleHooks::default(),
+            files: vec![FileScope {
+                path: resolved_case.clone(),
+                source_yaml: None,
+                vars: BTreeMap::new(),
+                hooks: case::LifecycleHooks::default(),
+                cases: expanded,
+            }],
+        }];
+        data::sanitize_row_identities_for_secrets(&mut scope, &secrets);
+        let sanitized = scope
+            .into_iter()
+            .next()
+            .and_then(|p| p.files.into_iter().next())
+            .map(|f| f.cases)
+            .unwrap_or_default();
+
+        if req.resume
+            && let Some(ckpt_path) = &checkpoint_resolved
+        {
+            let ledger = match CheckpointLedger::load(ckpt_path) {
+                Ok(l) => l,
+                Err(msg) => {
+                    write_http_json(
+                        stream,
+                        "400 Bad Request",
+                        &json!({ "ok": false, "error": secrets.redact(&msg) }),
+                    );
+                    return;
+                }
+            };
+            let mut rem = Vec::with_capacity(sanitized.len());
+            let mut skipped = 0usize;
+            for item in sanitized {
+                if item
+                    .data_row
+                    .as_ref()
+                    .is_some_and(|meta| ledger.is_passed(meta))
+                {
+                    skipped += 1;
+                } else {
+                    rem.push(item);
+                }
+            }
+            cases_to_run = rem;
+            skipped_resumed = skipped;
+        } else {
+            cases_to_run = sanitized;
+            skipped_resumed = 0;
+        }
+
+        if cases_to_run.is_empty() && skipped_resumed > 0 {
+            let finished = {
+                let mut rt = lock_mutex(&shared.runtime);
+                if rt.status != "idle" {
+                    write_http_json(
+                        stream,
+                        "409 Conflict",
+                        &json!({ "ok": false, "error": format!("studio is busy (`{}`)", rt.status) }),
+                    );
+                    return;
+                }
+                rt.next_session_id = rt.next_session_id.wrapping_add(1);
+                let run_id = rt.next_session_id;
+                let summary = json!({
+                    "ok": true,
+                    "status": "completed",
+                    "run_id": run_id,
+                    "path": case_rel,
+                    "data_path": data_rel,
+                    "checkpoint_path": checkpoint_rel,
+                    "total_rows": total_rows,
+                    "scheduled_rows": 0,
+                    "skipped_resumed": skipped_resumed,
+                    "completed": 0,
+                    "passed": 0,
+                    "failed": 0,
+                    "errored": 0,
+                    "interrupted": false,
+                    "bailed": false,
+                    "not_run": 0,
+                    "duration_ms": 0,
+                    "rows": [],
+                });
+                rt.latest_checkpoint_path = checkpoint_rel.clone();
+                rt.latest_run_summary = Some(summary.clone());
+                summary
+            };
+            let mut ws_evt = finished.clone();
+            if let Some(obj) = ws_evt.as_object_mut() {
+                obj.insert(
+                    "type".to_string(),
+                    Value::String("run.finished".to_string()),
+                );
+            }
+            shared.broadcast(&ws_evt);
+            write_http_json(stream, "200 OK", &finished);
+            return;
+        }
+
+        checkpoint_to_open = checkpoint_resolved.clone();
+    } else {
+        let single = vec![template];
+        let preflight_errors = runner::preflight(&single, &shared.registry, &mut secrets);
+        if !preflight_errors.is_empty() {
+            let msgs: Vec<String> = preflight_errors
+                .iter()
+                .map(|e| secrets.redact(&e.message))
+                .collect();
+            write_http_json(
+                stream,
+                "422 Unprocessable Entity",
+                &json!({
+                    "ok": false,
+                    "error": msgs.join("; "),
+                    "errors": msgs,
+                }),
+            );
+            return;
+        }
+        total_rows = 1;
+        skipped_resumed = 0;
+        cases_to_run = single;
+        checkpoint_to_open = None;
+    }
+
+    let scheduled_rows = cases_to_run.len();
+    let cancel = CancelToken::new();
+
+    // Acquire single-active-session lock atomically BEFORE touching disk for the checkpoint
+    // sink or spawning the worker thread, so rejected `409 Conflict` calls have zero side effects.
+    let run_id = {
+        let mut rt = lock_mutex(&shared.runtime);
+        if rt.status != "idle" {
+            write_http_json(
+                stream,
+                "409 Conflict",
+                &json!({ "ok": false, "error": format!("studio is busy (`{}`); stop the current session first", rt.status) }),
+            );
+            return;
+        }
+        rt.next_session_id = rt.next_session_id.wrapping_add(1);
+        let id = rt.next_session_id;
+        rt.status = "running".to_string();
+        rt.last_error = None;
+        rt.run_progress = Some(RunProgressSnapshot {
+            run_id: id,
+            path: case_rel.clone(),
+            data_path: data_rel.clone(),
+            checkpoint_path: checkpoint_rel.clone(),
+            total_rows,
+            scheduled_rows,
+            skipped_resumed,
+            completed: 0,
+            passed: 0,
+            failed: 0,
+            errored: 0,
+            active_case: None,
+            active_step: None,
+            rows: Vec::new(),
+        });
+        rt.active_run = Some(ActiveRun {
+            id,
+            cancel: cancel.clone(),
+            handle: None,
+        });
+        id
+    };
+
+    let completion_sink = if let Some(ckpt_path) = checkpoint_to_open {
+        match CheckpointSink::open(ckpt_path, req.export_vars.clone(), secret_policy) {
+            Ok(sink) => {
+                if checkpoint_rel.is_some() {
+                    let mut rt = lock_mutex(&shared.runtime);
+                    if rt.active_run.as_ref().is_some_and(|r| r.id == run_id) {
+                        rt.latest_checkpoint_path = checkpoint_rel.clone();
+                    }
+                }
+                Some(Arc::new(sink) as Arc<dyn CaseCompletionSink>)
+            }
+            Err(msg) => {
+                let mut rt = lock_mutex(&shared.runtime);
+                if rt.active_run.as_ref().is_some_and(|r| r.id == run_id) {
+                    rt.status = "idle".to_string();
+                    rt.active_run = None;
+                    rt.run_progress = None;
+                }
+                write_http_json(
+                    stream,
+                    "500 Internal Server Error",
+                    &json!({ "ok": false, "error": secrets.redact(&msg) }),
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let worker_shared = Arc::clone(shared);
+    let worker_cancel = cancel;
+    let case_rel_worker = case_rel.clone();
+    let data_rel_worker = data_rel.clone();
+    let checkpoint_rel_worker = checkpoint_rel.clone();
+
+    let spawn_res = thread::Builder::new()
+        .name("da-studio-run".to_string())
+        .spawn(move || {
+            let event_secrets = secrets.clone();
+            let ev_shared = Arc::clone(&worker_shared);
+            let mut bus = EventBus::new();
+            bus.subscribe(move |event| {
+                let (phase, detail) = match event {
+                    Event::RunStarted { cases } => {
+                        ("run_started", json!({ "scheduled_rows": cases }))
+                    }
+                    Event::CaseStarted { case, name } => {
+                        let safe_name = event_secrets.redact(name);
+                        {
+                            let mut rt = lock_mutex(&ev_shared.runtime);
+                            if let Some(p) = rt.run_progress.as_mut() {
+                                p.active_case = Some(safe_name.clone());
+                                p.active_step = None;
+                            }
+                        }
+                        (
+                            "case_started",
+                            json!({ "case_index": case, "name": safe_name }),
+                        )
+                    }
+                    Event::StepStarted { case, step, name } => {
+                        let safe_step = format!("#{} {}", step + 1, event_secrets.redact(name));
+                        {
+                            let mut rt = lock_mutex(&ev_shared.runtime);
+                            if let Some(p) = rt.run_progress.as_mut() {
+                                p.active_step = Some(safe_step.clone());
+                            }
+                        }
+                        (
+                            "step_started",
+                            json!({ "case_index": case, "step_index": step + 1, "step": safe_step }),
+                        )
+                    }
+                    Event::StepFinished {
+                        case,
+                        step,
+                        name,
+                        status,
+                        duration,
+                    } => {
+                        let status_str = match status {
+                            StepStatus::Passed => "passed",
+                            StepStatus::Failed => "failed",
+                            StepStatus::Error => "error",
+                            StepStatus::Skipped => "skipped",
+                        };
+                        (
+                            "step_finished",
+                            json!({
+                                "case_index": case,
+                                "step_index": step + 1,
+                                "step": event_secrets.redact(name),
+                                "status": status_str,
+                                "duration_ms": u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+                            }),
+                        )
+                    }
+                    Event::CaseFinished {
+                        case,
+                        name,
+                        status,
+                        duration,
+                    } => {
+                        let safe_name = event_secrets.redact(name);
+                        let status_str = match status {
+                            CaseStatus::Passed => "passed",
+                            CaseStatus::Failed => "failed",
+                            CaseStatus::Error => "error",
+                        };
+                        let dur_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+                        let row_item = json!({
+                            "case_index": case,
+                            "name": safe_name,
+                            "status": status_str,
+                            "duration_ms": dur_ms,
+                        });
+                        {
+                            let mut rt = lock_mutex(&ev_shared.runtime);
+                            if let Some(p) = rt.run_progress.as_mut() {
+                                p.completed += 1;
+                                match status {
+                                    CaseStatus::Passed => p.passed += 1,
+                                    CaseStatus::Failed => p.failed += 1,
+                                    CaseStatus::Error => p.errored += 1,
+                                }
+                                if p.rows.len() < MAX_RUN_PROGRESS_ROWS {
+                                    p.rows.push(row_item.clone());
+                                }
+                            }
+                        }
+                        ("case_finished", row_item)
+                    }
+                    Event::RunFinished { duration, .. } => (
+                        "run_finished",
+                        json!({ "duration_ms": u64::try_from(duration.as_millis()).unwrap_or(u64::MAX) }),
+                    ),
+                };
+
+                let progress_json = {
+                    let rt = lock_mutex(&ev_shared.runtime);
+                    rt.run_progress.as_ref().map(RunProgressSnapshot::to_json)
+                };
+                ev_shared.broadcast(&json!({
+                    "type": "run.progress",
+                    "run_id": run_id,
+                    "phase": phase,
+                    "detail": detail,
+                    "progress": progress_json,
+                }));
+            });
+
+            let mut bundles = FailureBundles::new(bundle_dir_resolved);
+            let outcome = runner::run_configured(
+                &cases_to_run,
+                &worker_shared.registry,
+                &bus,
+                RecordWriters {
+                    failures: Some(&mut bundles),
+                    record: None,
+                    trace_steps: false,
+                },
+                &Filters::default(),
+                &mut secrets,
+                &RunConfig {
+                    jobs,
+                    bail: req.bail,
+                    retries,
+                    cancel: Some(worker_cancel),
+                    failure_handler: None,
+                    completion_sink,
+                },
+            );
+
+            match outcome {
+                RunOutcome::Completed(report) => {
+                    let summary = report.summary();
+                    let mut latest_bundle_rel: Option<String> = None;
+                    let rows: Vec<Value> = report
+                        .cases
+                        .iter()
+                        .take(MAX_RUN_PROGRESS_ROWS)
+                        .map(|c| {
+                            let status_str = match c.status {
+                                CaseStatus::Passed => "passed",
+                                CaseStatus::Failed => "failed",
+                                CaseStatus::Error => "error",
+                            };
+                            let bundle_rel = c.bundle.as_deref().map(|bp| {
+                                let rel = relative_display(&worker_shared.workspace, bp);
+                                if latest_bundle_rel.is_none() {
+                                    latest_bundle_rel = Some(rel.clone());
+                                }
+                                rel
+                            });
+                            json!({
+                                "name": secrets.redact(&c.name),
+                                "status": status_str,
+                                "attempts": c.attempts,
+                                "duration_ms": u64::try_from(c.duration.as_millis()).unwrap_or(u64::MAX),
+                                "error": summarize_case_report_error(c).map(|e| secrets.redact(&e)),
+                                "bundle": bundle_rel,
+                            })
+                        })
+                        .collect();
+                    let ok = summary.cases_failed == 0
+                        && summary.cases_errored == 0
+                        && !report.interrupted;
+                    let finished = json!({
+                        "ok": ok,
+                        "status": if report.interrupted { "stopped" } else { "completed" },
+                        "run_id": run_id,
+                        "path": case_rel_worker,
+                        "data_path": data_rel_worker,
+                        "checkpoint_path": checkpoint_rel_worker,
+                        "total_rows": total_rows,
+                        "scheduled_rows": scheduled_rows,
+                        "skipped_resumed": skipped_resumed,
+                        "completed": report.cases.len(),
+                        "passed": summary.cases_passed,
+                        "failed": summary.cases_failed,
+                        "errored": summary.cases_errored,
+                        "interrupted": report.interrupted,
+                        "bailed": report.bailed,
+                        "not_run": report.not_run,
+                        "duration_ms": u64::try_from(report.duration.as_millis()).unwrap_or(u64::MAX),
+                        "latest_trace_dir": latest_bundle_rel,
+                        "rows": rows,
+                    });
+                    {
+                        let mut rt = lock_mutex(&worker_shared.runtime);
+                        if rt.active_run.as_ref().is_some_and(|r| r.id == run_id) {
+                            rt.status = "idle".to_string();
+                            rt.active_run = None;
+                        }
+                        if let Some(trace) = latest_bundle_rel {
+                            rt.latest_trace_dir = Some(trace);
+                        }
+                        rt.latest_run_summary = Some(finished.clone());
+                        if let Some(p) = rt.run_progress.as_mut() {
+                            p.active_case = None;
+                            p.active_step = None;
+                        }
+                    }
+                    let mut ws_evt = finished;
+                    if let Some(obj) = ws_evt.as_object_mut() {
+                        obj.insert("type".to_string(), Value::String("run.finished".to_string()));
+                    }
+                    worker_shared.broadcast(&ws_evt);
+                }
+                RunOutcome::Rejected { errors } => {
+                    let msg = errors
+                        .iter()
+                        .map(|e| secrets.redact(&e.message))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let err_summary = json!({
+                        "ok": false,
+                        "status": "error",
+                        "run_id": run_id,
+                        "path": case_rel_worker,
+                        "data_path": data_rel_worker,
+                        "checkpoint_path": checkpoint_rel_worker,
+                        "error": msg,
+                    });
+                    {
+                        let mut rt = lock_mutex(&worker_shared.runtime);
+                        if rt.active_run.as_ref().is_some_and(|r| r.id == run_id) {
+                            rt.status = "idle".to_string();
+                            rt.active_run = None;
+                        }
+                        rt.last_error = Some(msg.clone());
+                        rt.latest_run_summary = Some(err_summary);
+                    }
+                    worker_shared.broadcast(&json!({
+                        "type": "run.error",
+                        "run_id": run_id,
+                        "ok": false,
+                        "error": msg,
+                    }));
+                }
+                RunOutcome::NoMatch { .. } => {
+                    let finished = json!({
+                        "ok": true,
+                        "status": "completed",
+                        "run_id": run_id,
+                        "path": case_rel_worker,
+                        "data_path": data_rel_worker,
+                        "checkpoint_path": checkpoint_rel_worker,
+                        "total_rows": 0,
+                        "scheduled_rows": 0,
+                        "skipped_resumed": skipped_resumed,
+                        "completed": 0,
+                        "passed": 0,
+                        "failed": 0,
+                        "errored": 0,
+                        "interrupted": false,
+                        "bailed": false,
+                        "not_run": 0,
+                        "duration_ms": 0,
+                        "rows": [],
+                    });
+                    {
+                        let mut rt = lock_mutex(&worker_shared.runtime);
+                        if rt.active_run.as_ref().is_some_and(|r| r.id == run_id) {
+                            rt.status = "idle".to_string();
+                            rt.active_run = None;
+                        }
+                        rt.latest_run_summary = Some(finished.clone());
+                    }
+                    let mut ws_evt = finished;
+                    if let Some(obj) = ws_evt.as_object_mut() {
+                        obj.insert("type".to_string(), Value::String("run.finished".to_string()));
+                    }
+                    worker_shared.broadcast(&ws_evt);
+                }
+            }
+        });
+
+    match spawn_res {
+        Ok(handle) => {
+            let mut early_finished = None;
+            {
+                let mut rt = lock_mutex(&shared.runtime);
+                if let Some(run) = &mut rt.active_run
+                    && run.id == run_id
+                {
+                    run.handle = Some(handle);
+                } else {
+                    early_finished = Some(handle);
+                }
+            }
+            if let Some(done) = early_finished {
+                let _ = done.join();
+                let terminal = {
+                    let rt = lock_mutex(&shared.runtime);
+                    rt.latest_run_summary
+                        .as_ref()
+                        .filter(|s| s.get("run_id").and_then(Value::as_u64) == Some(run_id))
+                        .cloned()
+                };
+                if let Some(summary) = terminal {
+                    write_http_json(stream, "200 OK", &summary);
+                } else {
+                    write_http_json(
+                        stream,
+                        "200 OK",
+                        &json!({
+                            "ok": true,
+                            "status": "completed",
+                            "run_id": run_id,
+                            "path": case_rel,
+                            "data_path": data_rel,
+                            "checkpoint_path": checkpoint_rel,
+                            "total_rows": total_rows,
+                            "scheduled_rows": scheduled_rows,
+                            "skipped_resumed": skipped_resumed,
+                            "rows": [],
+                        }),
+                    );
+                }
+                return;
+            }
+            write_http_json(
+                stream,
+                "200 OK",
+                &json!({
+                    "ok": true,
+                    "status": "running",
+                    "run_id": run_id,
+                    "path": case_rel,
+                    "data_path": data_rel,
+                    "checkpoint_path": checkpoint_rel,
+                    "total_rows": total_rows,
+                    "scheduled_rows": scheduled_rows,
+                    "skipped_resumed": skipped_resumed,
+                }),
+            );
+        }
+        Err(err) => {
+            let mut rt = lock_mutex(&shared.runtime);
+            if rt.active_run.as_ref().is_some_and(|r| r.id == run_id) {
+                rt.status = "idle".to_string();
+                rt.active_run = None;
+            }
+            write_http_json(
+                stream,
+                "500 Internal Server Error",
+                &json!({ "ok": false, "error": format!("could not spawn batch runner thread: {err}") }),
+            );
+        }
+    }
+}
+
+fn handle_api_run_stop(stream: &mut TcpStream, shared: &StudioShared) {
+    let rt = lock_mutex(&shared.runtime);
+    let Some(run) = &rt.active_run else {
+        write_http_json(
+            stream,
+            "409 Conflict",
+            &json!({ "ok": false, "error": "no active batch run" }),
+        );
+        return;
+    };
+    let run_id = run.id;
+    run.cancel.cancel();
+    drop(rt);
+    shared.broadcast(&json!({ "type": "run.stopping", "run_id": run_id }));
+    write_http_json(
+        stream,
+        "200 OK",
+        &json!({ "ok": true, "stopping": true, "run_id": run_id }),
+    );
+}
+
+fn handle_api_run_checkpoint(stream: &mut TcpStream, shared: &StudioShared, query: Option<&str>) {
+    let requested = query
+        .and_then(|q| parse_query_param(q, "path"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| lock_mutex(&shared.runtime).latest_checkpoint_path.clone())
+        .unwrap_or_else(|| "checkpoint.jsonl".to_string());
+
+    let resolved = match resolve_workspace_path(&shared.workspace, Path::new(&requested)) {
+        Ok(p) => p,
+        Err(msg) => {
+            write_http_json(
+                stream,
+                "403 Forbidden",
+                &json!({ "ok": false, "error": msg }),
+            );
+            return;
+        }
+    };
+    let rel = relative_display(&shared.workspace, &resolved);
+
+    let text = match fs::read_to_string(&resolved) {
+        Ok(content) => content,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            write_http_json(
+                stream,
+                "200 OK",
+                &json!({
+                    "ok": true,
+                    "exists": false,
+                    "path": rel,
+                    "total_records": 0,
+                    "counts": { "total": 0, "passed": 0, "failed": 0, "error": 0, "interrupted": 0 },
+                    "latest_rows": [],
+                }),
+            );
+            return;
+        }
+        Err(err) => {
+            write_http_json(
+                stream,
+                "500 Internal Server Error",
+                &json!({ "ok": false, "error": format!("could not read checkpoint `{rel}`: {err}") }),
+            );
+            return;
+        }
+    };
+
+    match summarize_checkpoint_jsonl(&rel, &text) {
+        Ok(summary) => write_http_json(stream, "200 OK", &summary),
+        Err(msg) => write_http_json(
+            stream,
+            "400 Bad Request",
+            &json!({ "ok": false, "error": msg }),
+        ),
+    }
+}
+
+pub(crate) fn summarize_checkpoint_jsonl(display_path: &str, text: &str) -> Result<Value, String> {
+    let mut entries = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let entry: CheckpointEntry = serde_json::from_str(trimmed).map_err(|err| {
+            format!(
+                "{display_path}: line {}: invalid checkpoint JSONL entry: {err}",
+                idx + 1
+            )
+        })?;
+        entries.push(entry);
+    }
+    let total_records = entries.len();
+    let mut latest_by_key: BTreeMap<String, CheckpointEntry> = BTreeMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for entry in entries {
+        let case_part = entry
+            .case_id_sha256
+            .as_deref()
+            .or(entry.case_name.as_deref())
+            .unwrap_or("");
+        let row_part = if let Some(hash) = &entry.row_key_sha256 {
+            format!("sha:{hash}")
+        } else if let Some(key) = &entry.row_key {
+            format!("key:{key}")
+        } else {
+            format!("idx:{}", entry.row_index)
+        };
+        let dedup_key = format!("{case_part}\0{row_part}");
+        if !latest_by_key.contains_key(&dedup_key) {
+            order.push(dedup_key.clone());
+        }
+        latest_by_key.insert(dedup_key, entry);
+    }
+
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut error = 0usize;
+    let mut interrupted = 0usize;
+    let mut latest_rows = Vec::new();
+    let skip_prefix = order.len().saturating_sub(MAX_CHECKPOINT_ROWS_RETURNED);
+
+    for (idx, key) in order.into_iter().enumerate() {
+        let Some(entry) = latest_by_key.get(&key) else {
+            continue;
+        };
+        match entry.status.as_str() {
+            "passed" => passed += 1,
+            "failed" => failed += 1,
+            "interrupted" => interrupted += 1,
+            _ => error += 1,
+        }
+        if idx >= skip_prefix {
+            let display_key = if let Some(hash) = &entry.row_key_sha256 {
+                let short = hash.get(..8).unwrap_or(hash);
+                format!("row {} #{short}", entry.row_index)
+            } else if let Some(k) = &entry.row_key {
+                format!("row {} ({k})", entry.row_index)
+            } else {
+                format!("row {}", entry.row_index)
+            };
+            latest_rows.push(json!({
+                "row_index": entry.row_index,
+                "display_key": display_key,
+                "status": entry.status,
+                "attempts": entry.attempts,
+                "duration_ms": entry.duration_ms,
+                "timestamp": entry.timestamp,
+                "error": entry.error,
+                "exports": entry.exports,
+            }));
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "exists": true,
+        "path": display_path,
+        "total_records": total_records,
+        "counts": {
+            "total": passed + failed + error + interrupted,
+            "passed": passed,
+            "failed": failed,
+            "error": error,
+            "interrupted": interrupted,
+        },
+        "latest_rows": latest_rows,
+    }))
+}
+
+fn summarize_case_report_error(report: &CaseReport) -> Option<String> {
+    for step in report
+        .before_each
+        .iter()
+        .chain(&report.steps)
+        .chain(&report.finally)
+        .chain(&report.after_each)
+    {
+        if step.status == StepStatus::Skipped {
+            continue;
+        }
+        if let Some(assertion) = step.assertions.iter().find(|a| !a.passed) {
+            return Some(format!(
+                "{}: {} {}",
+                step.name, assertion.path, assertion.comparison
+            ));
+        }
+        if let Some(problem) = &step.error {
+            let first = problem.message.lines().next().unwrap_or("").trim();
+            return Some(format!("{}: {first}", step.name));
+        }
+    }
+    report
+        .error
+        .as_ref()
+        .map(|p| p.message.lines().next().unwrap_or("").trim().to_string())
+        .or_else(|| {
+            report
+                .close_errors
+                .first()
+                .map(|e| format!("close: {}", e.lines().next().unwrap_or("").trim()))
+        })
 }
 
 /// Resolves `requested` strictly inside `canonical_workspace`, rejecting empty
@@ -2663,5 +4317,72 @@ steps:
         let reparsed = case::parse(&rendered)
             .unwrap_or_else(|e| panic!("reparse empty container expects failed: {e}\n{rendered}"));
         assert_eq!(reparsed.steps[0].expect, parsed.steps[0].expect);
+    }
+
+    #[test]
+    fn validate_optimize_http_payload_blocks_model_hook_and_raw_api_key() {
+        assert!(
+            validate_optimize_http_payload(&json!({
+                "path": "flow.yaml",
+                "allow_api_shortcuts": false,
+                "model": "openai::gpt-4o-mini",
+                "api_key_env": "OPENAI_API_KEY"
+            }))
+            .is_ok()
+        );
+        assert!(
+            validate_optimize_http_payload(&json!({
+                "path": "flow.yaml",
+                "model_hook": { "command": "sh", "args": ["-c", "echo hi"] }
+            }))
+            .is_err()
+        );
+        assert!(
+            validate_optimize_http_payload(&json!({
+                "path": "flow.yaml",
+                "api_key": "sk-live-secret-123"
+            }))
+            .is_err()
+        );
+        // Explicitly null or empty string `api_key` is harmless.
+        assert!(
+            validate_optimize_http_payload(&json!({
+                "path": "flow.yaml",
+                "model_hook": null,
+                "api_key": ""
+            }))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn summarize_checkpoint_jsonl_deduplicates_retries_and_masks_hashed_keys() {
+        let jsonl = concat!(
+            r#"{"case_id_sha256":"c1","row_index":1,"row_key":"u1","status":"failed","attempts":1,"duration_ms":120,"timestamp":"2026-12-11T00:00:00Z","error":"timeout"}"#,
+            "\n",
+            r#"{"case_id_sha256":"c1","row_index":2,"row_key_sha256":"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789","status":"passed","attempts":1,"duration_ms":90,"timestamp":"2026-12-11T00:00:01Z","exports":{"code":"OK-2"}}"#,
+            "\n",
+            r#"{"case_id_sha256":"c1","row_index":1,"row_key":"u1","status":"passed","attempts":1,"duration_ms":85,"timestamp":"2026-12-11T00:00:02Z","exports":{"code":"OK-1"}}"#,
+            "\n",
+            r#"{"case_id_sha256":"c1","row_index":3,"status":"interrupted","attempts":1,"duration_ms":15,"timestamp":"2026-12-11T00:00:03Z"}"#,
+            "\n"
+        );
+        let summary = summarize_checkpoint_jsonl("checkpoint.jsonl", jsonl).expect("parse ckpt");
+        assert_eq!(summary["ok"], true);
+        assert_eq!(summary["exists"], true);
+        assert_eq!(summary["total_records"], 4);
+        assert_eq!(summary["counts"]["total"], 3);
+        assert_eq!(summary["counts"]["passed"], 2);
+        assert_eq!(summary["counts"]["failed"], 0);
+        assert_eq!(summary["counts"]["interrupted"], 1);
+        let rows = summary["latest_rows"].as_array().expect("latest_rows");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["display_key"], "row 1 (u1)");
+        assert_eq!(rows[0]["status"], "passed");
+        assert_eq!(rows[1]["display_key"], "row 2 #abcdef01");
+        assert_eq!(rows[2]["display_key"], "row 3");
+        assert_eq!(rows[2]["status"], "interrupted");
+
+        assert!(summarize_checkpoint_jsonl("checkpoint.jsonl", "{not-json}\n").is_err());
     }
 }

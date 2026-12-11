@@ -437,6 +437,8 @@ struct StudioArgs {
     /// Do not automatically open the studio workbench URL in the default browser.
     #[arg(long = "no-open")]
     no_open: bool,
+    #[command(flatten)]
+    model: ModelStartArgs,
 }
 
 #[cfg(feature = "live-preview")]
@@ -1890,6 +1892,15 @@ fn dispatch_studio(format: OutputFormat, registry: &Registry, args: StudioArgs) 
     use do_anything::studio::{StudioConfig, StudioServer, open_url_in_browser};
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    let resolved_models = match args.model.resolve() {
+        Ok(models) => models,
+        Err(message) => return usage_error(&message),
+    };
+    if let Some(spec) = &resolved_models.model
+        && let Err(message) = session::validate_builtin_model(spec)
+    {
+        return usage_error(&message);
+    }
     let workspace = args
         .workspace
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
@@ -1897,6 +1908,8 @@ fn dispatch_studio(format: OutputFormat, registry: &Registry, args: StudioArgs) 
         workspace,
         initial_file: args.file,
         port: args.port,
+        model_hook: resolved_models.hook,
+        model: resolved_models.model,
     };
     if let Err(message) = config.validate() {
         return usage_error(&message);

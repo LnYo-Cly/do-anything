@@ -13,9 +13,10 @@ mod support;
 mod studio_tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+    use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, OnceLock};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -30,6 +31,7 @@ mod studio_tests {
     use do_anything::record::browser::{
         BrowserRecordControl, BrowserRecordOptions, LiveRecordUpdate, record_browser_controlled,
     };
+    use do_anything::session::model_hook::ModelHookSpec;
     use do_anything::studio::{StudioConfig, StudioServer};
     use serde_json::{Value, json};
     use tungstenite::Message;
@@ -102,6 +104,7 @@ mod studio_tests {
                 workspace: dir.path().to_path_buf(),
                 initial_file: None,
                 port: 0,
+                ..StudioConfig::default()
             },
             full_registry(),
         )
@@ -213,6 +216,7 @@ mod studio_tests {
                 workspace: dir.path().to_path_buf(),
                 initial_file: Some(dir.path().join("rpa.yaml")),
                 port: 0,
+                ..StudioConfig::default()
             },
             full_registry(),
         )
@@ -585,6 +589,7 @@ steps:
                 workspace: dir.path().to_path_buf(),
                 initial_file: Some("flow.yaml".into()),
                 port: 0,
+                ..StudioConfig::default()
             },
             full_registry(),
         )
@@ -785,6 +790,927 @@ steps:
                 }
             }
             other => panic!("unexpected studio UI smoke outcome: {other:?}"),
+        }
+    }
+
+    const MOCK_STUDIO_OPTIMIZE_HOOK_RS: &str = r##"
+use std::env;
+use std::fs;
+use std::io::{self, Read, Write};
+
+fn main() {
+    let response_path = env::args().nth(1).expect("missing response json path");
+    let mut stdin_bytes = Vec::new();
+    let _ = io::stdin().read_to_end(&mut stdin_bytes);
+    let response = fs::read_to_string(&response_path).expect("read mock response json");
+    let mut out = io::stdout().lock();
+    out.write_all(response.trim().as_bytes()).expect("write stdout");
+    out.write_all(b"\n").expect("write newline");
+    out.flush().expect("flush stdout");
+}
+"##;
+
+    fn mock_studio_optimize_hook_bin() -> &'static Path {
+        static BIN: OnceLock<PathBuf> = OnceLock::new();
+        BIN.get_or_init(|| {
+            let dir =
+                std::env::temp_dir().join(format!("da-studio-opt-hook-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("create temp dir for studio mock hook");
+            let src = dir.join("mock_studio_opt_hook.rs");
+            std::fs::write(&src, MOCK_STUDIO_OPTIMIZE_HOOK_RS).expect("write mock hook src");
+            let ext = if cfg!(windows) { ".exe" } else { "" };
+            let exe = dir.join(format!("mock_studio_opt_hook{ext}"));
+            let status = Command::new("rustc")
+                .arg("-O")
+                .arg(&src)
+                .arg("-o")
+                .arg(&exe)
+                .status()
+                .expect("compile studio mock optimize hook");
+            assert!(status.success(), "rustc failed compiling studio mock hook");
+            exe
+        })
+    }
+
+    #[test]
+    fn studio_optimize_dry_run_diff_security_conflict_and_explicit_apply() {
+        let dir = TempDir::new("studio-optimize-e2e");
+        let baseline_yaml = r##"name: Redundant Flow
+steps:
+  - browser.open:
+      url: "http://127.0.0.1:8080/login"
+  - browser.click:
+      css: "#noop-focus"
+  - browser.click:
+      testid: "submit-btn"
+    expect:
+      - path: $.ok
+        equals: true
+"##;
+        let optimized_yaml = r##"name: Redundant Flow
+steps:
+  - browser.open:
+      url: "http://127.0.0.1:8080/login"
+  - browser.click:
+      testid: "submit-btn"
+    expect:
+      - path: $.ok
+        equals: true
+"##;
+        std::fs::write(dir.path().join("flow.yaml"), baseline_yaml).expect("write baseline flow");
+        std::fs::write(
+            dir.path().join("network.jsonl"),
+            r#"{"timestamp_ms":1,"context":"default","target_id":"t1","method":"POST","url":"http://127.0.0.1:8080/api/submit","status":200}"#,
+        )
+        .expect("write network jsonl");
+
+        let resp_path = dir.path().join("mock_opt_resp.json");
+        let write_hook_resp = |yaml: &str| {
+            let envelope = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "model": "mock-studio-opt-v1",
+                    "summary": "Removed redundant focus click before submit",
+                    "optimized_yaml": yaml,
+                    "changes": [
+                        {
+                            "category": "prune_redundant_step",
+                            "description": "Dropped unnecessary click on #noop-focus"
+                        }
+                    ],
+                    "api_shortcut_suggestions": [
+                        {
+                            "method": "POST",
+                            "url": "http://127.0.0.1:8080/api/submit",
+                            "steps": [2],
+                            "rationale": "Single POST endpoint evidenced by network.jsonl"
+                        }
+                    ]
+                }
+            });
+            std::fs::write(
+                &resp_path,
+                serde_json::to_string(&envelope).expect("serialize mock resp"),
+            )
+            .expect("write mock resp");
+        };
+        write_hook_resp(optimized_yaml);
+
+        let hook_bin = mock_studio_optimize_hook_bin();
+        let mut server = StudioServer::start(
+            StudioConfig {
+                workspace: dir.path().to_path_buf(),
+                initial_file: Some("flow.yaml".into()),
+                port: 0,
+                model_hook: Some(ModelHookSpec {
+                    command: hook_bin.to_string_lossy().to_string(),
+                    args: vec![resp_path.to_string_lossy().to_string()],
+                }),
+                model: None,
+            },
+            full_registry(),
+        )
+        .expect("start studio server with mock hook");
+        let addr = server.addr();
+        let auth = format!("Bearer {}", server.token());
+
+        // 1. Security checks: HTTP `model_hook`, raw `api_key`, and workspace traversal rejected.
+        let (st, _, _) = send_http(
+            addr,
+            "POST",
+            "/api/optimize",
+            &[("Authorization", &auth)],
+            Some(&json!({ "path": "flow.yaml", "model_hook": { "command": "sh" } }).to_string()),
+        );
+        assert_eq!(st, 400);
+
+        let (st, _, _) = send_http(
+            addr,
+            "POST",
+            "/api/optimize",
+            &[("Authorization", &auth)],
+            Some(&json!({ "path": "flow.yaml", "api_key": "sk-secret-raw" }).to_string()),
+        );
+        assert_eq!(st, 400);
+
+        let (st, _, _) = send_http(
+            addr,
+            "POST",
+            "/api/optimize",
+            &[("Authorization", &auth)],
+            Some(&json!({ "path": "../escape.yaml" }).to_string()),
+        );
+        assert_eq!(st, 403);
+
+        // 2. Dry-run `POST /api/optimize` returns diff + suggestions WITHOUT modifying disk!
+        let (st, _, body) = send_http(
+            addr,
+            "POST",
+            "/api/optimize",
+            &[("Authorization", &auth)],
+            Some(
+                &json!({
+                    "path": "flow.yaml",
+                    "network_path": "network.jsonl",
+                    "allow_api_shortcuts": false,
+                    "verify": false
+                })
+                .to_string(),
+            ),
+        );
+        assert_eq!(st, 200, "POST /api/optimize failed: {body}");
+        // F2 regression check: status must already be `idle` the instant `/api/optimize` responds.
+        let (st_state, _, state_after_opt) =
+            send_http(addr, "GET", "/api/state", &[("Authorization", &auth)], None);
+        assert_eq!(st_state, 200);
+        let state_after_opt_val: Value =
+            serde_json::from_str(&state_after_opt).expect("parse state after optimize");
+        assert_eq!(
+            state_after_opt_val["status"], "idle",
+            "optimize guard must release before HTTP response flushes"
+        );
+        let opt: Value = serde_json::from_str(&body).expect("parse optimize response");
+        assert_eq!(opt["ok"], true);
+        assert_eq!(opt["dry_run"], true);
+        assert_eq!(opt["wrote"], false);
+        assert_eq!(opt["steps_before"], 3);
+        assert_eq!(opt["steps_after"], 2);
+        assert!(
+            opt["diff"]
+                .as_str()
+                .is_some_and(|d| d.contains("-  - browser.click:") && d.contains("#noop-focus")),
+            "expected unified diff showing pruned click:\n{}",
+            opt["diff"]
+        );
+        assert_eq!(
+            opt["api_shortcut_suggestions"]
+                .as_array()
+                .expect("suggestions")
+                .len(),
+            1
+        );
+        let base_sha = opt["base_sha256"]
+            .as_str()
+            .expect("base_sha256")
+            .to_string();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("flow.yaml")).expect("read flow"),
+            baseline_yaml,
+            "dry-run optimize must NEVER touch disk"
+        );
+
+        // 3. Optimistic concurrency check: concurrent disk edit causes `409 Conflict` on apply.
+        std::fs::write(
+            dir.path().join("flow.yaml"),
+            format!("{baseline_yaml}# concurrent edit\n"),
+        )
+        .expect("simulate concurrent edit");
+        let (st, _, _) = send_http(
+            addr,
+            "POST",
+            "/api/optimize/apply",
+            &[("Authorization", &auth)],
+            Some(&json!({ "path": "flow.yaml", "base_sha256": base_sha }).to_string()),
+        );
+        assert_eq!(st, 409, "stale base_sha256 must return 409 Conflict");
+
+        // Restore original file and verify invalid YAML apply is rejected (`422`) without modifying disk.
+        std::fs::write(dir.path().join("flow.yaml"), baseline_yaml).expect("restore baseline");
+        let (st, _, _) = send_http(
+            addr,
+            "POST",
+            "/api/optimize/apply",
+            &[("Authorization", &auth)],
+            Some(
+                &json!({
+                    "path": "flow.yaml",
+                    "base_sha256": base_sha,
+                    "optimized_yaml": "name: Broken\nsteps:\n  - nonexistent.step: {}\n"
+                })
+                .to_string(),
+            ),
+        );
+        assert_eq!(st, 422, "invalid candidate YAML must be rejected with 422");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("flow.yaml")).expect("read flow"),
+            baseline_yaml
+        );
+
+        // 4. Valid explicit apply writes the optimized YAML to disk and passes preflight.
+        let (st, _, body) = send_http(
+            addr,
+            "POST",
+            "/api/optimize/apply",
+            &[("Authorization", &auth)],
+            Some(&json!({ "path": "flow.yaml", "base_sha256": base_sha }).to_string()),
+        );
+        assert_eq!(st, 200, "POST /api/optimize/apply failed: {body}");
+        let applied: Value = serde_json::from_str(&body).expect("parse apply response");
+        assert_eq!(applied["ok"], true);
+        assert_eq!(applied["preflight"]["ok"], true);
+        let on_disk = std::fs::read_to_string(dir.path().join("flow.yaml")).expect("read disk");
+        assert!(!on_disk.contains("#noop-focus"));
+        assert!(on_disk.contains("testid: \"submit-btn\""));
+
+        // 5. Tier 1 policy violation (unrequested `http.request` step) returns `422` and leaves disk untouched.
+        let tier_violation_yaml = r##"name: Redundant Flow
+steps:
+  - http.request:
+      method: POST
+      url: "http://127.0.0.1:8080/api/submit"
+    expect:
+      - path: $.ok
+        equals: true
+"##;
+        write_hook_resp(tier_violation_yaml);
+        let (st, _, body) = send_http(
+            addr,
+            "POST",
+            "/api/optimize",
+            &[("Authorization", &auth)],
+            Some(&json!({ "path": "flow.yaml", "allow_api_shortcuts": false }).to_string()),
+        );
+        assert_eq!(st, 422, "Tier 1 violation must return 422: {body}");
+        // F2 error-path regression check: status must be `idle` immediately after 422 response.
+        let (st_state, _, state_after_err) =
+            send_http(addr, "GET", "/api/state", &[("Authorization", &auth)], None);
+        assert_eq!(st_state, 200);
+        let state_after_err_val: Value =
+            serde_json::from_str(&state_after_err).expect("parse state after optimize error");
+        assert_eq!(state_after_err_val["status"], "idle");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("flow.yaml")).expect("read flow"),
+            on_disk
+        );
+
+        server.shutdown();
+    }
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn studio_batch_run_streams_ws_progress_redacts_pii_and_resumes_checkpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock api server");
+        let api_port = listener.local_addr().expect("api addr").port();
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop_api = Arc::new(AtomicBool::new(false));
+        let fail_u2 = Arc::new(AtomicBool::new(true));
+
+        let stop_bg = Arc::clone(&stop_api);
+        let fail_u2_bg = Arc::clone(&fail_u2);
+        let api_thread = thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let target = req.lines().next().unwrap_or("");
+                        let (status, json_body) = if target.contains("/register/u2")
+                            && fail_u2_bg.load(Ordering::SeqCst)
+                        {
+                            ("500 Internal Server Error", r#"{"ok":false}"#.to_string())
+                        } else if target.contains("/register/u1") {
+                            ("200 OK", r#"{"ok":true,"receipt":"REC-U1"}"#.to_string())
+                        } else if target.contains("/register/u2") {
+                            ("200 OK", r#"{"ok":true,"receipt":"REC-U2"}"#.to_string())
+                        } else {
+                            ("200 OK", r#"{"ok":true,"receipt":"REC-U3"}"#.to_string())
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+                            json_body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(Shutdown::Write);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = TempDir::new("studio-batch-resume");
+        let flow_yaml = format!(
+            r##"name: Batch HTTP Register
+vars:
+  id: ""
+  email: ""
+  password: ""
+steps:
+  - http.request:
+      method: GET
+      url: "http://127.0.0.1:{api_port}/register/${{id}}"
+    save:
+      receipt_id: $.body.receipt
+    expect:
+      - path: $.status
+        equals: 200
+"##
+        );
+        let csv = concat!(
+            "id,email,password\n",
+            "u1,alice_pii_secret@example.com,pw_secret_alpha_1\n",
+            "u2,bob_pii_secret@example.com,pw_secret_beta_2\n",
+            "u3,carol_pii_secret@example.com,pw_secret_gamma_3\n",
+        );
+        std::fs::write(dir.path().join("batch.yaml"), &flow_yaml).expect("write batch yaml");
+        std::fs::write(dir.path().join("users.csv"), csv).expect("write users csv");
+
+        let mut server = StudioServer::start(
+            StudioConfig {
+                workspace: dir.path().to_path_buf(),
+                initial_file: Some("batch.yaml".into()),
+                port: 0,
+                ..StudioConfig::default()
+            },
+            full_registry(),
+        )
+        .expect("start studio server");
+        let addr = server.addr();
+        let auth = format!("Bearer {}", server.token());
+
+        // Security & validation guards on `/api/run/start` and `/api/run/checkpoint`.
+        let (st, _, _) = send_http(
+            addr,
+            "POST",
+            "/api/run/start",
+            &[("Authorization", &auth)],
+            Some(&json!({ "path": "batch.yaml", "data_path": "../escape.csv" }).to_string()),
+        );
+        assert_eq!(st, 403);
+        let (st, _, _) = send_http(
+            addr,
+            "POST",
+            "/api/run/start",
+            &[("Authorization", &auth)],
+            Some(&json!({ "path": "batch.yaml", "resume": true }).to_string()),
+        );
+        assert_eq!(st, 400);
+        let (st, _, _) = send_http(
+            addr,
+            "GET",
+            "/api/run/checkpoint?path=..%2Fescape.jsonl",
+            &[("Authorization", &auth)],
+            None,
+        );
+        assert_eq!(st, 403);
+
+        // Connect authenticated WebSocket to observe live `run.progress` & `run.finished` events.
+        let mut ws_req = server.ws_url().into_client_request().expect("build ws req");
+        ws_req
+            .headers_mut()
+            .insert("Origin", format!("http://{addr}").parse().expect("origin"));
+        let (mut ws, _) = tungstenite::connect(ws_req).expect("connect studio ws");
+        ws.send(Message::Text(
+            json!({ "type": "auth", "token": server.token() })
+                .to_string()
+                .into(),
+        ))
+        .expect("send ws auth");
+        let ready = ws.read().expect("read ws ready");
+        assert!(ready.to_text().unwrap_or("").contains("\"ready\""));
+
+        // 1. First batch run: u1 & u3 pass, u2 fails (500).
+        let start_req = json!({
+            "path": "batch.yaml",
+            "data_path": "users.csv",
+            "checkpoint_path": "batch.checkpoint.jsonl",
+            "resume": false,
+            "row_key": "email",
+            "export_vars": ["receipt_id"],
+            "jobs": 1,
+            "retries": 0
+        })
+        .to_string();
+        let (st, _, body) = send_http(
+            addr,
+            "POST",
+            "/api/run/start",
+            &[("Authorization", &auth)],
+            Some(&start_req),
+        );
+        assert_eq!(st, 200, "first batch start failed: {body}");
+        let start_val: Value = serde_json::from_str(&body).expect("parse start");
+        assert_eq!(start_val["total_rows"], 3);
+        assert_eq!(start_val["scheduled_rows"], 3);
+        let run1_id = start_val["run_id"]
+            .as_u64()
+            .expect("POST /api/run/start must return numeric run_id");
+        assert!(run1_id >= 1);
+
+        let mut saw_progress = false;
+        let mut finished_msg: Option<Value> = None;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            let msg = ws.read().expect("read ws event");
+            let txt = msg.to_text().unwrap_or("");
+            assert!(
+                !txt.contains("alice_pii_secret")
+                    && !txt.contains("bob_pii_secret")
+                    && !txt.contains("pw_secret_"),
+                "PII secret leaked in WS frame: {txt}"
+            );
+            let parsed: Value = serde_json::from_str(txt).expect("parse ws json");
+            if parsed["type"] == "run.progress" {
+                assert_eq!(parsed["run_id"].as_u64(), Some(run1_id));
+                saw_progress = true;
+            } else if parsed["type"] == "run.finished" {
+                assert_eq!(parsed["run_id"].as_u64(), Some(run1_id));
+                finished_msg = Some(parsed);
+                break;
+            }
+        }
+        assert!(saw_progress, "expected live run.progress WS frames");
+        let fin = finished_msg.expect("expected run.finished WS frame");
+        assert_eq!(fin["passed"], 2);
+        assert_eq!(fin["failed"], 1);
+        assert_eq!(fin["skipped_resumed"], 0);
+        assert!(
+            fin["latest_trace_dir"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "expected failure bundle path in run.finished: {fin}"
+        );
+
+        // Verify checkpoint file redacts PII and `GET /api/run/checkpoint` summarizes counts accurately.
+        let ckpt_disk =
+            std::fs::read_to_string(dir.path().join("batch.checkpoint.jsonl")).expect("read ckpt");
+        assert!(
+            !ckpt_disk.contains("alice_pii_secret")
+                && !ckpt_disk.contains("bob_pii_secret")
+                && !ckpt_disk.contains("pw_secret_"),
+            "PII leaked into checkpoint file:\n{ckpt_disk}"
+        );
+        let (st, _, ckpt_body) = send_http(
+            addr,
+            "GET",
+            "/api/run/checkpoint?path=batch.checkpoint.jsonl",
+            &[("Authorization", &auth)],
+            None,
+        );
+        assert_eq!(st, 200, "GET checkpoint failed: {ckpt_body}");
+        let ckpt: Value = serde_json::from_str(&ckpt_body).expect("parse checkpoint");
+        assert_eq!(ckpt["exists"], true);
+        assert_eq!(ckpt["counts"]["total"], 3);
+        assert_eq!(ckpt["counts"]["passed"], 2);
+        assert_eq!(ckpt["counts"]["failed"], 1);
+
+        // 2. Fix u2 on mock server and trigger one-click `--resume`: skips 2 passed rows, runs only u2!
+        fail_u2.store(false, Ordering::SeqCst);
+        let resume_req = json!({
+            "path": "batch.yaml",
+            "data_path": "users.csv",
+            "checkpoint_path": "batch.checkpoint.jsonl",
+            "resume": true,
+            "row_key": "email",
+            "export_vars": ["receipt_id"],
+            "jobs": 1
+        })
+        .to_string();
+        let (st, _, body) = send_http(
+            addr,
+            "POST",
+            "/api/run/start",
+            &[("Authorization", &auth)],
+            Some(&resume_req),
+        );
+        assert_eq!(st, 200, "resume batch start failed: {body}");
+        let res_start: Value = serde_json::from_str(&body).expect("parse resume start");
+        assert_eq!(res_start["skipped_resumed"], 2);
+        assert_eq!(res_start["scheduled_rows"], 1);
+        let run2_id = res_start["run_id"]
+            .as_u64()
+            .expect("resume run must return run_id");
+        assert!(run2_id > run1_id);
+
+        let mut resumed_fin: Option<Value> = None;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            let msg = ws.read().expect("read ws resume event");
+            let parsed: Value =
+                serde_json::from_str(msg.to_text().unwrap_or("")).expect("parse ws json");
+            if parsed["type"] == "run.finished" {
+                assert_eq!(parsed["run_id"].as_u64(), Some(run2_id));
+                resumed_fin = Some(parsed);
+                break;
+            }
+        }
+        let fin2 = resumed_fin.expect("expected resumed run.finished");
+        assert_eq!(fin2["passed"], 1);
+        assert_eq!(fin2["failed"], 0);
+        assert_eq!(fin2["skipped_resumed"], 2);
+
+        let (st, _, ckpt_body2) = send_http(
+            addr,
+            "GET",
+            "/api/run/checkpoint?path=batch.checkpoint.jsonl",
+            &[("Authorization", &auth)],
+            None,
+        );
+        assert_eq!(st, 200);
+        let ckpt2: Value = serde_json::from_str(&ckpt_body2).expect("parse ckpt2");
+        assert_eq!(ckpt2["counts"]["total"], 3);
+        assert_eq!(ckpt2["counts"]["passed"], 3);
+        assert_eq!(ckpt2["counts"]["failed"], 0);
+
+        // 3. Resuming again when all rows already passed completes immediately with 0 scheduled rows.
+        let (st, _, body3) = send_http(
+            addr,
+            "POST",
+            "/api/run/start",
+            &[("Authorization", &auth)],
+            Some(&resume_req),
+        );
+        assert_eq!(st, 200);
+        let fin3: Value = serde_json::from_str(&body3).expect("parse already-done resume");
+        assert_eq!(fin3["status"], "completed");
+        assert_eq!(fin3["skipped_resumed"], 3);
+        assert_eq!(fin3["scheduled_rows"], 0);
+        assert!(fin3["run_id"].as_u64().is_some_and(|id| id > run2_id));
+
+        let _ = ws.close(None);
+        server.shutdown();
+        stop_api.store(true, Ordering::SeqCst);
+        let _ = api_thread.join();
+    }
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn studio_batch_run_supports_cooperative_stop_without_hanging() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow mock server");
+        let api_port = listener.local_addr().expect("slow addr").port();
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop_api = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_api);
+        let api_thread = thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf);
+                        thread::sleep(Duration::from_millis(220));
+                        let body = r#"{"ok":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = TempDir::new("studio-batch-stop");
+        let flow_yaml = format!(
+            r##"name: Slow Batch
+vars:
+  id: ""
+steps:
+  - http.request:
+      method: GET
+      url: "http://127.0.0.1:{api_port}/slow/${{id}}"
+    expect:
+      - path: $.status
+        equals: 200
+"##
+        );
+        let csv = "id\n1\n2\n3\n4\n5\n6\n";
+        std::fs::write(dir.path().join("slow.yaml"), &flow_yaml).expect("write slow yaml");
+        std::fs::write(dir.path().join("rows.csv"), csv).expect("write rows csv");
+
+        let mut server = StudioServer::start(
+            StudioConfig {
+                workspace: dir.path().to_path_buf(),
+                initial_file: Some("slow.yaml".into()),
+                port: 0,
+                ..StudioConfig::default()
+            },
+            full_registry(),
+        )
+        .expect("start studio server");
+        let addr = server.addr();
+        let auth = format!("Bearer {}", server.token());
+
+        // Stopping when idle returns 409 Conflict.
+        let (st, _, _) = send_http(
+            addr,
+            "POST",
+            "/api/run/stop",
+            &[("Authorization", &auth)],
+            Some("{}"),
+        );
+        assert_eq!(st, 409);
+
+        let mut ws_req = server.ws_url().into_client_request().expect("build ws req");
+        ws_req
+            .headers_mut()
+            .insert("Origin", format!("http://{addr}").parse().expect("origin"));
+        let (mut ws, _) = tungstenite::connect(ws_req).expect("connect ws");
+        ws.send(Message::Text(
+            json!({ "type": "auth", "token": server.token() })
+                .to_string()
+                .into(),
+        ))
+        .expect("auth ws");
+        let _ = ws.read().expect("ready");
+
+        let (st, _, body) = send_http(
+            addr,
+            "POST",
+            "/api/run/start",
+            &[("Authorization", &auth)],
+            Some(
+                &json!({
+                    "path": "slow.yaml",
+                    "data_path": "rows.csv",
+                    "checkpoint_path": "slow.checkpoint.jsonl",
+                    "jobs": 1
+                })
+                .to_string(),
+            ),
+        );
+        assert_eq!(st, 200, "slow batch start failed: {body}");
+
+        // Wait for first case to start, verify N1 (busy 409 leaves no checkpoint file), then stop!
+        let mut stopped_sent = false;
+        let mut fin_msg: Option<Value> = None;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            let msg = ws.read().expect("read ws");
+            let parsed: Value =
+                serde_json::from_str(msg.to_text().unwrap_or("")).expect("parse ws");
+            if !stopped_sent && parsed["type"] == "run.progress" {
+                let (busy_st, _, _) = send_http(
+                    addr,
+                    "POST",
+                    "/api/run/start",
+                    &[("Authorization", &auth)],
+                    Some(
+                        &json!({
+                            "path": "slow.yaml",
+                            "data_path": "rows.csv",
+                            "checkpoint_path": "busy_rejected.checkpoint.jsonl",
+                            "jobs": 1
+                        })
+                        .to_string(),
+                    ),
+                );
+                assert_eq!(busy_st, 409, "concurrent batch run must return 409");
+                assert!(
+                    !dir.path().join("busy_rejected.checkpoint.jsonl").exists(),
+                    "409 rejected batch start must not create checkpoint file on disk"
+                );
+
+                let (st, _, _) = send_http(
+                    addr,
+                    "POST",
+                    "/api/run/stop",
+                    &[("Authorization", &auth)],
+                    Some("{}"),
+                );
+                assert_eq!(st, 200);
+                stopped_sent = true;
+            } else if parsed["type"] == "run.finished" {
+                fin_msg = Some(parsed);
+                break;
+            }
+        }
+        assert!(stopped_sent, "expected to send /api/run/stop during run");
+        let fin = fin_msg.expect("expected run.finished after cooperative stop");
+        assert_eq!(fin["interrupted"], true);
+        assert!(
+            fin["completed"].as_u64().unwrap_or(99) < 6,
+            "expected cooperative stop before all 6 rows finished: {fin}"
+        );
+
+        let (st, _, state_body) =
+            send_http(addr, "GET", "/api/state", &[("Authorization", &auth)], None);
+        assert_eq!(st, 200);
+        let st_json: Value = serde_json::from_str(&state_body).expect("parse state");
+        assert_eq!(st_json["status"], "idle");
+
+        let _ = ws.close(None);
+        server.shutdown();
+        stop_api.store(true, Ordering::SeqCst);
+        let _ = api_thread.join();
+    }
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn studio_fast_batch_run_ui_never_wedges_and_preserves_results() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fast mock server");
+        let api_port = listener.local_addr().expect("fast addr").port();
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop_api = Arc::new(AtomicBool::new(false));
+        let api_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop_bg = Arc::clone(&stop_api);
+        let hits_bg = Arc::clone(&api_hits);
+        let api_thread = thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf);
+                        let body = r#"{"ok":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = TempDir::new("studio-fast-batch-ui");
+        let flow_yaml = format!(
+            r##"name: Fast Row
+vars:
+  id: ""
+steps:
+  - http.request:
+      method: GET
+      url: "http://127.0.0.1:{api_port}/fast/${{id}}"
+    expect:
+      - path: $.status
+        equals: 200
+"##
+        );
+        std::fs::write(dir.path().join("fast.yaml"), &flow_yaml).expect("write fast yaml");
+        std::fs::write(dir.path().join("one.csv"), "id\n1\n").expect("write one csv");
+
+        let mut server = StudioServer::start(
+            StudioConfig {
+                workspace: dir.path().to_path_buf(),
+                initial_file: Some("fast.yaml".into()),
+                port: 0,
+                ..StudioConfig::default()
+            },
+            full_registry(),
+        )
+        .expect("start studio server");
+        let ui_url = server.ui_url();
+
+        // Run real Studio UI in headless Chrome: execute a fast 1-row batch run TWICE back-to-back
+        // and verify status returns to "就绪" with preserved row results (F1 regression guard).
+        let smoke_yaml = format!(
+            r##"name: Studio Fast Batch UI Regression
+steps:
+  - browser.open:
+      url: "{ui_url}"
+      headless: true
+  - browser.read:
+      css: "#capBadge"
+    retry:
+      timeout_ms: 8000
+      interval_ms: 150
+      until:
+        - path: $.text
+          contains: "浏览器录制：已就绪"
+  - browser.click:
+      css: "#stepsNav button[data-tab='run']"
+  - browser.type:
+      css: "#runDataPath"
+      value: "one.csv"
+  - browser.click:
+      css: "#startBatchBtn"
+  - browser.read:
+      css: "#runRowsTableWrap"
+    retry:
+      timeout_ms: 8000
+      interval_ms: 150
+      until:
+        - path: $.text
+          contains: "Fast Row"
+  - browser.read:
+      css: "#statusText"
+    retry:
+      timeout_ms: 4000
+      interval_ms: 100
+      until:
+        - path: $.text
+          equals: "就绪"
+  - browser.click:
+      css: "#startBatchBtn"
+  - browser.read:
+      css: "#runActiveLabel"
+    retry:
+      timeout_ms: 8000
+      interval_ms: 150
+      until:
+        - path: $.text
+          contains: "已完成"
+  - browser.read:
+      css: "#statusText"
+    expect:
+      - path: $.text
+        equals: "就绪"
+  - browser.read:
+      css: "#runRowsTableWrap"
+    expect:
+      - path: $.text
+        contains: "Fast Row"
+"##
+        );
+        let parsed = case::parse(&smoke_yaml).expect("parse fast batch ui smoke");
+        let loaded = LoadedCase::new(dir.path().join("fast-batch-ui.yaml"), parsed);
+        let reg = full_registry();
+        let bus = EventBus::new();
+        let filters = Filters::default();
+        let mut secrets = Secrets::new();
+        let outcome = runner::run(
+            std::slice::from_ref(&loaded),
+            &reg,
+            &bus,
+            None,
+            &filters,
+            &mut secrets,
+            1,
+        );
+
+        server.shutdown();
+        stop_api.store(true, Ordering::SeqCst);
+        let _ = api_thread.join();
+
+        match outcome {
+            RunOutcome::Completed(report) => {
+                let summary = report.summary();
+                if summary.cases_passed == 0 {
+                    let debug_report = format!("{report:#?}");
+                    let chrome_missing = (debug_report.contains("Chrome")
+                        || debug_report.contains("Chromium")
+                        || debug_report.contains("could not find a browser"))
+                        && std::env::var("DA_TEST_BROWSER").as_deref() != Ok("1");
+                    if !chrome_missing {
+                        panic!("studio fast batch UI regression failed:\n{debug_report}");
+                    }
+                } else {
+                    assert!(
+                        api_hits.load(Ordering::SeqCst) >= 2,
+                        "expected two back-to-back batch runs to execute without wedging UI"
+                    );
+                }
+            }
+            other => panic!("unexpected studio fast batch UI outcome: {other:?}"),
         }
     }
 }
