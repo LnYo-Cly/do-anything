@@ -64,6 +64,9 @@ pub struct BrowserRecordOptions {
     pub timeout_ms: Option<u64>,
     pub keep_open: bool,
     pub quiet: bool,
+    /// Explicitly show or hide the in-browser Closed Shadow DOM recording HUD.
+    /// `None` enables the HUD automatically in headed mode and hides it in headless mode.
+    pub show_hud: Option<bool>,
 }
 
 impl Default for BrowserRecordOptions {
@@ -83,13 +86,56 @@ impl Default for BrowserRecordOptions {
             timeout_ms: None,
             keep_open: false,
             quiet: false,
+            show_hud: None,
         }
     }
+}
+
+/// Real-time recording update streamed to external consumers (such as `da studio`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "event_type", rename_all = "snake_case")]
+pub enum LiveRecordUpdate {
+    State {
+        status: String,
+        paused: bool,
+        step_count: usize,
+        captured_requests: usize,
+    },
+    Step {
+        index: usize,
+        context: String,
+        summary: String,
+        step_count: usize,
+        captured_requests: usize,
+    },
+}
+
+/// External lifecycle controls and streaming observer for [`record_browser_controlled`].
+pub struct BrowserRecordControl {
+    pub stop_flag: Arc<AtomicBool>,
+    pub paused_flag: Arc<AtomicBool>,
+    pub on_update: Option<Arc<dyn Fn(LiveRecordUpdate) + Send + Sync>>,
+    /// Disable reading terminal stdin (Studio controls lifecycle via `stop_flag` and HUD).
+    pub disable_stdin_stop: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HudControlAction {
+    Pause,
+    Resume,
+    Stop,
+}
+
+enum ParsedJsMessage {
+    Interaction(Box<RecordedEvent>, Option<f64>),
+    Control(HudControlAction),
 }
 
 #[derive(Debug, Deserialize)]
 struct JsRecordedMessage {
     kind: String,
+    #[serde(default)]
+    action: Option<String>,
     #[serde(default)]
     locator: RecordedLocator,
     #[serde(default)]
@@ -342,6 +388,55 @@ const RECORDER_JS: &str = r#"(function () {
     } catch (e) {}
   };
 
+  var hudCfg = window.__da_record_hud_cfg || { enabled: false, label: '', incognito: false, paused: false };
+  window.__da_record_paused = Boolean(hudCfg.paused);
+
+  var hudHost = null;
+  var hudStatusDot = null;
+  var hudStatusText = null;
+  var hudPauseBtn = null;
+  var hudExtractBtn = null;
+
+  var isHudEvent = function (ev) {
+    if (!hudHost || !ev) return false;
+    if (ev.target === hudHost) return true;
+    if (typeof ev.composedPath === 'function') {
+      var path = ev.composedPath();
+      if (path && path.indexOf(hudHost) !== -1) return true;
+    }
+    return false;
+  };
+
+  var emitControl = function (action) {
+    try {
+      if (typeof window.__da_record === 'function') {
+        window.__da_record(JSON.stringify({ kind: 'control', action: action, ts: Date.now() }));
+      }
+    } catch (e) {}
+  };
+
+  var refreshHudUi = function () {
+    var paused = Boolean(window.__da_record_paused);
+    if (hudStatusDot) {
+      hudStatusDot.style.background = paused ? '#f59e0b' : '#ef4444';
+    }
+    if (hudStatusText) {
+      var ctxLabel = hudCfg.label ? (' · ' + hudCfg.label + (hudCfg.incognito ? ' (隐私)' : '')) : '';
+      hudStatusText.textContent = (paused ? '已暂停' : '录制中') + ctxLabel;
+    }
+    if (hudPauseBtn) {
+      hudPauseBtn.textContent = paused ? '继续' : '暂停';
+    }
+    if (hudExtractBtn) {
+      hudExtractBtn.style.background = pickerActive ? '#2563eb' : 'rgba(255,255,255,0.12)';
+    }
+  };
+
+  window.__da_record_set_paused = function (paused) {
+    window.__da_record_paused = Boolean(paused);
+    refreshHudUi();
+  };
+
   var pickerActive = false;
   var pickerBadge = null;
   var pickerBox = null;
@@ -351,6 +446,7 @@ const RECORDER_JS: &str = r#"(function () {
     if (pickerBox && pickerBox.parentNode) pickerBox.parentNode.removeChild(pickerBox);
     pickerBadge = null;
     pickerBox = null;
+    refreshHudUi();
   };
   var showPickerOverlay = function () {
     pickerActive = true;
@@ -360,7 +456,7 @@ const RECORDER_JS: &str = r#"(function () {
       pickerBadge = document.createElement('div');
       pickerBadge.id = '__da_record_picker_badge';
       pickerBadge.textContent = 'DA Extract: click element to save (Esc / Alt+Shift+E to cancel)';
-      pickerBadge.style.cssText = 'position:fixed;top:8px;right:8px;z-index:2147483647;background:#1d4ed8;color:#fff;font:12px/1.4 sans-serif;padding:6px 10px;border-radius:6px;pointer-events:none;box-shadow:0 2px 8px rgba(0,0,0,0.25);';
+      pickerBadge.style.cssText = 'position:fixed;bottom:14px;right:14px;z-index:2147483647;background:#1d4ed8;color:#fff;font:12px/1.4 sans-serif;padding:6px 10px;border-radius:6px;pointer-events:none;box-shadow:0 2px 8px rgba(0,0,0,0.25);';
       root.appendChild(pickerBadge);
     }
     if (!pickerBox) {
@@ -369,12 +465,143 @@ const RECORDER_JS: &str = r#"(function () {
       pickerBox.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;z-index:2147483646;border:2px solid #2563eb;background:rgba(37,99,235,0.12);pointer-events:none;display:none;box-sizing:border-box;';
       root.appendChild(pickerBox);
     }
+    refreshHudUi();
   };
 
+  var triggerCaptureUrl = function () {
+    if (pickerActive) clearPickerOverlay();
+    var href = String(window.location && window.location.href ? window.location.href : '');
+    emit({
+      kind: 'read',
+      var_name: 'page_url',
+      field: 'url',
+      value: href || null,
+      value_hash: fingerprintValue(href),
+      sensitive: false
+    });
+  };
+
+  var mountHud = function () {
+    if (!hudCfg || !hudCfg.enabled) return;
+    if (hudHost && hudHost.parentNode) return;
+    var container = document.documentElement || document.body;
+    if (!container) return;
+    hudHost = document.createElement('div');
+    hudHost.id = '__da_record_hud_host';
+    hudHost.setAttribute('data-da-hud', '1');
+    hudHost.style.cssText = 'position:fixed;top:12px;right:12px;z-index:2147483647;pointer-events:auto;';
+    var shadow = hudHost.attachShadow({ mode: 'closed' });
+    var style = document.createElement('style');
+    style.textContent = [
+      ':host{all:initial;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;}',
+      '.bar{display:flex;align-items:center;gap:6px;padding:6px 10px;border-radius:999px;background:rgba(15,23,42,0.92);color:#f8fafc;box-shadow:0 6px 20px rgba(0,0,0,0.32);border:1px solid rgba(255,255,255,0.14);font-size:12px;line-height:1;user-select:none;backdrop-filter:blur(6px);white-space:nowrap;}',
+      '.drag{display:flex;align-items:center;gap:6px;cursor:grab;padding-right:4px;}',
+      '.drag:active{cursor:grabbing;}',
+      '.dot{width:8px;height:8px;border-radius:50%;background:#ef4444;display:inline-block;flex:0 0 auto;}',
+      '.lbl{font-weight:600;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+      'button{appearance:none;border:none;border-radius:999px;padding:5px 9px;font-size:11px;font-weight:600;cursor:pointer;color:#f8fafc;background:rgba(255,255,255,0.12);transition:background 0.12s;white-space:nowrap;}',
+      'button:hover{background:rgba(255,255,255,0.24);}',
+      'button.stop{background:#dc2626;}',
+      'button.stop:hover{background:#b91c1c;}'
+    ].join('');
+    var bar = document.createElement('div');
+    bar.className = 'bar';
+    var drag = document.createElement('div');
+    drag.className = 'drag';
+    drag.title = '拖动悬浮条';
+    hudStatusDot = document.createElement('span');
+    hudStatusDot.className = 'dot';
+    hudStatusText = document.createElement('span');
+    hudStatusText.className = 'lbl';
+    drag.appendChild(hudStatusDot);
+    drag.appendChild(hudStatusText);
+
+    hudExtractBtn = document.createElement('button');
+    hudExtractBtn.type = 'button';
+    hudExtractBtn.textContent = '取文本';
+    hudExtractBtn.title = '点击后选择页面元素保存为变量 (Alt+Shift+E)';
+    hudExtractBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (pickerActive) clearPickerOverlay(); else showPickerOverlay();
+    });
+
+    var urlBtn = document.createElement('button');
+    urlBtn.type = 'button';
+    urlBtn.textContent = '取网址';
+    urlBtn.title = '保存当前页面 URL 为变量 (Alt+Shift+U)';
+    urlBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (!window.__da_record_paused) triggerCaptureUrl();
+    });
+
+    hudPauseBtn = document.createElement('button');
+    hudPauseBtn.type = 'button';
+    hudPauseBtn.title = '暂停或继续录制';
+    hudPauseBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      var next = !window.__da_record_paused;
+      window.__da_record_paused = next;
+      refreshHudUi();
+      emitControl(next ? 'pause' : 'resume');
+    });
+
+    var stopBtn = document.createElement('button');
+    stopBtn.type = 'button';
+    stopBtn.className = 'stop';
+    stopBtn.textContent = '结束';
+    stopBtn.title = '停止录制并生成流程';
+    stopBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      emitControl('stop');
+    });
+
+    var dragging = false;
+    var offsetX = 0;
+    var offsetY = 0;
+    drag.addEventListener('mousedown', function (ev) {
+      dragging = true;
+      var rect = hudHost.getBoundingClientRect();
+      offsetX = ev.clientX - rect.left;
+      offsetY = ev.clientY - rect.top;
+      ev.preventDefault();
+      ev.stopPropagation();
+    });
+    window.addEventListener('mousemove', function (ev) {
+      if (!dragging || !hudHost) return;
+      hudHost.style.right = 'auto';
+      hudHost.style.left = Math.max(4, ev.clientX - offsetX) + 'px';
+      hudHost.style.top = Math.max(4, ev.clientY - offsetY) + 'px';
+    }, true);
+    window.addEventListener('mouseup', function () {
+      dragging = false;
+    }, true);
+
+    bar.appendChild(drag);
+    bar.appendChild(hudExtractBtn);
+    bar.appendChild(urlBtn);
+    bar.appendChild(hudPauseBtn);
+    bar.appendChild(stopBtn);
+    shadow.appendChild(style);
+    shadow.appendChild(bar);
+    container.appendChild(hudHost);
+    refreshHudUi();
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', mountHud, { once: true });
+  } else {
+    mountHud();
+  }
+
   document.addEventListener('mousemove', function (ev) {
+    if (isHudEvent(ev)) return;
     if (!pickerActive || !pickerBox) return;
     var el = nearestElement(ev.target);
-    if (!el || el === pickerBadge || el === pickerBox) return;
+    if (!el || el === pickerBadge || el === pickerBox || el === hudHost) return;
     var rect = el.getBoundingClientRect();
     pickerBox.style.display = 'block';
     pickerBox.style.left = rect.left + 'px';
@@ -384,6 +611,7 @@ const RECORDER_JS: &str = r#"(function () {
   }, true);
 
   document.addEventListener('click', function (ev) {
+    if (isHudEvent(ev)) return;
     if (!ev.isTrusted) return;
     if (pickerActive) {
       ev.preventDefault();
@@ -391,7 +619,7 @@ const RECORDER_JS: &str = r#"(function () {
       if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
       var target = nearestElement(ev.target);
       clearPickerOverlay();
-      if (!target) return;
+      if (!target || target === hudHost) return;
       var sens = isSensitiveElement(target);
       var rawVal = readableValueOf(target);
       emit({
@@ -405,8 +633,9 @@ const RECORDER_JS: &str = r#"(function () {
       });
       return;
     }
+    if (window.__da_record_paused) return;
     var el = nearestInteractive(ev.target);
-    if (!el) return;
+    if (!el || el === hudHost) return;
     var tag = el.tagName ? el.tagName.toLowerCase() : '';
     var ty = tag === 'input' ? String(el.type || 'text').toLowerCase() : null;
     emit({
@@ -418,6 +647,7 @@ const RECORDER_JS: &str = r#"(function () {
   }, true);
 
   document.addEventListener('input', function (ev) {
+    if (isHudEvent(ev) || window.__da_record_paused) return;
     if (!ev.isTrusted) return;
     var el = ev.target;
     if (!el || el.nodeType !== 1) return;
@@ -442,6 +672,7 @@ const RECORDER_JS: &str = r#"(function () {
   }, true);
 
   document.addEventListener('change', function (ev) {
+    if (isHudEvent(ev) || window.__da_record_paused) return;
     if (!ev.isTrusted) return;
     var el = ev.target;
     if (!el || el.nodeType !== 1) return;
@@ -458,6 +689,7 @@ const RECORDER_JS: &str = r#"(function () {
   }, true);
 
   document.addEventListener('copy', function (ev) {
+    if (isHudEvent(ev) || window.__da_record_paused) return;
     if (!ev.isTrusted) return;
     var sourceEl = null;
     var copied = '';
@@ -500,6 +732,7 @@ const RECORDER_JS: &str = r#"(function () {
   }, true);
 
   document.addEventListener('keydown', function (ev) {
+    if (isHudEvent(ev)) return;
     if (!ev.isTrusted) return;
     var keyLower = String(ev.key || '').toLowerCase();
     if (ev.altKey && ev.shiftKey && (ev.code === 'KeyE' || keyLower === 'e')) {
@@ -515,16 +748,7 @@ const RECORDER_JS: &str = r#"(function () {
     if (ev.altKey && ev.shiftKey && (ev.code === 'KeyU' || keyLower === 'u')) {
       ev.preventDefault();
       ev.stopPropagation();
-      if (pickerActive) clearPickerOverlay();
-      var href = String(window.location && window.location.href ? window.location.href : '');
-      emit({
-        kind: 'read',
-        var_name: 'page_url',
-        field: 'url',
-        value: href || null,
-        value_hash: fingerprintValue(href),
-        sensitive: false
-      });
+      if (!window.__da_record_paused) triggerCaptureUrl();
       return;
     }
     if (pickerActive && ev.key === 'Escape') {
@@ -533,6 +757,7 @@ const RECORDER_JS: &str = r#"(function () {
       clearPickerOverlay();
       return;
     }
+    if (window.__da_record_paused) return;
     if (ev.key === 'Enter' || ev.key === 'Escape') {
       var tag = ev.target && ev.target.tagName ? ev.target.tagName.toLowerCase() : '';
       if (ev.key === 'Enter' && (tag === 'button' || tag === 'a')) return;
@@ -540,6 +765,16 @@ const RECORDER_JS: &str = r#"(function () {
     }
   }, true);
 })();"#;
+
+fn build_recorder_script(ctx_name: &str, incognito: bool, show_hud: bool, paused: bool) -> String {
+    let cfg = json!({
+        "enabled": show_hud,
+        "label": ctx_name,
+        "incognito": incognito,
+        "paused": paused,
+    });
+    format!("window.__da_record_hud_cfg = {cfg};\n{RECORDER_JS}")
+}
 
 /// One sanitized network request/response entry written to `--capture-network`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -896,6 +1131,7 @@ fn now_epoch_ms_f64() -> f64 {
 struct RecordedTab {
     target_id: String,
     session_id: String,
+    new_doc_script_id: Option<String>,
     url: String,
     title: String,
     last_nav_url: String,
@@ -922,6 +1158,8 @@ impl RecordedContext {
         spec: ContextRecordSpec,
         options: &BrowserRecordOptions,
         enable_network: bool,
+        show_hud: bool,
+        initially_paused: bool,
     ) -> Result<Self, String> {
         let launch_deadline = Deadline::after(resolve_launch_timeout());
         let mut launched: Option<Box<Launched>> = None;
@@ -943,7 +1181,15 @@ impl RecordedContext {
             url
         };
 
-        match Self::attach_initial(spec, &ws_url, launched.take(), enable_network) {
+        let recorder_script =
+            build_recorder_script(&spec.name, spec.incognito, show_hud, initially_paused);
+        match Self::attach_initial(
+            spec,
+            &ws_url,
+            launched.take(),
+            enable_network,
+            recorder_script,
+        ) {
             Ok(ctx) => Ok(ctx),
             Err((err, leftover_browser)) => {
                 if let Some(browser) = leftover_browser {
@@ -959,6 +1205,7 @@ impl RecordedContext {
         ws_url: &str,
         launched: Option<Box<Launched>>,
         enable_network: bool,
+        recorder_script: String,
     ) -> Result<Self, (String, Option<Box<Launched>>)> {
         let setup_deadline = Deadline::after(Duration::from_secs(15));
         let mut conn = match Connection::connect(ws_url, setup_deadline) {
@@ -1042,14 +1289,19 @@ impl RecordedContext {
             }
         };
 
-        let session_id =
-            match attach_recorder_tab(&mut conn, &target_id, enable_network, setup_deadline) {
-                Ok(sid) => sid,
-                Err(err) => {
-                    cleanup_failed_open(&mut conn, Some(&target_id), browser_context_id.as_deref());
-                    return Err((err, launched));
-                }
-            };
+        let (session_id, new_doc_script_id) = match attach_recorder_tab(
+            &mut conn,
+            &target_id,
+            enable_network,
+            &recorder_script,
+            setup_deadline,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                cleanup_failed_open(&mut conn, Some(&target_id), browser_context_id.as_deref());
+                return Err((err, launched));
+            }
+        };
 
         let _ = conn.call(
             "Target.setDiscoverTargets",
@@ -1070,7 +1322,7 @@ impl RecordedContext {
 
         let _ = conn.call(
             "Runtime.evaluate",
-            json!({ "expression": RECORDER_JS }),
+            json!({ "expression": recorder_script }),
             Some(&session_id),
             setup_deadline,
         );
@@ -1078,6 +1330,7 @@ impl RecordedContext {
         let initial_tab = RecordedTab {
             target_id: target_id.clone(),
             session_id,
+            new_doc_script_id,
             url: spec.url.clone(),
             title: String::new(),
             last_nav_url: spec.url.clone(),
@@ -1173,8 +1426,9 @@ fn attach_recorder_tab(
     conn: &mut Connection,
     target_id: &str,
     enable_network: bool,
+    recorder_script: &str,
     deadline: Deadline,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
     let attached = conn
         .call(
             "Target.attachToTarget",
@@ -1204,14 +1458,19 @@ fn attach_recorder_tab(
         deadline,
     )
     .map_err(|err| format!("Runtime.addBinding failed: {err}"))?;
-    conn.call(
-        "Page.addScriptToEvaluateOnNewDocument",
-        json!({ "source": RECORDER_JS }),
-        Some(&session_id),
-        deadline,
-    )
-    .map_err(|err| format!("Page.addScriptToEvaluateOnNewDocument failed: {err}"))?;
-    Ok(session_id)
+    let added = conn
+        .call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": recorder_script }),
+            Some(&session_id),
+            deadline,
+        )
+        .map_err(|err| format!("Page.addScriptToEvaluateOnNewDocument failed: {err}"))?;
+    let script_id = added
+        .get("identifier")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Ok((session_id, script_id))
 }
 
 /// Coordinates all live browser contexts and owned tabs during a `da record` run.
@@ -1220,6 +1479,7 @@ struct RecordedTargetRegistry {
     multi_context: bool,
     active_context: Option<String>,
     keep_open: bool,
+    show_hud: bool,
 }
 
 impl RecordedTargetRegistry {
@@ -1228,15 +1488,18 @@ impl RecordedTargetRegistry {
         multi_context: bool,
         options: &BrowserRecordOptions,
         enable_network: bool,
+        show_hud: bool,
+        initially_paused: bool,
     ) -> Result<Self, String> {
         let mut registry = Self {
             contexts: Vec::with_capacity(specs.len()),
             multi_context,
             active_context: None,
             keep_open: options.keep_open,
+            show_hud,
         };
         for spec in specs {
-            match RecordedContext::open(spec, options, enable_network) {
+            match RecordedContext::open(spec, options, enable_network, show_hud, initially_paused) {
                 Ok(ctx) => {
                     if multi_context {
                         registry.active_context = Some(ctx.name.clone());
@@ -1251,6 +1514,48 @@ impl RecordedTargetRegistry {
             }
         }
         Ok(registry)
+    }
+
+    fn broadcast_paused(&mut self, paused: bool) {
+        let expr = format!(
+            "if (typeof window.__da_record_set_paused === 'function') window.__da_record_set_paused({});",
+            if paused { "true" } else { "false" }
+        );
+        let dl = Deadline::after(Duration::from_secs(2));
+        for ctx in &mut self.contexts {
+            if ctx.closed {
+                continue;
+            }
+            let updated_script =
+                build_recorder_script(&ctx.name, ctx.spec.incognito, self.show_hud, paused);
+            for tab in &mut ctx.tabs {
+                if let Some(old_id) = tab.new_doc_script_id.take() {
+                    let _ = ctx.conn.call(
+                        "Page.removeScriptToEvaluateOnNewDocument",
+                        json!({ "identifier": old_id }),
+                        Some(&tab.session_id),
+                        dl,
+                    );
+                }
+                if let Ok(added) = ctx.conn.call(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({ "source": updated_script }),
+                    Some(&tab.session_id),
+                    dl,
+                ) {
+                    tab.new_doc_script_id = added
+                        .get("identifier")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                }
+                let _ = ctx.conn.call(
+                    "Runtime.evaluate",
+                    json!({ "expression": expr }),
+                    Some(&tab.session_id),
+                    dl,
+                );
+            }
+        }
     }
 
     fn any_owns_target(&self, target_id: &str) -> bool {
@@ -1370,6 +1675,15 @@ fn unique_tab_url_hint(tabs: &[RecordedTab], tab_idx: usize) -> Option<String> {
 /// records real DOM interactions and optional sanitized network traces over CDP,
 /// and exports a coalesced, secret-safe, `da lint`-clean YAML case.
 pub fn record_browser(options: &BrowserRecordOptions) -> Result<RecordResult, String> {
+    record_browser_controlled(options, None)
+}
+
+/// Same as [`record_browser`], accepting optional external pause/stop controls
+/// and a real-time step/state callback (used by `da studio`).
+pub fn record_browser_controlled(
+    options: &BrowserRecordOptions,
+    control: Option<BrowserRecordControl>,
+) -> Result<RecordResult, String> {
     let multi_context = !options.contexts.is_empty();
     let specs = if multi_context {
         if !options.url.trim().is_empty() || options.connect.is_some() || options.profile.is_some()
@@ -1403,8 +1717,31 @@ pub fn record_browser(options: &BrowserRecordOptions) -> Result<RecordResult, St
         None => None,
     };
 
-    let mut registry =
-        RecordedTargetRegistry::open_all(specs, multi_context, options, net_writer.is_some())?;
+    let (stop_flag, paused_flag, on_update, disable_stdin_stop) = match control {
+        Some(ctrl) => (
+            ctrl.stop_flag,
+            ctrl.paused_flag,
+            ctrl.on_update,
+            ctrl.disable_stdin_stop,
+        ),
+        None => (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            false,
+        ),
+    };
+    let show_hud = options.show_hud.unwrap_or(!options.headless);
+    let mut last_pushed_paused = paused_flag.load(Ordering::SeqCst);
+
+    let mut registry = RecordedTargetRegistry::open_all(
+        specs,
+        multi_context,
+        options,
+        net_writer.is_some(),
+        show_hud,
+        last_pushed_paused,
+    )?;
 
     let mut events: Vec<RecordedEvent> = Vec::new();
     for ctx in &registry.contexts {
@@ -1421,6 +1758,15 @@ pub fn record_browser(options: &BrowserRecordOptions) -> Result<RecordResult, St
         });
     }
 
+    if let Some(cb) = &on_update {
+        cb(LiveRecordUpdate::State {
+            status: "recording".to_string(),
+            paused: last_pushed_paused,
+            step_count: events.len(),
+            captured_requests: net_writer.as_ref().map_or(0, |w| w.count),
+        });
+    }
+
     if !options.quiet {
         if multi_context {
             let summary: Vec<String> = registry
@@ -1433,21 +1779,20 @@ pub fn record_browser(options: &BrowserRecordOptions) -> Result<RecordResult, St
                 .collect();
             let _ = writeln!(
                 io::stderr(),
-                "Recording {} browser contexts [{}]. Use Alt+Shift+E to extract text, Alt+Shift+U to capture URL. Press Enter or close tabs to finish...",
+                "Recording {} browser contexts [{}]. Use the on-page HUD or Alt+Shift+E/U to extract. Press Enter or click Stop to finish...",
                 registry.contexts.len(),
                 summary.join(", ")
             );
         } else {
             let _ = writeln!(
                 io::stderr(),
-                "Recording browser at {}. Use Alt+Shift+E to extract text, Alt+Shift+U to capture URL. Close the tab/browser or press Enter to finish...",
+                "Recording browser at {}. Use the on-page HUD or Alt+Shift+E/U to extract. Close the tab/browser, click Stop, or press Enter to finish...",
                 options.url
             );
         }
     }
 
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    if options.max_events.is_none() && io::stdin().is_terminal() {
+    if !disable_stdin_stop && options.max_events.is_none() && io::stdin().is_terminal() {
         let flag = Arc::clone(&stop_flag);
         let _ = thread::Builder::new()
             .name("da-record-stdin".to_string())
@@ -1501,6 +1846,20 @@ pub fn record_browser(options: &BrowserRecordOptions) -> Result<RecordResult, St
         }
         if registry.all_closed() {
             break;
+        }
+
+        let current_paused = paused_flag.load(Ordering::SeqCst);
+        if current_paused != last_pushed_paused {
+            last_pushed_paused = current_paused;
+            registry.broadcast_paused(current_paused);
+            if let Some(cb) = &on_update {
+                cb(LiveRecordUpdate::State {
+                    status: "recording".to_string(),
+                    paused: current_paused,
+                    step_count: events.len(),
+                    captured_requests: net_writer.as_ref().map_or(0, |w| w.count),
+                });
+            }
         }
 
         // 1. Drain all contexts first so cross-context interactions arriving in
@@ -1564,21 +1923,29 @@ pub fn record_browser(options: &BrowserRecordOptions) -> Result<RecordResult, St
                             .unwrap_or("")
                             .to_string();
                         let attach_dl = Deadline::after(Duration::from_secs(5));
-                        if let Ok(new_sid) = attach_recorder_tab(
+                        let popup_script = build_recorder_script(
+                            &registry.contexts[ctx_idx].name,
+                            registry.contexts[ctx_idx].spec.incognito,
+                            show_hud,
+                            paused_flag.load(Ordering::SeqCst),
+                        );
+                        if let Ok((new_sid, new_script_id)) = attach_recorder_tab(
                             &mut registry.contexts[ctx_idx].conn,
                             new_tid,
                             net_writer.is_some(),
+                            &popup_script,
                             attach_dl,
                         ) {
                             let _ = registry.contexts[ctx_idx].conn.call(
                                 "Runtime.evaluate",
-                                json!({ "expression": RECORDER_JS }),
+                                json!({ "expression": popup_script }),
                                 Some(&new_sid),
                                 attach_dl,
                             );
                             registry.contexts[ctx_idx].tabs.push(RecordedTab {
                                 target_id: new_tid.to_string(),
                                 session_id: new_sid,
+                                new_doc_script_id: new_script_id,
                                 url: new_url.clone(),
                                 title: new_title,
                                 last_nav_url: new_url,
@@ -1617,18 +1984,33 @@ pub fn record_browser(options: &BrowserRecordOptions) -> Result<RecordResult, St
                             && let Some(payload_str) = params
                                 .and_then(|p| p.get("payload"))
                                 .and_then(Value::as_str)
-                            && let Some((ev, ts)) = parse_js_event(payload_str)
+                            && let Some(parsed) = parse_js_message(payload_str)
                         {
-                            tick_items.push(TickItem {
-                                ctx_idx,
-                                sort_ts: ts.unwrap_or_else(now_epoch_ms_f64),
-                                seq,
-                                action: TickAction::Interaction {
-                                    session_id: sid.to_string(),
-                                    event: Box::new(ev),
-                                },
-                            });
-                            seq += 1;
+                            match parsed {
+                                ParsedJsMessage::Control(HudControlAction::Pause) => {
+                                    paused_flag.store(true, Ordering::SeqCst);
+                                }
+                                ParsedJsMessage::Control(HudControlAction::Resume) => {
+                                    paused_flag.store(false, Ordering::SeqCst);
+                                }
+                                ParsedJsMessage::Control(HudControlAction::Stop) => {
+                                    stop_flag.store(true, Ordering::SeqCst);
+                                }
+                                ParsedJsMessage::Interaction(ev, ts) => {
+                                    if !paused_flag.load(Ordering::SeqCst) {
+                                        tick_items.push(TickItem {
+                                            ctx_idx,
+                                            sort_ts: ts.unwrap_or_else(now_epoch_ms_f64),
+                                            seq,
+                                            action: TickAction::Interaction {
+                                                session_id: sid.to_string(),
+                                                event: ev,
+                                            },
+                                        });
+                                        seq += 1;
+                                    }
+                                }
+                            }
                         }
                     }
                     "Page.frameNavigated" => {
@@ -1643,16 +2025,36 @@ pub fn record_browser(options: &BrowserRecordOptions) -> Result<RecordResult, St
                             && !nav_url.is_empty()
                             && nav_url != "about:blank"
                         {
-                            tick_items.push(TickItem {
-                                ctx_idx,
-                                sort_ts: now_epoch_ms_f64(),
-                                seq,
-                                action: TickAction::FrameNavigated {
-                                    session_id: sid.to_string(),
-                                    url: nav_url.to_string(),
-                                },
-                            });
-                            seq += 1;
+                            if paused_flag.load(Ordering::SeqCst) {
+                                if let Some(tab_idx) =
+                                    registry.contexts[ctx_idx].tab_index_by_session(sid)
+                                {
+                                    let tab = &mut registry.contexts[ctx_idx].tabs[tab_idx];
+                                    tab.url = nav_url.to_string();
+                                    tab.last_nav_url = nav_url.to_string();
+                                    tab.awaiting_initial_nav = false;
+                                }
+                                let sync_dl = Deadline::after(Duration::from_secs(2));
+                                let _ = registry.contexts[ctx_idx].conn.call(
+                                    "Runtime.evaluate",
+                                    json!({
+                                        "expression": "if (typeof window.__da_record_set_paused === 'function') window.__da_record_set_paused(true);"
+                                    }),
+                                    Some(sid),
+                                    sync_dl,
+                                );
+                            } else {
+                                tick_items.push(TickItem {
+                                    ctx_idx,
+                                    sort_ts: now_epoch_ms_f64(),
+                                    seq,
+                                    action: TickAction::FrameNavigated {
+                                        session_id: sid.to_string(),
+                                        url: nav_url.to_string(),
+                                    },
+                                });
+                                seq += 1;
+                            }
                         }
                     }
                     "Target.targetDestroyed" => {
@@ -1801,6 +2203,9 @@ pub fn record_browser(options: &BrowserRecordOptions) -> Result<RecordResult, St
                 .then_with(|| a.seq.cmp(&b.seq))
         });
         for item in tick_items {
+            if paused_flag.load(Ordering::SeqCst) {
+                continue;
+            }
             match item.action {
                 TickAction::Interaction { session_id, event } => {
                     let event = *event;
@@ -1820,20 +2225,30 @@ pub fn record_browser(options: &BrowserRecordOptions) -> Result<RecordResult, St
                             Some(Instant::now());
                     }
                     captured_interactions += 1;
+                    let summary = describe_event(&event);
+                    let ctx_name = registry.contexts[item.ctx_idx].name.clone();
                     if !options.quiet {
                         let prefix = if multi_context {
-                            format!("[{}] ", registry.contexts[item.ctx_idx].name)
+                            format!("[{ctx_name}] ")
                         } else {
                             String::new()
                         };
                         let _ = writeln!(
                             io::stderr(),
-                            "  [{}] {prefix}recorded {}",
-                            captured_interactions,
-                            describe_event(&event)
+                            "  [{}] {prefix}recorded {summary}",
+                            captured_interactions
                         );
                     }
                     events.push(event);
+                    if let Some(cb) = &on_update {
+                        cb(LiveRecordUpdate::Step {
+                            index: captured_interactions,
+                            context: ctx_name,
+                            summary,
+                            step_count: events.len(),
+                            captured_requests: net_writer.as_ref().map_or(0, |w| w.count),
+                        });
+                    }
                     if let Some(max) = options.max_events
                         && captured_interactions >= max
                     {
@@ -1873,15 +2288,26 @@ pub fn record_browser(options: &BrowserRecordOptions) -> Result<RecordResult, St
                     };
                     if should_emit {
                         registry.emit_switch_if_needed(item.ctx_idx, tab_idx, &mut events);
+                        let ctx_name = registry.contexts[item.ctx_idx].name.clone();
                         let nav_ctx = if multi_context {
-                            Some(registry.contexts[item.ctx_idx].name.clone())
+                            Some(ctx_name.clone())
                         } else {
                             None
                         };
+                        let nav_summary = format!("navigate {url}");
                         events.push(RecordedEvent::Navigate {
                             url,
                             context: nav_ctx,
                         });
+                        if let Some(cb) = &on_update {
+                            cb(LiveRecordUpdate::Step {
+                                index: captured_interactions,
+                                context: ctx_name,
+                                summary: nav_summary,
+                                step_count: events.len(),
+                                captured_requests: net_writer.as_ref().map_or(0, |w| w.count),
+                            });
+                        }
                     }
                 }
             }
@@ -1953,11 +2379,28 @@ pub fn record_browser(options: &BrowserRecordOptions) -> Result<RecordResult, St
         write_yaml_output(dest, &result.yaml)?;
         result.output_path = Some(dest.to_path_buf());
     }
+    if let Some(cb) = &on_update {
+        cb(LiveRecordUpdate::State {
+            status: "stopped".to_string(),
+            paused: false,
+            step_count: result.step_count,
+            captured_requests,
+        });
+    }
     Ok(result)
 }
 
-fn parse_js_event(payload: &str) -> Option<(RecordedEvent, Option<f64>)> {
+fn parse_js_message(payload: &str) -> Option<ParsedJsMessage> {
     let msg: JsRecordedMessage = serde_json::from_str(payload).ok()?;
+    if msg.kind == "control" {
+        let action = match msg.action.as_deref()? {
+            "pause" => HudControlAction::Pause,
+            "resume" => HudControlAction::Resume,
+            "stop" => HudControlAction::Stop,
+            _ => return None,
+        };
+        return Some(ParsedJsMessage::Control(action));
+    }
     let ts = msg.ts;
     let ev = match msg.kind.as_str() {
         "click" => RecordedEvent::Click {
@@ -2007,7 +2450,7 @@ fn parse_js_event(payload: &str) -> Option<(RecordedEvent, Option<f64>)> {
         },
         _ => return None,
     };
-    Some((ev, ts))
+    Some(ParsedJsMessage::Interaction(Box::new(ev), ts))
 }
 
 fn describe_event(ev: &RecordedEvent) -> String {
@@ -3522,6 +3965,319 @@ mod tests {
             codes.iter().any(|c| c == "DYNAMIC-RUN-1")
                 && codes.iter().any(|c| c == "DYNAMIC-RUN-2"),
             "expected DYNAMIC-RUN-1 (record) and DYNAMIC-RUN-2 (dynamic replay) in /finish requests: {codes:?}"
+        );
+    }
+
+    #[test]
+    fn hud_control_messages_and_script_injection_config() {
+        assert!(matches!(
+            parse_js_message(r#"{"kind":"control","action":"pause"}"#),
+            Some(ParsedJsMessage::Control(HudControlAction::Pause))
+        ));
+        assert!(matches!(
+            parse_js_message(r#"{"kind":"control","action":"resume"}"#),
+            Some(ParsedJsMessage::Control(HudControlAction::Resume))
+        ));
+        assert!(matches!(
+            parse_js_message(r#"{"kind":"control","action":"stop"}"#),
+            Some(ParsedJsMessage::Control(HudControlAction::Stop))
+        ));
+        assert!(parse_js_message(r#"{"kind":"control","action":"unknown"}"#).is_none());
+
+        let script = build_recorder_script("reg", true, true, false);
+        assert!(script.contains("\"enabled\":true"));
+        assert!(script.contains("\"label\":\"reg\""));
+        assert!(script.contains("\"incognito\":true"));
+        assert!(script.contains("attachShadow({ mode: 'closed' })"));
+    }
+
+    #[test]
+    fn live_cdp_closed_shadow_hud_ignores_hud_clicks_pauses_and_stops_via_hud_button() {
+        let launched = match Launched::launch_with_mode_and_profile(
+            true,
+            900,
+            640,
+            Deadline::after(resolve_launch_timeout()),
+            false,
+            None,
+        ) {
+            Ok(browser) => browser,
+            Err(err) => {
+                if std::env::var("DA_TEST_BROWSER").as_deref() == Ok("1") {
+                    panic!("Chrome launch failed under DA_TEST_BROWSER=1: {err}");
+                }
+                return;
+            }
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind hud test server");
+        let port = listener.local_addr().expect("port").port();
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_server);
+        thread::spawn(move || {
+            let html = r#"<!doctype html><html><body>
+<button id="real-btn" data-testid="real-btn" type="button" style="position:fixed;left:20px;top:20px;width:140px;height:36px;">Real Click</button>
+<button id="paused-btn" data-testid="paused-btn" type="button" style="position:fixed;left:20px;top:80px;width:140px;height:36px;">Paused Click</button>
+</body></html>"#;
+            while !stop_clone.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.read(&mut buf);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                            html.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let endpoint = format!("http://127.0.0.1:{}", launched.port());
+        let ws_url = launched.websocket_url().to_string();
+        let page_url = format!("http://127.0.0.1:{port}/hud");
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let paused_flag = Arc::new(AtomicBool::new(false));
+        let saw_real_click = Arc::new(AtomicBool::new(false));
+        let saw_paused_state = Arc::new(AtomicBool::new(false));
+
+        let rec_stop = Arc::clone(&stop_flag);
+        let rec_paused = Arc::clone(&paused_flag);
+        let cb_real_click = Arc::clone(&saw_real_click);
+        let cb_paused = Arc::clone(&saw_paused_state);
+        let rec_endpoint = endpoint.clone();
+        let rec_url = page_url.clone();
+        let rec_handle = thread::spawn(move || {
+            let opts = BrowserRecordOptions {
+                url: rec_url,
+                connect: Some(rec_endpoint),
+                headless: true,
+                show_hud: Some(true),
+                keep_open: true,
+                timeout_ms: Some(20_000),
+                quiet: true,
+                ..BrowserRecordOptions::default()
+            };
+            record_browser_controlled(
+                &opts,
+                Some(BrowserRecordControl {
+                    stop_flag: rec_stop,
+                    paused_flag: rec_paused,
+                    on_update: Some(Arc::new(move |u| match u {
+                        LiveRecordUpdate::Step { summary, .. } if summary.contains("real-btn") => {
+                            cb_real_click.store(true, Ordering::SeqCst);
+                        }
+                        LiveRecordUpdate::State { paused: true, .. } => {
+                            cb_paused.store(true, Ordering::SeqCst);
+                        }
+                        _ => {}
+                    })),
+                    disable_stdin_stop: true,
+                }),
+            )
+        });
+
+        // Attach a test driver CDP client to inspect Closed Shadow DOM and send real trusted mouse clicks.
+        let driver_dl = Deadline::after(Duration::from_secs(15));
+        let mut driver = Connection::connect(&ws_url, driver_dl).expect("connect driver cdp");
+        let mut page_sid = None;
+        let find_start = Instant::now();
+        while find_start.elapsed() < Duration::from_secs(10) {
+            if let Ok(targets) = driver.call("Target.getTargets", json!({}), None, driver_dl)
+                && let Some(arr) = targets.get("targetInfos").and_then(Value::as_array)
+                && let Some(tid) = arr.iter().find_map(|t| {
+                    let url = t.get("url").and_then(Value::as_str).unwrap_or("");
+                    if url.contains("/hud") {
+                        t.get("targetId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    } else {
+                        None
+                    }
+                })
+                && let Ok(att) = driver.call(
+                    "Target.attachToTarget",
+                    json!({ "targetId": tid, "flatten": true }),
+                    None,
+                    driver_dl,
+                )
+                && let Some(sid) = att.get("sessionId").and_then(Value::as_str)
+            {
+                page_sid = Some(sid.to_string());
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let sid = page_sid.expect("find recorded /hud page target");
+
+        // Wait for Closed Shadow DOM HUD host to mount and read its bounding rect.
+        let mut hud_rect: Option<(f64, f64, f64, f64)> = None;
+        let wait_hud = Instant::now();
+        while wait_hud.elapsed() < Duration::from_secs(5) {
+            if let Ok(eval) = driver.call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "(function(){ var h = document.getElementById('__da_record_hud_host'); if (!h) return null; var r = h.getBoundingClientRect(); return { closed: h.shadowRoot === null, left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height }; })()",
+                    "returnByValue": true
+                }),
+                Some(&sid),
+                driver_dl,
+            ) && let Some(val) = eval.pointer("/result/value").filter(|v| v.is_object())
+            {
+                assert_eq!(
+                    val["closed"], true,
+                    "HUD must use Closed Shadow DOM (shadowRoot === null)"
+                );
+                let left = val["left"].as_f64().unwrap_or(0.0);
+                let top = val["top"].as_f64().unwrap_or(0.0);
+                let right = val["right"].as_f64().unwrap_or(0.0);
+                let bottom = val["bottom"].as_f64().unwrap_or(0.0);
+                if right > left && bottom > top {
+                    hud_rect = Some((left, top, right, bottom));
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let (h_left, h_top, _h_right, h_bottom) =
+            hud_rect.expect("HUD host mounted with non-zero rect");
+        let mid_y = (h_top + h_bottom) / 2.0;
+
+        let click_at = |conn: &mut Connection, x: f64, y: f64| {
+            let dl = Deadline::after(Duration::from_secs(5));
+            let _ = conn.call(
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+                Some(&sid),
+                dl,
+            );
+            let _ = conn.call(
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+                Some(&sid),
+                dl,
+            );
+        };
+
+        // 1. Click HUD drag/label area (left side of HUD pill): MUST record ZERO steps!
+        click_at(&mut driver, h_left + 16.0, mid_y);
+        thread::sleep(Duration::from_millis(80));
+
+        // 2. Click real page button `#real-btn`: MUST be recorded! Wait deterministically
+        //    for the recorder loop to observe the step before flipping pause (prevents
+        //    timing races under parallel multi-Chrome test execution).
+        click_at(&mut driver, 80.0, 38.0);
+        let click_wait = Instant::now();
+        while !saw_real_click.load(Ordering::SeqCst)
+            && click_wait.elapsed() < Duration::from_secs(3)
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            saw_real_click.load(Ordering::SeqCst),
+            "recorder loop did not observe real-btn click within 3s"
+        );
+
+        // 3. Pause recording, wait for pause broadcast, and click `#paused-btn`: MUST NOT be recorded!
+        paused_flag.store(true, Ordering::SeqCst);
+        let pause_wait = Instant::now();
+        while !saw_paused_state.load(Ordering::SeqCst)
+            && pause_wait.elapsed() < Duration::from_secs(3)
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            saw_paused_state.load(Ordering::SeqCst),
+            "recorder loop did not broadcast paused state within 3s"
+        );
+        click_at(&mut driver, 80.0, 98.0);
+        thread::sleep(Duration::from_millis(100));
+
+        // 4. Navigate to `/hud-next` while paused: HUD MUST remain paused on the new document
+        //    and clicking `#paused-btn` after navigation MUST STILL be ignored!
+        let next_url = format!("http://127.0.0.1:{port}/hud-next");
+        let _ = driver.call(
+            "Page.navigate",
+            json!({ "url": next_url }),
+            Some(&sid),
+            Deadline::after(Duration::from_secs(5)),
+        );
+        let mut nav_hud_rect: Option<(f64, f64, f64, f64)> = None;
+        let nav_wait = Instant::now();
+        while nav_wait.elapsed() < Duration::from_secs(5) {
+            if let Ok(eval) = driver.call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "(function(){ if (!location.pathname.includes('/hud-next')) return null; var h = document.getElementById('__da_record_hud_host'); if (!h) return null; var r = h.getBoundingClientRect(); return { paused: Boolean(window.__da_record_paused), closed: h.shadowRoot === null, left: r.left, top: r.top, right: r.right, bottom: r.bottom }; })()",
+                    "returnByValue": true
+                }),
+                Some(&sid),
+                Deadline::after(Duration::from_secs(2)),
+            ) && let Some(val) = eval.pointer("/result/value").filter(|v| v.is_object())
+            {
+                assert_eq!(
+                    val["closed"], true,
+                    "HUD after navigation must still use Closed Shadow DOM"
+                );
+                assert_eq!(
+                    val["paused"], true,
+                    "HUD pause state must persist across page navigation while paused"
+                );
+                let left = val["left"].as_f64().unwrap_or(0.0);
+                let top = val["top"].as_f64().unwrap_or(0.0);
+                let right = val["right"].as_f64().unwrap_or(0.0);
+                let bottom = val["bottom"].as_f64().unwrap_or(0.0);
+                if right > left && bottom > top {
+                    nav_hud_rect = Some((left, top, right, bottom));
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let (_nh_left, nh_top, nh_right, nh_bottom) =
+            nav_hud_rect.expect("HUD re-mounted in paused state on /hud-next");
+        let nh_mid_y = (nh_top + nh_bottom) / 2.0;
+        click_at(&mut driver, 80.0, 98.0);
+        thread::sleep(Duration::from_millis(100));
+
+        // 5. Click HUD right-end Stop button (`结束`) on `/hud-next`: MUST stop recording cleanly with ZERO HUD/paused/nav steps!
+        click_at(&mut driver, nh_right - 26.0, nh_mid_y);
+
+        let recorded = rec_handle
+            .join()
+            .expect("join recorder thread")
+            .expect("record_browser_controlled ok");
+        stop_server.store(true, Ordering::SeqCst);
+        let _ = launched.shutdown();
+
+        assert!(
+            recorded.yaml.contains("testid: \"real-btn\""),
+            "expected real-btn click recorded:\n{}",
+            recorded.yaml
+        );
+        assert_eq!(
+            recorded.step_count, 2,
+            "expected exactly 2 steps (open + real-btn click), zero HUD or paused steps:\n{}",
+            recorded.yaml
+        );
+        assert!(
+            !recorded.yaml.contains("paused-btn"),
+            "click while paused must NOT be recorded:\n{}",
+            recorded.yaml
+        );
+        assert!(
+            !recorded.yaml.contains("__da_record_hud_host"),
+            "HUD click must NEVER leak into YAML:\n{}",
+            recorded.yaml
         );
     }
 }

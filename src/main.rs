@@ -424,6 +424,23 @@ struct OptimizeArgs {
 
 #[cfg(feature = "live-preview")]
 #[derive(Debug, Args)]
+struct StudioArgs {
+    /// Workspace directory for loading/saving YAML flows and CSV/JSONL datasets. Defaults to current directory.
+    #[arg(long, value_name = "DIR")]
+    workspace: Option<PathBuf>,
+    /// Optional initial flow YAML file inside `--workspace` (defaults to `flow.yaml`).
+    #[arg(long, value_name = "FILE")]
+    file: Option<PathBuf>,
+    /// Loopback TCP port on `127.0.0.1` (`0` selects an ephemeral port).
+    #[arg(long, default_value_t = 0)]
+    port: u16,
+    /// Do not automatically open the studio workbench URL in the default browser.
+    #[arg(long = "no-open")]
+    no_open: bool,
+}
+
+#[cfg(feature = "live-preview")]
+#[derive(Debug, Args)]
 struct PlaygroundArgs {
     /// Existing session identifier to attach to (creates a fresh managed session when omitted).
     #[arg(long, value_name = "ID")]
@@ -572,6 +589,9 @@ enum Command {
     /// Launch the local single-file Web Playground with live screencast, human takeover, AI exploration, and YAML export.
     #[cfg(feature = "live-preview")]
     Playground(Box<PlaygroundArgs>),
+    /// Launch the local visual RPA Studio workbench with multi-context HUD recording, visual step-card editing, and CSV binding.
+    #[cfg(feature = "live-preview")]
+    Studio(Box<StudioArgs>),
     /// Run the loopback DevTools bridge for the zero-build MV3 Chrome extension (`extensions/chrome-bridge/`).
     #[cfg(feature = "live-preview")]
     BrowserBridge(Box<BrowserBridgeArgs>),
@@ -1063,6 +1083,8 @@ fn run_main() -> ExitCode {
         Command::Playground(args) => {
             dispatch_playground(default_output, &registry, &activated_plugins, *args)
         }
+        #[cfg(feature = "live-preview")]
+        Command::Studio(args) => dispatch_studio(default_output, &registry, *args),
         #[cfg(feature = "live-preview")]
         Command::BrowserBridge(args) => dispatch_browser_bridge(default_output, *args),
         Command::Schema => print_schema(&registry, default_output),
@@ -1858,6 +1880,86 @@ fn dispatch_playground(
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
+    }
+    server.shutdown();
+    DaExitCode::Success.into()
+}
+
+#[cfg(feature = "live-preview")]
+fn dispatch_studio(format: OutputFormat, registry: &Registry, args: StudioArgs) -> ExitCode {
+    use do_anything::studio::{StudioConfig, StudioServer, open_url_in_browser};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let workspace = args
+        .workspace
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let config = StudioConfig {
+        workspace,
+        initial_file: args.file,
+        port: args.port,
+    };
+    if let Err(message) = config.validate() {
+        return usage_error(&message);
+    }
+
+    let mut server = match StudioServer::start(config, registry.clone()) {
+        Ok(server) => server,
+        Err(message) => {
+            if format == OutputFormat::Json {
+                let err = serde_json::json!({
+                    "ok": false,
+                    "error": { "kind": "environment", "message": message }
+                });
+                let _ = write_stdout(&format!("{err}\n"));
+            } else {
+                let _ = write_stderr(&format!("da studio: {message}\n"));
+            }
+            return DaExitCode::Environment.into();
+        }
+    };
+
+    let ui_url = server.ui_url();
+    if !args.no_open {
+        let _ = open_url_in_browser(&ui_url);
+    }
+
+    let announcement = server.announcement_json();
+    if format == OutputFormat::Json {
+        let _ = write_stdout(&format!("{announcement}\n"));
+    } else {
+        let _ = write_stdout(&format!(
+            "da studio listening on {}\n  Open UI:   {}\n  WebSocket: {}\nPress Ctrl+C or close stdin to stop.\n",
+            server.addr(),
+            ui_url,
+            server.ws_url(),
+        ));
+    }
+
+    let stopped = Arc::new(AtomicBool::new(false));
+    let ctrlc_flag = Arc::clone(&stopped);
+    let _ = ctrlc::set_handler(move || {
+        ctrlc_flag.store(true, Ordering::SeqCst);
+    });
+
+    let stdin_flag = Arc::clone(&stopped);
+    let _ = std::thread::Builder::new()
+        .name("da-studio-stdin".to_string())
+        .spawn(move || {
+            let mut stdin = io::stdin().lock();
+            let mut buf = [0u8; 64];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => {
+                        stdin_flag.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        });
+
+    while !stopped.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(25));
     }
     server.shutdown();
     DaExitCode::Success.into()
