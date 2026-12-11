@@ -560,3 +560,184 @@ fn record_desktop_live_cli_flag_exits_cleanly_on_timeout_or_reports_unavailable(
         "expected capability hint when desktop-live is unavailable:\n{combined}"
     );
 }
+
+#[test]
+fn record_mixed_from_events_correlates_browser_and_desktop_copies_with_zero_lint_warnings() {
+    let temp = TempDir::new("record-mixed-ch4");
+    let events_file = temp.path().join("mixed-events.jsonl");
+    let out_yaml = temp.path().join("mixed-flow.yaml");
+
+    let jsonl = concat!(
+        r##"{"kind":"open","context":"reg","incognito":true,"url":"http://127.0.0.1:8080/register"}"##,
+        "\n",
+        r##"{"kind":"open","context":"platform_a","url":"http://127.0.0.1:8080/auth"}"##,
+        "\n",
+        r##"{"kind":"copy","locator":{"testid":"auth-link"},"value":"http://127.0.0.1:8080/verify?code=AUTH-7744","hint":"auth_link","sensitive":false}"##,
+        "\n",
+        r##"{"kind":"desktop_attach","executable":"WeChat.exe","title_contains":"WeChat"}"##,
+        "\n",
+        r##"{"kind":"desktop_type","locator":{"automation_id":"chatInput"},"text":"http://127.0.0.1:8080/verify?code=AUTH-7744","sensitive":false}"##,
+        "\n",
+        r##"{"kind":"desktop_attach","executable":"ErpClient.exe","title_contains":"Orders"}"##,
+        "\n",
+        r##"{"kind":"desktop_copy","locator":{"automation_id":"orderCodeBox"},"field":"value","value":"ORD-2026-9910","hint":"order_code","sensitive":false}"##,
+        "\n",
+        r##"{"kind":"switch_context","context":"reg"}"##,
+        "\n",
+        r##"{"kind":"navigate","url":"http://127.0.0.1:8080/verify?code=AUTH-7744"}"##,
+        "\n",
+        r##"{"kind":"fill","locator":{"testid":"order-input"},"value":"ORD-2026-9910","sensitive":false}"##,
+        "\n",
+        r##"{"kind":"desktop_attach","executable":"WeChat.exe","title_contains":"WeChat"}"##,
+        "\n",
+        r##"{"kind":"desktop_type","locator":{"automation_id":"receiptInput"},"text":"ORD-2026-9910","sensitive":false}"##,
+        "\n",
+    );
+    fs::write(&events_file, jsonl).expect("write mixed events jsonl");
+
+    let output = run_da_in(
+        temp.path(),
+        &[
+            "--output",
+            "json",
+            "record",
+            "--from-events",
+            events_file.to_str().expect("utf8"),
+            "--name",
+            "Mixed Browser Desktop Flow",
+            "--out",
+            out_yaml.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "da record mixed from-events failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let yaml = fs::read_to_string(&out_yaml).expect("read mixed yaml");
+    assert!(
+        yaml.contains("- browser.read:"),
+        "missing promoted browser.read:\n{yaml}"
+    );
+    assert!(yaml.contains("auth_link: \"$.text\""), "{yaml}");
+    assert!(
+        yaml.contains("- desktop.read:"),
+        "missing promoted desktop.read:\n{yaml}"
+    );
+    assert!(yaml.contains("order_code: \"$.value\""), "{yaml}");
+    assert!(yaml.contains("url: \"${auth_link}\""), "{yaml}");
+    assert!(yaml.contains("text: \"${auth_link}\""), "{yaml}");
+    assert_eq!(
+        yaml.matches("text: \"${order_code}\"").count(),
+        2,
+        "expected both browser and desktop consumers bound to order_code:\n{yaml}"
+    );
+    assert!(
+        !yaml.contains("AUTH-7744") && !yaml.contains("ORD-2026-9910"),
+        "hardcoded copied values should be replaced by variables:\n{yaml}"
+    );
+
+    #[cfg(all(feature = "browser", feature = "desktop"))]
+    {
+        let lint = Command::new(da())
+            .current_dir(temp.path())
+            .args(["--output", "json", "lint", out_yaml.to_str().expect("utf8")])
+            .output()
+            .expect("failed to run da lint");
+        assert_eq!(
+            lint.status.code(),
+            Some(0),
+            "da lint failed on mixed CH4 YAML:\nstdout: {}\nstderr: {}\nyaml:\n{yaml}",
+            String::from_utf8_lossy(&lint.stdout),
+            String::from_utf8_lossy(&lint.stderr)
+        );
+        let lint_json: Value = serde_json::from_slice(&lint.stdout).expect("lint json");
+        let warnings = lint_json
+            .get("warnings")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        assert_eq!(warnings, 0, "expected 0 lint warnings, got: {lint_json}");
+    }
+}
+
+#[test]
+fn record_mixed_cli_flag_combination_validates_and_enforces_conflicts() {
+    let temp = TempDir::new("record-mixed-cli-flags");
+    let events_file = temp.path().join("ev.jsonl");
+    fs::write(&events_file, "").expect("write empty events");
+
+    // 1. `--from-events` cannot be combined with `--desktop-live`.
+    let out1 = run_da_in(
+        temp.path(),
+        &[
+            "record",
+            "--from-events",
+            events_file.to_str().expect("utf8"),
+            "--desktop-live",
+        ],
+    );
+    assert_eq!(out1.status.code(), Some(2));
+
+    // 2. Browser + legacy terminal-REPL `--desktop` (without `--desktop-live`) is rejected with guidance.
+    let out2 = run_da_in(
+        temp.path(),
+        &[
+            "record",
+            "--url",
+            "http://127.0.0.1:8080/",
+            "--desktop",
+            "notepad.exe",
+        ],
+    );
+    assert_eq!(out2.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out2.stderr).contains("--desktop-live"),
+        "expected guidance mentioning --desktop-live: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    // 3. Browser `--context` + `--desktop-live` parses and validates `--context` before running.
+    let out3 = run_da_in(
+        temp.path(),
+        &[
+            "record",
+            "--context",
+            "bad-spec-no-equals",
+            "--desktop-live",
+        ],
+    );
+    assert_eq!(out3.status.code(), Some(2));
+
+    // 4. On builds where mixed recording is unavailable, `--url ... --desktop-live` reports capability clearly.
+    #[cfg(not(all(windows, feature = "browser", feature = "desktop")))]
+    {
+        let out4 = run_da_in(
+            temp.path(),
+            &[
+                "--output",
+                "json",
+                "record",
+                "--url",
+                "http://127.0.0.1:8080/",
+                "--desktop-live",
+                "--timeout-ms",
+                "100",
+            ],
+        );
+        assert_ne!(out4.status.code(), Some(0));
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out4.stdout),
+            String::from_utf8_lossy(&out4.stderr)
+        );
+        assert!(
+            combined.contains("mixed")
+                || combined.contains("desktop")
+                || combined.contains("Windows"),
+            "expected mixed capability error:\n{combined}"
+        );
+    }
+}

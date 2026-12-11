@@ -56,6 +56,7 @@ use crate::record::browser::{
 use crate::record::desktop_live::{
     self, DesktopLiveOptions, DesktopLiveUpdate, DesktopScopeFilter, DesktopWindowTarget,
 };
+use crate::record::mixed::{self, MixedLiveUpdate, MixedRecordOptions};
 use crate::session;
 use crate::session::live_preview::{
     HttpHead, PrefixedStream, constant_time_eq, generate_bearer_token, is_loopback_authority,
@@ -804,6 +805,8 @@ fn build_state_payload(shared: &StudioShared) -> Value {
             "desktop": cfg!(all(windows, feature = "desktop")),
             "desktop_live": desktop_live::is_live_desktop_supported(),
             "desktop_live_reason": desktop_live::desktop_live_unavailable_reason(),
+            "mixed_live": mixed::is_mixed_recording_supported(),
+            "mixed_live_reason": mixed::mixed_recording_unavailable_reason(),
             "ai": cfg!(feature = "ai"),
             "optimize": true,
             "model_configured": model_configured,
@@ -1301,56 +1304,21 @@ fn default_context_mode() -> String {
     "url".to_string()
 }
 
-fn handle_api_record_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, body: &Value) {
-    let req: RecordStartRequest = match serde_json::from_value(body.clone()) {
-        Ok(r) => r,
-        Err(err) => {
-            write_http_json(
-                stream,
-                "400 Bad Request",
-                &json!({ "ok": false, "error": format!("invalid record start request: {err}") }),
-            );
-            return;
-        }
-    };
-    match req.mode.trim() {
-        "" | "browser" => {}
-        "desktop" => {
-            handle_api_record_start_desktop(stream, shared, req);
-            return;
-        }
-        other => {
-            write_http_json(
-                stream,
-                "400 Bad Request",
-                &json!({ "ok": false, "error": format!("unsupported recording mode `{other}`; expected `browser` or `desktop`") }),
-            );
-            return;
-        }
+fn parse_studio_record_contexts(
+    contexts: &[RecordContextInput],
+) -> Result<Vec<ContextRecordSpec>, String> {
+    if contexts.is_empty() {
+        return Err("at least one browser context is required".to_string());
     }
-    if req.contexts.is_empty() {
-        write_http_json(
-            stream,
-            "400 Bad Request",
-            &json!({ "ok": false, "error": "at least one browser context is required" }),
-        );
-        return;
-    }
-
-    let mut specs = Vec::with_capacity(req.contexts.len());
-    for item in &req.contexts {
+    let mut specs = Vec::with_capacity(contexts.len());
+    for item in contexts {
         let name = item.name.trim().to_string();
         let url = item.url.trim().to_string();
         if url.is_empty() {
-            write_http_json(
-                stream,
-                "400 Bad Request",
-                &json!({ "ok": false, "error": format!("context `{name}` requires a starting URL") }),
-            );
-            return;
+            return Err(format!("context `{name}` requires a starting URL"));
         }
         let spec = match item.mode.trim() {
-            "url" => ContextRecordSpec {
+            "" | "url" => ContextRecordSpec {
                 name,
                 url,
                 connect: None,
@@ -1372,12 +1340,9 @@ fn handle_api_record_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, b
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
                 if profile.is_none() {
-                    write_http_json(
-                        stream,
-                        "400 Bad Request",
-                        &json!({ "ok": false, "error": format!("context `{name}` in `profile` mode requires a profile name") }),
-                    );
-                    return;
+                    return Err(format!(
+                        "context `{name}` in `profile` mode requires a profile name"
+                    ));
                 }
                 ContextRecordSpec {
                     name,
@@ -1395,12 +1360,10 @@ fn handle_api_record_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, b
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
                 if connect.is_none() {
-                    write_http_json(
-                        stream,
-                        "400 Bad Request",
-                        &json!({ "ok": false, "error": format!("context `{name}` in `{}` mode requires a DevTools `connect` endpoint", item.mode) }),
-                    );
-                    return;
+                    return Err(format!(
+                        "context `{name}` in `{}` mode requires a DevTools `connect` endpoint",
+                        item.mode
+                    ));
                 }
                 ContextRecordSpec {
                     name,
@@ -1411,25 +1374,101 @@ fn handle_api_record_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, b
                 }
             }
             other => {
-                write_http_json(
-                    stream,
-                    "400 Bad Request",
-                    &json!({ "ok": false, "error": format!("unknown context mode `{other}`; use url, incognito, profile, connect, or connect+incognito") }),
-                );
-                return;
+                return Err(format!(
+                    "unknown context mode `{other}`; use url, incognito, profile, connect, or connect+incognito"
+                ));
             }
         };
         specs.push(spec);
     }
+    validate_context_specs(&specs)?;
+    Ok(specs)
+}
 
-    if let Err(msg) = validate_context_specs(&specs) {
-        write_http_json(
-            stream,
-            "400 Bad Request",
-            &json!({ "ok": false, "error": msg }),
-        );
-        return;
+fn parse_studio_desktop_scope(
+    scope_mode: Option<&str>,
+    desktop_windows: Vec<DesktopWindowTarget>,
+) -> Result<DesktopScopeFilter, String> {
+    let mut scope = DesktopScopeFilter::default();
+    // Always exclude `da studio` itself so clicking Pause / Stop never records a spurious step.
+    scope.exclude_title_substrings.push("da studio".to_string());
+    match scope_mode.map(str::trim).unwrap_or("all") {
+        "" | "all" => Ok(scope),
+        "selected" => {
+            if desktop_windows.is_empty() {
+                return Err(
+                    "`desktop_scope: \"selected\"` requires at least one entry in `desktop_windows`"
+                        .to_string(),
+                );
+            }
+            let has_empty_entry = desktop_windows.iter().any(|t| {
+                t.hwnd.unwrap_or(0) == 0
+                    && t.executable
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                    && t.title_contains
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+            });
+            if has_empty_entry {
+                return Err(
+                    "every `desktop_windows` entry must specify `hwnd`, `executable`, or `title_contains`"
+                        .to_string(),
+                );
+            }
+            scope.allow_targets = desktop_windows;
+            Ok(scope)
+        }
+        other => Err(format!(
+            "invalid `desktop_scope` `{other}`; expected `all` or `selected`"
+        )),
     }
+}
+
+fn handle_api_record_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, body: &Value) {
+    let req: RecordStartRequest = match serde_json::from_value(body.clone()) {
+        Ok(r) => r,
+        Err(err) => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": format!("invalid record start request: {err}") }),
+            );
+            return;
+        }
+    };
+    match req.mode.trim() {
+        "" | "browser" => {}
+        "desktop" => {
+            handle_api_record_start_desktop(stream, shared, req);
+            return;
+        }
+        "mixed" => {
+            handle_api_record_start_mixed(stream, shared, req);
+            return;
+        }
+        other => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": format!("unsupported recording mode `{other}`; expected `browser`, `desktop`, or `mixed`") }),
+            );
+            return;
+        }
+    }
+    let specs = match parse_studio_record_contexts(&req.contexts) {
+        Ok(s) => s,
+        Err(msg) => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": msg }),
+            );
+            return;
+        }
+    };
 
     let out_rel = req
         .out_path
@@ -1588,6 +1627,7 @@ fn handle_api_record_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, b
         paused_flag: worker_paused,
         on_update: Some(on_update),
         disable_stdin_stop: true,
+        ..BrowserRecordControl::default()
     };
 
     let spawn_res = thread::Builder::new()
@@ -1708,51 +1748,18 @@ fn handle_api_record_start_desktop(
         return;
     }
 
-    let scope_mode = req.desktop_scope.as_deref().map(str::trim).unwrap_or("all");
-    let mut scope = DesktopScopeFilter::default();
-    // Always exclude `da studio` itself so clicking Pause / Stop never records a spurious step.
-    scope.exclude_title_substrings.push("da studio".to_string());
-    match scope_mode {
-        "" | "all" => {}
-        "selected" => {
-            if req.desktop_windows.is_empty() {
-                write_http_json(
-                    stream,
-                    "400 Bad Request",
-                    &json!({ "ok": false, "error": "`desktop_scope: \"selected\"` requires at least one entry in `desktop_windows`" }),
-                );
-                return;
-            }
-            let has_empty_entry = req.desktop_windows.iter().any(|t| {
-                t.hwnd.unwrap_or(0) == 0
-                    && t.executable
-                        .as_deref()
-                        .map(str::trim)
-                        .is_none_or(str::is_empty)
-                    && t.title_contains
-                        .as_deref()
-                        .map(str::trim)
-                        .is_none_or(str::is_empty)
-            });
-            if has_empty_entry {
-                write_http_json(
-                    stream,
-                    "400 Bad Request",
-                    &json!({ "ok": false, "error": "every `desktop_windows` entry must specify `hwnd`, `executable`, or `title_contains`" }),
-                );
-                return;
-            }
-            scope.allow_targets = req.desktop_windows;
-        }
-        other => {
+    let scope = match parse_studio_desktop_scope(req.desktop_scope.as_deref(), req.desktop_windows)
+    {
+        Ok(s) => s,
+        Err(msg) => {
             write_http_json(
                 stream,
                 "400 Bad Request",
-                &json!({ "ok": false, "error": format!("invalid `desktop_scope` `{other}`; expected `all` or `selected`") }),
+                &json!({ "ok": false, "error": msg }),
             );
             return;
         }
-    }
+    };
 
     let out_rel_raw = req
         .out_path
@@ -1862,6 +1869,7 @@ fn handle_api_record_start_desktop(
                 }));
             }
         })),
+        ..DesktopLiveOptions::default()
     };
 
     let spawn_res = thread::Builder::new()
@@ -1981,6 +1989,329 @@ fn handle_api_record_start_desktop(
                 stream,
                 "500 Internal Server Error",
                 &json!({ "ok": false, "error": format!("could not spawn desktop recorder thread: {err}") }),
+            );
+        }
+    }
+}
+
+fn handle_api_record_start_mixed(
+    stream: &mut TcpStream,
+    shared: &Arc<StudioShared>,
+    req: RecordStartRequest,
+) {
+    if !mixed::is_mixed_recording_supported() {
+        write_http_json(
+            stream,
+            "400 Bad Request",
+            &json!({
+                "ok": false,
+                "error": mixed::mixed_recording_unavailable_reason()
+                    .unwrap_or("live browser + desktop mixed recording is unavailable on this build"),
+            }),
+        );
+        return;
+    }
+
+    let specs = match parse_studio_record_contexts(&req.contexts) {
+        Ok(s) => s,
+        Err(msg) => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": msg }),
+            );
+            return;
+        }
+    };
+    let scope = match parse_studio_desktop_scope(req.desktop_scope.as_deref(), req.desktop_windows)
+    {
+        Ok(s) => s,
+        Err(msg) => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": msg }),
+            );
+            return;
+        }
+    };
+
+    let out_rel_raw = req
+        .out_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| lock_mutex(&shared.runtime).active_file.clone());
+    let (out_resolved, assets_dir) =
+        match resolve_studio_desktop_output_and_assets(&shared.workspace, &out_rel_raw) {
+            Ok(pair) => pair,
+            Err((status, msg)) => {
+                write_http_json(stream, status, &json!({ "ok": false, "error": msg }));
+                return;
+            }
+        };
+    let out_display = relative_display(&shared.workspace, &out_resolved);
+
+    let capture_net_resolved = match req
+        .capture_network
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match resolve_workspace_file(&shared.workspace, raw) {
+            Ok(p) => Some(p),
+            Err((status, msg)) => {
+                write_http_json(stream, status, &json!({ "ok": false, "error": msg }));
+                return;
+            }
+        },
+        None => None,
+    };
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let paused_flag = Arc::new(AtomicBool::new(false));
+
+    let rec_id = {
+        let mut rt = lock_mutex(&shared.runtime);
+        if rt.status != "idle" {
+            write_http_json(
+                stream,
+                "409 Conflict",
+                &json!({ "ok": false, "error": format!("studio is busy (`{}`); stop the current session first", rt.status) }),
+            );
+            return;
+        }
+        rt.next_session_id = rt.next_session_id.wrapping_add(1);
+        let id = rt.next_session_id;
+        rt.status = "recording".to_string();
+        rt.paused = false;
+        rt.active_file = out_display.clone();
+        rt.recorded_steps.clear();
+        rt.captured_requests = 0;
+        rt.last_error = None;
+        rt.network_capture_path = capture_net_resolved
+            .as_ref()
+            .map(|p| relative_display(&shared.workspace, p));
+        rt.active_recording = Some(ActiveRecording {
+            id,
+            stop_flag: Arc::clone(&stop_flag),
+            paused_flag: Arc::clone(&paused_flag),
+            handle: None,
+        });
+        id
+    };
+
+    let worker_shared = Arc::clone(shared);
+    let update_shared = Arc::clone(shared);
+    let out_rel_worker = out_display.clone();
+    let options = MixedRecordOptions {
+        url: String::new(),
+        contexts: specs,
+        connect: None,
+        profile: None,
+        capture_network: capture_net_resolved,
+        headless: req.headless,
+        show_hud: Some(req.show_hud.unwrap_or(true)),
+        keep_open: req.keep_open,
+        desktop_launch: Vec::new(),
+        desktop_scope: scope,
+        exclude_title_substrings: vec!["da studio".to_string()],
+        case_name: req.case_name,
+        out_path: Some(out_resolved.clone()),
+        assets_dir: Some(assets_dir),
+        max_events: req.max_events,
+        timeout_ms: req.timeout_ms,
+        quiet: true,
+        disable_stdin_stop: true,
+        stop_flag: Some(stop_flag),
+        paused_flag: Some(paused_flag),
+        on_update: Some(Arc::new(move |update: MixedLiveUpdate| match update {
+            MixedLiveUpdate::Warning {
+                warning,
+                step_count,
+                ..
+            } => {
+                update_shared.broadcast(&json!({
+                    "type": "record.warning",
+                    "rec_id": rec_id,
+                    "warning": warning,
+                    "step_count": step_count,
+                }));
+            }
+            MixedLiveUpdate::Step {
+                index,
+                context,
+                kind,
+                summary,
+                visual_fallback,
+                step_count,
+                captured_requests,
+                paused,
+            } => {
+                let entry =
+                    mixed::mixed_step_to_ws_json(index, &context, &kind, &summary, visual_fallback);
+                {
+                    let mut rt = lock_mutex(&update_shared.runtime);
+                    rt.paused = paused;
+                    rt.captured_requests = captured_requests;
+                    rt.recorded_steps.push(entry.clone());
+                }
+                update_shared.broadcast(&json!({
+                    "type": "record.event",
+                    "rec_id": rec_id,
+                    "step": entry,
+                    "step_count": step_count,
+                    "captured_requests": captured_requests,
+                    "paused": paused,
+                }));
+            }
+            MixedLiveUpdate::State {
+                status,
+                paused,
+                step_count,
+                captured_requests,
+            } => {
+                {
+                    let mut rt = lock_mutex(&update_shared.runtime);
+                    rt.paused = paused;
+                    rt.captured_requests = captured_requests;
+                }
+                update_shared.broadcast(&json!({
+                    "type": "record.state",
+                    "rec_id": rec_id,
+                    "status": status,
+                    "mode": "mixed",
+                    "paused": paused,
+                    "step_count": step_count,
+                    "captured_requests": captured_requests,
+                }));
+            }
+        })),
+    };
+
+    let spawn_res = thread::Builder::new()
+        .name("da-studio-mixed-rec".to_string())
+        .spawn(move || {
+            worker_shared.broadcast(&json!({
+                "type": "record.state",
+                "rec_id": rec_id,
+                "status": "recording",
+                "mode": "mixed",
+                "paused": false,
+                "step_count": 0,
+                "captured_requests": 0,
+            }));
+            match mixed::record_mixed(&options) {
+                Ok(result) => {
+                    let parsed = parse_and_preflight_yaml(
+                        &result.yaml,
+                        &out_resolved,
+                        &worker_shared.registry,
+                    );
+                    let net_rel = result
+                        .network_capture_path
+                        .as_deref()
+                        .map(|p| relative_display(&worker_shared.workspace, p));
+                    {
+                        let mut rt = lock_mutex(&worker_shared.runtime);
+                        if rt.active_recording.as_ref().is_some_and(|r| r.id == rec_id) {
+                            rt.status = "idle".to_string();
+                            rt.paused = false;
+                            rt.active_recording = None;
+                        }
+                        rt.captured_requests = result.captured_requests;
+                        rt.network_capture_path = net_rel.clone();
+                        rt.last_error = None;
+                    }
+                    worker_shared.broadcast(&json!({
+                        "type": "record.finished",
+                        "rec_id": rec_id,
+                        "ok": true,
+                        "mode": "mixed",
+                        "path": out_rel_worker,
+                        "step_count": result.step_count,
+                        "captured_requests": result.captured_requests,
+                        "network_capture_path": net_rel,
+                        "required_env_vars": result.required_env_vars,
+                        "yaml": result.yaml,
+                        "document": parsed.document,
+                        "preflight": parsed.preflight,
+                    }));
+                }
+                Err(message) => {
+                    {
+                        let mut rt = lock_mutex(&worker_shared.runtime);
+                        if rt.active_recording.as_ref().is_some_and(|r| r.id == rec_id) {
+                            rt.status = "idle".to_string();
+                            rt.paused = false;
+                            rt.active_recording = None;
+                        }
+                        rt.last_error = Some(message.clone());
+                    }
+                    worker_shared.broadcast(&json!({
+                        "type": "record.error",
+                        "rec_id": rec_id,
+                        "ok": false,
+                        "error": message,
+                    }));
+                }
+            }
+        });
+
+    match spawn_res {
+        Ok(handle) => {
+            let mut early_finished_handle = None;
+            {
+                let mut rt = lock_mutex(&shared.runtime);
+                if let Some(rec) = &mut rt.active_recording
+                    && rec.id == rec_id
+                {
+                    rec.handle = Some(handle);
+                } else {
+                    early_finished_handle = Some(handle);
+                }
+            }
+            if let Some(done) = early_finished_handle {
+                let _ = done.join();
+                let last_err = lock_mutex(&shared.runtime).last_error.clone();
+                write_http_json(
+                    stream,
+                    "200 OK",
+                    &json!({
+                        "ok": last_err.is_none(),
+                        "status": "idle",
+                        "rec_id": rec_id,
+                        "mode": "mixed",
+                        "out_path": out_display,
+                        "error": last_err,
+                    }),
+                );
+                return;
+            }
+            write_http_json(
+                stream,
+                "200 OK",
+                &json!({
+                    "ok": true,
+                    "status": "recording",
+                    "rec_id": rec_id,
+                    "mode": "mixed",
+                    "out_path": out_display,
+                }),
+            );
+        }
+        Err(err) => {
+            let mut rt = lock_mutex(&shared.runtime);
+            if rt.active_recording.as_ref().is_some_and(|r| r.id == rec_id) {
+                rt.status = "idle".to_string();
+                rt.paused = false;
+                rt.active_recording = None;
+            }
+            write_http_json(
+                stream,
+                "500 Internal Server Error",
+                &json!({ "ok": false, "error": format!("could not spawn mixed recorder thread: {err}") }),
             );
         }
     }

@@ -492,6 +492,11 @@ impl Launched {
         self.port
     }
 
+    /// The OS process ID of the launched browser process, if known.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id).or(self.detached_pid)
+    }
+
     /// The browser's DevTools WebSocket URL.
     pub fn websocket_url(&self) -> &str {
         &self.websocket_url

@@ -1125,16 +1125,21 @@ fn dispatch_record(
         || !args.desktop.is_empty()
         || args.desktop_title.is_some()
         || args.desktop_process.is_some();
-    let mode_count =
-        usize::from(has_from_events) + usize::from(has_browser) + usize::from(has_desktop);
-    if mode_count == 0 {
+    let is_mixed_live = has_browser && args.desktop_live;
+
+    if !has_from_events && !has_browser && !has_desktop {
         return usage_error(
-            "choose one recording source: `--url <URL>`, `--context <NAME>=<SPEC>`, `--from-events <FILE>`, `--desktop-live`, or `--desktop <CMD>` / `--desktop-title <TEXT>`",
+            "choose one recording source: `--url <URL>`, `--context <NAME>=<SPEC>`, `--from-events <FILE>`, `--desktop-live` (optionally combined with `--url`/`--context` for unified mixed recording), or `--desktop <CMD>` / `--desktop-title <TEXT>`",
         );
     }
-    if mode_count > 1 {
+    if has_from_events && (has_browser || has_desktop) {
         return usage_error(
-            "cannot combine `--url`/`--context`, `--from-events`, and `--desktop*` in one `da record` invocation",
+            "cannot combine `--from-events` with live browser (`--url`/`--context`) or desktop (`--desktop*`) flags",
+        );
+    }
+    if has_browser && has_desktop && !args.desktop_live {
+        return usage_error(
+            "add `--desktop-live` to combine browser (`--url`/`--context`) with native desktop recording; legacy terminal-REPL `--desktop` cannot be combined with browser flags",
         );
     }
     if has_contexts && (args.url.is_some() || args.connect.is_some() || args.profile.is_some()) {
@@ -1144,12 +1149,52 @@ fn dispatch_record(
     }
     if args.capture_network.is_some() && !has_browser {
         return usage_error(
-            "`--capture-network` can only be used with browser recording (`--url` or `--context`)",
+            "`--capture-network` can only be used with browser or mixed recording (`--url` or `--context`)",
         );
     }
 
     let result: Result<record::RecordResult, String> = if let Some(events_path) = args.from_events {
         record::record_from_events_file(&events_path, args.name.as_deref(), args.out.as_deref())
+    } else if is_mixed_live {
+        let mut parsed_contexts = Vec::with_capacity(args.context.len());
+        for raw in &args.context {
+            match record::parse_context_spec(raw) {
+                Ok(spec) => parsed_contexts.push(spec),
+                Err(message) => return usage_error(&message),
+            }
+        }
+        if !parsed_contexts.is_empty()
+            && let Err(message) = record::validate_context_specs(&parsed_contexts)
+        {
+            return usage_error(&message);
+        }
+        let mut scope = record::desktop_live::DesktopScopeFilter::default();
+        if args.desktop_title.is_some() || args.desktop_process.is_some() {
+            scope
+                .allow_targets
+                .push(record::desktop_live::DesktopWindowTarget {
+                    hwnd: None,
+                    executable: args.desktop_process,
+                    title_contains: args.desktop_title,
+                });
+        }
+        record::mixed::record_mixed(&record::mixed::MixedRecordOptions {
+            url: args.url.unwrap_or_default(),
+            contexts: parsed_contexts,
+            connect: args.connect,
+            profile: args.profile,
+            capture_network: args.capture_network,
+            headless: args.headless,
+            keep_open: args.keep_open,
+            desktop_launch: args.desktop,
+            desktop_scope: scope,
+            case_name: args.name,
+            out_path: args.out,
+            max_events: args.max_events,
+            timeout_ms: args.timeout_ms,
+            quiet: default_output == OutputFormat::Json,
+            ..record::mixed::MixedRecordOptions::default()
+        })
     } else if has_browser {
         let mut parsed_contexts = Vec::with_capacity(args.context.len());
         for raw in &args.context {

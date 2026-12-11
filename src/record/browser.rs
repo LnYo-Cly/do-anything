@@ -110,13 +110,44 @@ pub enum LiveRecordUpdate {
     },
 }
 
+/// Raw chronological browser interaction forwarded to [`super::mixed::MixedTimelineAssembler`].
+#[derive(Debug, Clone)]
+pub struct BrowserRawEvent {
+    pub context: String,
+    pub event: RecordedEvent,
+    pub summary: String,
+    pub captured_requests: usize,
+}
+
 /// External lifecycle controls and streaming observer for [`record_browser_controlled`].
 pub struct BrowserRecordControl {
     pub stop_flag: Arc<AtomicBool>,
     pub paused_flag: Arc<AtomicBool>,
     pub on_update: Option<Arc<dyn Fn(LiveRecordUpdate) + Send + Sync>>,
+    /// Optional raw event stream invoked for every pushed `RecordedEvent` (used by `MixedRecorder`).
+    pub on_raw_event: Option<Arc<dyn Fn(BrowserRawEvent) + Send + Sync>>,
+    /// Optional hook invoked immediately after all browser contexts open, reporting every
+    /// discovered OS process ID belonging to the managed browser contexts for desktop exclusion.
+    pub on_browser_pids: Option<Arc<dyn Fn(Vec<u32>) + Send + Sync>>,
     /// Disable reading terminal stdin (Studio controls lifecycle via `stop_flag` and HUD).
     pub disable_stdin_stop: bool,
+    /// When `true`, skips writing `options.out_path` so a parent coordinator (`MixedRecorder`)
+    /// owns unified synthesis and file emission.
+    pub skip_synthesis_write: bool,
+}
+
+impl Default for BrowserRecordControl {
+    fn default() -> Self {
+        Self {
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            paused_flag: Arc::new(AtomicBool::new(false)),
+            on_update: None,
+            on_raw_event: None,
+            on_browser_pids: None,
+            disable_stdin_stop: false,
+            skip_synthesis_write: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1587,6 +1618,33 @@ impl RecordedTargetRegistry {
         }
     }
 
+    fn collect_managed_pids(&mut self) -> Vec<u32> {
+        let mut pids = std::collections::BTreeSet::new();
+        let dl = Deadline::after(Duration::from_millis(1500));
+        for ctx in &mut self.contexts {
+            if let Some(pid) = ctx.launched.as_ref().and_then(|l| l.pid())
+                && pid != 0
+            {
+                pids.insert(pid);
+            }
+            if let Ok(info) = ctx
+                .conn
+                .call("SystemInfo.getProcessInfo", json!({}), None, dl)
+                && let Some(entries) = info.get("processInfo").and_then(Value::as_array)
+            {
+                for entry in entries {
+                    if let Some(raw_id) = entry.get("id").and_then(Value::as_u64)
+                        && let Ok(pid) = u32::try_from(raw_id)
+                        && pid != 0
+                    {
+                        pids.insert(pid);
+                    }
+                }
+            }
+        }
+        pids.into_iter().collect()
+    }
+
     fn flush_all_network(&mut self, writer: &mut NetworkCaptureWriter) {
         for ctx in &mut self.contexts {
             ctx.flush_pending_network(writer);
@@ -1717,17 +1775,31 @@ pub fn record_browser_controlled(
         None => None,
     };
 
-    let (stop_flag, paused_flag, on_update, disable_stdin_stop) = match control {
+    let (
+        stop_flag,
+        paused_flag,
+        on_update,
+        on_raw_event,
+        on_browser_pids,
+        disable_stdin_stop,
+        skip_synthesis_write,
+    ) = match control {
         Some(ctrl) => (
             ctrl.stop_flag,
             ctrl.paused_flag,
             ctrl.on_update,
+            ctrl.on_raw_event,
+            ctrl.on_browser_pids,
             ctrl.disable_stdin_stop,
+            ctrl.skip_synthesis_write,
         ),
         None => (
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
             None,
+            None,
+            None,
+            false,
             false,
         ),
     };
@@ -1743,9 +1815,14 @@ pub fn record_browser_controlled(
         last_pushed_paused,
     )?;
 
+    if let Some(cb) = &on_browser_pids {
+        let managed_pids = registry.collect_managed_pids();
+        cb(managed_pids);
+    }
+
     let mut events: Vec<RecordedEvent> = Vec::new();
     for ctx in &registry.contexts {
-        events.push(RecordedEvent::Open {
+        let open_ev = RecordedEvent::Open {
             url: ctx.spec.url.clone(),
             connect: ctx.spec.connect.clone(),
             profile: ctx.spec.profile.clone(),
@@ -1755,7 +1832,16 @@ pub fn record_browser_controlled(
                 None
             },
             incognito: ctx.spec.incognito,
-        });
+        };
+        if let Some(raw_cb) = &on_raw_event {
+            raw_cb(BrowserRawEvent {
+                context: ctx.name.clone(),
+                summary: format!("open {}", ctx.spec.url),
+                event: open_ev.clone(),
+                captured_requests: net_writer.as_ref().map_or(0, |w| w.count),
+            });
+        }
+        events.push(open_ev);
     }
 
     if let Some(cb) = &on_update {
@@ -2214,7 +2300,20 @@ pub fn record_browser_controlled(
                     else {
                         continue;
                     };
+                    let before_switch = events.len();
                     registry.emit_switch_if_needed(item.ctx_idx, tab_idx, &mut events);
+                    let ctx_name = registry.contexts[item.ctx_idx].name.clone();
+                    let req_count = net_writer.as_ref().map_or(0, |w| w.count);
+                    if let Some(raw_cb) = &on_raw_event {
+                        for sw in &events[before_switch..] {
+                            raw_cb(BrowserRawEvent {
+                                context: ctx_name.clone(),
+                                summary: describe_event(sw),
+                                event: sw.clone(),
+                                captured_requests: req_count,
+                            });
+                        }
+                    }
                     if matches!(
                         event,
                         RecordedEvent::Click { .. }
@@ -2226,7 +2325,6 @@ pub fn record_browser_controlled(
                     }
                     captured_interactions += 1;
                     let summary = describe_event(&event);
-                    let ctx_name = registry.contexts[item.ctx_idx].name.clone();
                     if !options.quiet {
                         let prefix = if multi_context {
                             format!("[{ctx_name}] ")
@@ -2239,6 +2337,14 @@ pub fn record_browser_controlled(
                             captured_interactions
                         );
                     }
+                    if let Some(raw_cb) = &on_raw_event {
+                        raw_cb(BrowserRawEvent {
+                            context: ctx_name.clone(),
+                            summary: summary.clone(),
+                            event: event.clone(),
+                            captured_requests: req_count,
+                        });
+                    }
                     events.push(event);
                     if let Some(cb) = &on_update {
                         cb(LiveRecordUpdate::Step {
@@ -2246,7 +2352,7 @@ pub fn record_browser_controlled(
                             context: ctx_name,
                             summary,
                             step_count: events.len(),
-                            captured_requests: net_writer.as_ref().map_or(0, |w| w.count),
+                            captured_requests: req_count,
                         });
                     }
                     if let Some(max) = options.max_events
@@ -2287,25 +2393,46 @@ pub fn record_browser_controlled(
                         }
                     };
                     if should_emit {
+                        let before_switch = events.len();
                         registry.emit_switch_if_needed(item.ctx_idx, tab_idx, &mut events);
                         let ctx_name = registry.contexts[item.ctx_idx].name.clone();
+                        let req_count = net_writer.as_ref().map_or(0, |w| w.count);
+                        if let Some(raw_cb) = &on_raw_event {
+                            for sw in &events[before_switch..] {
+                                raw_cb(BrowserRawEvent {
+                                    context: ctx_name.clone(),
+                                    summary: describe_event(sw),
+                                    event: sw.clone(),
+                                    captured_requests: req_count,
+                                });
+                            }
+                        }
                         let nav_ctx = if multi_context {
                             Some(ctx_name.clone())
                         } else {
                             None
                         };
                         let nav_summary = format!("navigate {url}");
-                        events.push(RecordedEvent::Navigate {
+                        let nav_ev = RecordedEvent::Navigate {
                             url,
                             context: nav_ctx,
-                        });
+                        };
+                        if let Some(raw_cb) = &on_raw_event {
+                            raw_cb(BrowserRawEvent {
+                                context: ctx_name.clone(),
+                                summary: nav_summary.clone(),
+                                event: nav_ev.clone(),
+                                captured_requests: req_count,
+                            });
+                        }
+                        events.push(nav_ev);
                         if let Some(cb) = &on_update {
                             cb(LiveRecordUpdate::Step {
                                 index: captured_interactions,
                                 context: ctx_name,
                                 summary: nav_summary,
                                 step_count: events.len(),
-                                captured_requests: net_writer.as_ref().map_or(0, |w| w.count),
+                                captured_requests: req_count,
                             });
                         }
                     }
@@ -2369,10 +2496,20 @@ pub fn record_browser_controlled(
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("Recorded Browser Flow");
-    let mut result = synthesize_recording(
-        options.case_name.as_deref().unwrap_or(default_name),
-        &events,
-    )?;
+    let case_name = options.case_name.as_deref().unwrap_or(default_name);
+    if skip_synthesis_write {
+        return Ok(RecordResult {
+            case_name: case_name.to_string(),
+            yaml: String::new(),
+            raw_events: events.len(),
+            step_count: 0,
+            required_env_vars: Vec::new(),
+            output_path: None,
+            network_capture_path,
+            captured_requests,
+        });
+    }
+    let mut result = synthesize_recording(case_name, &events)?;
     result.network_capture_path = network_capture_path;
     result.captured_requests = captured_requests;
     if let Some(dest) = options.out_path.as_deref() {
@@ -4082,6 +4219,7 @@ mod tests {
                         _ => {}
                     })),
                     disable_stdin_stop: true,
+                    ..BrowserRecordControl::default()
                 }),
             )
         });
