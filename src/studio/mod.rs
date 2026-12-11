@@ -842,14 +842,10 @@ fn handle_api_flow_get(stream: &mut TcpStream, shared: &StudioShared, query: Opt
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| lock_mutex(&shared.runtime).active_file.clone());
 
-    let resolved = match resolve_workspace_path(&shared.workspace, Path::new(&requested)) {
+    let resolved = match resolve_workspace_file(&shared.workspace, &requested) {
         Ok(p) => p,
-        Err(msg) => {
-            write_http_json(
-                stream,
-                "403 Forbidden",
-                &json!({ "ok": false, "error": msg }),
-            );
+        Err((status, msg)) => {
+            write_http_json(stream, status, &json!({ "ok": false, "error": msg }));
             return;
         }
     };
@@ -914,14 +910,10 @@ fn handle_api_flow_put(stream: &mut TcpStream, shared: &StudioShared, body: &Val
         .map(str::to_string)
         .unwrap_or_else(|| lock_mutex(&shared.runtime).active_file.clone());
 
-    let resolved = match resolve_workspace_path(&shared.workspace, Path::new(&requested)) {
+    let resolved = match resolve_workspace_file(&shared.workspace, &requested) {
         Ok(p) => p,
-        Err(msg) => {
-            write_http_json(
-                stream,
-                "403 Forbidden",
-                &json!({ "ok": false, "error": msg }),
-            );
+        Err((status, msg)) => {
+            write_http_json(stream, status, &json!({ "ok": false, "error": msg }));
             return;
         }
     };
@@ -1446,14 +1438,10 @@ fn handle_api_record_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, b
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| lock_mutex(&shared.runtime).active_file.clone());
-    let out_resolved = match resolve_workspace_path(&shared.workspace, Path::new(&out_rel)) {
+    let out_resolved = match resolve_workspace_file(&shared.workspace, &out_rel) {
         Ok(p) => p,
-        Err(msg) => {
-            write_http_json(
-                stream,
-                "403 Forbidden",
-                &json!({ "ok": false, "error": msg }),
-            );
+        Err((status, msg)) => {
+            write_http_json(stream, status, &json!({ "ok": false, "error": msg }));
             return;
         }
     };
@@ -1465,14 +1453,10 @@ fn handle_api_record_start(stream: &mut TcpStream, shared: &Arc<StudioShared>, b
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(raw) => match resolve_workspace_path(&shared.workspace, Path::new(raw)) {
+        Some(raw) => match resolve_workspace_file(&shared.workspace, raw) {
             Ok(p) => Some(p),
-            Err(msg) => {
-                write_http_json(
-                    stream,
-                    "403 Forbidden",
-                    &json!({ "ok": false, "error": msg }),
-                );
+            Err((status, msg)) => {
+                write_http_json(stream, status, &json!({ "ok": false, "error": msg }));
                 return;
             }
         },
@@ -1777,23 +1761,15 @@ fn handle_api_record_start_desktop(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| lock_mutex(&shared.runtime).active_file.clone());
-    let out_resolved = match resolve_workspace_path(&shared.workspace, Path::new(&out_rel_raw)) {
-        Ok(p) => p,
-        Err(msg) => {
-            write_http_json(
-                stream,
-                "403 Forbidden",
-                &json!({ "ok": false, "error": msg }),
-            );
-            return;
-        }
-    };
+    let (out_resolved, assets_dir) =
+        match resolve_studio_desktop_output_and_assets(&shared.workspace, &out_rel_raw) {
+            Ok(pair) => pair,
+            Err((status, msg)) => {
+                write_http_json(stream, status, &json!({ "ok": false, "error": msg }));
+                return;
+            }
+        };
     let out_display = relative_display(&shared.workspace, &out_resolved);
-    let assets_dir = out_resolved
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(&shared.workspace)
-        .join("assets");
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let paused_flag = Arc::new(AtomicBool::new(false));
@@ -3375,14 +3351,10 @@ fn handle_api_run_checkpoint(stream: &mut TcpStream, shared: &StudioShared, quer
         .or_else(|| lock_mutex(&shared.runtime).latest_checkpoint_path.clone())
         .unwrap_or_else(|| "checkpoint.jsonl".to_string());
 
-    let resolved = match resolve_workspace_path(&shared.workspace, Path::new(&requested)) {
+    let resolved = match resolve_workspace_file(&shared.workspace, &requested) {
         Ok(p) => p,
-        Err(msg) => {
-            write_http_json(
-                stream,
-                "403 Forbidden",
-                &json!({ "ok": false, "error": msg }),
-            );
+        Err((status, msg)) => {
+            write_http_json(stream, status, &json!({ "ok": false, "error": msg }));
             return;
         }
     };
@@ -3628,6 +3600,76 @@ pub(crate) fn resolve_workspace_path(
         ));
     }
     Ok(canonical)
+}
+
+/// Resolves a file path strictly inside `canonical_workspace`, rejecting
+/// workspace traversal (`403 Forbidden`) as well as the workspace root itself,
+/// trailing directory separators, or any existing directory (`400 Bad Request`).
+fn resolve_workspace_file(
+    canonical_workspace: &Path,
+    raw_path: &str,
+) -> Result<PathBuf, (&'static str, String)> {
+    let trimmed = raw_path.trim();
+    let resolved = resolve_workspace_path(canonical_workspace, Path::new(trimmed))
+        .map_err(|msg| ("403 Forbidden", msg))?;
+    if trimmed.ends_with('/')
+        || trimmed.ends_with('\\')
+        || resolved == canonical_workspace
+        || resolved.is_dir()
+    {
+        return Err((
+            "400 Bad Request",
+            format!("path `{trimmed}` must name a file inside the workspace, not a directory"),
+        ));
+    }
+    Ok(resolved)
+}
+
+/// Resolves a desktop recording YAML output path and its sibling `assets/`
+/// directory strictly inside `canonical_workspace`.
+///
+/// Rejects `.` / workspace root / existing directories (`400 Bad Request`),
+/// traversal (`403 Forbidden`), and any `assets/` path (including symlinks or
+/// junctions) whose resolved target escapes `canonical_workspace` (`403 Forbidden`).
+fn resolve_studio_desktop_output_and_assets(
+    canonical_workspace: &Path,
+    raw_out_path: &str,
+) -> Result<(PathBuf, PathBuf), (&'static str, String)> {
+    let out_resolved = resolve_workspace_file(canonical_workspace, raw_out_path)?;
+    let parent = out_resolved
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            (
+                "403 Forbidden",
+                format!(
+                    "output path `{}` has no valid parent inside the workspace",
+                    raw_out_path.trim()
+                ),
+            )
+        })?;
+    if !parent.starts_with(canonical_workspace) {
+        return Err((
+            "403 Forbidden",
+            format!(
+                "parent directory for `{}` resolves outside workspace",
+                raw_out_path.trim()
+            ),
+        ));
+    }
+    let raw_assets = parent.join("assets");
+    let assets_resolved = resolve_workspace_path(canonical_workspace, &raw_assets)
+        .map_err(|msg| ("403 Forbidden", msg))?;
+    if assets_resolved.exists() && !assets_resolved.is_dir() {
+        return Err((
+            "400 Bad Request",
+            format!(
+                "visual crop directory `{}` collides with an existing non-directory file",
+                relative_display(canonical_workspace, &assets_resolved)
+            ),
+        ));
+    }
+    Ok((out_resolved, assets_resolved))
 }
 
 fn relative_display(workspace: &Path, target: &Path) -> String {
@@ -4518,6 +4560,95 @@ mod tests {
         assert!(resolve_workspace_path(&ws, &outside).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn studio_desktop_output_and_assets_sandbox_blocks_root_dirs_and_symlink_escapes() {
+        let base = std::env::temp_dir().join(format!(
+            "da-studio-desktop-assets-sandbox-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let ws_raw = base.join("ws");
+        let outside_raw = base.join("outside");
+        fs::create_dir_all(ws_raw.join("flows")).expect("create workspace + flows");
+        fs::create_dir_all(&outside_raw).expect("create outside dir");
+        let ws = fs::canonicalize(&ws_raw).expect("canonicalize ws");
+
+        // 1. Valid root & nested YAML paths derive `assets` strictly inside `ws`.
+        let (out1, assets1) =
+            resolve_studio_desktop_output_and_assets(&ws, "desk.yaml").expect("root flow");
+        assert_eq!(out1, ws.join("desk.yaml"));
+        assert_eq!(assets1, ws.join("assets"));
+        assert!(assets1.starts_with(&ws));
+
+        let (out2, assets2) =
+            resolve_studio_desktop_output_and_assets(&ws, "flows/demo.yaml").expect("nested flow");
+        assert_eq!(out2, ws.join("flows").join("demo.yaml"));
+        assert_eq!(assets2, ws.join("flows").join("assets"));
+        assert!(assets2.starts_with(&ws));
+
+        // 2. `.`, `./`, workspace root path, existing subdir, and trailing slash MUST be rejected (`400`)
+        // so `out_resolved.parent().join("assets")` can never escape to `<parent>/assets`.
+        for bad_dir in [".", "./", "flows", "newdir/", &ws.to_string_lossy()] {
+            let err = resolve_studio_desktop_output_and_assets(&ws, bad_dir).expect_err(&format!(
+                "expected directory path `{bad_dir}` to be rejected"
+            ));
+            assert_eq!(err.0, "400 Bad Request", "bad_dir={bad_dir}, err={err:?}");
+        }
+
+        // 3. Traversal rejected (`403`).
+        let err = resolve_studio_desktop_output_and_assets(&ws, "../escape.yaml")
+            .expect_err("traversal must be rejected");
+        assert_eq!(err.0, "403 Forbidden");
+
+        // 4. Existing non-directory file at `<out-dir>/assets` rejected (`400`).
+        fs::write(ws.join("flows").join("assets"), b"not a dir").expect("write colliding file");
+        let err = resolve_studio_desktop_output_and_assets(&ws, "flows/demo.yaml")
+            .expect_err("colliding assets file must be rejected");
+        assert_eq!(err.0, "400 Bad Request");
+        let _ = fs::remove_file(ws.join("flows").join("assets"));
+
+        // 5. Symlink or Windows directory junction at `<ws>/assets -> <outside>` rejected (`403`).
+        let link_path = ws_raw.join("assets");
+        let created_link = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside_raw, &link_path).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_dir(&outside_raw, &link_path).is_ok()
+                    || std::process::Command::new("cmd")
+                        .args([
+                            "/C",
+                            "mklink",
+                            "/J",
+                            &link_path.to_string_lossy(),
+                            &outside_raw.to_string_lossy(),
+                        ])
+                        .output()
+                        .is_ok_and(|o| o.status.success())
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                false
+            }
+        };
+        if cfg!(any(unix, windows)) {
+            assert!(
+                created_link,
+                "expected symlink or NTFS junction creation to succeed at {}",
+                link_path.display()
+            );
+            let err = resolve_studio_desktop_output_and_assets(&ws, "desk.yaml")
+                .expect_err("symlinked out-of-workspace assets dir must be rejected");
+            assert_eq!(err.0, "403 Forbidden", "err={err:?}");
+            // Clean up link without recursing into target.
+            let _ = fs::remove_dir(&link_path).or_else(|_| fs::remove_file(&link_path));
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

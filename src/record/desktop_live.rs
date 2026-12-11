@@ -36,6 +36,8 @@ pub const DEFAULT_FALLBACK_CROP_WIDTH: u32 = 96;
 pub const DEFAULT_FALLBACK_CROP_HEIGHT: u32 = 48;
 /// Default idle pause (ms) before committing a buffered text-typing burst.
 pub const DEFAULT_TYPING_IDLE_COMMIT_MS: u64 = 600;
+/// Periodic UIA value-refresh interval (ms) while a non-sensitive typing burst is active.
+pub const TYPING_VALUE_REFRESH_MS: u64 = 80;
 /// Maximum interval (ms) between two left clicks on the same spot to upgrade to `double`.
 pub const DOUBLE_CLICK_MAX_MS: u64 = 400;
 /// Maximum pixel delta (Chebyshev distance) for double-click coalescing.
@@ -380,6 +382,46 @@ fn container_to_within(container: &InspectedContainer) -> Option<RecordedDesktop
     })
 }
 
+/// Returns `true` when [`synthesize_desktop_locator`] will consume a bounded visual
+/// PNG crop fallback for `ctrl` (non-sensitive control lacking a stable
+/// `automation_id`, semantic `role + name`, and non-generic `class_name`).
+///
+/// Checking this before calling the screen-crop helper ensures no orphaned
+/// `assets/rec-step-N.png` files are written for controls resolved structurally.
+pub fn needs_visual_crop_fallback(ctrl: &InspectedControl) -> bool {
+    if is_sensitive_desktop_control(ctrl) {
+        return false;
+    }
+    let has_stable_id = ctrl
+        .automation_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|id| !looks_like_volatile_automation_id(id));
+    if has_stable_id {
+        return false;
+    }
+    let has_semantic_role_name = !is_custom_drawn_or_generic_surface(ctrl)
+        && ctrl
+            .role
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        && ctrl
+            .name
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && s.chars().count() <= 120);
+    if has_semantic_role_name {
+        return false;
+    }
+    let has_meaningful_class = ctrl
+        .class_name
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|c| !is_generic_surface_class(c));
+    !has_meaningful_class
+}
+
 /// Synthesizes the highest-stability `RecordedDesktopLocator` for an inspected
 /// UIA control, following the `CH3` priority ladder:
 /// 1. Stable `automation_id` (optionally scoped by `within`)
@@ -600,9 +642,19 @@ pub fn is_typing_activity_vk(ctrl: bool, alt: bool, vk: u16) -> bool {
     )
 }
 
+fn secret_hint_from_control(ctrl: &InspectedControl) -> Option<String> {
+    ctrl.name
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| ctrl.automation_id.clone().filter(|s| !s.trim().is_empty()))
+        .or_else(|| Some("DESKTOP_PASSWORD".to_string()))
+}
+
 /// Pure, deterministic state machine that buffers typing bursts on a focused
-/// desktop control and emits a single `RecordedEvent::DesktopType` on focus loss,
-/// `Enter`/`Tab`, pause/stop, or an idle pause (`DEFAULT_TYPING_IDLE_COMMIT_MS`).
+/// desktop control and emits a single `RecordedEvent::DesktopType` (containing
+/// the full control value, matching `UIValuePattern::set_value` replay semantics
+/// and `coalesce_events`) on focus loss, `Enter`/`Tab`, pause/stop, or an idle
+/// pause (`DEFAULT_TYPING_IDLE_COMMIT_MS`).
 #[derive(Debug, Default)]
 pub struct TypingCommitTracker {
     active: Option<PendingTyping>,
@@ -610,14 +662,75 @@ pub struct TypingCommitTracker {
 
 #[derive(Debug, Clone)]
 struct PendingTyping {
-    target_key: String,
     window: DesktopWindowInfo,
     locator: RecordedDesktopLocator,
+    runtime_id: Vec<i32>,
+    role: Option<String>,
+    automation_id: Option<String>,
+    name: Option<String>,
+    class_name: Option<String>,
     sensitive: bool,
     secret_hint: Option<String>,
-    baseline_value: Option<String>,
+    /// Pre-typing value captured BEFORE any keystroke via `prime_on_focus`.
+    /// Always `None` for unprimed bursts (e.g., after `Tab` or after an idle flush)
+    /// so post-keystroke values are never mistaken for a pre-typing baseline.
+    initial_value: Option<String>,
+    /// Latest verified non-sensitive value observed while this exact control held
+    /// focus. Used as a safe fallback if focus moves away before flush runs.
+    last_observed_value: Option<String>,
     had_keystrokes: bool,
     last_keystroke_ms: u64,
+    last_value_refresh_ms: u64,
+}
+
+impl PendingTyping {
+    fn matches_control(&self, fg_hwnd: isize, snap: &InspectedControl) -> bool {
+        if self.window.hwnd != fg_hwnd {
+            return false;
+        }
+        if !self.runtime_id.is_empty() && !snap.runtime_id.is_empty() {
+            return self.runtime_id == snap.runtime_id;
+        }
+        if let (Some(a), Some(b)) = (
+            self.automation_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !looks_like_volatile_automation_id(id)),
+            snap.automation_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !looks_like_volatile_automation_id(id)),
+        ) {
+            return a == b && self.role == snap.role;
+        }
+        let has_identity = self.role.is_some()
+            || self.automation_id.is_some()
+            || self.name.is_some()
+            || self.class_name.is_some();
+        if !has_identity {
+            return false;
+        }
+        self.role == snap.role
+            && self.automation_id == snap.automation_id
+            && self.name == snap.name
+            && self.class_name == snap.class_name
+    }
+
+    fn apply_matching_snapshot(&mut self, snap: &InspectedControl, now_ms: u64) {
+        self.last_value_refresh_ms = now_ms;
+        if is_sensitive_desktop_control(snap) {
+            self.sensitive = true;
+            self.initial_value = None;
+            self.last_observed_value = None;
+            if self.secret_hint.is_none() {
+                self.secret_hint = secret_hint_from_control(snap);
+            }
+            return;
+        }
+        if !self.sensitive {
+            self.last_observed_value = snap.value.clone();
+        }
+    }
 }
 
 impl TypingCommitTracker {
@@ -637,6 +750,27 @@ impl TypingCommitTracker {
         self.active.as_ref().map(|p| p.window.hwnd)
     }
 
+    /// Returns `true` when `(fg_hwnd, snap)` refers to the exact control currently
+    /// buffered by this tracker.
+    pub fn matches_active(&self, fg_hwnd: isize, snap: &InspectedControl) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|p| p.matches_control(fg_hwnd, snap))
+    }
+
+    /// Returns `true` when the active non-sensitive typing burst should refresh its
+    /// cached UIA control value (immediately after a keystroke so `WM_CHAR` settles,
+    /// and periodically at `refresh_ms` cadence while typing continues).
+    pub fn needs_value_refresh(&self, now_ms: u64, refresh_ms: u64) -> bool {
+        self.active.as_ref().is_some_and(|p| {
+            p.had_keystrokes
+                && !p.sensitive
+                && ((p.last_value_refresh_ms <= p.last_keystroke_ms
+                    && now_ms > p.last_keystroke_ms)
+                    || now_ms.saturating_sub(p.last_value_refresh_ms) >= refresh_ms)
+        })
+    }
+
     /// Primes the tracker when the operator clicks an editable control, storing
     /// its pre-typing value ONLY if the control is non-sensitive.
     pub fn prime_on_focus(
@@ -647,36 +781,98 @@ impl TypingCommitTracker {
         now_ms: u64,
     ) {
         let sensitive = is_sensitive_desktop_control(ctrl);
-        let target_key = format!(
-            "{}:{:?}:{}",
-            window.hwnd,
-            ctrl.runtime_id,
-            serde_json::to_string(&locator).unwrap_or_default()
-        );
         let secret_hint = if sensitive {
-            ctrl.name
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| ctrl.automation_id.clone().filter(|s| !s.trim().is_empty()))
-                .or_else(|| Some("DESKTOP_PASSWORD".to_string()))
+            secret_hint_from_control(ctrl)
         } else {
             None
         };
-        let baseline_value = if sensitive { None } else { ctrl.value.clone() };
+        let initial_value = if sensitive { None } else { ctrl.value.clone() };
         self.active = Some(PendingTyping {
-            target_key,
             window,
             locator,
+            runtime_id: ctrl.runtime_id.clone(),
+            role: ctrl.role.clone(),
+            automation_id: ctrl.automation_id.clone(),
+            name: ctrl.name.clone(),
+            class_name: ctrl.class_name.clone(),
             sensitive,
             secret_hint,
-            baseline_value,
+            initial_value: initial_value.clone(),
+            last_observed_value: initial_value,
             had_keystrokes: false,
             last_keystroke_ms: now_ms,
+            last_value_refresh_ms: now_ms,
         });
     }
 
-    /// Records a typing keystroke on the currently active control, or initializes
-    /// tracking if the operator began typing without a preceding recorded click.
+    /// Starts tracking an unprimed typing burst (for example after `Tab` focus
+    /// navigation or resuming typing in the same control after an idle flush).
+    ///
+    /// Because Windows may have already delivered the triggering keystroke into
+    /// `ctrl.value`, `initial_value` stays `None` and the observed value is cached
+    /// directly in `last_observed_value`.
+    pub fn start_unprimed(
+        &mut self,
+        now_ms: u64,
+        window: DesktopWindowInfo,
+        ctrl: &InspectedControl,
+        locator: RecordedDesktopLocator,
+    ) {
+        let sensitive = is_sensitive_desktop_control(ctrl);
+        let secret_hint = if sensitive {
+            secret_hint_from_control(ctrl)
+        } else {
+            None
+        };
+        let last_observed_value = if sensitive { None } else { ctrl.value.clone() };
+        self.active = Some(PendingTyping {
+            window,
+            locator,
+            runtime_id: ctrl.runtime_id.clone(),
+            role: ctrl.role.clone(),
+            automation_id: ctrl.automation_id.clone(),
+            name: ctrl.name.clone(),
+            class_name: ctrl.class_name.clone(),
+            sensitive,
+            secret_hint,
+            initial_value: None,
+            last_observed_value,
+            had_keystrokes: true,
+            last_keystroke_ms: now_ms,
+            last_value_refresh_ms: now_ms,
+        });
+    }
+
+    /// Refreshes the cached value from a focused UIA snapshot ONLY when `(fg_hwnd, snap)`
+    /// matches the currently tracked control. Returns `true` if it matched.
+    pub fn observe_focused_value(
+        &mut self,
+        fg_hwnd: isize,
+        snap: &InspectedControl,
+        now_ms: u64,
+    ) -> bool {
+        let Some(pending) = self.active.as_mut() else {
+            return false;
+        };
+        if !pending.matches_control(fg_hwnd, snap) {
+            return false;
+        }
+        pending.apply_matching_snapshot(snap, now_ms);
+        true
+    }
+
+    /// Marks keystroke activity on the currently active buffer when UIA inspection
+    /// is skipped (sensitive control) or temporarily unavailable.
+    pub fn touch_keystroke(&mut self, now_ms: u64) {
+        if let Some(pending) = self.active.as_mut() {
+            pending.had_keystrokes = true;
+            pending.last_keystroke_ms = now_ms;
+        }
+    }
+
+    /// Records a typing keystroke on the currently active control (refreshing its
+    /// cached value when `ctrl` matches), or starts an unprimed burst when the
+    /// operator began typing without a preceding recorded click.
     pub fn note_keystroke(
         &mut self,
         now_ms: u64,
@@ -687,33 +883,23 @@ impl TypingCommitTracker {
         if let Some(pending) = self.active.as_mut()
             && pending.window.hwnd == window.hwnd
         {
-            if let Some(c) = ctrl {
-                let new_key = format!(
-                    "{}:{:?}:{}",
-                    window.hwnd,
-                    c.runtime_id,
-                    locator
-                        .as_ref()
-                        .and_then(|l| serde_json::to_string(l).ok())
-                        .unwrap_or_default()
-                );
-                if pending.target_key == new_key || c.runtime_id.is_empty() {
+            match ctrl {
+                Some(c) if pending.matches_control(window.hwnd, c) => {
+                    pending.had_keystrokes = true;
+                    pending.last_keystroke_ms = now_ms;
+                    pending.apply_matching_snapshot(c, now_ms);
+                    return;
+                }
+                None => {
                     pending.had_keystrokes = true;
                     pending.last_keystroke_ms = now_ms;
                     return;
                 }
-            } else {
-                pending.had_keystrokes = true;
-                pending.last_keystroke_ms = now_ms;
-                return;
+                Some(_) => {}
             }
         }
         if let (Some(c), Some(loc)) = (ctrl, locator) {
-            self.prime_on_focus(window, c, loc, now_ms);
-            if let Some(pending) = self.active.as_mut() {
-                pending.had_keystrokes = true;
-                pending.last_keystroke_ms = now_ms;
-            }
+            self.start_unprimed(now_ms, window, c, loc);
         }
     }
 
@@ -724,15 +910,26 @@ impl TypingCommitTracker {
         })
     }
 
-    /// Commits any buffered typing burst using `current_value` (which MUST be `None`
-    /// when `is_active_sensitive()` is true) and clears the active buffer.
-    pub fn flush(
+    /// Commits any buffered typing burst using an optional `(fg_hwnd, focused_snap)`
+    /// read at flush time and clears the active buffer.
+    ///
+    /// `focused` is accepted ONLY when it matches the active control's window HWND
+    /// and UIA identity (`runtime_id` / structural fields); otherwise the tracker
+    /// falls back to the last verified value cached while the control still held
+    /// focus. Emits the full control value so `desktop.type` (`UIValuePattern::set_value`)
+    /// and `coalesce_events` preserve complete input across idle pauses.
+    pub fn flush_with_snapshot(
         &mut self,
-        current_value: Option<String>,
+        focused: Option<(isize, &InspectedControl)>,
     ) -> Option<(DesktopWindowInfo, RecordedEvent)> {
-        let pending = self.active.take()?;
+        let mut pending = self.active.take()?;
         if !pending.had_keystrokes {
             return None;
+        }
+        if let Some((fg_hwnd, snap)) = focused
+            && pending.matches_control(fg_hwnd, snap)
+        {
+            pending.apply_matching_snapshot(snap, pending.last_value_refresh_ms);
         }
         if pending.sensitive {
             let hint = pending
@@ -750,29 +947,19 @@ impl TypingCommitTracker {
             ));
         }
 
-        let current = current_value?;
-        if current.is_empty() {
+        let final_val = pending.last_observed_value?;
+        if final_val.is_empty() {
             return None;
         }
-        let baseline = pending.baseline_value.as_deref().unwrap_or("");
-        if current == baseline {
+        if pending.initial_value.as_deref() == Some(final_val.as_str()) {
             return None;
         }
-        let committed = if !baseline.is_empty() && current.starts_with(baseline) {
-            let suffix = &current[baseline.len()..];
-            if suffix.is_empty() {
-                return None;
-            }
-            suffix.to_string()
-        } else {
-            current
-        };
-        let value_hash = fingerprint_value(&committed);
+        let value_hash = fingerprint_value(&final_val);
         Some((
             pending.window,
             RecordedEvent::DesktopType {
                 locator: pending.locator,
-                text: committed,
+                text: final_val,
                 sensitive: false,
                 secret_hint: None,
                 value_hash,
@@ -1004,10 +1191,10 @@ mod win_live {
         DEFAULT_FALLBACK_CROP_HEIGHT, DEFAULT_FALLBACK_CROP_WIDTH, DEFAULT_TYPING_IDLE_COMMIT_MS,
         DOUBLE_CLICK_MAX_MS, DOUBLE_CLICK_MAX_PX, DesktopLiveOptions, DesktopLiveUpdate,
         DesktopRecordWarning, DesktopWindowInfo, InspectedContainer, InspectedControl,
-        RecorderHotkey, TypingCommitTracker, classify_recorder_hotkey, classify_shortcut_chord,
-        crop_rgba_to_png, is_custom_drawn_or_generic_surface, is_editable_desktop_control,
-        is_sensitive_desktop_control, is_typing_activity_vk, summarize_desktop_event_for_ui,
-        synthesize_desktop_locator,
+        RecorderHotkey, TYPING_VALUE_REFRESH_MS, TypingCommitTracker, classify_recorder_hotkey,
+        classify_shortcut_chord, crop_rgba_to_png, is_editable_desktop_control,
+        is_sensitive_desktop_control, is_typing_activity_vk, needs_visual_crop_fallback,
+        summarize_desktop_event_for_ui, synthesize_desktop_locator,
     };
     use crate::record::{
         RecordResult, RecordedEvent, fingerprint_value, synthesize_recording, write_yaml_output,
@@ -1534,7 +1721,7 @@ mod win_live {
     }
 
     /// Key set monitored by the 20 ms `GetAsyncKeyState` polling loop.
-    fn monitored_vks() -> &'static [(u16, co::VK)] {
+    pub(super) fn monitored_vks() -> &'static [(u16, co::VK)] {
         &[
             // Mouse buttons
             (0x01, co::VK::LBUTTON),
@@ -1593,6 +1780,23 @@ mod win_live {
             (0x58, co::VK::CHAR_X),
             (0x59, co::VK::CHAR_Y),
             (0x5A, co::VK::CHAR_Z),
+            // Numpad 0-9 & operators
+            (0x60, co::VK::NUMPAD0),
+            (0x61, co::VK::NUMPAD1),
+            (0x62, co::VK::NUMPAD2),
+            (0x63, co::VK::NUMPAD3),
+            (0x64, co::VK::NUMPAD4),
+            (0x65, co::VK::NUMPAD5),
+            (0x66, co::VK::NUMPAD6),
+            (0x67, co::VK::NUMPAD7),
+            (0x68, co::VK::NUMPAD8),
+            (0x69, co::VK::NUMPAD9),
+            (0x6A, co::VK::MULTIPLY),
+            (0x6B, co::VK::ADD),
+            (0x6C, co::VK::SEPARATOR),
+            (0x6D, co::VK::SUBTRACT),
+            (0x6E, co::VK::DECIMAL),
+            (0x6F, co::VK::DIVIDE),
             // Function keys F1-F12
             (0x70, co::VK::F1),
             (0x71, co::VK::F2),
@@ -1618,6 +1822,8 @@ mod win_live {
             (0xDC, co::VK::OEM_5),
             (0xDD, co::VK::OEM_6),
             (0xDE, co::VK::OEM_7),
+            (0xDF, co::VK::OEM_8),
+            (0xE2, co::VK::OEM_102),
             (0xE5, co::VK::PROCESSKEY),
         ]
     }
@@ -1921,37 +2127,35 @@ mod win_live {
                         );
                     }
                     UiaInspectOutcome::Ok(ctrl_snap) => {
-                        let sensitive = is_sensitive_desktop_control(&ctrl_snap);
-                        let fallback_img =
-                            if !sensitive && is_custom_drawn_or_generic_surface(&ctrl_snap) {
-                                crop_counter += 1;
-                                match try_capture_visual_crop(
-                                    win.hwnd,
-                                    win_left,
-                                    win_top,
-                                    pt.x,
-                                    pt.y,
-                                    &assets_dir,
-                                    crop_counter,
-                                ) {
-                                    Ok(rel) => Some(rel),
-                                    Err(code) => {
-                                        if code == E_ACCESSDENIED_HRESULT {
-                                            emit_uipi_warning(
-                                                &mut warned_uipi_hwnds,
-                                                &win,
-                                                events.len(),
-                                                is_paused,
-                                                options.quiet,
-                                                &options.on_update,
-                                            );
-                                        }
-                                        None
+                        let fallback_img = if needs_visual_crop_fallback(&ctrl_snap) {
+                            crop_counter += 1;
+                            match try_capture_visual_crop(
+                                win.hwnd,
+                                win_left,
+                                win_top,
+                                pt.x,
+                                pt.y,
+                                &assets_dir,
+                                crop_counter,
+                            ) {
+                                Ok(rel) => Some(rel),
+                                Err(code) => {
+                                    if code == E_ACCESSDENIED_HRESULT {
+                                        emit_uipi_warning(
+                                            &mut warned_uipi_hwnds,
+                                            &win,
+                                            events.len(),
+                                            is_paused,
+                                            options.quiet,
+                                            &options.on_update,
+                                        );
                                     }
+                                    None
                                 }
-                            } else {
-                                None
-                            };
+                            }
+                        } else {
+                            None
+                        };
 
                         if let Some(locator) = synthesize_desktop_locator(&ctrl_snap, fallback_img)
                         {
@@ -2044,24 +2248,24 @@ mod win_live {
             // 4. Handle keyboard shortcuts and typing-burst tracking in foreground window.
             let fg_win = winsafe::HWND::GetForegroundWindow()
                 .and_then(|h| inspect_hwnd_info(h, &mut pid_cache));
+            // Immediately commit any buffered typing when foreground focus leaves the
+            // tracked window (including switching to an excluded window such as Studio).
+            if let Some(prev_hwnd) = typing.active_window_hwnd()
+                && fg_win.as_ref().is_none_or(|w| w.hwnd != prev_hwnd)
+            {
+                flush_typing_buffer(
+                    &mut typing,
+                    &mut worker,
+                    &mut last_attached,
+                    &mut events,
+                    &paused_flag,
+                    &options.on_update,
+                );
+            }
             if let Some(win) = fg_win
                 && options.scope.allows_window(&win)
             {
-                // Flush typing if foreground window changed since typing began.
-                if typing
-                    .active_window_hwnd()
-                    .is_some_and(|prev_hwnd| prev_hwnd != win.hwnd)
-                {
-                    flush_typing_buffer(
-                        &mut typing,
-                        &mut worker,
-                        &mut last_attached,
-                        &mut events,
-                        &paused_flag,
-                        &options.on_update,
-                    );
-                }
-
+                let mut refreshed_this_tick = false;
                 for &vk in &rising {
                     if vk == 0x01 || vk == 0x02 {
                         continue;
@@ -2090,7 +2294,75 @@ mod win_live {
                         );
                     } else if is_typing_activity_vk(ctrl, alt, vk) {
                         if typing.is_active() && typing.active_window_hwnd() == Some(win.hwnd) {
-                            typing.note_keystroke(now_ms, win.clone(), None, None);
+                            let active_sensitive = typing.is_active_sensitive();
+                            match worker.inspect_focused(active_sensitive) {
+                                UiaInspectOutcome::AccessDenied => {
+                                    emit_uipi_warning(
+                                        &mut warned_uipi_hwnds,
+                                        &win,
+                                        events.len(),
+                                        is_paused,
+                                        options.quiet,
+                                        &options.on_update,
+                                    );
+                                }
+                                UiaInspectOutcome::Ok(ctrl_snap) => {
+                                    if typing.matches_active(win.hwnd, &ctrl_snap) {
+                                        typing.note_keystroke(
+                                            now_ms,
+                                            win.clone(),
+                                            Some(&ctrl_snap),
+                                            None,
+                                        );
+                                        refreshed_this_tick = true;
+                                    } else {
+                                        // Focus shifted to a different control inside the same
+                                        // window (e.g., auto-advancing field). Flush the prior
+                                        // control from its cached value first without letting
+                                        // `ctrl_snap` overwrite it, then begin unprimed tracking
+                                        // on the newly focused control.
+                                        if let Some((prev_win, ev)) =
+                                            typing.flush_with_snapshot(Some((win.hwnd, &ctrl_snap)))
+                                        {
+                                            maybe_emit_attach(
+                                                &mut last_attached,
+                                                &prev_win,
+                                                &mut events,
+                                                &paused_flag,
+                                                &options.on_update,
+                                            );
+                                            emit_event(
+                                                &mut events,
+                                                ev,
+                                                &paused_flag,
+                                                &options.on_update,
+                                            );
+                                        }
+                                        let fresh_snap = if active_sensitive {
+                                            match worker.inspect_focused(false) {
+                                                UiaInspectOutcome::Ok(s) => s,
+                                                _ => ctrl_snap,
+                                            }
+                                        } else {
+                                            ctrl_snap
+                                        };
+                                        if let Some(loc) =
+                                            synthesize_desktop_locator(&fresh_snap, None)
+                                        {
+                                            typing.start_unprimed(
+                                                now_ms,
+                                                win.clone(),
+                                                &fresh_snap,
+                                                loc,
+                                            );
+                                            refreshed_this_tick = true;
+                                        }
+                                    }
+                                }
+                                UiaInspectOutcome::Unavailable => {
+                                    typing.touch_keystroke(now_ms);
+                                }
+                            }
                         } else {
                             match worker.inspect_focused(false) {
                                 UiaInspectOutcome::AccessDenied => {
@@ -2106,18 +2378,25 @@ mod win_live {
                                 UiaInspectOutcome::Ok(ctrl_snap) => {
                                     if let Some(loc) = synthesize_desktop_locator(&ctrl_snap, None)
                                     {
-                                        typing.note_keystroke(
-                                            now_ms,
-                                            win.clone(),
-                                            Some(&ctrl_snap),
-                                            Some(loc),
-                                        );
+                                        typing.start_unprimed(now_ms, win.clone(), &ctrl_snap, loc);
+                                        refreshed_this_tick = true;
                                     }
                                 }
                                 UiaInspectOutcome::Unavailable => {}
                             }
                         }
                     }
+                }
+
+                // Periodically refresh the cached UIA value while the tracked non-sensitive
+                // control still holds focus (including the tick right after a keystroke so
+                // `WM_CHAR` / IME composition settles before an abrupt click or focus change).
+                if !refreshed_this_tick
+                    && typing.active_window_hwnd() == Some(win.hwnd)
+                    && typing.needs_value_refresh(now_ms, TYPING_VALUE_REFRESH_MS)
+                    && let UiaInspectOutcome::Ok(ctrl_snap) = worker.inspect_focused(false)
+                {
+                    let _ = typing.observe_focused_value(win.hwnd, &ctrl_snap, now_ms);
                 }
             }
 
@@ -2176,21 +2455,21 @@ mod win_live {
         if !typing.is_active() {
             return;
         }
-        let current_value = if typing.is_active_sensitive() {
+        let focused = if typing.is_active_sensitive() {
             None
-        } else {
+        } else if let Some(fg_hwnd) = winsafe::HWND::GetForegroundWindow().map(|h| h.ptr() as isize)
+            && typing.active_window_hwnd() == Some(fg_hwnd)
+        {
             match worker.inspect_focused(false) {
-                UiaInspectOutcome::Ok(snap) => {
-                    if is_sensitive_desktop_control(&snap) {
-                        None
-                    } else {
-                        snap.value
-                    }
-                }
+                UiaInspectOutcome::Ok(snap) => Some((fg_hwnd, snap)),
                 _ => None,
             }
+        } else {
+            None
         };
-        if let Some((win, ev)) = typing.flush(current_value) {
+        if let Some((win, ev)) =
+            typing.flush_with_snapshot(focused.as_ref().map(|(hwnd, snap)| (*hwnd, snap.as_ref())))
+        {
             maybe_emit_attach(last_attached, &win, events, paused_flag, on_update);
             emit_event(events, ev, paused_flag, on_update);
         }
@@ -2434,8 +2713,10 @@ mod tests {
         assert!(!tracker.is_idle_ready(500, DEFAULT_TYPING_IDLE_COMMIT_MS));
         assert!(tracker.is_idle_ready(800, DEFAULT_TYPING_IDLE_COMMIT_MS));
 
+        let mut leaky_snap = pwd_ctrl.clone();
+        leaky_snap.value = Some("SUPER_SECRET_RAW".to_string());
         let (_, ev) = tracker
-            .flush(Some("SUPER_SECRET_RAW".to_string()))
+            .flush_with_snapshot(Some((77, &leaky_snap)))
             .expect("commit sensitive type");
         match ev {
             RecordedEvent::DesktopType {
@@ -2458,7 +2739,7 @@ mod tests {
     }
 
     #[test]
-    fn typing_commit_tracker_computes_delta_and_commits_after_idle() {
+    fn typing_commit_tracker_commits_full_value_after_idle_and_skips_unchanged() {
         let win = sample_win(88, 2345, "Code.exe", "Search");
         let edit = InspectedControl {
             runtime_id: vec![1, 2, 3],
@@ -2469,13 +2750,16 @@ mod tests {
         };
         let loc = synthesize_desktop_locator(&edit, None).expect("loc");
         let mut tracker = TypingCommitTracker::new();
-        tracker.prime_on_focus(win.clone(), &edit, loc, 1000);
-        tracker.note_keystroke(1050, win, None, None);
+        tracker.prime_on_focus(win.clone(), &edit, loc.clone(), 1000);
+        tracker.note_keystroke(1050, win.clone(), None, None);
+        assert!(tracker.needs_value_refresh(1070, TYPING_VALUE_REFRESH_MS));
         assert!(tracker.is_idle_ready(1700, DEFAULT_TYPING_IDLE_COMMIT_MS));
 
+        let mut updated = edit.clone();
+        updated.value = Some("prefix_hello world".to_string());
         let (_, ev) = tracker
-            .flush(Some("prefix_hello world".to_string()))
-            .expect("commit delta");
+            .flush_with_snapshot(Some((win.hwnd, &updated)))
+            .expect("commit full value");
         match ev {
             RecordedEvent::DesktopType {
                 text,
@@ -2484,11 +2768,249 @@ mod tests {
                 ..
             } => {
                 assert!(!sensitive);
-                assert_eq!(text, "hello world");
+                assert_eq!(text, "prefix_hello world");
                 assert!(value_hash.is_some());
             }
             other => panic!("unexpected event: {other:?}"),
         }
+
+        // Unchanged click-primed value produces no noisy duplicate step.
+        tracker.prime_on_focus(win.clone(), &edit, loc, 2000);
+        tracker.note_keystroke(2020, win.clone(), Some(&edit), None);
+        assert!(
+            tracker
+                .flush_with_snapshot(Some((win.hwnd, &edit)))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn typing_commit_tracker_ignores_mismatched_control_and_preserves_cached_value_on_focus_loss() {
+        let win = sample_win(88, 2345, "App.exe", "Register");
+        let name_edit = InspectedControl {
+            runtime_id: vec![1, 10],
+            role: Some("Edit".to_string()),
+            automation_id: Some("displayNameInput".to_string()),
+            value: None,
+            ..Default::default()
+        };
+        let name_loc = synthesize_desktop_locator(&name_edit, None).expect("display name loc");
+
+        // 1. Focus moves to a DIFFERENT Edit in the SAME window with unrelated text.
+        let mut tracker = TypingCommitTracker::new();
+        tracker.prime_on_focus(win.clone(), &name_edit, name_loc.clone(), 100);
+        let mut typed_name = name_edit.clone();
+        typed_name.value = Some("Alice Chen".to_string());
+        tracker.note_keystroke(150, win.clone(), Some(&typed_name), None);
+
+        let other_edit = InspectedControl {
+            runtime_id: vec![1, 20],
+            role: Some("Edit".to_string()),
+            automation_id: Some("otherInput".to_string()),
+            value: Some("UNRELATED_VALUE".to_string()),
+            ..Default::default()
+        };
+        assert!(!tracker.observe_focused_value(win.hwnd, &other_edit, 180));
+        let (out_win, ev) = tracker
+            .flush_with_snapshot(Some((win.hwnd, &other_edit)))
+            .expect("commit cached display name");
+        assert_eq!(out_win.hwnd, win.hwnd);
+        match ev {
+            RecordedEvent::DesktopType {
+                locator,
+                text,
+                sensitive,
+                ..
+            } => {
+                assert_eq!(locator.automation_id.as_deref(), Some("displayNameInput"));
+                assert_eq!(text, "Alice Chen");
+                assert!(!sensitive);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 2. Focus moves to ANOTHER window (even if runtime_id collides) -> never corrupts.
+        tracker.prime_on_focus(win.clone(), &name_edit, name_loc.clone(), 200);
+        tracker.note_keystroke(240, win.clone(), Some(&typed_name), None);
+        let mut other_win_snap = name_edit.clone();
+        other_win_snap.value = Some("OTHER_WINDOW_TEXT".to_string());
+        let (out_win2, ev2) = tracker
+            .flush_with_snapshot(Some((999, &other_win_snap)))
+            .expect("commit cached display name across window switch");
+        assert_eq!(out_win2.hwnd, win.hwnd);
+        match ev2 {
+            RecordedEvent::DesktopType { text, .. } => assert_eq!(text, "Alice Chen"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 3. Immediate click on Submit Button (`value: None`) before 600 ms still commits typed text.
+        tracker.prime_on_focus(win.clone(), &name_edit, name_loc.clone(), 300);
+        tracker.note_keystroke(340, win.clone(), Some(&typed_name), None);
+        let submit_btn = InspectedControl {
+            runtime_id: vec![1, 30],
+            role: Some("Button".to_string()),
+            name: Some("Submit".to_string()),
+            value: None,
+            ..Default::default()
+        };
+        let (_, ev3) = tracker
+            .flush_with_snapshot(Some((win.hwnd, &submit_btn)))
+            .expect("commit typed text before button click");
+        match ev3 {
+            RecordedEvent::DesktopType {
+                text, sensitive, ..
+            } => {
+                assert_eq!(text, "Alice Chen");
+                assert!(!sensitive);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 4. Tabbing into a password field must not taint or discard the prior non-sensitive commit.
+        tracker.prime_on_focus(win.clone(), &name_edit, name_loc, 400);
+        tracker.note_keystroke(440, win.clone(), Some(&typed_name), None);
+        let pwd_edit = InspectedControl {
+            runtime_id: vec![1, 40],
+            role: Some("Edit".to_string()),
+            automation_id: Some("passwordInput".to_string()),
+            is_password: true,
+            value: None,
+            ..Default::default()
+        };
+        let (_, ev4) = tracker
+            .flush_with_snapshot(Some((win.hwnd, &pwd_edit)))
+            .expect("commit display name before password tab");
+        match ev4 {
+            RecordedEvent::DesktopType {
+                text, sensitive, ..
+            } => {
+                assert_eq!(text, "Alice Chen");
+                assert!(!sensitive);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn typing_commit_tracker_preserves_unprimed_single_char_and_multi_burst_coalescing() {
+        let win = sample_win(88, 2345, "App.exe", "Form");
+        let base_edit = InspectedControl {
+            runtime_id: vec![2, 1],
+            role: Some("Edit".to_string()),
+            automation_id: Some("qtyInput".to_string()),
+            ..Default::default()
+        };
+        let loc = synthesize_desktop_locator(&base_edit, None).expect("loc");
+
+        // 1. Unprimed single-character typing (after Tab, post-keystroke value is `"5"`).
+        let mut tracker = TypingCommitTracker::new();
+        let mut one_char = base_edit.clone();
+        one_char.value = Some("5".to_string());
+        tracker.note_keystroke(100, win.clone(), Some(&one_char), Some(loc.clone()));
+        let (_, ev_one) = tracker
+            .flush_with_snapshot(Some((win.hwnd, &one_char)))
+            .expect("unprimed single char must not be dropped");
+        match ev_one {
+            RecordedEvent::DesktopType { text, .. } => assert_eq!(text, "5"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 2. Unprimed multi-character typing (`"a"` -> `"ab"` -> `"abc"`) keeps char 1 intact.
+        let mut a = base_edit.clone();
+        a.value = Some("a".to_string());
+        let mut abc = base_edit.clone();
+        abc.value = Some("abc".to_string());
+        tracker.note_keystroke(200, win.clone(), Some(&a), Some(loc.clone()));
+        tracker.note_keystroke(230, win.clone(), Some(&abc), None);
+        let (_, ev_abc) = tracker
+            .flush_with_snapshot(Some((win.hwnd, &abc)))
+            .expect("unprimed multi char");
+        match ev_abc {
+            RecordedEvent::DesktopType { text, .. } => assert_eq!(text, "abc"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 3. Two >600 ms idle-separated bursts on the same control coalesce cleanly to `"hello world"`.
+        let mut burst1_snap = base_edit.clone();
+        burst1_snap.value = Some("hello".to_string());
+        tracker.prime_on_focus(win.clone(), &base_edit, loc.clone(), 1000);
+        tracker.note_keystroke(1050, win.clone(), Some(&burst1_snap), None);
+        let (_, ev_b1) = tracker
+            .flush_with_snapshot(Some((win.hwnd, &burst1_snap)))
+            .expect("burst 1");
+
+        // Operator resumes typing after 600 ms idle flush; first post-keystroke read is `"hello w"`.
+        let mut burst2_first = base_edit.clone();
+        burst2_first.value = Some("hello w".to_string());
+        let mut burst2_final = base_edit.clone();
+        burst2_final.value = Some("hello world".to_string());
+        tracker.note_keystroke(2000, win.clone(), Some(&burst2_first), Some(loc.clone()));
+        tracker.note_keystroke(2080, win.clone(), Some(&burst2_final), None);
+        let (_, ev_b2) = tracker
+            .flush_with_snapshot(Some((win.hwnd, &burst2_final)))
+            .expect("burst 2");
+
+        let events = vec![
+            RecordedEvent::DesktopAttach {
+                title_contains: Some("Form".to_string()),
+                executable: Some("App.exe".to_string()),
+            },
+            RecordedEvent::DesktopClick {
+                locator: loc,
+                button: None,
+            },
+            ev_b1,
+            ev_b2,
+        ];
+        let synthesized = crate::record::synthesize_recording("Multi Burst", &events)
+            .expect("synthesize multi-burst typing");
+        assert_eq!(synthesized.step_count, 2, "yaml:\n{}", synthesized.yaml);
+        assert_eq!(
+            synthesized.yaml.matches("- desktop.type:").count(),
+            1,
+            "consecutive bursts on same control should coalesce to 1 step:\n{}",
+            synthesized.yaml
+        );
+        assert!(
+            synthesized.yaml.contains("text: \"hello world\""),
+            "full text must survive idle-pause coalescing:\n{}",
+            synthesized.yaml
+        );
+    }
+
+    #[test]
+    fn needs_visual_crop_fallback_matches_locator_synthesis_and_blocks_orphans() {
+        // Non-generic class_name is resolved structurally in step 3 -> MUST NOT request a PNG crop.
+        let with_meaningful_class = InspectedControl {
+            role: Some("Pane".to_string()),
+            class_name: Some("CustomSendCanvas".to_string()),
+            ..Default::default()
+        };
+        assert!(!needs_visual_crop_fallback(&with_meaningful_class));
+        let loc_cls = synthesize_desktop_locator(
+            &with_meaningful_class,
+            Some("assets/rec-step-1.png".to_string()),
+        )
+        .expect("class_name locator");
+        assert_eq!(loc_cls.class_name.as_deref(), Some("CustomSendCanvas"));
+        assert!(loc_cls.image.is_none());
+
+        // Generic surface (WeChat canvas without name/id) DOES need visual crop fallback.
+        let custom_canvas = InspectedControl {
+            role: Some("Pane".to_string()),
+            class_name: Some("WeChatMainWndForPC".to_string()),
+            ..Default::default()
+        };
+        assert!(needs_visual_crop_fallback(&custom_canvas));
+
+        // Password surface NEVER requests visual crop fallback even if generic.
+        let sensitive_canvas = InspectedControl {
+            role: Some("Pane".to_string()),
+            class_name: Some("WeChatMainWndForPC".to_string()),
+            is_password: true,
+            ..Default::default()
+        };
+        assert!(!needs_visual_crop_fallback(&sensitive_canvas));
     }
 
     #[test]
@@ -2591,6 +3113,20 @@ mod tests {
             assert_ne!(w.hwnd, 0);
             assert_ne!(w.pid, 0);
             assert!(!w.title.is_empty());
+        }
+    }
+
+    #[cfg(all(windows, feature = "desktop"))]
+    #[test]
+    fn monitored_vks_covers_every_typing_activity_vk() {
+        let monitored: BTreeSet<u16> = win_live::monitored_vks().iter().map(|&(c, _)| c).collect();
+        for vk in 0x01u16..=0xFFu16 {
+            if is_typing_activity_vk(false, false, vk) {
+                assert!(
+                    monitored.contains(&vk),
+                    "typing activity VK 0x{vk:02X} missing from win_live::monitored_vks()"
+                );
+            }
         }
     }
 }
