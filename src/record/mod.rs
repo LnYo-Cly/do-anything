@@ -5,6 +5,7 @@
 pub mod browser;
 #[cfg(feature = "desktop")]
 pub mod desktop;
+pub mod desktop_live;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -466,6 +467,8 @@ pub enum RecordedEvent {
     },
     DesktopClick {
         locator: RecordedDesktopLocator,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        button: Option<String>,
     },
     DesktopType {
         locator: RecordedDesktopLocator,
@@ -474,9 +477,24 @@ pub enum RecordedEvent {
         sensitive: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         secret_hint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value_hash: Option<String>,
     },
     DesktopPress {
         key: String,
+    },
+    DesktopRead {
+        locator: RecordedDesktopLocator,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        var_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value_hash: Option<String>,
+        #[serde(default)]
+        sensitive: bool,
     },
     DesktopWait {
         locator: RecordedDesktopLocator,
@@ -714,6 +732,91 @@ impl RecordedDesktopLocator {
         Ok(args)
     }
 
+    fn name_matches_extracted_value(
+        &self,
+        candidate: &str,
+        extracted_value: Option<&str>,
+        value_hash: Option<&str>,
+    ) -> bool {
+        let trimmed = candidate.trim();
+        if let Some(val) = extracted_value.map(str::trim).filter(|s| !s.is_empty())
+            && trimmed == val
+        {
+            return true;
+        }
+        if let Some(expected_hash) = value_hash.map(str::trim).filter(|s| !s.is_empty())
+            && fingerprint_value(trimmed).as_deref() == Some(expected_hash)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Chooses a structural `desktop.read` locator that avoids baking dynamic or
+    /// sensitive live values into `name:` / `text:` whenever structural fields exist.
+    pub fn to_desktop_read_args(
+        &self,
+        sensitive: bool,
+        extracted_value: Option<&str>,
+        value_hash: Option<&str>,
+    ) -> Result<Map<String, Value>, String> {
+        let mut args = Map::new();
+        if let Some(image) = non_empty(&self.image) {
+            args.insert("image".to_string(), json!({ "path": image }));
+            return Ok(args);
+        }
+        if let Some(ocr) = non_empty(&self.ocr) {
+            args.insert("ocr".to_string(), json!({ "text": ocr }));
+            return Ok(args);
+        }
+        let name_is_value = |candidate: &str| {
+            self.name_matches_extracted_value(candidate, extracted_value, value_hash)
+        };
+        if let Some(automation_id) = non_empty(&self.automation_id) {
+            args.insert("automation_id".to_string(), json!(automation_id));
+            if let Some(role) = non_empty(&self.role) {
+                args.insert("role".to_string(), json!(role));
+            }
+        } else {
+            if let Some(role) = non_empty(&self.role) {
+                args.insert("role".to_string(), json!(role));
+            }
+            if let Some(class_name) = non_empty(&self.class_name) {
+                args.insert("class_name".to_string(), json!(class_name));
+            }
+            if let Some(name) = non_empty(&self.name)
+                && !name_is_value(name)
+                && (!sensitive || args.is_empty())
+            {
+                args.insert("name".to_string(), json!(name));
+            }
+            if args.is_empty()
+                && let Some(text) = non_empty(&self.text)
+                && !name_is_value(text)
+                && !sensitive
+            {
+                args.insert("text".to_string(), json!(text));
+            }
+        }
+        if args.is_empty() {
+            return Err(
+                "recorded `desktop_read` event had no structural locator (`automation_id`, `class_name`, `role`, or non-value `name`)"
+                    .to_string(),
+            );
+        }
+        if let Some(within) = self
+            .within
+            .as_ref()
+            .and_then(RecordedDesktopWithin::to_within_map)
+        {
+            args.insert("within".to_string(), Value::Object(within));
+        }
+        if let Some(nth) = self.nth {
+            args.insert("nth".to_string(), json!(nth));
+        }
+        Ok(args)
+    }
+
     fn identity_key(&self) -> String {
         serde_json::to_string(self).unwrap_or_default()
     }
@@ -874,13 +977,49 @@ pub fn coalesce_events(events: &[RecordedEvent]) -> Vec<RecordedEvent> {
                 committed_context = active_context.clone();
                 out.push(event.clone());
             }
-            RecordedEvent::DesktopType { locator, .. } => {
+            RecordedEvent::DesktopAttach { .. } => {
+                if out.last() == Some(event) {
+                    continue;
+                }
+                committed_context = active_context.clone();
+                out.push(event.clone());
+            }
+            RecordedEvent::DesktopType {
+                locator,
+                text,
+                sensitive,
+                secret_hint,
+                value_hash,
+            } => {
                 let key = locator.identity_key();
-                if let Some(RecordedEvent::DesktopClick { locator: prev_loc }) = out.last()
-                    && !key.is_empty()
-                    && prev_loc.identity_key() == key
-                {
-                    let _ = out.pop();
+                if let Some(prev) = out.last_mut() {
+                    match prev {
+                        RecordedEvent::DesktopType {
+                            locator: prev_loc,
+                            text: prev_text,
+                            sensitive: prev_sens,
+                            secret_hint: prev_hint,
+                            value_hash: prev_hash,
+                        } if !key.is_empty() && prev_loc.identity_key() == key => {
+                            *prev_text = text.clone();
+                            *prev_sens = *prev_sens || *sensitive;
+                            if prev_hint.is_none() && secret_hint.is_some() {
+                                *prev_hint = secret_hint.clone();
+                            }
+                            *prev_hash = value_hash.clone();
+                            continue;
+                        }
+                        RecordedEvent::DesktopClick {
+                            locator: prev_loc,
+                            button,
+                        } if !key.is_empty()
+                            && prev_loc.identity_key() == key
+                            && button.as_deref().is_none_or(|b| b == "left") =>
+                        {
+                            let _ = out.pop();
+                        }
+                        _ => {}
+                    }
                 }
                 committed_context = active_context.clone();
                 out.push(event.clone());
@@ -1577,8 +1716,13 @@ pub fn synthesize_recording(
                     save: BTreeMap::new(),
                 });
             }
-            RecordedEvent::DesktopClick { locator } => {
-                let args = locator.to_desktop_args()?;
+            RecordedEvent::DesktopClick { locator, button } => {
+                let mut args = locator.to_desktop_args()?;
+                if let Some(btn) = non_empty(button)
+                    && matches!(btn, "right" | "double")
+                {
+                    args.insert("button".to_string(), json!(btn));
+                }
                 steps.push(SynthesizedStep {
                     action: "desktop.click".to_string(),
                     args,
@@ -1590,17 +1734,37 @@ pub fn synthesize_recording(
                 text,
                 sensitive,
                 secret_hint,
+                value_hash,
             } => {
                 let mut args = locator.to_desktop_args()?;
+                let correlated = correlate_exact_value(
+                    text,
+                    value_hash.as_deref(),
+                    &mut available_vars,
+                    &mut pending_copies,
+                    &mut steps,
+                    &mut vars,
+                );
                 let is_secret = *sensitive
                     || hint_looks_sensitive(secret_hint.as_deref())
                     || hint_looks_sensitive(locator.name.as_deref())
-                    || hint_looks_sensitive(locator.automation_id.as_deref());
-                let final_text = if is_secret {
+                    || hint_looks_sensitive(locator.automation_id.as_deref())
+                    || locator
+                        .name
+                        .as_deref()
+                        .is_some_and(crate::core::data::is_auto_secret_column)
+                    || locator
+                        .automation_id
+                        .as_deref()
+                        .is_some_and(crate::core::data::is_auto_secret_column);
+                let final_text = if let Some(var_name) = correlated {
+                    format!("${{{var_name}}}")
+                } else if is_secret {
                     let hint = secret_hint
                         .as_deref()
                         .or(locator.name.as_deref())
-                        .or(locator.automation_id.as_deref());
+                        .or(locator.automation_id.as_deref())
+                        .or(Some("DESKTOP_PASSWORD"));
                     secrets.allocate(&locator.identity_key(), hint)
                 } else {
                     text.clone()
@@ -1626,6 +1790,77 @@ pub fn synthesize_recording(
                     action: "desktop.press".to_string(),
                     args,
                     save: BTreeMap::new(),
+                });
+            }
+            RecordedEvent::DesktopRead {
+                locator,
+                var_name,
+                field,
+                value,
+                value_hash,
+                sensitive,
+            } => {
+                let is_sensitive = *sensitive
+                    || hint_looks_sensitive(var_name.as_deref())
+                    || hint_looks_sensitive(locator.name.as_deref())
+                    || hint_looks_sensitive(locator.automation_id.as_deref())
+                    || locator
+                        .name
+                        .as_deref()
+                        .is_some_and(crate::core::data::is_auto_secret_column)
+                    || locator
+                        .automation_id
+                        .as_deref()
+                        .is_some_and(crate::core::data::is_auto_secret_column);
+                let clean_val = if is_sensitive {
+                    None
+                } else {
+                    non_empty(value).map(str::to_string)
+                };
+                let computed_hash = non_empty(value_hash)
+                    .map(str::to_string)
+                    .or_else(|| non_empty(value).and_then(fingerprint_value));
+                let args = locator.to_desktop_read_args(
+                    is_sensitive,
+                    non_empty(value),
+                    computed_hash.as_deref(),
+                )?;
+                let save_expr = match field.as_deref().map(str::trim) {
+                    Some("value") => "$.value".to_string(),
+                    _ => "$.name".to_string(),
+                };
+                let preferred = var_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| non_empty(&locator.automation_id))
+                    .or_else(|| {
+                        if !is_sensitive {
+                            non_empty(&locator.name).filter(|n| {
+                                n.len() <= 32
+                                    && !locator.name_matches_extracted_value(
+                                        n,
+                                        non_empty(value),
+                                        computed_hash.as_deref(),
+                                    )
+                            })
+                        } else {
+                            None
+                        }
+                    });
+                let chosen_var = vars.allocate(preferred);
+                let mut save = BTreeMap::new();
+                save.insert(chosen_var.clone(), save_expr);
+                steps.push(SynthesizedStep {
+                    action: "desktop.read".to_string(),
+                    args,
+                    save,
+                });
+                available_vars.push(AvailableVar {
+                    var_name: chosen_var,
+                    value: clean_val,
+                    value_hash: computed_hash,
+                    sensitive: is_sensitive,
                 });
             }
             RecordedEvent::DesktopWait { locator, state } => {
@@ -1861,7 +2096,7 @@ fn locator_looks_sensitive(locator: &RecordedLocator, hint: Option<&str>) -> boo
         || hint_looks_sensitive(locator.css.as_deref())
 }
 
-fn hint_looks_sensitive(raw: Option<&str>) -> bool {
+pub(crate) fn hint_looks_sensitive(raw: Option<&str>) -> bool {
     let Some(text) = raw else {
         return false;
     };
@@ -2075,6 +2310,7 @@ mod tests {
                     automation_id: Some("pin_box".to_string()),
                     ..Default::default()
                 },
+                button: None,
             },
             RecordedEvent::DesktopType {
                 locator: RecordedDesktopLocator {
@@ -2084,12 +2320,14 @@ mod tests {
                 text: "998877".to_string(),
                 sensitive: true,
                 secret_hint: Some("vault_pin".to_string()),
+                value_hash: None,
             },
             RecordedEvent::DesktopClick {
                 locator: RecordedDesktopLocator {
                     ocr: Some("Confirm".to_string()),
                     ..Default::default()
                 },
+                button: None,
             },
         ];
 
@@ -2121,6 +2359,7 @@ mod tests {
                     nth: Some(0),
                     ..Default::default()
                 },
+                button: None,
             },
         ];
 

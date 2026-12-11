@@ -1713,4 +1713,162 @@ steps:
             other => panic!("unexpected studio fast batch UI outcome: {other:?}"),
         }
     }
+
+    #[test]
+    fn studio_desktop_windows_discovery_and_desktop_record_mode_guards() {
+        let dir = TempDir::new("studio-desktop-ch3");
+        let mut server = StudioServer::start(
+            StudioConfig {
+                workspace: dir.path().to_path_buf(),
+                initial_file: Some("flow.yaml".into()),
+                port: 0,
+                ..StudioConfig::default()
+            },
+            full_registry(),
+        )
+        .expect("start studio server");
+        let addr = server.addr();
+        let auth = format!("Bearer {}", server.token());
+
+        // 1. Auth & Origin guard on `GET /api/desktop/windows`.
+        let (st, _, _) = send_http(addr, "GET", "/api/desktop/windows", &[], None);
+        assert_eq!(st, 401);
+        let (st, _, _) = send_http(
+            addr,
+            "GET",
+            "/api/desktop/windows",
+            &[("Authorization", &auth), ("Origin", "https://evil.example")],
+            None,
+        );
+        assert_eq!(st, 403);
+
+        // 2. Authorized `GET /api/desktop/windows` matches `GET /api/state` capability.
+        let (st, _, body) = send_http(
+            addr,
+            "GET",
+            "/api/desktop/windows",
+            &[("Authorization", &auth)],
+            None,
+        );
+        assert_eq!(st, 200, "GET /api/desktop/windows failed: {body}");
+        let win_resp: Value = serde_json::from_str(&body).expect("parse windows response");
+        assert_eq!(win_resp["ok"], true);
+        let expected_available = cfg!(all(windows, feature = "desktop"));
+        assert_eq!(win_resp["available"], expected_available);
+        assert!(win_resp["windows"].is_array());
+
+        let (st, _, state_body) =
+            send_http(addr, "GET", "/api/state", &[("Authorization", &auth)], None);
+        assert_eq!(st, 200);
+        let state_json: Value = serde_json::from_str(&state_body).expect("parse state");
+        assert_eq!(
+            state_json["capabilities"]["desktop_live"],
+            expected_available
+        );
+
+        // 3. Unknown recording mode rejected with `400 Bad Request`.
+        let (st, _, _) = send_http(
+            addr,
+            "POST",
+            "/api/record/start",
+            &[("Authorization", &auth)],
+            Some(&json!({ "mode": "unknown_mode" }).to_string()),
+        );
+        assert_eq!(st, 400);
+
+        // 4. Desktop mode route checks.
+        #[cfg(not(all(windows, feature = "desktop")))]
+        {
+            let (st, _, err_body) = send_http(
+                addr,
+                "POST",
+                "/api/record/start",
+                &[("Authorization", &auth)],
+                Some(&json!({ "mode": "desktop", "out_path": "desk.yaml" }).to_string()),
+            );
+            assert_eq!(
+                st, 400,
+                "expected 400 when desktop_live unavailable: {err_body}"
+            );
+        }
+
+        #[cfg(all(windows, feature = "desktop"))]
+        {
+            // Selected scope without target windows rejected (`400`).
+            let (st, _, _) = send_http(
+                addr,
+                "POST",
+                "/api/record/start",
+                &[("Authorization", &auth)],
+                Some(
+                    &json!({
+                        "mode": "desktop",
+                        "desktop_scope": "selected",
+                        "desktop_windows": [],
+                        "out_path": "desk.yaml"
+                    })
+                    .to_string(),
+                ),
+            );
+            assert_eq!(st, 400);
+
+            // Workspace traversal on `out_path` rejected (`403`).
+            let (st, _, _) = send_http(
+                addr,
+                "POST",
+                "/api/record/start",
+                &[("Authorization", &auth)],
+                Some(
+                    &json!({
+                        "mode": "desktop",
+                        "desktop_scope": "all",
+                        "out_path": "../escape.yaml"
+                    })
+                    .to_string(),
+                ),
+            );
+            assert_eq!(st, 403);
+
+            // Short-timeout desktop recording starts cleanly and returns to `idle` without hanging.
+            let (st, _, start_body) = send_http(
+                addr,
+                "POST",
+                "/api/record/start",
+                &[("Authorization", &auth)],
+                Some(
+                    &json!({
+                        "mode": "desktop",
+                        "desktop_scope": "all",
+                        "out_path": "desk.yaml",
+                        "timeout_ms": 120
+                    })
+                    .to_string(),
+                ),
+            );
+            assert_eq!(
+                st, 200,
+                "POST /api/record/start desktop failed: {start_body}"
+            );
+
+            let deadline = Instant::now() + Duration::from_secs(6);
+            let mut returned_idle = false;
+            while Instant::now() < deadline {
+                let (st2, _, sb) =
+                    send_http(addr, "GET", "/api/state", &[("Authorization", &auth)], None);
+                assert_eq!(st2, 200);
+                let sj: Value = serde_json::from_str(&sb).expect("parse state poll");
+                if sj["status"] == "idle" {
+                    returned_idle = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            assert!(
+                returned_idle,
+                "studio desktop recorder must return cleanly to idle after timeout"
+            );
+        }
+
+        server.shutdown();
+    }
 }

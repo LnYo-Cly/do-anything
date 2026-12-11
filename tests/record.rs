@@ -410,3 +410,153 @@ fn record_desktop_from_events_masks_secrets_and_passes_lint() {
         assert_eq!(warnings, 0, "expected 0 lint warnings, got: {lint_json}");
     }
 }
+
+#[test]
+fn record_desktop_read_button_variants_attach_coalescing_and_var_correlation() {
+    let temp = TempDir::new("record-desktop-ch3");
+    let events_file = temp.path().join("desktop-live-events.jsonl");
+    let out_yaml = temp.path().join("desktop-live.yaml");
+
+    let jsonl = concat!(
+        r##"{"kind":"desktop_attach","executable":"WeChat.exe","title_contains":"WeChat"}"##,
+        "\n",
+        r##"{"kind":"desktop_attach","executable":"WeChat.exe","title_contains":"WeChat"}"##,
+        "\n",
+        r##"{"kind":"desktop_read","locator":{"automation_id":"auth_code_box","role":"Edit"},"field":"value","value":"AUTH-CODE-9921"}"##,
+        "\n",
+        r##"{"kind":"desktop_click","locator":{"image":"assets/rec-step-1.png"}}"##,
+        "\n",
+        r##"{"kind":"desktop_attach","executable":"Code.exe","title_contains":"Visual Studio Code"}"##,
+        "\n",
+        r##"{"kind":"desktop_click","locator":{"role":"ListItem","name":"config.yaml"},"button":"double"}"##,
+        "\n",
+        r##"{"kind":"desktop_click","locator":{"role":"Edit","name":"Editor"},"button":"right"}"##,
+        "\n",
+        r##"{"kind":"desktop_type","locator":{"automation_id":"token_input"},"text":"AUTH-CODE-9921"}"##,
+        "\n",
+        r##"{"kind":"desktop_type","locator":{"role":"Edit","name":"Account Password"},"text":"","sensitive":true,"secret_hint":"DESKTOP_PASSWORD"}"##,
+        "\n",
+        r##"{"kind":"desktop_press","key":"Ctrl+S"}"##,
+        "\n",
+    );
+    fs::write(&events_file, jsonl).expect("write desktop live jsonl");
+
+    let output = run_da_in(
+        temp.path(),
+        &[
+            "--output",
+            "json",
+            "record",
+            "--from-events",
+            events_file.to_str().expect("utf8"),
+            "--name",
+            "WeChat To VSCode Flow",
+            "--out",
+            out_yaml.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "da record desktop CH3 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let json: Value = serde_json::from_slice(&output.stdout).expect("valid json");
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["raw_events"], 10);
+    assert_eq!(json["step_count"], 9);
+    assert_eq!(
+        json["required_env_vars"],
+        serde_json::json!(["DESKTOP_PASSWORD"])
+    );
+
+    let yaml = fs::read_to_string(&out_yaml).expect("read ch3 yaml");
+    assert_eq!(yaml.matches("executable: \"WeChat.exe\"").count(), 1);
+    assert!(
+        yaml.contains("desktop.read:"),
+        "expected desktop.read:\n{yaml}"
+    );
+    assert!(
+        yaml.contains("auth_code_box: \"$.value\""),
+        "expected save value:\n{yaml}"
+    );
+    assert!(
+        yaml.contains("text: \"${auth_code_box}\""),
+        "expected var correlation:\n{yaml}"
+    );
+    assert!(
+        !yaml.contains("AUTH-CODE-9921"),
+        "raw correlated value should not be hardcoded:\n{yaml}"
+    );
+    assert!(
+        yaml.contains("button: \"double\""),
+        "expected double-click button:\n{yaml}"
+    );
+    assert!(
+        yaml.contains("button: \"right\""),
+        "expected right-click button:\n{yaml}"
+    );
+    assert!(
+        yaml.contains("path: \"assets/rec-step-1.png\""),
+        "expected visual crop path:\n{yaml}"
+    );
+    assert!(
+        yaml.contains("${env:DESKTOP_PASSWORD}"),
+        "expected password env var:\n{yaml}"
+    );
+    assert!(
+        yaml.contains("key: \"Ctrl+S\""),
+        "expected Ctrl+S shortcut:\n{yaml}"
+    );
+
+    #[cfg(feature = "desktop")]
+    {
+        let lint = Command::new(da())
+            .current_dir(temp.path())
+            .env("DESKTOP_PASSWORD", "lint-placeholder")
+            .args(["--output", "json", "lint", out_yaml.to_str().expect("utf8")])
+            .output()
+            .expect("failed to run da lint");
+        assert_eq!(
+            lint.status.code(),
+            Some(0),
+            "da lint failed on CH3 desktop YAML:\nstdout: {}\nstderr: {}\nyaml:\n{yaml}",
+            String::from_utf8_lossy(&lint.stdout),
+            String::from_utf8_lossy(&lint.stderr)
+        );
+    }
+}
+
+#[test]
+fn record_desktop_live_cli_flag_exits_cleanly_on_timeout_or_reports_unavailable() {
+    let temp = TempDir::new("record-desktop-live-cli");
+    let output = run_da_in(
+        temp.path(),
+        &[
+            "--output",
+            "json",
+            "record",
+            "--desktop-live",
+            "--timeout-ms",
+            "120",
+        ],
+    );
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_ne!(output.status.code(), Some(0));
+    #[cfg(all(windows, feature = "desktop"))]
+    assert!(
+        combined.contains("no recordable interactions") || combined.contains("UI Automation"),
+        "unexpected Windows desktop-live output:\n{combined}"
+    );
+    #[cfg(not(all(windows, feature = "desktop")))]
+    assert!(
+        combined.contains("desktop") || combined.contains("Windows"),
+        "expected capability hint when desktop-live is unavailable:\n{combined}"
+    );
+}

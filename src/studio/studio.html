@@ -439,23 +439,49 @@
   <section class="tab-panel active" id="tab-record">
     <div class="card">
       <h2>
-        <span>浏览器多窗口 / 隐私上下文配置</span>
+        <span>录制来源配置</span>
         <span class="muted" id="capBadge"></span>
       </h2>
-      <p class="muted" style="margin-top:0">
-        添加本次流程需要用到的窗口。录制启动后，每个浏览器页面右上角都会出现<strong>悬浮控制条</strong>（支持 <code>取文本</code>、<code>取网址</code>、<code>暂停</code>、<code>结束</code>，点击悬浮条绝不会被误录）。
-      </p>
-      <div class="preset-bar">
-        <button type="button" class="btn btn-sm" id="addIncognitoBtn">+ 隐私窗口（无痕注册）</button>
-        <button type="button" class="btn btn-sm" id="addProfileBtn">+ 记住登录态窗口（A/B 平台）</button>
-        <button type="button" class="btn btn-sm" id="addConnectBtn">+ 连接已有浏览器（CDP / 扩展）</button>
-        <button type="button" class="btn btn-sm" id="addPlainBtn">+ 普通窗口</button>
+      <div class="preset-bar" style="margin-bottom:12px">
+        <button type="button" class="btn btn-sm btn-primary" id="recModeBrowserBtn">浏览器多窗口录制（含悬浮条）</button>
+        <button type="button" class="btn btn-sm" id="recModeDesktopBtn">Windows 桌面原生录制（微信 / VS Code / 客户端）</button>
       </div>
-      <div id="contextList"></div>
+
+      <div id="browserRecSection">
+        <p class="muted" style="margin-top:0">
+          添加本次流程需要用到的窗口。录制启动后，每个浏览器页面右上角都会出现<strong>悬浮控制条</strong>（支持 <code>取文本</code>、<code>取网址</code>、<code>暂停</code>、<code>结束</code>，点击悬浮条绝不会被误录）。
+        </p>
+        <div class="preset-bar">
+          <button type="button" class="btn btn-sm" id="addIncognitoBtn">+ 隐私窗口（无痕注册）</button>
+          <button type="button" class="btn btn-sm" id="addProfileBtn">+ 记住登录态窗口（A/B 平台）</button>
+          <button type="button" class="btn btn-sm" id="addConnectBtn">+ 连接已有浏览器（CDP / 扩展）</button>
+          <button type="button" class="btn btn-sm" id="addPlainBtn">+ 普通窗口</button>
+        </div>
+        <div id="contextList"></div>
+      </div>
+
+      <div id="desktopRecSection" style="display:none">
+        <div id="desktopLiveBanner" class="preflight-box ok" style="margin-bottom:10px">
+          快捷键：<code>F9</code> 暂停/继续 · <code>F10</code> 结束并生成 · <code>Ctrl+Shift+E</code> 提取光标下控件文本。密码框自动替换为 <code>${env:DESKTOP_PASSWORD}</code>，自绘控件自动生成 96×48 图像锚点。
+        </div>
+        <div class="form-row" style="margin-top:0">
+          <label>录制范围：
+            <select id="desktopScopeSelect">
+              <option value="all">全部桌面窗口（自动排除 da studio 自身）</option>
+              <option value="selected">仅录制下方勾选的窗口</option>
+            </select>
+          </label>
+          <button type="button" class="btn btn-sm" id="refreshDesktopWinBtn">刷新可见窗口列表</button>
+        </div>
+        <div id="desktopWindowsList" class="live-feed" style="max-height:180px;margin-top:10px">
+          <div class="muted" style="padding:10px;text-align:center">点击“刷新可见窗口列表”扫描当前桌面应用</div>
+        </div>
+      </div>
+
       <div class="form-row">
         <label>输出文件：<input type="text" id="recOutPath" value="flow.yaml" style="width:180px" /></label>
         <label>用例名：<input type="text" id="recCaseName" placeholder="自动取文件名" style="width:180px" /></label>
-        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+        <label id="recCaptureNetWrap" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
           <input type="checkbox" id="recCaptureNet" checked />
           同步抓取脱敏网络请求（供 AI 优化）
         </label>
@@ -683,6 +709,12 @@
     runProgress: null,
     latestRunSummary: null,
     terminalRunIds: {},
+    terminalRecIds: {},
+    recordMode: 'browser',
+    desktopLiveSupported: false,
+    desktopLiveReason: '',
+    desktopWindows: [],
+    selectedDesktopHwnds: {},
     contexts: [
       { name: 'reg', mode: 'incognito', url: 'https://example.com/register', profile: '', connect: '' },
       { name: 'auth', mode: 'profile', url: 'https://example.com/auth', profile: 'browser-a', connect: '' }
@@ -879,33 +911,141 @@
     feed.scrollTop = feed.scrollHeight;
   }
 
+  function setRecordMode(mode) {
+    state.recordMode = mode === 'desktop' ? 'desktop' : 'browser';
+    var isDesktop = state.recordMode === 'desktop';
+    document.getElementById('browserRecSection').style.display = isDesktop ? 'none' : 'block';
+    document.getElementById('desktopRecSection').style.display = isDesktop ? 'block' : 'none';
+    document.getElementById('recCaptureNetWrap').style.display = isDesktop ? 'none' : 'inline-flex';
+    document.getElementById('recNetPath').style.display = isDesktop ? 'none' : 'inline-block';
+    document.getElementById('recModeBrowserBtn').classList.toggle('btn-primary', !isDesktop);
+    document.getElementById('recModeDesktopBtn').classList.toggle('btn-primary', isDesktop);
+    if (isDesktop && state.desktopLiveSupported && !state.desktopWindows.length) {
+      refreshDesktopWindows();
+    }
+  }
+
+  function renderDesktopWindows() {
+    var box = document.getElementById('desktopWindowsList');
+    box.replaceChildren();
+    if (!state.desktopLiveSupported) {
+      var note = document.createElement('div');
+      note.className = 'muted';
+      note.style.padding = '10px';
+      note.textContent = state.desktopLiveReason || '当前构建未启用 Windows 原生桌面录制';
+      box.appendChild(note);
+      return;
+    }
+    if (!state.desktopWindows.length) {
+      var empty = document.createElement('div');
+      empty.className = 'muted';
+      empty.style.padding = '10px';
+      empty.textContent = '未扫描到可见桌面窗口，请先打开目标软件后点击“刷新可见窗口列表”';
+      box.appendChild(empty);
+      return;
+    }
+    state.desktopWindows.forEach(function (w) {
+      var row = document.createElement('label');
+      row.className = 'live-item';
+      row.style.cursor = 'pointer';
+      var cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = Boolean(state.selectedDesktopHwnds[String(w.hwnd)]);
+      cb.addEventListener('change', function () {
+        if (cb.checked) state.selectedDesktopHwnds[String(w.hwnd)] = true;
+        else delete state.selectedDesktopHwnds[String(w.hwnd)];
+      });
+      var badge = document.createElement('span');
+      badge.className = 'badge';
+      badge.textContent = w.executable || ('pid:' + w.pid);
+      var txt = document.createElement('span');
+      txt.textContent = w.title + ' (' + w.width + '×' + w.height + ')';
+      row.appendChild(cb);
+      row.appendChild(badge);
+      row.appendChild(txt);
+      box.appendChild(row);
+    });
+  }
+
+  function refreshDesktopWindows() {
+    api('GET', '/api/desktop/windows').then(function (res) {
+      state.desktopLiveSupported = Boolean(res.available);
+      state.desktopLiveReason = res.reason || '';
+      state.desktopWindows = res.windows || [];
+      renderDesktopWindows();
+    }).catch(function (err) {
+      toast('扫描桌面窗口失败: ' + err.message);
+    });
+  }
+
+  document.getElementById('recModeBrowserBtn').addEventListener('click', function () { setRecordMode('browser'); });
+  document.getElementById('recModeDesktopBtn').addEventListener('click', function () { setRecordMode('desktop'); });
+  document.getElementById('refreshDesktopWinBtn').addEventListener('click', refreshDesktopWindows);
+
   document.getElementById('startRecBtn').addEventListener('click', function () {
-    var payload = {
-      contexts: state.contexts.map(function (c) {
-        return {
-          name: c.name,
-          mode: c.mode,
-          url: c.url,
-          profile: c.mode === 'profile' ? c.profile : null,
-          connect: (c.mode === 'connect' || c.mode === 'connect+incognito')
-            ? (String(c.connect || '').trim() || 'auto')
-            : null
-        };
-      }),
-      out_path: document.getElementById('recOutPath').value.trim() || state.activeFile,
-      case_name: document.getElementById('recCaseName').value.trim() || null,
-      capture_network: document.getElementById('recCaptureNet').checked
-        ? (document.getElementById('recNetPath').value.trim() || 'network.jsonl')
-        : null,
-      show_hud: true
-    };
-    document.getElementById('liveFeed').innerHTML = '<div class="muted" style="padding:12px;text-align:center">浏览器启动中，请稍候...</div>';
+    var outPath = document.getElementById('recOutPath').value.trim() || state.activeFile;
+    var caseName = document.getElementById('recCaseName').value.trim() || null;
+    var payload;
+    if (state.recordMode === 'desktop') {
+      var scope = document.getElementById('desktopScopeSelect').value || 'all';
+      var selectedTargets = state.desktopWindows
+        .filter(function (w) { return Boolean(state.selectedDesktopHwnds[String(w.hwnd)]); })
+        .map(function (w) {
+          return { hwnd: w.hwnd, executable: w.executable || null, title_contains: w.title || null };
+        });
+      payload = {
+        mode: 'desktop',
+        desktop_scope: scope,
+        desktop_windows: selectedTargets,
+        out_path: outPath,
+        case_name: caseName
+      };
+    } else {
+      payload = {
+        mode: 'browser',
+        contexts: state.contexts.map(function (c) {
+          return {
+            name: c.name,
+            mode: c.mode,
+            url: c.url,
+            profile: c.mode === 'profile' ? c.profile : null,
+            connect: (c.mode === 'connect' || c.mode === 'connect+incognito')
+              ? (String(c.connect || '').trim() || 'auto')
+              : null
+          };
+        }),
+        out_path: outPath,
+        case_name: caseName,
+        capture_network: document.getElementById('recCaptureNet').checked
+          ? (document.getElementById('recNetPath').value.trim() || 'network.jsonl')
+          : null,
+        show_hud: true
+      };
+    }
+    var feed = document.getElementById('liveFeed');
+    feed.replaceChildren();
+    var waiting = document.createElement('div');
+    waiting.className = 'muted';
+    waiting.style.cssText = 'padding:12px;text-align:center';
+    waiting.textContent = state.recordMode === 'desktop'
+      ? 'Windows 桌面原生录制已就绪（F9 暂停 / F10 结束 / Ctrl+Shift+E 提取文本）...'
+      : '浏览器启动中，请稍候...';
+    feed.appendChild(waiting);
     api('POST', '/api/record/start', payload).then(function (res) {
-      state.status = 'recording';
-      state.paused = false;
-      state.activeFile = res.out_path || state.activeFile;
+      if (res.status === 'idle') {
+        if (res.rec_id !== undefined) state.terminalRecIds[String(res.rec_id)] = true;
+        state.status = 'idle';
+        state.paused = false;
+        if (res.error) toast('录制已结束: ' + res.error);
+      } else if (!(res.rec_id !== undefined && state.terminalRecIds[String(res.rec_id)])) {
+        state.status = 'recording';
+        state.paused = false;
+        state.activeFile = res.out_path || state.activeFile;
+        toast(state.recordMode === 'desktop'
+          ? 'Windows 桌面录制已启动（F9 暂停，F10 结束，Ctrl+Shift+E 提取文本）'
+          : '录制已启动，可直接操作浏览器并使用页面右上角悬浮条');
+      }
       updateStatusPill();
-      toast('录制已启动，可直接操作浏览器并使用页面右上角悬浮条');
     }).catch(function (err) {
       toast('启动录制失败: ' + err.message);
     });
@@ -1811,8 +1951,18 @@
     }
 
     var caps = s.capabilities || {};
+    state.desktopLiveSupported = Boolean(caps.desktop_live);
+    state.desktopLiveReason = caps.desktop_live_reason || '';
     document.getElementById('capBadge').textContent =
-      '浏览器录制：已就绪' + (caps.desktop ? ' · Windows 桌面驱动：已编译' : ' · 桌面录制将在 Phase S3/S4 接入');
+      '浏览器录制：已就绪' + (caps.desktop_live ? ' · Windows 桌面原生录制：已就绪' : ' · Windows 桌面录制需 Windows + desktop 特性');
+    var deskBanner = document.getElementById('desktopLiveBanner');
+    if (caps.desktop_live) {
+      deskBanner.className = 'preflight-box ok';
+      deskBanner.textContent = '快捷键：F9 暂停/继续 · F10 结束并生成 · Ctrl+Shift+E 提取光标下控件文本。密码框自动替换为 ${env:DESKTOP_PASSWORD}，自绘控件自动生成 96×48 图像锚点。';
+    } else {
+      deskBanner.className = 'preflight-box err';
+      deskBanner.textContent = '当前构建暂不支持实时桌面录制：' + (caps.desktop_live_reason || '需在 Windows 下启用 --features desktop');
+    }
     document.getElementById('optModelBadge').textContent = caps.model_label
       ? ('已配置默认模型：' + caps.model_label)
       : (caps.model_configured ? '已检测到环境模型配置' : '默认 Dry-Run，不改动磁盘');
@@ -1868,18 +2018,30 @@
         applyStatePayload(msg.state);
         loadFlow(state.activeFile);
       } else if (msg.type === 'record.state') {
-        state.status = msg.status === 'stopped' ? 'idle' : 'recording';
-        state.paused = Boolean(msg.paused);
-        document.getElementById('recStats').textContent =
-          '已捕获 ' + (msg.step_count || 0) + ' 步' +
-          (msg.captured_requests ? (' · 抓包 ' + msg.captured_requests + ' 条') : '');
-        updateStatusPill();
+        if (!(msg.rec_id !== undefined && state.terminalRecIds[String(msg.rec_id)])) {
+          state.status = msg.status === 'stopped' ? 'idle' : 'recording';
+          state.paused = Boolean(msg.paused);
+          document.getElementById('recStats').textContent =
+            '已捕获 ' + (msg.step_count || 0) + ' 步' +
+            (msg.captured_requests ? (' · 抓包 ' + msg.captured_requests + ' 条') : '');
+          updateStatusPill();
+        }
       } else if (msg.type === 'record.event' && msg.step) {
-        appendLiveStep(msg.step);
-        document.getElementById('recStats').textContent =
-          '已捕获 ' + (msg.step_count || 0) + ' 步' +
-          (msg.captured_requests ? (' · 抓包 ' + msg.captured_requests + ' 条') : '');
+        if (!(msg.rec_id !== undefined && state.terminalRecIds[String(msg.rec_id)])) {
+          appendLiveStep(msg.step);
+          document.getElementById('recStats').textContent =
+            '已捕获 ' + (msg.step_count || 0) + ' 步' +
+            (msg.captured_requests ? (' · 抓包 ' + msg.captured_requests + ' 条') : '');
+        }
+      } else if (msg.type === 'record.warning' && msg.warning) {
+        appendLiveStep({
+          index: '!',
+          context: 'warning',
+          summary: String(msg.warning.message || msg.warning.code || '桌面录制警告')
+        });
+        toast('⚠ ' + String(msg.warning.message || '目标窗口需要管理员权限'));
       } else if (msg.type === 'record.finished') {
+        if (msg.rec_id !== undefined) state.terminalRecIds[String(msg.rec_id)] = true;
         state.status = 'idle';
         state.paused = false;
         state.activeFile = msg.path || state.activeFile;
@@ -1896,6 +2058,7 @@
         toast('录制完成！共生成 ' + msg.step_count + ' 步，已自动进入编辑与绑表');
         switchTab('edit');
       } else if (msg.type === 'record.error') {
+        if (msg.rec_id !== undefined) state.terminalRecIds[String(msg.rec_id)] = true;
         state.status = 'idle';
         state.paused = false;
         updateStatusPill();
