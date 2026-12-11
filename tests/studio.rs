@@ -19,7 +19,13 @@ mod studio_tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use do_anything::core::case::{self, LoadedCase};
+    use do_anything::core::events::EventBus;
+    use do_anything::core::filter::Filters;
     use do_anything::core::registry::Registry;
+    use do_anything::core::report::RunOutcome;
+    use do_anything::core::runner;
+    use do_anything::core::secrets::Secrets;
     use do_anything::drivers;
     use do_anything::record::browser::{
         BrowserRecordControl, BrowserRecordOptions, LiveRecordUpdate, record_browser_controlled,
@@ -563,5 +569,209 @@ steps:
             seen.iter().any(|s| s == "stopped"),
             "expected stopped state update, got: {seen:?}"
         );
+    }
+
+    #[test]
+    fn studio_handles_large_csv_upload_column_binding_preflight_and_ui_base64url_token_auth() {
+        let dir = TempDir::new("studio-rework-regressions");
+        std::fs::write(
+            dir.path().join("flow.yaml"),
+            "name: Initial\nsteps:\n  - browser.open:\n      url: \"http://127.0.0.1/\"\n",
+        )
+        .expect("seed initial flow");
+
+        let mut server = StudioServer::start(
+            StudioConfig {
+                workspace: dir.path().to_path_buf(),
+                initial_file: Some("flow.yaml".into()),
+                port: 0,
+            },
+            full_registry(),
+        )
+        .expect("start studio server");
+        let addr = server.addr();
+        let auth = format!("Bearer {}", server.token());
+
+        // 1. B4: CSV upload >256 KiB (~340 KiB) succeeds on `POST /api/data/preview` with PII redaction,
+        //    while raw content >2 MiB is still rejected.
+        let mut large_csv = String::from("email,password,plan\n");
+        for i in 0..4500 {
+            large_csv.push_str(&format!(
+                "user{i:05}@example.com,topsecret_pass_{i:05},plan_tier_enterprise_{i:05}\n"
+            ));
+        }
+        assert!(
+            large_csv.len() > 300 * 1024 && large_csv.len() < 2 * 1024 * 1024,
+            "expected large CSV between 300 KiB and 2 MiB, got {} bytes",
+            large_csv.len()
+        );
+        let large_req = json!({
+            "filename": "large_accounts.csv",
+            "content": large_csv,
+            "save": false
+        })
+        .to_string();
+        let (status, _, body) = send_http(
+            addr,
+            "POST",
+            "/api/data/preview",
+            &[("Authorization", &auth)],
+            Some(&large_req),
+        );
+        assert_eq!(status, 200, "large CSV preview (>256 KiB) failed: {body}");
+        assert!(
+            !body.contains("topsecret_pass_00000"),
+            "password leaked in large CSV preview"
+        );
+        assert!(
+            !body.contains("user00000@example.com"),
+            "email PII leaked in large CSV preview"
+        );
+        let ds: Value = serde_json::from_str(&body).expect("parse large csv response");
+        assert_eq!(ds["ok"], true);
+        assert_eq!(ds["row_count"], 4500);
+        assert_eq!(ds["preview_rows"][0]["values"]["password"], "***");
+
+        // Oversized (>2 MiB) raw CSV payload is rejected cleanly.
+        let oversized = format!("plan\n{}", "a".repeat(2 * 1024 * 1024 + 64));
+        let oversized_req = json!({
+            "filename": "too_big.csv",
+            "content": oversized,
+            "save": false
+        })
+        .to_string();
+        let (status, _, _) = send_http(
+            addr,
+            "POST",
+            "/api/data/preview",
+            &[("Authorization", &auth)],
+            Some(&oversized_req),
+        );
+        assert_eq!(status, 400, "expected >2 MiB upload to be rejected");
+
+        // 2. B5: Binding CSV columns with safe placeholder `vars:` declarations passes live preflight
+        //    with zero errors and zero plaintext leakage.
+        let bound_doc = json!({
+            "name": "Bound Batch Flow",
+            "vars": {
+                "target_url": "http://127.0.0.1/",
+                "email": "",
+                "password": ""
+            },
+            "steps": [
+                {
+                    "id": "s1",
+                    "action": "browser.open",
+                    "args": { "url": "${target_url}" }
+                },
+                {
+                    "id": "s2",
+                    "action": "browser.type",
+                    "args": { "css": "#email", "text": "${email}" }
+                },
+                {
+                    "id": "s3",
+                    "action": "browser.type",
+                    "args": { "css": "#pw", "text": "${password}" }
+                }
+            ]
+        });
+        let render_req = json!({ "document": bound_doc }).to_string();
+        let (status, _, body) = send_http(
+            addr,
+            "POST",
+            "/api/flow/render",
+            &[("Authorization", &auth)],
+            Some(&render_req),
+        );
+        assert_eq!(status, 200, "bound column render failed: {body}");
+        let rendered: Value = serde_json::from_str(&body).expect("parse bound render");
+        assert_eq!(
+            rendered["preflight"]["ok"], true,
+            "bound CSV columns with placeholder vars must pass preflight: {rendered}"
+        );
+        assert!(
+            rendered["preflight"]["errors"]
+                .as_array()
+                .expect("errors")
+                .is_empty()
+        );
+
+        // 3. B1: Served `studio.html` uses Base64URL-capable token extraction (`URLSearchParams`)
+        //    and authenticates cleanly in a real headless browser using `server.ui_url()`.
+        let (status, _, html) = send_http(addr, "GET", "/", &[], None);
+        assert_eq!(status, 200);
+        assert!(
+            html.contains("URLSearchParams") && html.contains("[A-Za-z0-9_-]"),
+            "studio.html must extract Base64URL tokens via URLSearchParams"
+        );
+        assert!(
+            !html.contains("[a-fA-F0-9]+"),
+            "studio.html must not use hex-only token regex"
+        );
+        assert!(
+            html.contains("state.doc.vars[colName]"),
+            "studio.html column binding must initialize placeholder vars for preflight"
+        );
+
+        // Dogfood `da` itself against `server.ui_url()` on real headless Chrome when available.
+        let ui_url = server.ui_url();
+        let smoke_yaml = format!(
+            r##"name: Studio UI Base64URL Auth Smoke
+steps:
+  - browser.open:
+      url: "{ui_url}"
+      headless: true
+    expect:
+      - path: $.url
+        equals: "http://{addr}/"
+  - browser.read:
+      css: "#capBadge"
+    retry:
+      timeout_ms: 8000
+      interval_ms: 150
+      until:
+        - path: $.text
+          contains: "浏览器录制：已就绪"
+  - browser.read:
+      css: "#statusText"
+    expect:
+      - path: $.text
+        equals: "就绪"
+"##
+        );
+        let parsed = case::parse(&smoke_yaml).expect("parse studio ui smoke case");
+        let loaded = LoadedCase::new(dir.path().join("studio-ui-smoke.yaml"), parsed);
+        let reg = full_registry();
+        let bus = EventBus::new();
+        let filters = Filters::default();
+        let mut secrets = Secrets::new();
+        let outcome = runner::run(
+            std::slice::from_ref(&loaded),
+            &reg,
+            &bus,
+            None,
+            &filters,
+            &mut secrets,
+            1,
+        );
+        server.shutdown();
+
+        match outcome {
+            RunOutcome::Completed(report) => {
+                let summary = report.summary();
+                if summary.cases_passed == 0 {
+                    let debug_report = format!("{report:#?}");
+                    let chrome_missing = (debug_report.contains("Chrome")
+                        || debug_report.contains("Chromium")
+                        || debug_report.contains("could not find a browser"))
+                        && std::env::var("DA_TEST_BROWSER").as_deref() != Ok("1");
+                    if !chrome_missing {
+                        panic!("studio UI Base64URL auth smoke failed:\n{debug_report}");
+                    }
+                }
+            }
+            other => panic!("unexpected studio UI smoke outcome: {other:?}"),
+        }
     }
 }

@@ -520,10 +520,10 @@
 <script>
 (function () {
   var token = '';
-  var hash = String(window.location.hash || '');
-  var m = hash.match(/token=([a-fA-F0-9]+)/);
-  if (m) {
-    token = m[1];
+  var hashParams = new URLSearchParams(String(window.location.hash || '').replace(/^#/, ''));
+  var hashToken = hashParams.get('token');
+  if (hashToken && /^[A-Za-z0-9_-]{16,256}$/.test(hashToken)) {
+    token = hashToken;
     try { history.replaceState(null, '', window.location.pathname + window.location.search); } catch (e) {}
   }
 
@@ -934,7 +934,16 @@
             });
             bindSel.addEventListener('change', function () {
               if (!bindSel.value) return;
-              step.args[field] = '${' + bindSel.value + '}';
+              var colName = bindSel.value;
+              step.args[field] = '${' + colName + '}';
+              if (!state.doc.vars) state.doc.vars = {};
+              if (field === 'url') {
+                if (!Object.prototype.hasOwnProperty.call(state.doc.vars, colName) || !String(state.doc.vars[colName] || '').trim()) {
+                  state.doc.vars[colName] = 'http://127.0.0.1/';
+                }
+              } else if (!Object.prototype.hasOwnProperty.call(state.doc.vars, colName)) {
+                state.doc.vars[colName] = '';
+              }
               syncDocToServer();
             });
             line.appendChild(bindSel);

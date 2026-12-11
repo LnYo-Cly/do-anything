@@ -1131,6 +1131,7 @@ fn now_epoch_ms_f64() -> f64 {
 struct RecordedTab {
     target_id: String,
     session_id: String,
+    new_doc_script_id: Option<String>,
     url: String,
     title: String,
     last_nav_url: String,
@@ -1288,14 +1289,14 @@ impl RecordedContext {
             }
         };
 
-        let session_id = match attach_recorder_tab(
+        let (session_id, new_doc_script_id) = match attach_recorder_tab(
             &mut conn,
             &target_id,
             enable_network,
             &recorder_script,
             setup_deadline,
         ) {
-            Ok(sid) => sid,
+            Ok(pair) => pair,
             Err(err) => {
                 cleanup_failed_open(&mut conn, Some(&target_id), browser_context_id.as_deref());
                 return Err((err, launched));
@@ -1329,6 +1330,7 @@ impl RecordedContext {
         let initial_tab = RecordedTab {
             target_id: target_id.clone(),
             session_id,
+            new_doc_script_id,
             url: spec.url.clone(),
             title: String::new(),
             last_nav_url: spec.url.clone(),
@@ -1426,7 +1428,7 @@ fn attach_recorder_tab(
     enable_network: bool,
     recorder_script: &str,
     deadline: Deadline,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
     let attached = conn
         .call(
             "Target.attachToTarget",
@@ -1456,14 +1458,19 @@ fn attach_recorder_tab(
         deadline,
     )
     .map_err(|err| format!("Runtime.addBinding failed: {err}"))?;
-    conn.call(
-        "Page.addScriptToEvaluateOnNewDocument",
-        json!({ "source": recorder_script }),
-        Some(&session_id),
-        deadline,
-    )
-    .map_err(|err| format!("Page.addScriptToEvaluateOnNewDocument failed: {err}"))?;
-    Ok(session_id)
+    let added = conn
+        .call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": recorder_script }),
+            Some(&session_id),
+            deadline,
+        )
+        .map_err(|err| format!("Page.addScriptToEvaluateOnNewDocument failed: {err}"))?;
+    let script_id = added
+        .get("identifier")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Ok((session_id, script_id))
 }
 
 /// Coordinates all live browser contexts and owned tabs during a `da record` run.
@@ -1472,6 +1479,7 @@ struct RecordedTargetRegistry {
     multi_context: bool,
     active_context: Option<String>,
     keep_open: bool,
+    show_hud: bool,
 }
 
 impl RecordedTargetRegistry {
@@ -1488,6 +1496,7 @@ impl RecordedTargetRegistry {
             multi_context,
             active_context: None,
             keep_open: options.keep_open,
+            show_hud,
         };
         for spec in specs {
             match RecordedContext::open(spec, options, enable_network, show_hud, initially_paused) {
@@ -1517,7 +1526,28 @@ impl RecordedTargetRegistry {
             if ctx.closed {
                 continue;
             }
-            for tab in &ctx.tabs {
+            let updated_script =
+                build_recorder_script(&ctx.name, ctx.spec.incognito, self.show_hud, paused);
+            for tab in &mut ctx.tabs {
+                if let Some(old_id) = tab.new_doc_script_id.take() {
+                    let _ = ctx.conn.call(
+                        "Page.removeScriptToEvaluateOnNewDocument",
+                        json!({ "identifier": old_id }),
+                        Some(&tab.session_id),
+                        dl,
+                    );
+                }
+                if let Ok(added) = ctx.conn.call(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({ "source": updated_script }),
+                    Some(&tab.session_id),
+                    dl,
+                ) {
+                    tab.new_doc_script_id = added
+                        .get("identifier")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                }
                 let _ = ctx.conn.call(
                     "Runtime.evaluate",
                     json!({ "expression": expr }),
@@ -1899,7 +1929,7 @@ pub fn record_browser_controlled(
                             show_hud,
                             paused_flag.load(Ordering::SeqCst),
                         );
-                        if let Ok(new_sid) = attach_recorder_tab(
+                        if let Ok((new_sid, new_script_id)) = attach_recorder_tab(
                             &mut registry.contexts[ctx_idx].conn,
                             new_tid,
                             net_writer.is_some(),
@@ -1915,6 +1945,7 @@ pub fn record_browser_controlled(
                             registry.contexts[ctx_idx].tabs.push(RecordedTab {
                                 target_id: new_tid.to_string(),
                                 session_id: new_sid,
+                                new_doc_script_id: new_script_id,
                                 url: new_url.clone(),
                                 title: new_title,
                                 last_nav_url: new_url,
@@ -1994,16 +2025,36 @@ pub fn record_browser_controlled(
                             && !nav_url.is_empty()
                             && nav_url != "about:blank"
                         {
-                            tick_items.push(TickItem {
-                                ctx_idx,
-                                sort_ts: now_epoch_ms_f64(),
-                                seq,
-                                action: TickAction::FrameNavigated {
-                                    session_id: sid.to_string(),
-                                    url: nav_url.to_string(),
-                                },
-                            });
-                            seq += 1;
+                            if paused_flag.load(Ordering::SeqCst) {
+                                if let Some(tab_idx) =
+                                    registry.contexts[ctx_idx].tab_index_by_session(sid)
+                                {
+                                    let tab = &mut registry.contexts[ctx_idx].tabs[tab_idx];
+                                    tab.url = nav_url.to_string();
+                                    tab.last_nav_url = nav_url.to_string();
+                                    tab.awaiting_initial_nav = false;
+                                }
+                                let sync_dl = Deadline::after(Duration::from_secs(2));
+                                let _ = registry.contexts[ctx_idx].conn.call(
+                                    "Runtime.evaluate",
+                                    json!({
+                                        "expression": "if (typeof window.__da_record_set_paused === 'function') window.__da_record_set_paused(true);"
+                                    }),
+                                    Some(sid),
+                                    sync_dl,
+                                );
+                            } else {
+                                tick_items.push(TickItem {
+                                    ctx_idx,
+                                    sort_ts: now_epoch_ms_f64(),
+                                    seq,
+                                    action: TickAction::FrameNavigated {
+                                        session_id: sid.to_string(),
+                                        url: nav_url.to_string(),
+                                    },
+                                });
+                                seq += 1;
+                            }
                         }
                     }
                     "Target.targetDestroyed" => {
@@ -4085,7 +4136,7 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(50));
         }
-        let (h_left, h_top, h_right, h_bottom) =
+        let (h_left, h_top, _h_right, h_bottom) =
             hud_rect.expect("HUD host mounted with non-zero rect");
         let mid_y = (h_top + h_bottom) / 2.0;
 
@@ -4119,8 +4170,55 @@ mod tests {
         click_at(&mut driver, 80.0, 98.0);
         thread::sleep(Duration::from_millis(100));
 
-        // 4. Click HUD right-end Stop button (`结束`): MUST stop recording cleanly with ZERO HUD click step!
-        click_at(&mut driver, h_right - 26.0, mid_y);
+        // 4. Navigate to `/hud-next` while paused: HUD MUST remain paused on the new document
+        //    and clicking `#paused-btn` after navigation MUST STILL be ignored!
+        let next_url = format!("http://127.0.0.1:{port}/hud-next");
+        let _ = driver.call(
+            "Page.navigate",
+            json!({ "url": next_url }),
+            Some(&sid),
+            Deadline::after(Duration::from_secs(5)),
+        );
+        let mut nav_hud_rect: Option<(f64, f64, f64, f64)> = None;
+        let nav_wait = Instant::now();
+        while nav_wait.elapsed() < Duration::from_secs(5) {
+            if let Ok(eval) = driver.call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "(function(){ if (!location.pathname.includes('/hud-next')) return null; var h = document.getElementById('__da_record_hud_host'); if (!h) return null; var r = h.getBoundingClientRect(); return { paused: Boolean(window.__da_record_paused), closed: h.shadowRoot === null, left: r.left, top: r.top, right: r.right, bottom: r.bottom }; })()",
+                    "returnByValue": true
+                }),
+                Some(&sid),
+                Deadline::after(Duration::from_secs(2)),
+            ) && let Some(val) = eval.pointer("/result/value").filter(|v| v.is_object())
+            {
+                assert_eq!(
+                    val["closed"], true,
+                    "HUD after navigation must still use Closed Shadow DOM"
+                );
+                assert_eq!(
+                    val["paused"], true,
+                    "HUD pause state must persist across page navigation while paused"
+                );
+                let left = val["left"].as_f64().unwrap_or(0.0);
+                let top = val["top"].as_f64().unwrap_or(0.0);
+                let right = val["right"].as_f64().unwrap_or(0.0);
+                let bottom = val["bottom"].as_f64().unwrap_or(0.0);
+                if right > left && bottom > top {
+                    nav_hud_rect = Some((left, top, right, bottom));
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let (_nh_left, nh_top, nh_right, nh_bottom) =
+            nav_hud_rect.expect("HUD re-mounted in paused state on /hud-next");
+        let nh_mid_y = (nh_top + nh_bottom) / 2.0;
+        click_at(&mut driver, 80.0, 98.0);
+        thread::sleep(Duration::from_millis(100));
+
+        // 5. Click HUD right-end Stop button (`结束`) on `/hud-next`: MUST stop recording cleanly with ZERO HUD/paused/nav steps!
+        click_at(&mut driver, nh_right - 26.0, nh_mid_y);
 
         let recorded = rec_handle
             .join()

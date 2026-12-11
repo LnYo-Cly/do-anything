@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Cursor, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -43,7 +43,7 @@ use crate::record::browser::{
 };
 use crate::session::live_preview::{
     HttpHead, PrefixedStream, constant_time_eq, generate_bearer_token, is_loopback_authority,
-    is_loopback_origin, read_http_head, read_optional_json_body, write_http_json,
+    is_loopback_origin, read_http_head, write_http_json,
 };
 
 const STUDIO_HTML: &str = include_str!("studio.html");
@@ -53,7 +53,9 @@ const MAX_WS_QUEUE: usize = 128;
 const MAX_WORKSPACE_SCAN_DEPTH: usize = 3;
 const MAX_WORKSPACE_FILES: usize = 200;
 const MAX_PREVIEW_ROWS: usize = 8;
+const MAX_API_JSON_BODY_BYTES: usize = 256 * 1024;
 const MAX_UPLOAD_DATA_BYTES: usize = 2 * 1024 * 1024;
+const MAX_UPLOAD_JSON_BODY_BYTES: usize = 3 * 1024 * 1024;
 const DEFAULT_FLOW_FILENAME: &str = "flow.yaml";
 
 /// Configuration for [`StudioServer::start`].
@@ -263,16 +265,30 @@ impl Drop for StudioServer {
     }
 }
 
+/// Validates that `url` targets `http://127.0.0.1:<port>...` with safe ASCII
+/// URL/fragment characters (including Base64URL `-` and `_` token characters)
+/// and contains no shell metacharacters.
+pub(crate) fn validate_loopback_studio_url(url: &str) -> Result<(), String> {
+    let Some(rest) = url.strip_prefix("http://127.0.0.1:") else {
+        return Err("refused to open non-loopback or unsafe studio URL".to_string());
+    };
+    let port_end = rest.find('/').unwrap_or(rest.len());
+    let port_str = &rest[..port_end];
+    if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+        return Err("refused to open non-loopback or unsafe studio URL".to_string());
+    }
+    if !url.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b':' | b'/' | b'.' | b'#' | b'=' | b'-' | b'_')
+    }) {
+        return Err("refused to open non-loopback or unsafe studio URL".to_string());
+    }
+    Ok(())
+}
+
 /// Best-effort launcher opening a strictly validated local `http://127.0.0.1:...`
 /// Studio URL in the operator's default system browser.
 pub fn open_url_in_browser(url: &str) -> Result<(), String> {
-    if !url.starts_with("http://127.0.0.1:")
-        || !url
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'/' | b'.' | b'#' | b'='))
-    {
-        return Err("refused to open non-loopback or unsafe studio URL".to_string());
-    }
+    validate_loopback_studio_url(url)?;
 
     #[cfg(target_os = "windows")]
     {
@@ -430,7 +446,12 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<StudioShared>) {
     }
 
     let body = if matches!(head.method.as_str(), "POST" | "PUT") {
-        match read_optional_json_body(&mut stream, &head) {
+        let max_body_bytes = if head.method == "POST" && path == "/api/data/preview" {
+            MAX_UPLOAD_JSON_BODY_BYTES
+        } else {
+            MAX_API_JSON_BODY_BYTES
+        };
+        match read_optional_json_body_limited(&mut stream, &head, max_body_bytes) {
             Ok(val) => val.unwrap_or_else(|| json!({})),
             Err(msg) => {
                 write_http_json(
@@ -462,6 +483,43 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<StudioShared>) {
             &json!({ "ok": false, "error": format!("unknown route `{} {path}`", head.method) }),
         ),
     }
+}
+
+fn read_optional_json_body_limited(
+    stream: &mut TcpStream,
+    head: &HttpHead,
+    max_bytes: usize,
+) -> Result<Option<Value>, String> {
+    let content_length = match head.header("content-length") {
+        Some(raw) => raw
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| "invalid Content-Length header".to_string())?,
+        None => 0,
+    };
+    if content_length == 0 {
+        return Ok(None);
+    }
+    if content_length > max_bytes {
+        return Err(format!("request body exceeds {max_bytes} bytes"));
+    }
+    let mut body = Vec::with_capacity(content_length);
+    let take_from_extra = content_length.min(head.extra_bytes.len());
+    body.extend_from_slice(&head.extra_bytes[..take_from_extra]);
+    let mut buf = [0u8; 8192];
+    while body.len() < content_length {
+        let want = (content_length - body.len()).min(buf.len());
+        let n = stream
+            .read(&mut buf[..want])
+            .map_err(|error| format!("could not read request body: {error}"))?;
+        if n == 0 {
+            return Err("truncated request body".to_string());
+        }
+        body.extend_from_slice(&buf[..n]);
+    }
+    let value: Value =
+        serde_json::from_slice(&body).map_err(|error| format!("invalid JSON body: {error}"))?;
+    Ok(Some(value))
 }
 
 fn handle_studio_ws(
@@ -2242,34 +2300,14 @@ fn write_step_list_item(out: &mut String, step: &StudioStepCard, indent: usize) 
     if step.optional {
         out.push_str(&format!("{inner_pad}optional: true\n"));
     }
-    if let Some(retry) = &step.retry {
-        out.push_str(&format!("{inner_pad}retry:\n"));
-        out.push_str(&format!("{inner_pad}  timeout_ms: {}\n", retry.timeout_ms));
-        if retry.interval_ms != case::DEFAULT_RETRY_INTERVAL_MS {
-            out.push_str(&format!(
-                "{inner_pad}  interval_ms: {}\n",
-                retry.interval_ms
-            ));
-        }
-        if !retry.until.is_empty() {
-            out.push_str(&format!("{inner_pad}  until:\n"));
-            for exp in &retry.until {
-                write_expect_item(out, exp, indent + 6);
-            }
-        }
-    }
+    write_step_retry(out, step.retry.as_ref(), indent + 2);
     if !step.save.is_empty() {
         out.push_str(&format!("{inner_pad}save:\n"));
         for (k, v) in &step.save {
             out.push_str(&format!("{inner_pad}  {k}: {}\n", yaml_scalar_str(v)));
         }
     }
-    if !step.expect.is_empty() {
-        out.push_str(&format!("{inner_pad}expect:\n"));
-        for exp in &step.expect {
-            write_expect_item(out, exp, indent + 4);
-        }
-    }
+    write_step_expect(out, &step.expect, indent + 2);
 }
 
 fn write_step_mapping(out: &mut String, step: &StudioStepCard, indent: usize) {
@@ -2279,6 +2317,37 @@ fn write_step_mapping(out: &mut String, step: &StudioStepCard, indent: usize) {
     } else {
         out.push_str(&format!("{pad}{}:\n", step.action));
         write_yaml_value(out, &step.args, indent + 2);
+    }
+    write_step_retry(out, step.retry.as_ref(), indent);
+    write_step_expect(out, &step.expect, indent);
+}
+
+fn write_step_retry(out: &mut String, retry: Option<&StudioRetryCard>, indent: usize) {
+    let Some(retry) = retry else {
+        return;
+    };
+    let pad = " ".repeat(indent);
+    out.push_str(&format!("{pad}retry:\n"));
+    out.push_str(&format!("{pad}  timeout_ms: {}\n", retry.timeout_ms));
+    if retry.interval_ms != case::DEFAULT_RETRY_INTERVAL_MS {
+        out.push_str(&format!("{pad}  interval_ms: {}\n", retry.interval_ms));
+    }
+    if !retry.until.is_empty() {
+        out.push_str(&format!("{pad}  until:\n"));
+        for exp in &retry.until {
+            write_expect_item(out, exp, indent + 4);
+        }
+    }
+}
+
+fn write_step_expect(out: &mut String, expect: &[StudioExpectCard], indent: usize) {
+    if expect.is_empty() {
+        return;
+    }
+    let pad = " ".repeat(indent);
+    out.push_str(&format!("{pad}expect:\n"));
+    for exp in expect {
+        write_expect_item(out, exp, indent + 2);
     }
 }
 
@@ -2476,5 +2545,82 @@ steps:
         assert_eq!(reparsed.steps.len(), parsed.steps.len());
         assert_eq!(reparsed.steps[2].save, parsed.steps[2].save);
         assert_eq!(reparsed.steps[2].expect, parsed.steps[2].expect);
+    }
+
+    #[test]
+    fn validate_loopback_studio_url_accepts_base64url_tokens_and_rejects_unsafe_urls() {
+        assert!(
+            validate_loopback_studio_url(
+                "http://127.0.0.1:43210/#token=AbC_123-xyz_DEF-9876543210"
+            )
+            .is_ok()
+        );
+        for _ in 0..32 {
+            let tok = generate_bearer_token();
+            let ui_url = format!("http://127.0.0.1:41234/#token={tok}");
+            assert!(
+                validate_loopback_studio_url(&ui_url).is_ok(),
+                "real generated ui_url rejected: {ui_url}"
+            );
+        }
+        assert!(validate_loopback_studio_url("https://example.com/#token=abc").is_err());
+        assert!(validate_loopback_studio_url("http://127.0.0.1:notaport/#token=abc").is_err());
+        assert!(validate_loopback_studio_url("http://127.0.0.1:8080/#token=a&calc").is_err());
+        assert!(validate_loopback_studio_url("http://127.0.0.1:8080/#token=a b").is_err());
+        assert!(validate_loopback_studio_url("http://127.0.0.1:8080@evil.com/").is_err());
+    }
+
+    #[test]
+    fn flow_document_round_trips_on_overlay_when_expect_and_retry_losslessly() {
+        let yaml = r##"name: Overlay Roundtrip
+on_overlay:
+  - name: dismiss_cookie_banner
+    max_triggers: 3
+    when:
+      browser.read:
+        css: "#cookie-banner"
+      retry:
+        timeout_ms: 1500
+        interval_ms: 250
+        until:
+          - path: $.found
+            equals: true
+      expect:
+        - path: $.text
+          contains: "Accept"
+    do:
+      - browser.click:
+          css: "#accept-cookies"
+steps:
+  - browser.open:
+      url: "http://127.0.0.1:8080/"
+"##;
+        let parsed = case::parse(yaml).expect("parse overlay baseline");
+        let doc = case_to_studio_document(&parsed);
+        assert_eq!(doc.on_overlay.len(), 1);
+        assert_eq!(doc.on_overlay[0].when.expect.len(), 1);
+        assert!(doc.on_overlay[0].when.retry.is_some());
+
+        let rendered = render_flow_document_yaml(&doc);
+        let reparsed = case::parse(&rendered)
+            .unwrap_or_else(|e| panic!("reparse overlay yaml failed: {e}\nyaml:\n{rendered}"));
+        assert_eq!(reparsed.on_overlay.len(), 1);
+        assert_eq!(reparsed.on_overlay[0].name, parsed.on_overlay[0].name);
+        assert_eq!(
+            reparsed.on_overlay[0].max_triggers,
+            parsed.on_overlay[0].max_triggers
+        );
+        assert_eq!(
+            reparsed.on_overlay[0].when.expect,
+            parsed.on_overlay[0].when.expect
+        );
+        assert_eq!(
+            reparsed.on_overlay[0].when.retry,
+            parsed.on_overlay[0].when.retry
+        );
+        assert_eq!(
+            reparsed.on_overlay[0].do_steps.len(),
+            parsed.on_overlay[0].do_steps.len()
+        );
     }
 }
