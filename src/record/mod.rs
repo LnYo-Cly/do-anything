@@ -1340,8 +1340,11 @@ fn correlate_exact_value(
         let text_hit = can_match_text
             && !copy.sensitive
             && copy.value.as_deref().is_some_and(|v| v.trim() == trimmed);
-        if hash_hit || text_hit {
-            return promote_pending_copy(pending_copies, idx, steps, vars, available_vars);
+        if (hash_hit || text_hit)
+            && let Some(var_name) =
+                promote_pending_copy(pending_copies, idx, steps, vars, available_vars)
+        {
+            return Some(var_name);
         }
     }
     None
@@ -1827,18 +1830,8 @@ pub fn synthesize_recording(
                     &mut steps,
                     &mut vars,
                 );
-                let is_secret = *sensitive
-                    || hint_looks_sensitive(secret_hint.as_deref())
-                    || hint_looks_sensitive(locator.name.as_deref())
-                    || hint_looks_sensitive(locator.automation_id.as_deref())
-                    || locator
-                        .name
-                        .as_deref()
-                        .is_some_and(crate::core::data::is_auto_secret_column)
-                    || locator
-                        .automation_id
-                        .as_deref()
-                        .is_some_and(crate::core::data::is_auto_secret_column);
+                let is_secret =
+                    *sensitive || desktop_locator_looks_sensitive(locator, secret_hint.as_deref());
                 let final_text = if let Some(var_name) = correlated {
                     format!("${{{var_name}}}")
                 } else if is_secret {
@@ -1882,18 +1875,8 @@ pub fn synthesize_recording(
                 value_hash,
                 sensitive,
             } => {
-                let is_sensitive = *sensitive
-                    || hint_looks_sensitive(var_name.as_deref())
-                    || hint_looks_sensitive(locator.name.as_deref())
-                    || hint_looks_sensitive(locator.automation_id.as_deref())
-                    || locator
-                        .name
-                        .as_deref()
-                        .is_some_and(crate::core::data::is_auto_secret_column)
-                    || locator
-                        .automation_id
-                        .as_deref()
-                        .is_some_and(crate::core::data::is_auto_secret_column);
+                let is_sensitive =
+                    *sensitive || desktop_locator_looks_sensitive(locator, var_name.as_deref());
                 let clean_val = if is_sensitive {
                     None
                 } else {
@@ -1953,18 +1936,8 @@ pub fn synthesize_recording(
                 hint,
                 sensitive,
             } => {
-                let is_sensitive = *sensitive
-                    || hint_looks_sensitive(hint.as_deref())
-                    || hint_looks_sensitive(locator.name.as_deref())
-                    || hint_looks_sensitive(locator.automation_id.as_deref())
-                    || locator
-                        .name
-                        .as_deref()
-                        .is_some_and(crate::core::data::is_auto_secret_column)
-                    || locator
-                        .automation_id
-                        .as_deref()
-                        .is_some_and(crate::core::data::is_auto_secret_column);
+                let is_sensitive =
+                    *sensitive || desktop_locator_looks_sensitive(locator, hint.as_deref());
                 let clean_val = if is_sensitive {
                     None
                 } else {
@@ -2214,11 +2187,28 @@ fn normalize_bare_origin(raw: &str) -> String {
     format!("{}/{rest}", &trimmed[..scheme_end + 3 + split_idx])
 }
 
-fn locator_looks_sensitive(locator: &RecordedLocator, hint: Option<&str>) -> bool {
+pub(crate) fn locator_looks_sensitive(locator: &RecordedLocator, hint: Option<&str>) -> bool {
     hint_looks_sensitive(hint)
         || hint_looks_sensitive(locator.name.as_deref())
         || hint_looks_sensitive(locator.testid.as_deref())
         || hint_looks_sensitive(locator.css.as_deref())
+}
+
+pub(crate) fn desktop_locator_looks_sensitive(
+    locator: &RecordedDesktopLocator,
+    hint: Option<&str>,
+) -> bool {
+    hint_looks_sensitive(hint)
+        || hint_looks_sensitive(locator.name.as_deref())
+        || hint_looks_sensitive(locator.automation_id.as_deref())
+        || locator
+            .name
+            .as_deref()
+            .is_some_and(crate::core::data::is_auto_secret_column)
+        || locator
+            .automation_id
+            .as_deref()
+            .is_some_and(crate::core::data::is_auto_secret_column)
 }
 
 pub(crate) fn hint_looks_sensitive(raw: Option<&str>) -> bool {

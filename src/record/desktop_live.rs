@@ -360,7 +360,7 @@ pub fn sanitize_clipboard_text(
 
 /// Structured cross-app clipboard / copy / paste signal emitted when
 /// [`DesktopLiveOptions::emit_clipboard_hooks`] is enabled (Phase S4 mixed mode).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DesktopCopyPasteSignal {
     ClipboardChanged {
         seq: u32,
@@ -385,6 +385,63 @@ pub enum DesktopCopyPasteSignal {
         clipboard_hash: Option<String>,
         clipboard_sensitive: bool,
     },
+}
+
+/// Focused-control metadata captured at the instant `Ctrl+C` is pressed on a
+/// native desktop window, awaiting clipboard sequence settlement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingDesktopCopyMeta {
+    pub window: DesktopWindowInfo,
+    pub locator: Option<RecordedDesktopLocator>,
+    pub field: Option<String>,
+    pub sensitive: bool,
+    pub hint: Option<String>,
+}
+
+/// Pure outcome of settling a pending Windows desktop `Ctrl+C` capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedDesktopCopy {
+    /// The OS clipboard sequence advanced with non-empty Unicode text.
+    CopySignal(Box<DesktopCopyPasteSignal>),
+    /// Either the OS clipboard sequence did not advance (no-op, empty selection,
+    /// or terminal interrupt) or the new clipboard payload contained no Unicode
+    /// text (e.g. an image or file); preserve a literal `desktop.press: Ctrl+C`
+    /// instead of attributing stale clipboard contents to the focused control.
+    LiteralPress { window: DesktopWindowInfo },
+}
+
+/// Resolves a pending desktop `Ctrl+C` capture into either a
+/// [`DesktopCopyPasteSignal::Copy`] or a literal [`ResolvedDesktopCopy::LiteralPress`].
+///
+/// When `clipboard_changed` is `false` (i.e. `GetClipboardSequenceNumber()` did
+/// not advance), this function NEVER attributes `clipboard_text` to the focused
+/// control, preventing stale clipboard values from shadowing an earlier source.
+pub fn resolve_desktop_copy_capture(
+    meta: PendingDesktopCopyMeta,
+    clipboard_changed: bool,
+    clipboard_text: Option<&str>,
+) -> ResolvedDesktopCopy {
+    if !clipboard_changed {
+        return ResolvedDesktopCopy::LiteralPress {
+            window: meta.window,
+        };
+    }
+    match clipboard_text.and_then(|s| sanitize_clipboard_text(s, meta.sensitive)) {
+        Some((value, value_hash, sensitive)) => {
+            ResolvedDesktopCopy::CopySignal(Box::new(DesktopCopyPasteSignal::Copy {
+                window: meta.window,
+                locator: meta.locator,
+                field: meta.field,
+                value,
+                value_hash,
+                sensitive,
+                hint: meta.hint,
+            }))
+        }
+        None => ResolvedDesktopCopy::LiteralPress {
+            window: meta.window,
+        },
+    }
 }
 
 /// Structured non-fatal warning emitted during live desktop capture (for example
@@ -1439,15 +1496,15 @@ mod win_live {
         DEFAULT_FALLBACK_CROP_HEIGHT, DEFAULT_FALLBACK_CROP_WIDTH, DEFAULT_TYPING_IDLE_COMMIT_MS,
         DOUBLE_CLICK_MAX_MS, DOUBLE_CLICK_MAX_PX, DesktopCopyPasteSignal, DesktopLiveOptions,
         DesktopLiveUpdate, DesktopRecordWarning, DesktopWindowInfo, InspectedContainer,
-        InspectedControl, RecorderHotkey, TYPING_VALUE_REFRESH_MS, TypingCommitTracker,
-        classify_recorder_hotkey, classify_shortcut_chord, crop_rgba_to_png,
-        decode_utf16le_clipboard_bytes, is_editable_desktop_control, is_sensitive_desktop_control,
-        is_typing_activity_vk, needs_visual_crop_fallback, sanitize_clipboard_text,
+        InspectedControl, PendingDesktopCopyMeta, RecorderHotkey, ResolvedDesktopCopy,
+        TYPING_VALUE_REFRESH_MS, TypingCommitTracker, classify_recorder_hotkey,
+        classify_shortcut_chord, crop_rgba_to_png, decode_utf16le_clipboard_bytes,
+        is_editable_desktop_control, is_sensitive_desktop_control, is_typing_activity_vk,
+        needs_visual_crop_fallback, resolve_desktop_copy_capture, sanitize_clipboard_text,
         summarize_desktop_event_for_ui, synthesize_desktop_locator, window_allowed_for_capture,
     };
     use crate::record::{
-        RecordResult, RecordedDesktopLocator, RecordedEvent, fingerprint_value,
-        synthesize_recording, write_yaml_output,
+        RecordResult, RecordedEvent, fingerprint_value, synthesize_recording, write_yaml_output,
     };
 
     const E_ACCESSDENIED_HRESULT: i32 = 0x8007_0005_u32 as i32;
@@ -1456,12 +1513,7 @@ mod win_live {
     const PENDING_COPY_SETTLE_TIMEOUT: Duration = Duration::from_millis(300);
 
     struct PendingDesktopCopyCapture {
-        window: DesktopWindowInfo,
-        locator: Option<RecordedDesktopLocator>,
-        field: Option<String>,
-        sensitive: bool,
-        hint: Option<String>,
-        fallback_value: Option<String>,
+        meta: PendingDesktopCopyMeta,
         started_at: Instant,
     }
 
@@ -2302,24 +2354,47 @@ mod win_live {
                     last_clipboard_seq = current_seq;
                     let raw_clip = read_clipboard_unicode_text();
                     if let Some(pending) = pending_copy.take() {
-                        let source_text = raw_clip.as_deref().or(pending.fallback_value.as_deref());
-                        if let Some((text, value_hash, sensitive)) =
-                            source_text.and_then(|s| sanitize_clipboard_text(s, pending.sensitive))
+                        match resolve_desktop_copy_capture(pending.meta, true, raw_clip.as_deref())
                         {
-                            emit_copy_paste_signal(
-                                DesktopCopyPasteSignal::Copy {
-                                    window: pending.window,
-                                    locator: pending.locator,
-                                    field: pending.field,
-                                    value: text,
-                                    value_hash,
-                                    sensitive,
-                                    hint: pending.hint,
-                                },
-                                events.len(),
-                                &paused_flag,
-                                &options.on_update,
-                            );
+                            ResolvedDesktopCopy::CopySignal(sig) => {
+                                emit_copy_paste_signal(
+                                    *sig,
+                                    events.len(),
+                                    &paused_flag,
+                                    &options.on_update,
+                                );
+                            }
+                            ResolvedDesktopCopy::LiteralPress { window } => {
+                                // Clipboard sequence changed to non-text/empty payload; clear
+                                // stale text snapshots and preserve literal `Ctrl+C`.
+                                emit_copy_paste_signal(
+                                    DesktopCopyPasteSignal::ClipboardChanged {
+                                        seq: current_seq,
+                                        text: None,
+                                        value_hash: None,
+                                        sensitive: false,
+                                    },
+                                    events.len(),
+                                    &paused_flag,
+                                    &options.on_update,
+                                );
+                                maybe_emit_attach(
+                                    &mut last_attached,
+                                    &window,
+                                    &mut events,
+                                    &paused_flag,
+                                    &options.on_update,
+                                );
+                                emit_event(
+                                    &mut events,
+                                    RecordedEvent::DesktopPress {
+                                        key: "Ctrl+C".to_string(),
+                                    },
+                                    Some(&window),
+                                    &paused_flag,
+                                    &options.on_update,
+                                );
+                            }
                         }
                     } else if let Some(raw) = raw_clip
                         && let Some((text, value_hash, sensitive)) =
@@ -2336,27 +2411,41 @@ mod win_live {
                             &paused_flag,
                             &options.on_update,
                         );
+                    } else {
+                        emit_copy_paste_signal(
+                            DesktopCopyPasteSignal::ClipboardChanged {
+                                seq: current_seq,
+                                text: None,
+                                value_hash: None,
+                                sensitive: false,
+                            },
+                            events.len(),
+                            &paused_flag,
+                            &options.on_update,
+                        );
                     }
                 } else if let Some(pending) = pending_copy.as_ref()
                     && pending.started_at.elapsed() >= PENDING_COPY_SETTLE_TIMEOUT
                     && let Some(pending) = pending_copy.take()
                 {
-                    let raw_clip = read_clipboard_unicode_text();
-                    let source_text = raw_clip.as_deref().or(pending.fallback_value.as_deref());
-                    if let Some((text, value_hash, sensitive)) =
-                        source_text.and_then(|s| sanitize_clipboard_text(s, pending.sensitive))
+                    // Clipboard sequence did NOT advance: never read stale OS clipboard
+                    // contents or attribute them to the focused control; preserve `Ctrl+C`.
+                    if let ResolvedDesktopCopy::LiteralPress { window } =
+                        resolve_desktop_copy_capture(pending.meta, false, None)
                     {
-                        emit_copy_paste_signal(
-                            DesktopCopyPasteSignal::Copy {
-                                window: pending.window,
-                                locator: pending.locator,
-                                field: pending.field,
-                                value: text,
-                                value_hash,
-                                sensitive,
-                                hint: pending.hint,
+                        maybe_emit_attach(
+                            &mut last_attached,
+                            &window,
+                            &mut events,
+                            &paused_flag,
+                            &options.on_update,
+                        );
+                        emit_event(
+                            &mut events,
+                            RecordedEvent::DesktopPress {
+                                key: "Ctrl+C".to_string(),
                             },
-                            events.len(),
+                            Some(&window),
                             &paused_flag,
                             &options.on_update,
                         );
@@ -2674,49 +2763,63 @@ mod win_live {
                             &options.on_update,
                         );
                         if options.emit_clipboard_hooks && chord == "Ctrl+C" {
-                            let (locator, field, sensitive, hint, fallback_value) = match worker
-                                .inspect_focused(false)
+                            if let Some(prev) = pending_copy.take()
+                                && let ResolvedDesktopCopy::LiteralPress { window } =
+                                    resolve_desktop_copy_capture(prev.meta, false, None)
                             {
-                                UiaInspectOutcome::Ok(snap) => {
-                                    let sens = is_sensitive_desktop_control(&snap);
-                                    let loc = synthesize_desktop_locator(&snap, None);
-                                    let (fld, val) = if let Some(v) = snap.value.as_ref() {
-                                        (
-                                            Some("value".to_string()),
-                                            if sens { None } else { Some(v.clone()) },
-                                        )
-                                    } else {
-                                        (
-                                            Some("name".to_string()),
-                                            if sens { None } else { snap.name.clone() },
-                                        )
-                                    };
-                                    let hint = snap
-                                        .automation_id
-                                        .clone()
-                                        .or_else(|| if sens { None } else { snap.name.clone() });
-                                    (loc, fld, sens, hint, val)
-                                }
-                                UiaInspectOutcome::AccessDenied => {
-                                    emit_uipi_warning(
-                                        &mut warned_uipi_hwnds,
-                                        &win,
-                                        events.len(),
-                                        is_paused,
-                                        options.quiet,
-                                        &options.on_update,
-                                    );
-                                    (None, None, false, None, None)
-                                }
-                                UiaInspectOutcome::Unavailable => (None, None, false, None, None),
-                            };
+                                maybe_emit_attach(
+                                    &mut last_attached,
+                                    &window,
+                                    &mut events,
+                                    &paused_flag,
+                                    &options.on_update,
+                                );
+                                emit_event(
+                                    &mut events,
+                                    RecordedEvent::DesktopPress {
+                                        key: "Ctrl+C".to_string(),
+                                    },
+                                    Some(&window),
+                                    &paused_flag,
+                                    &options.on_update,
+                                );
+                            }
+                            let (locator, field, sensitive, hint) =
+                                match worker.inspect_focused(false) {
+                                    UiaInspectOutcome::Ok(snap) => {
+                                        let sens = is_sensitive_desktop_control(&snap);
+                                        let loc = synthesize_desktop_locator(&snap, None);
+                                        let fld = if snap.value.is_some() {
+                                            Some("value".to_string())
+                                        } else {
+                                            Some("name".to_string())
+                                        };
+                                        let hint = snap.automation_id.clone().or_else(|| {
+                                            if sens { None } else { snap.name.clone() }
+                                        });
+                                        (loc, fld, sens, hint)
+                                    }
+                                    UiaInspectOutcome::AccessDenied => {
+                                        emit_uipi_warning(
+                                            &mut warned_uipi_hwnds,
+                                            &win,
+                                            events.len(),
+                                            is_paused,
+                                            options.quiet,
+                                            &options.on_update,
+                                        );
+                                        (None, None, false, None)
+                                    }
+                                    UiaInspectOutcome::Unavailable => (None, None, false, None),
+                                };
                             pending_copy = Some(PendingDesktopCopyCapture {
-                                window: win.clone(),
-                                locator,
-                                field,
-                                sensitive,
-                                hint,
-                                fallback_value,
+                                meta: PendingDesktopCopyMeta {
+                                    window: win.clone(),
+                                    locator,
+                                    field,
+                                    sensitive,
+                                    hint,
+                                },
                                 started_at: Instant::now(),
                             });
                             continue;
@@ -3618,6 +3721,113 @@ mod tests {
             assert_ne!(w.pid, 0);
             assert!(!w.title.is_empty());
         }
+    }
+
+    #[test]
+    fn resolve_desktop_copy_capture_never_attributes_stale_clipboard_and_preserves_ctrl_c() {
+        let win = DesktopWindowInfo {
+            hwnd: 500,
+            pid: 9100,
+            executable: "Terminal.exe".to_string(),
+            title: "PowerShell".to_string(),
+            class_name: "CASCADIA_HOSTING_WINDOW_CLASS".to_string(),
+            width: 1000,
+            height: 700,
+        };
+        let focused_loc = RecordedDesktopLocator {
+            automation_id: Some("unrelatedControl".to_string()),
+            ..Default::default()
+        };
+
+        // 1. Unchanged clipboard sequence (e.g. terminal interrupt / no-op Ctrl+C):
+        //    MUST return `LiteralPress` even if stale text is on the OS clipboard.
+        let unchanged = resolve_desktop_copy_capture(
+            PendingDesktopCopyMeta {
+                window: win.clone(),
+                locator: Some(focused_loc.clone()),
+                field: Some("value".to_string()),
+                sensitive: false,
+                hint: Some("unrelated".to_string()),
+            },
+            false,
+            Some("AUTH-STALE-BROWSER-7744"),
+        );
+        assert_eq!(
+            unchanged,
+            ResolvedDesktopCopy::LiteralPress {
+                window: win.clone()
+            }
+        );
+
+        // 2. Clipboard sequence changed to non-text payload (image/file):
+        //    MUST return `LiteralPress` so `Ctrl+C` is never silently dropped.
+        let non_text = resolve_desktop_copy_capture(
+            PendingDesktopCopyMeta {
+                window: win.clone(),
+                locator: Some(focused_loc.clone()),
+                field: Some("value".to_string()),
+                sensitive: false,
+                hint: None,
+            },
+            true,
+            None,
+        );
+        assert_eq!(
+            non_text,
+            ResolvedDesktopCopy::LiteralPress {
+                window: win.clone()
+            }
+        );
+
+        // 3. Clipboard sequence changed with non-sensitive text: returns `CopySignal`.
+        let text_copy = resolve_desktop_copy_capture(
+            PendingDesktopCopyMeta {
+                window: win.clone(),
+                locator: Some(focused_loc.clone()),
+                field: Some("value".to_string()),
+                sensitive: false,
+                hint: Some("order_code".to_string()),
+            },
+            true,
+            Some("ORD-2026-88421"),
+        );
+        assert_eq!(
+            text_copy,
+            ResolvedDesktopCopy::CopySignal(Box::new(DesktopCopyPasteSignal::Copy {
+                window: win.clone(),
+                locator: Some(focused_loc.clone()),
+                field: Some("value".to_string()),
+                value: Some("ORD-2026-88421".to_string()),
+                value_hash: fingerprint_value("ORD-2026-88421"),
+                sensitive: false,
+                hint: Some("order_code".to_string()),
+            }))
+        );
+
+        // 4. Sensitive focused control redacts plaintext while retaining hash.
+        let secret_copy = resolve_desktop_copy_capture(
+            PendingDesktopCopyMeta {
+                window: win.clone(),
+                locator: Some(focused_loc.clone()),
+                field: Some("value".to_string()),
+                sensitive: true,
+                hint: Some("api_secret".to_string()),
+            },
+            true,
+            Some("MyCustomSecret99"),
+        );
+        assert_eq!(
+            secret_copy,
+            ResolvedDesktopCopy::CopySignal(Box::new(DesktopCopyPasteSignal::Copy {
+                window: win,
+                locator: Some(focused_loc),
+                field: Some("value".to_string()),
+                value: None,
+                value_hash: fingerprint_value("MyCustomSecret99"),
+                sensitive: true,
+                hint: Some("api_secret".to_string()),
+            }))
+        );
     }
 
     #[cfg(all(windows, feature = "desktop"))]

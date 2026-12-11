@@ -36,7 +36,8 @@ pub use super::desktop_live::{
     window_allowed_for_capture,
 };
 use super::{
-    ContextRecordSpec, RecordResult, RecordedEvent, fingerprint_value, synthesize_recording,
+    ContextRecordSpec, RecordResult, RecordedEvent, desktop_locator_looks_sensitive,
+    fingerprint_value, hint_looks_sensitive, locator_looks_sensitive, synthesize_recording,
 };
 
 /// Bounded coordinator channel capacity separating live collectors from timeline assembly.
@@ -162,6 +163,12 @@ impl InMemoryClipboardTracker {
         self.secrets.record(secret_value);
     }
 
+    /// Returns `true` when `text` matches a registered runtime secret.
+    pub fn text_matches_registered_secret(&self, text: &str) -> bool {
+        let trimmed = text.trim();
+        !trimmed.is_empty() && self.secrets.redact(trimmed) != trimmed
+    }
+
     /// Records a newly observed clipboard state in memory, enforcing secret
     /// redaction so sensitive plaintext is never retained.
     pub fn record(
@@ -195,13 +202,37 @@ impl InMemoryClipboardTracker {
             }
             None => None,
         };
-        if clean_text.is_some() || computed_hash.is_some() {
+        if clean_text.is_some() || computed_hash.is_some() || is_sensitive {
             self.latest = Some(ClipboardSnapshot {
                 seq,
                 text: clean_text,
                 value_hash: computed_hash,
                 sensitive: is_sensitive,
             });
+        } else if let Some(mut prev) = self.latest.take() {
+            if let Some(mut s) = prev.text.take() {
+                s.clear();
+            }
+            if let Some(mut h) = prev.value_hash.take() {
+                h.clear();
+            }
+        }
+    }
+
+    /// Immediately scrubs cached plaintext and marks the latest snapshot sensitive
+    /// whenever it holds `hash` (handles out-of-order sensitive copy vs clipboard poll).
+    pub fn scrub_if_hash_matches(&mut self, hash: &str) {
+        let clean = hash.trim();
+        if clean.is_empty() {
+            return;
+        }
+        if let Some(snap) = self.latest.as_mut()
+            && snap.value_hash.as_deref() == Some(clean)
+        {
+            if let Some(mut s) = snap.text.take() {
+                s.clear();
+            }
+            snap.sensitive = true;
         }
     }
 
@@ -283,8 +314,10 @@ pub struct MixedTimelineAssembler {
     active_domain: Option<ActiveDomain>,
     last_browser_context: Option<String>,
     known_value_hashes: BTreeSet<String>,
+    known_sensitive_hashes: BTreeSet<String>,
     clipboard: InMemoryClipboardTracker,
     captured_requests: usize,
+    interaction_count: usize,
 }
 
 impl MixedTimelineAssembler {
@@ -295,8 +328,10 @@ impl MixedTimelineAssembler {
             active_domain: None,
             last_browser_context: None,
             known_value_hashes: BTreeSet::new(),
+            known_sensitive_hashes: BTreeSet::new(),
             clipboard: InMemoryClipboardTracker::new(),
             captured_requests: 0,
+            interaction_count: 0,
         }
     }
 
@@ -317,9 +352,17 @@ impl MixedTimelineAssembler {
         self.captured_requests
     }
 
+    /// Number of captured user interactions (excluding setup/transition steps
+    /// such as `browser.open`, `browser.switch_context`, `desktop.launch`, and
+    /// `desktop.attach`), matching `--max-events` semantics in browser recording.
+    pub fn interaction_count(&self) -> usize {
+        self.interaction_count
+    }
+
     /// Clears transient in-memory clipboard state (automatically invoked on stop).
     pub fn clear_transient_state(&mut self) {
         self.clipboard.clear();
+        self.known_sensitive_hashes.clear();
     }
 
     /// Applies one chronological [`MixedTimelineInput`] to the unified timeline,
@@ -411,22 +454,98 @@ impl MixedTimelineAssembler {
         }
         self.active_domain = Some(ActiveDomain::Browser(context.clone()));
 
-        // Track value hashes produced by browser `read` / `copy` so subsequent desktop
-        // `Ctrl+V` pastes correlate automatically across the browser -> desktop boundary.
+        // Track sensitive source hashes unconditionally and promotable value hashes
+        // ONLY when `synthesize_recording` can actually emit/promote a `browser.read`
+        // step for this event.
         match &event {
             RecordedEvent::Read {
-                value, value_hash, ..
-            }
-            | RecordedEvent::Copy {
-                value, value_hash, ..
+                locator,
+                var_name,
+                field,
+                value,
+                value_hash,
+                sensitive,
+                ..
             } => {
-                self.remember_source_hash(value.as_deref(), value_hash.as_deref());
+                let normalized_field = field
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("text")
+                    .to_ascii_lowercase();
+                let is_sensitive = *sensitive
+                    || locator
+                        .as_ref()
+                        .is_some_and(|loc| locator_looks_sensitive(loc, var_name.as_deref()))
+                    || hint_looks_sensitive(var_name.as_deref());
+                let computed_hash =
+                    Self::resolve_event_hash(value.as_deref(), value_hash.as_deref());
+                if is_sensitive && let Some(h) = computed_hash.as_deref() {
+                    self.mark_hash_sensitive(h);
+                }
+                let trimmed_val = value.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let promotable = normalized_field == "url"
+                    || locator.as_ref().is_some_and(|loc| {
+                        loc.to_browser_read_args(
+                            is_sensitive,
+                            trimmed_val,
+                            computed_hash.as_deref(),
+                        )
+                        .is_ok()
+                    });
+                if promotable && let Some(h) = computed_hash {
+                    self.known_value_hashes.insert(h);
+                }
+            }
+            RecordedEvent::Copy {
+                locator,
+                value,
+                value_hash,
+                hint,
+                sensitive,
+                ..
+            } => {
+                let is_sensitive = *sensitive || locator_looks_sensitive(locator, hint.as_deref());
+                let computed_hash =
+                    Self::resolve_event_hash(value.as_deref(), value_hash.as_deref());
+                if is_sensitive && let Some(h) = computed_hash.as_deref() {
+                    self.mark_hash_sensitive(h);
+                }
+                let clean_val = if is_sensitive {
+                    None
+                } else {
+                    value.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                };
+                let promotable = (clean_val.is_some() || computed_hash.is_some())
+                    && locator
+                        .to_browser_read_args(is_sensitive, clean_val, computed_hash.as_deref())
+                        .is_ok();
+                if promotable && let Some(h) = computed_hash {
+                    self.known_value_hashes.insert(h);
+                }
+            }
+            RecordedEvent::Fill {
+                locator,
+                value,
+                sensitive,
+                secret_hint,
+                value_hash,
+            } => {
+                let is_sensitive =
+                    *sensitive || locator_looks_sensitive(locator, secret_hint.as_deref());
+                if is_sensitive
+                    && let Some(h) =
+                        Self::resolve_event_hash(Some(value.as_str()), value_hash.as_deref())
+                {
+                    self.mark_hash_sensitive(&h);
+                }
             }
             _ => {}
         }
 
         let kind = browser_event_kind(&event).to_string();
         self.events.push(event);
+        self.interaction_count += 1;
         out.push(AssembledStepSummary {
             context,
             kind,
@@ -559,14 +678,77 @@ impl MixedTimelineAssembler {
             self.ensure_desktop_attached(win, &mut out);
         }
 
-        if let RecordedEvent::DesktopRead {
-            value, value_hash, ..
-        }
-        | RecordedEvent::DesktopCopy {
-            value, value_hash, ..
-        } = &event
-        {
-            self.remember_source_hash(value.as_deref(), value_hash.as_deref());
+        match &event {
+            RecordedEvent::DesktopRead {
+                locator,
+                var_name,
+                value,
+                value_hash,
+                sensitive,
+                ..
+            } => {
+                let is_sensitive =
+                    *sensitive || desktop_locator_looks_sensitive(locator, var_name.as_deref());
+                let computed_hash =
+                    Self::resolve_event_hash(value.as_deref(), value_hash.as_deref());
+                if is_sensitive && let Some(h) = computed_hash.as_deref() {
+                    self.mark_hash_sensitive(h);
+                }
+                let trimmed_val = value.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                if locator
+                    .to_desktop_read_args(is_sensitive, trimmed_val, computed_hash.as_deref())
+                    .is_ok()
+                    && let Some(h) = computed_hash
+                {
+                    self.known_value_hashes.insert(h);
+                }
+            }
+            RecordedEvent::DesktopCopy {
+                locator,
+                value,
+                value_hash,
+                hint,
+                sensitive,
+                ..
+            } => {
+                let is_sensitive =
+                    *sensitive || desktop_locator_looks_sensitive(locator, hint.as_deref());
+                let computed_hash =
+                    Self::resolve_event_hash(value.as_deref(), value_hash.as_deref());
+                if is_sensitive && let Some(h) = computed_hash.as_deref() {
+                    self.mark_hash_sensitive(h);
+                }
+                let clean_val = if is_sensitive {
+                    None
+                } else {
+                    value.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                };
+                if (clean_val.is_some() || computed_hash.is_some())
+                    && locator
+                        .to_desktop_read_args(is_sensitive, clean_val, computed_hash.as_deref())
+                        .is_ok()
+                    && let Some(h) = computed_hash
+                {
+                    self.known_value_hashes.insert(h);
+                }
+            }
+            RecordedEvent::DesktopType {
+                locator,
+                text,
+                sensitive,
+                secret_hint,
+                value_hash,
+            } => {
+                let is_sensitive =
+                    *sensitive || desktop_locator_looks_sensitive(locator, secret_hint.as_deref());
+                if is_sensitive
+                    && let Some(h) =
+                        Self::resolve_event_hash(Some(text.as_str()), value_hash.as_deref())
+                {
+                    self.mark_hash_sensitive(&h);
+                }
+            }
+            _ => {}
         }
 
         let kind = summary
@@ -583,7 +765,11 @@ impl MixedTimelineAssembler {
             .get("visual_fallback")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let is_interaction = !matches!(event, RecordedEvent::DesktopLaunch { .. });
         self.events.push(event);
+        if is_interaction {
+            self.interaction_count += 1;
+        }
         out.push(AssembledStepSummary {
             context: "desktop".to_string(),
             kind,
@@ -607,7 +793,24 @@ impl MixedTimelineAssembler {
                 value_hash,
                 sensitive,
             } => {
-                self.clipboard.record(seq, text, value_hash, sensitive);
+                let computed_hash =
+                    Self::resolve_event_hash(text.as_deref(), value_hash.as_deref());
+                let forced_sensitive = sensitive
+                    || computed_hash
+                        .as_deref()
+                        .is_some_and(|h| self.known_sensitive_hashes.contains(h));
+                self.clipboard.record(
+                    seq,
+                    if forced_sensitive { None } else { text },
+                    computed_hash,
+                    forced_sensitive,
+                );
+                if let Some(latest) = self.clipboard.latest()
+                    && latest.sensitive
+                    && let Some(h) = latest.value_hash.clone()
+                {
+                    self.known_sensitive_hashes.insert(h);
+                }
             }
             DesktopCopyPasteSignal::Copy {
                 window,
@@ -619,16 +822,38 @@ impl MixedTimelineAssembler {
                 hint,
             } => {
                 self.ensure_desktop_attached(&window, &mut out);
-                let next_seq = self.clipboard.latest().map_or(1, |c| c.seq.wrapping_add(1));
-                self.clipboard
-                    .record(next_seq, value.clone(), value_hash.clone(), sensitive);
+                let computed_hash =
+                    Self::resolve_event_hash(value.as_deref(), value_hash.as_deref());
+                let loc_sensitive = locator
+                    .as_ref()
+                    .is_some_and(|loc| desktop_locator_looks_sensitive(loc, hint.as_deref()))
+                    || hint_looks_sensitive(hint.as_deref());
+                let known_sensitive = computed_hash
+                    .as_deref()
+                    .is_some_and(|h| self.known_sensitive_hashes.contains(h));
+                let raw_sensitive = value.as_deref().is_some_and(|v| {
+                    clipboard_text_looks_sensitive(v)
+                        || self.clipboard.text_matches_registered_secret(v)
+                });
                 let effective_sensitive =
-                    sensitive || self.clipboard.latest().is_some_and(|c| c.sensitive);
+                    sensitive || loc_sensitive || known_sensitive || raw_sensitive;
+
+                let next_seq = self.clipboard.latest().map_or(1, |c| c.seq.wrapping_add(1));
+                self.clipboard.record(
+                    next_seq,
+                    if effective_sensitive {
+                        None
+                    } else {
+                        value.clone()
+                    },
+                    computed_hash.clone(),
+                    effective_sensitive,
+                );
                 let effective_hash = self
                     .clipboard
                     .latest()
                     .and_then(|c| c.value_hash.clone())
-                    .or(value_hash);
+                    .or(computed_hash);
                 let effective_text = if effective_sensitive {
                     None
                 } else {
@@ -637,10 +862,28 @@ impl MixedTimelineAssembler {
                         .and_then(|c| c.text.clone())
                         .or(value)
                 };
-                if let Some(h) = effective_hash.as_deref() {
-                    self.known_value_hashes.insert(h.to_string());
+                if effective_sensitive && let Some(h) = effective_hash.as_deref() {
+                    self.mark_hash_sensitive(h);
                 }
-                if let Some(loc) = locator {
+
+                // Only register `effective_hash` in `known_value_hashes` when we actually
+                // push a promotable `DesktopCopy` whose locator passes `to_desktop_read_args`
+                // and carries a correlatable value hash. Otherwise preserve `Ctrl+C` so a
+                // later `Ctrl+V` stays `desktop.press: Ctrl+V` instead of hardcoding stale text.
+                let promotable_locator = locator.filter(|loc| {
+                    effective_hash.is_some()
+                        && loc
+                            .to_desktop_read_args(
+                                effective_sensitive,
+                                effective_text.as_deref(),
+                                effective_hash.as_deref(),
+                            )
+                            .is_ok()
+                });
+                if let Some(loc) = promotable_locator {
+                    if let Some(h) = effective_hash.as_deref() {
+                        self.known_value_hashes.insert(h.to_string());
+                    }
                     let ev = RecordedEvent::DesktopCopy {
                         locator: loc,
                         field,
@@ -651,6 +894,7 @@ impl MixedTimelineAssembler {
                     };
                     let summary_val = summarize_desktop_event_for_ui(&ev);
                     self.events.push(ev);
+                    self.interaction_count += 1;
                     out.push(AssembledStepSummary {
                         context: "desktop".to_string(),
                         kind: "desktop.copy".to_string(),
@@ -668,6 +912,7 @@ impl MixedTimelineAssembler {
                         key: "Ctrl+C".to_string(),
                     };
                     self.events.push(ev);
+                    self.interaction_count += 1;
                     out.push(AssembledStepSummary {
                         context: "desktop".to_string(),
                         kind: "desktop.press".to_string(),
@@ -687,21 +932,61 @@ impl MixedTimelineAssembler {
                 clipboard_sensitive,
             } => {
                 self.ensure_desktop_attached(&window, &mut out);
-                let resolved_hash = clipboard_hash
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| clipboard_text.as_deref().and_then(fingerprint_value))
-                    .or_else(|| self.clipboard.latest().and_then(|c| c.value_hash.clone()));
-                let resolved_text = clipboard_text
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| self.clipboard.latest().and_then(|c| c.text.clone()));
-                let resolved_sensitive = focused_sensitive
-                    || clipboard_sensitive
-                    || self.clipboard.latest().is_some_and(|c| c.sensitive);
+                let clean_clip_hash = clipboard_hash
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let clean_clip_text = clipboard_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let paste_has_live_payload = clean_clip_hash.is_some() || clean_clip_text.is_some();
+                let resolved_hash = if paste_has_live_payload {
+                    clean_clip_hash
+                        .or_else(|| clean_clip_text.as_deref().and_then(fingerprint_value))
+                } else {
+                    self.clipboard.latest().and_then(|c| c.value_hash.clone())
+                };
+                let resolved_text = if paste_has_live_payload {
+                    clean_clip_text.or_else(|| {
+                        self.clipboard
+                            .latest()
+                            .filter(|c| !c.sensitive && c.value_hash == resolved_hash)
+                            .and_then(|c| c.text.clone())
+                    })
+                } else {
+                    self.clipboard
+                        .latest()
+                        .filter(|c| !c.sensitive)
+                        .and_then(|c| c.text.clone())
+                };
+                let clipboard_source_sensitive = clipboard_sensitive
+                    || resolved_hash
+                        .as_deref()
+                        .is_some_and(|h| self.known_sensitive_hashes.contains(h))
+                    || resolved_text.as_deref().is_some_and(|t| {
+                        clipboard_text_looks_sensitive(t)
+                            || self.clipboard.text_matches_registered_secret(t)
+                    })
+                    || self.clipboard.latest().is_some_and(|c| {
+                        c.sensitive
+                            && match resolved_hash.as_deref() {
+                                Some(h) => c.value_hash.as_deref() == Some(h),
+                                None => !paste_has_live_payload,
+                            }
+                    });
+                if clipboard_source_sensitive && let Some(h) = resolved_hash.as_deref() {
+                    self.mark_hash_sensitive(h);
+                }
+                let resolved_sensitive = focused_sensitive || clipboard_source_sensitive;
                 let hash_matches_source = resolved_hash
                     .as_deref()
                     .is_some_and(|h| self.known_value_hashes.contains(h));
+                let valid_target = focused_locator.filter(|loc| loc.to_desktop_args().is_ok());
 
-                if hash_matches_source && let Some(loc) = focused_locator {
+                if hash_matches_source && let Some(loc) = valid_target {
                     let ev = RecordedEvent::DesktopType {
                         locator: loc,
                         text: if resolved_sensitive {
@@ -719,6 +1004,7 @@ impl MixedTimelineAssembler {
                     };
                     let summary_val = summarize_desktop_event_for_ui(&ev);
                     self.events.push(ev);
+                    self.interaction_count += 1;
                     out.push(AssembledStepSummary {
                         context: "desktop".to_string(),
                         kind: "desktop.type".to_string(),
@@ -736,6 +1022,7 @@ impl MixedTimelineAssembler {
                         key: "Ctrl+V".to_string(),
                     };
                     self.events.push(ev);
+                    self.interaction_count += 1;
                     out.push(AssembledStepSummary {
                         context: "desktop".to_string(),
                         kind: "desktop.press".to_string(),
@@ -750,16 +1037,26 @@ impl MixedTimelineAssembler {
         out
     }
 
-    fn remember_source_hash(&mut self, value: Option<&str>, value_hash: Option<&str>) {
-        if let Some(h) = value_hash.map(str::trim).filter(|s| !s.is_empty()) {
-            self.known_value_hashes.insert(h.to_string());
+    fn resolve_event_hash(value: Option<&str>, value_hash: Option<&str>) -> Option<String> {
+        value_hash
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                value
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(fingerprint_value)
+            })
+    }
+
+    fn mark_hash_sensitive(&mut self, hash: &str) {
+        let clean = hash.trim();
+        if clean.is_empty() {
             return;
         }
-        if let Some(v) = value
-            && let Some(h) = fingerprint_value(v)
-        {
-            self.known_value_hashes.insert(h);
-        }
+        self.known_sensitive_hashes.insert(clean.to_string());
+        self.clipboard.scrub_if_hash_matches(clean);
     }
 
     /// Synthesizes the merged timeline into deterministic `da lint`-clean YAML,
@@ -1057,7 +1354,7 @@ mod win_mixed {
                 stop_flag.store(true, Ordering::SeqCst);
             }
             if let Some(max_ev) = options.max_events
-                && assembler.events().len() >= max_ev
+                && assembler.interaction_count() >= max_ev
             {
                 stop_flag.store(true, Ordering::SeqCst);
             }
@@ -1611,5 +1908,438 @@ mod tests {
             "https://alice:pass123@example.com/app"
         ));
         assert!(!clipboard_text_looks_sensitive("ORD-2026-88421"));
+    }
+
+    #[test]
+    fn unpromotable_or_locatorless_copy_preserves_ctrl_c_and_ctrl_v_without_hardcoding() {
+        // Case A: Desktop `Copy` with `locator: None` (e.g. custom-drawn canvas or UIPI)
+        // followed by desktop `Paste` MUST synthesize `Ctrl+C` + `Ctrl+V` and NEVER
+        // hardcode the copied string or an unbound `${env:DESKTOP_SECRET}`.
+        let mut asm = MixedTimelineAssembler::new(false);
+        let canvas_app = win(400, 8100, "WeChat.exe", "微信");
+        let notepad = win(401, 8200, "notepad.exe", "notes.txt");
+        let copied = "LIVE-SESSION-CODE-99441";
+
+        asm.push(MixedTimelineInput::CopyPaste(
+            DesktopCopyPasteSignal::Copy {
+                window: canvas_app,
+                locator: None,
+                field: None,
+                value: Some(copied.to_string()),
+                value_hash: fingerprint_value(copied),
+                sensitive: false,
+                hint: None,
+            },
+        ));
+        asm.push(MixedTimelineInput::CopyPaste(
+            DesktopCopyPasteSignal::Paste {
+                window: notepad.clone(),
+                focused_locator: Some(RecordedDesktopLocator {
+                    automation_id: Some("editorBox".to_string()),
+                    ..Default::default()
+                }),
+                focused_sensitive: false,
+                clipboard_text: Some(copied.to_string()),
+                clipboard_hash: fingerprint_value(copied),
+                clipboard_sensitive: false,
+            },
+        ));
+
+        let res = asm
+            .finish_synthesize("Locatorless Desktop Copy")
+            .expect("synthesize");
+        assert!(res.yaml.contains("key: \"Ctrl+C\""), "{}", res.yaml);
+        assert!(res.yaml.contains("key: \"Ctrl+V\""), "{}", res.yaml);
+        assert!(
+            !res.yaml.contains("- desktop.type:"),
+            "locatorless copy must not upgrade paste to desktop.type:\n{}",
+            res.yaml
+        );
+        assert!(
+            !res.yaml.contains(copied),
+            "stale copied text leaked into YAML:\n{}",
+            res.yaml
+        );
+        assert!(
+            !res.yaml.contains("DESKTOP_SECRET"),
+            "unexpected unbound secret placeholder:\n{}",
+            res.yaml
+        );
+
+        // Case B: Non-promotable browser `Copy` (`text`-only locator, where
+        // `to_browser_read_args` fails) followed by desktop `Paste` MUST keep
+        // `desktop.press: Ctrl+V` instead of baking plaintext into `desktop.type`.
+        let mut asm_b = MixedTimelineAssembler::new(false);
+        let browser_val = "DYNAMIC-PANEL-TEXT-55123";
+        asm_b.push(MixedTimelineInput::Browser {
+            context: "default".to_string(),
+            event: RecordedEvent::Open {
+                url: "http://127.0.0.1:8080/panel".to_string(),
+                connect: None,
+                profile: None,
+                context: None,
+                incognito: false,
+            },
+            summary: "open panel".to_string(),
+            captured_requests: 0,
+        });
+        asm_b.push(MixedTimelineInput::Browser {
+            context: "default".to_string(),
+            event: RecordedEvent::Copy {
+                locator: RecordedLocator {
+                    text: Some(browser_val.to_string()),
+                    ..Default::default()
+                },
+                value: Some(browser_val.to_string()),
+                value_hash: fingerprint_value(browser_val),
+                attribute: None,
+                hint: None,
+                sensitive: false,
+            },
+            summary: "copy panel text".to_string(),
+            captured_requests: 0,
+        });
+        asm_b.push(MixedTimelineInput::CopyPaste(
+            DesktopCopyPasteSignal::Paste {
+                window: notepad,
+                focused_locator: Some(RecordedDesktopLocator {
+                    automation_id: Some("editorBox".to_string()),
+                    ..Default::default()
+                }),
+                focused_sensitive: false,
+                clipboard_text: Some(browser_val.to_string()),
+                clipboard_hash: fingerprint_value(browser_val),
+                clipboard_sensitive: false,
+            },
+        ));
+        let res_b = asm_b
+            .finish_synthesize("Non Promotable Browser Copy")
+            .expect("synthesize");
+        assert!(res_b.yaml.contains("key: \"Ctrl+V\""), "{}", res_b.yaml);
+        assert!(!res_b.yaml.contains("- desktop.type:"), "{}", res_b.yaml);
+        assert!(
+            !res_b.yaml.contains(browser_val),
+            "non-promotable browser copy leaked plaintext into YAML:\n{}",
+            res_b.yaml
+        );
+    }
+
+    #[test]
+    fn sensitive_browser_copy_propagates_hash_across_clipboard_in_both_orders() {
+        let non_regex_secret = "MyCustomSecret99";
+        let secret_hash = fingerprint_value(non_regex_secret).expect("hash");
+        let wechat = win(200, 6000, "WeChat.exe", "微信");
+
+        // Order 1: Sensitive browser `Copy` (non-regex secret, non-promotable locator)
+        // arrives BEFORE desktop `ClipboardChanged`, then non-sensitive desktop `Paste`.
+        let mut asm1 = MixedTimelineAssembler::new(false);
+        asm1.push(MixedTimelineInput::Browser {
+            context: "default".to_string(),
+            event: RecordedEvent::Open {
+                url: "http://127.0.0.1:8080/vault".to_string(),
+                connect: None,
+                profile: None,
+                context: None,
+                incognito: false,
+            },
+            summary: "open vault".to_string(),
+            captured_requests: 0,
+        });
+        asm1.push(MixedTimelineInput::Browser {
+            context: "default".to_string(),
+            event: RecordedEvent::Copy {
+                locator: RecordedLocator {
+                    text: Some("Copy Secret".to_string()),
+                    ..Default::default()
+                },
+                value: None,
+                value_hash: Some(secret_hash.clone()),
+                attribute: None,
+                hint: Some("vault_pin".to_string()),
+                sensitive: true,
+            },
+            summary: "copy secret".to_string(),
+            captured_requests: 0,
+        });
+        asm1.push(MixedTimelineInput::CopyPaste(
+            DesktopCopyPasteSignal::ClipboardChanged {
+                seq: 100,
+                text: Some(non_regex_secret.to_string()),
+                value_hash: Some(secret_hash.clone()),
+                sensitive: false,
+            },
+        ));
+        let snap1 = asm1.clipboard().latest().expect("snapshot 1");
+        assert!(snap1.sensitive);
+        assert!(
+            snap1.text.is_none(),
+            "known sensitive hash must block plaintext from entering clipboard tracker"
+        );
+        asm1.push(MixedTimelineInput::CopyPaste(
+            DesktopCopyPasteSignal::Paste {
+                window: wechat.clone(),
+                focused_locator: Some(RecordedDesktopLocator {
+                    automation_id: Some("chatInput".to_string()),
+                    ..Default::default()
+                }),
+                focused_sensitive: false,
+                clipboard_text: Some(non_regex_secret.to_string()),
+                clipboard_hash: Some(secret_hash.clone()),
+                clipboard_sensitive: false,
+            },
+        ));
+        let res1 = asm1
+            .finish_synthesize("Sensitive Copy Order 1")
+            .expect("synthesize");
+        assert!(
+            !res1.yaml.contains(non_regex_secret),
+            "plaintext secret leaked in Order 1:\n{}",
+            res1.yaml
+        );
+        assert!(res1.yaml.contains("key: \"Ctrl+V\""), "{}", res1.yaml);
+
+        // Order 2: `ClipboardChanged` arrives BEFORE sensitive browser `Copy`
+        // (with promotable `testid` locator), then non-sensitive desktop `Paste`.
+        // Tracker MUST immediately scrub plaintext once Copy marks the hash sensitive,
+        // and Paste correlates via `value_hash` to `${secret_token}` without plaintext.
+        let mut asm2 = MixedTimelineAssembler::new(false);
+        asm2.push(MixedTimelineInput::Browser {
+            context: "default".to_string(),
+            event: RecordedEvent::Open {
+                url: "http://127.0.0.1:8080/vault".to_string(),
+                connect: None,
+                profile: None,
+                context: None,
+                incognito: false,
+            },
+            summary: "open vault".to_string(),
+            captured_requests: 0,
+        });
+        asm2.push(MixedTimelineInput::CopyPaste(
+            DesktopCopyPasteSignal::ClipboardChanged {
+                seq: 200,
+                text: Some(non_regex_secret.to_string()),
+                value_hash: Some(secret_hash.clone()),
+                sensitive: false,
+            },
+        ));
+        asm2.push(MixedTimelineInput::Browser {
+            context: "default".to_string(),
+            event: RecordedEvent::Copy {
+                locator: RecordedLocator {
+                    testid: Some("vault-secret".to_string()),
+                    ..Default::default()
+                },
+                value: None,
+                value_hash: Some(secret_hash.clone()),
+                attribute: None,
+                hint: Some("vault_secret".to_string()),
+                sensitive: true,
+            },
+            summary: "copy vault secret".to_string(),
+            captured_requests: 0,
+        });
+        let snap2 = asm2.clipboard().latest().expect("snapshot 2");
+        assert!(snap2.sensitive);
+        assert!(
+            snap2.text.is_none(),
+            "late sensitive browser Copy must immediately scrub cached clipboard plaintext"
+        );
+        asm2.push(MixedTimelineInput::CopyPaste(
+            DesktopCopyPasteSignal::Paste {
+                window: wechat,
+                focused_locator: Some(RecordedDesktopLocator {
+                    automation_id: Some("chatInput".to_string()),
+                    ..Default::default()
+                }),
+                focused_sensitive: false,
+                clipboard_text: Some(non_regex_secret.to_string()),
+                clipboard_hash: Some(secret_hash),
+                clipboard_sensitive: false,
+            },
+        ));
+        let res2 = asm2
+            .finish_synthesize("Sensitive Copy Order 2")
+            .expect("synthesize");
+        assert!(
+            !res2.yaml.contains(non_regex_secret),
+            "plaintext secret leaked in Order 2:\n{}",
+            res2.yaml
+        );
+        assert!(res2.yaml.contains("- browser.read:"), "{}", res2.yaml);
+        assert!(
+            res2.yaml.contains("text: \"${vault_secret}\""),
+            "{}",
+            res2.yaml
+        );
+    }
+
+    #[test]
+    fn sensitive_clipboard_snapshot_does_not_bleed_into_distinct_non_sensitive_paste() {
+        let mut asm = MixedTimelineAssembler::new(false);
+        let wechat = win(200, 6000, "WeChat.exe", "微信");
+        let order_code = "ORD-2026-88421";
+
+        asm.push(MixedTimelineInput::Browser {
+            context: "default".to_string(),
+            event: RecordedEvent::Open {
+                url: "http://127.0.0.1:8080/orders".to_string(),
+                connect: None,
+                profile: None,
+                context: None,
+                incognito: false,
+            },
+            summary: "open orders".to_string(),
+            captured_requests: 0,
+        });
+        asm.push(MixedTimelineInput::Browser {
+            context: "default".to_string(),
+            event: RecordedEvent::Copy {
+                locator: RecordedLocator {
+                    testid: Some("order-code".to_string()),
+                    ..Default::default()
+                },
+                value: Some(order_code.to_string()),
+                value_hash: fingerprint_value(order_code),
+                attribute: None,
+                hint: Some("order_code".to_string()),
+                sensitive: false,
+            },
+            summary: "copy order code".to_string(),
+            captured_requests: 0,
+        });
+
+        // A separate sensitive clipboard snapshot arrives (e.g. from another window).
+        asm.push(MixedTimelineInput::CopyPaste(
+            DesktopCopyPasteSignal::ClipboardChanged {
+                seq: 300,
+                text: Some("sk-live-secret-99887766".to_string()),
+                value_hash: None,
+                sensitive: false,
+            },
+        ));
+        assert!(asm.clipboard().latest().is_some_and(|c| c.sensitive));
+
+        // Now paste the distinct non-sensitive `order_code` into WeChat:
+        // prior sensitive snapshot MUST NOT bleed `sensitive: true` onto `order_code`.
+        asm.push(MixedTimelineInput::CopyPaste(
+            DesktopCopyPasteSignal::Paste {
+                window: wechat.clone(),
+                focused_locator: Some(RecordedDesktopLocator {
+                    automation_id: Some("chatInput".to_string()),
+                    ..Default::default()
+                }),
+                focused_sensitive: false,
+                clipboard_text: Some(order_code.to_string()),
+                clipboard_hash: fingerprint_value(order_code),
+                clipboard_sensitive: false,
+            },
+        ));
+        let pasted_event = asm.events().last().expect("pasted desktop event");
+        match pasted_event {
+            RecordedEvent::DesktopType {
+                text,
+                sensitive,
+                secret_hint,
+                ..
+            } => {
+                assert!(!sensitive, "prior sensitive clipboard must not bleed");
+                assert!(secret_hint.is_none());
+                assert_eq!(text, order_code);
+            }
+            other => panic!("expected correlated DesktopType, got {other:?}"),
+        }
+
+        // Also verify a short (< 6 chars) live paste does not fall back to the
+        // tracker's prior hash or inherit its sensitivity.
+        asm.push(MixedTimelineInput::CopyPaste(
+            DesktopCopyPasteSignal::Paste {
+                window: wechat,
+                focused_locator: Some(RecordedDesktopLocator {
+                    automation_id: Some("chatInput".to_string()),
+                    ..Default::default()
+                }),
+                focused_sensitive: false,
+                clipboard_text: Some("hi".to_string()),
+                clipboard_hash: None,
+                clipboard_sensitive: false,
+            },
+        ));
+        assert_eq!(
+            asm.events().last(),
+            Some(&RecordedEvent::DesktopPress {
+                key: "Ctrl+V".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn interaction_count_excludes_open_and_context_or_window_transitions() {
+        let mut asm = MixedTimelineAssembler::new(true);
+        let wechat = win(200, 6000, "WeChat.exe", "微信");
+
+        asm.push(MixedTimelineInput::Browser {
+            context: "reg".to_string(),
+            event: RecordedEvent::Open {
+                url: "http://127.0.0.1:8080/reg".to_string(),
+                connect: None,
+                profile: None,
+                context: Some("reg".to_string()),
+                incognito: true,
+            },
+            summary: "open reg".to_string(),
+            captured_requests: 0,
+        });
+        asm.push(MixedTimelineInput::Browser {
+            context: "platform".to_string(),
+            event: RecordedEvent::SwitchContext {
+                context: "platform".to_string(),
+            },
+            summary: "switch".to_string(),
+            captured_requests: 0,
+        });
+        asm.push(MixedTimelineInput::Desktop {
+            window: Some(wechat.clone()),
+            event: RecordedEvent::DesktopAttach {
+                title_contains: Some("微信".to_string()),
+                executable: Some("WeChat.exe".to_string()),
+            },
+            summary: json!({ "kind": "desktop.attach", "summary": "attach" }),
+            replace_last: false,
+        });
+        assert_eq!(
+            asm.interaction_count(),
+            0,
+            "setup and transition steps must not consume --max-events budget"
+        );
+
+        // First real interaction (desktop click).
+        let btn = RecordedDesktopLocator {
+            role: Some("Button".to_string()),
+            name: Some("发送".to_string()),
+            ..Default::default()
+        };
+        asm.push(MixedTimelineInput::Desktop {
+            window: Some(wechat.clone()),
+            event: RecordedEvent::DesktopClick {
+                locator: btn.clone(),
+                button: None,
+            },
+            summary: json!({ "kind": "desktop.click", "summary": "click" }),
+            replace_last: false,
+        });
+        assert_eq!(asm.interaction_count(), 1);
+
+        // In-place double-click upgrade must not double-count.
+        asm.push(MixedTimelineInput::Desktop {
+            window: Some(wechat),
+            event: RecordedEvent::DesktopClick {
+                locator: btn,
+                button: Some("double".to_string()),
+            },
+            summary: json!({ "kind": "desktop.click", "summary": "double click" }),
+            replace_last: true,
+        });
+        assert_eq!(asm.interaction_count(), 1);
     }
 }
