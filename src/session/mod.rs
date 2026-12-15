@@ -34,12 +34,16 @@ use crate::core::session::Sessions;
 use crate::exit::ExitCode;
 
 use self::export::ExportOptions;
+pub use self::model_hook::{
+    ACT_HISTORY_COMPACT_THRESHOLD, ACT_HISTORY_VERBATIM_WINDOW, MAX_ACT_CHUNK_ACTIONS,
+};
 use self::model_hook::{
-    ActStepAction, ActStepParams, ActStepStatus, BuiltinModelSpec, CoordMode, CropAnchor,
-    ExtractParams, HookError, JudgeOutcome, JudgeParams, LocateOutcome, LocateParams, LocatedPoint,
-    ModelAudit, ModelHookSpec, STEP_ACTION_ACT, STEP_ACTION_EXTRACT, STEP_ACTION_JUDGE,
-    STEP_ACTION_LOCATE, STEP_ACTION_SELECT_REF, STEP_ACTION_WAIT_FOR, SelectRefOutcome,
-    SelectRefParams, merge_usage, validate_point_in_viewport, validate_reasoning_effort,
+    ActStepAction, ActStepExtras, ActStepParams, ActStepStatus, ActVisualHint, BuiltinModelSpec,
+    CoordMode, CropAnchor, ExtractParams, HookError, JudgeOutcome, JudgeParams, LocateOutcome,
+    LocateParams, LocatedPoint, ModelAudit, ModelHookSpec, STEP_ACTION_ACT, STEP_ACTION_EXTRACT,
+    STEP_ACTION_JUDGE, STEP_ACTION_LOCATE, STEP_ACTION_SELECT_REF, STEP_ACTION_WAIT_FOR,
+    SelectRefOutcome, SelectRefParams, merge_usage, validate_point_in_viewport,
+    validate_reasoning_effort,
 };
 pub use self::replay::{DEFAULT_REPLAY_HEAL_MAX_STEPS, ReplayOnFailure, ReplayRequest};
 use self::store::{
@@ -58,7 +62,10 @@ pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 1_800_000;
 pub const DEFAULT_ACT_MAX_STEPS: usize = 8;
 
 /// Hard upper bound on `--max-steps` per [`SessionRequest::Act`] invocation.
-pub const MAX_ACT_MAX_STEPS: usize = 50;
+pub const MAX_ACT_MAX_STEPS: usize = 500;
+
+/// Maximum times `--verify-before-done` may intercept a premature `done` verdict per `act` call.
+pub const MAX_VERIFY_BEFORE_DONE_INTERCEPTIONS: usize = 1;
 
 /// Default total wait budget for [`SessionRequest::WaitFor`], in milliseconds.
 pub const DEFAULT_WAIT_FOR_TIMEOUT_MS: u64 = 15_000;
@@ -179,6 +186,57 @@ pub struct ActRequest {
     pub timeout_ms: u64,
 }
 
+impl ActRequest {
+    /// Wraps this request with extended hybrid, compaction, verification-gate,
+    /// unmasked-sandbox, and ROI-zoom options as a [`SessionRequest::ActWithOptions`].
+    pub fn with_options(self, options: ActOptions) -> SessionRequest {
+        SessionRequest::ActWithOptions {
+            request: self,
+            options,
+        }
+    }
+}
+
+/// Extended opt-in options for [`SessionRequest::ActWithOptions`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActOptions {
+    /// Unlock all registered automation drivers together (`desktop.*`, `browser.*`, `cli.run`, `shell.*`, `proc.*`, `db.query`, `http.request`).
+    pub hybrid: bool,
+    /// Repeatable pinned constraints included verbatim in every `act_step` payload.
+    pub constraints: Vec<String>,
+    /// Require a deterministic read-only verification step since the last mutating action before accepting `status: "done"` (bounded to 1 interception).
+    pub verify_before_done: bool,
+    /// Opt-in sandbox flag allowing unmasked screenshot capture policy (`mask_inputs: false`; defaults to masked).
+    pub allow_unmasked: bool,
+    /// Enable opt-in two-stage ROI PNG crop refinement for small or zoom-requested visual targets.
+    pub roi_zoom: bool,
+}
+
+/// Session-layer screenshot masking policy resolved for an `act` invocation.
+///
+/// Defaults to `mask_inputs: true` everywhere; opt-in sandbox callers pass
+/// `--allow-unmasked` / `allow_unmasked: true` to mark the capture policy unmasked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureMaskPolicy {
+    /// Whether sensitive text fields must remain solid-black masked in captured screenshots.
+    pub mask_inputs: bool,
+}
+
+impl Default for CaptureMaskPolicy {
+    fn default() -> Self {
+        Self { mask_inputs: true }
+    }
+}
+
+impl CaptureMaskPolicy {
+    /// Resolves the screenshot masking policy from the opt-in `allow_unmasked` flag.
+    pub fn from_allow_unmasked(allow_unmasked: bool) -> Self {
+        Self {
+            mask_inputs: !allow_unmasked,
+        }
+    }
+}
+
 /// Request arguments for [`SessionRequest::WaitFor`].
 #[derive(Debug, Clone)]
 pub struct WaitForRequest {
@@ -235,6 +293,10 @@ pub enum SessionRequest {
     Judge(JudgeRequest),
     Extract(ExtractRequest),
     Act(ActRequest),
+    ActWithOptions {
+        request: ActRequest,
+        options: ActOptions,
+    },
     Replay(ReplayRequest),
     WaitFor(WaitForRequest),
     FreezeContext {
@@ -326,6 +388,9 @@ pub fn handle(request: SessionRequest, registry: &Registry) -> SessionResponse {
         SessionRequest::Judge(req) => handle_judge(req, registry),
         SessionRequest::Extract(req) => handle_extract(req, registry),
         SessionRequest::Act(req) => handle_act(req, registry),
+        SessionRequest::ActWithOptions { request, options } => {
+            handle_act_with_options(request, options, registry)
+        }
         SessionRequest::Replay(req) => replay::handle_replay(req, registry),
         SessionRequest::WaitFor(req) => handle_wait_for(req, registry),
         SessionRequest::FreezeContext {
@@ -1612,16 +1677,21 @@ fn invoke_extract(
     }
 }
 
-fn invoke_act_step(
+fn invoke_act_step_with_extras(
     backend: &ModelBackend,
     timeout_ms: u64,
     params: ActStepParams<'_>,
+    extras: &ActStepExtras<'_>,
     secrets: &mut Secrets,
 ) -> Result<model_hook::ActStepOutcome, HookError> {
     match backend {
-        ModelBackend::Hook(hook) => model_hook::call_act_step(hook, timeout_ms, params, secrets),
+        ModelBackend::Hook(hook) => {
+            model_hook::call_act_step_with_extras(hook, timeout_ms, params, extras, secrets)
+        }
         #[cfg(feature = "ai")]
-        ModelBackend::Builtin(spec) => model_ai::call_act_step(spec, timeout_ms, params, secrets),
+        ModelBackend::Builtin(spec) => {
+            model_ai::call_act_step_with_extras(spec, timeout_ms, params, extras, secrets)
+        }
         #[cfg(not(feature = "ai"))]
         ModelBackend::Builtin(spec) => Err(ai_feature_disabled_error(spec)),
     }
@@ -3169,7 +3239,7 @@ fn execute_synthesized_step(
 ) -> (StepReport, Option<String>, Option<Value>, StepRecord) {
     let started_ms = store::now_ms();
     let observations = state_observations(state);
-    let report = runner::run_single_step_with_observations(
+    let mut report = runner::run_single_step_with_observations(
         step,
         &observations,
         effective_registry,
@@ -3189,9 +3259,27 @@ fn execute_synthesized_step(
         report.error.as_ref().map(|p| p.kind),
         Some(ProblemKind::Environment)
     ) {
-        match sessions.collect_step_snapshot().ok().flatten() {
-            Some((k, s)) => (Some(k), Some(s)),
-            None => (None, None),
+        match sessions.collect_step_snapshot() {
+            Ok(Some((k, s))) => (Some(k), Some(secrets.redact_json(&s))),
+            Ok(None) => (None, None),
+            Err(err) => {
+                let redacted = secrets.redact(&err);
+                if is_allowed_origins_error(&redacted)
+                    && matches!(report.status, StepStatus::Passed | StepStatus::Skipped)
+                {
+                    for key in report.saved.keys() {
+                        state.vars.remove(key);
+                    }
+                    report.saved.clear();
+                    report.result = None;
+                    report.status = StepStatus::Failed;
+                    report.error = Some(crate::core::report::Problem {
+                        kind: ProblemKind::Execution,
+                        message: redacted,
+                    });
+                }
+                (None, None)
+            }
         }
     } else {
         (None, None)
@@ -3911,7 +3999,15 @@ fn mobile_visual_tap_step_json(
     Value::Object(outer)
 }
 
-fn act_available_actions(registry: &Registry, session_kind: &str) -> Vec<String> {
+fn act_available_actions(registry: &Registry, session_kind: &str, hybrid: bool) -> Vec<String> {
+    if hybrid || session_kind == "hybrid" {
+        return registry
+            .names()
+            .into_iter()
+            .filter(|name| !name.starts_with("model."))
+            .map(str::to_string)
+            .collect();
+    }
     let mobile_plugin =
         uses_mobile_tap_contract(registry, session_kind) && session_kind != "android";
     registry
@@ -3931,6 +4027,630 @@ fn act_available_actions(registry: &Registry, session_kind: &str) -> Vec<String>
         })
         .map(str::to_string)
         .collect()
+}
+
+/// Sliding-window view over `act` loop history for long-horizon prompts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompactedHistoryView<'a> {
+    /// Recent turns kept verbatim (the full history when under the compaction threshold).
+    pub recent: &'a [Value],
+    /// Structured summary of folded older turns when compaction occurred.
+    pub compacted_summary: Option<String>,
+    /// Count of older turns folded into `compacted_summary`.
+    pub compacted_steps_count: usize,
+}
+
+const MAX_COMPACTED_SUMMARY_CHARS: usize = 3_600;
+const COMPACTED_LEAD_ENTRIES: usize = 3;
+
+/// Folds older `act` history entries into a bounded structured summary once
+/// `history.len()` exceeds [`ACT_HISTORY_COMPACT_THRESHOLD`], preserving the
+/// most recent [`ACT_HISTORY_VERBATIM_WINDOW`] turns verbatim.
+pub fn compact_act_history<'a>(
+    history: &'a [Value],
+    secrets: &Secrets,
+) -> CompactedHistoryView<'a> {
+    if history.len() <= ACT_HISTORY_COMPACT_THRESHOLD {
+        return CompactedHistoryView {
+            recent: history,
+            compacted_summary: None,
+            compacted_steps_count: 0,
+        };
+    }
+    let cut = history.len().saturating_sub(ACT_HISTORY_VERBATIM_WINDOW);
+    let older = &history[..cut];
+    let recent = &history[cut..];
+
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut other = 0usize;
+    let mut first_iter: Option<u64> = None;
+    let mut last_iter: Option<u64> = None;
+    let mut lines: Vec<String> = Vec::with_capacity(older.len());
+
+    for (idx, entry) in older.iter().enumerate() {
+        let iter_num = entry
+            .get("iteration")
+            .and_then(Value::as_u64)
+            .unwrap_or((idx + 1) as u64);
+        if first_iter.is_none() {
+            first_iter = Some(iter_num);
+        }
+        last_iter = Some(iter_num);
+
+        let status = entry
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        match status {
+            "passed" => passed += 1,
+            "failed" => failed += 1,
+            _ => other += 1,
+        }
+
+        let action_label = entry
+            .get("use")
+            .and_then(Value::as_str)
+            .or_else(|| entry.get("action_kind").and_then(Value::as_str))
+            .unwrap_or("step");
+        let summary = entry
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(|s| truncate_chars(s.trim(), 96))
+            .unwrap_or_default();
+        let mut line = format!("- #{iter_num} {action_label} [{status}]");
+        if !summary.is_empty() {
+            line.push_str(&format!(": {summary}"));
+        }
+        if let Some(err) = entry.get("error").and_then(Value::as_str)
+            && !err.trim().is_empty()
+        {
+            line.push_str(&format!(" (err: {})", truncate_chars(err.trim(), 72)));
+        } else if let Some(res) = entry.get("result")
+            && !res.is_null()
+        {
+            let res_str = serde_json::to_string(res).unwrap_or_default();
+            if !res_str.is_empty() {
+                line.push_str(&format!(" -> {}", truncate_chars(&res_str, 72)));
+            }
+        }
+        lines.push(line);
+    }
+
+    let first_label = first_iter.unwrap_or(1);
+    let last_label = last_iter.unwrap_or(cut as u64);
+    let other_suffix = if other > 0 {
+        format!(", {other} other")
+    } else {
+        String::new()
+    };
+    let header = format!(
+        "Compacted {cut} earlier turn(s) (iterations {first_label}..={last_label}; {passed} passed, {failed} failed{other_suffix}):"
+    );
+
+    let full_body = format!("{header}\n{}", lines.join("\n"));
+    let bounded = if full_body.chars().count() <= MAX_COMPACTED_SUMMARY_CHARS {
+        full_body
+    } else {
+        let lead_count = COMPACTED_LEAD_ENTRIES.min(lines.len());
+        let mut head = header;
+        for line in &lines[..lead_count] {
+            head.push('\n');
+            head.push_str(line);
+        }
+        let mut tail_rev: Vec<&str> = Vec::new();
+        let reserve_for_marker = 64usize;
+        let mut used = head.chars().count() + reserve_for_marker;
+        for line in lines[lead_count..].iter().rev() {
+            let cost = line.chars().count() + 1;
+            if used + cost > MAX_COMPACTED_SUMMARY_CHARS {
+                break;
+            }
+            used += cost;
+            tail_rev.push(line.as_str());
+        }
+        tail_rev.reverse();
+        let omitted = lines.len().saturating_sub(lead_count + tail_rev.len());
+        if omitted > 0 {
+            head.push_str(&format!("\n- ... ({omitted} intermediate turn(s) omitted)"));
+        }
+        for line in tail_rev {
+            head.push('\n');
+            head.push_str(line);
+        }
+        head
+    };
+
+    CompactedHistoryView {
+        recent,
+        compacted_summary: Some(secrets.redact(&bounded)),
+        compacted_steps_count: cut,
+    }
+}
+
+/// Logical viewport crop window computed for two-stage ROI zoom-in grounding.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoiZoomCrop {
+    /// Left edge of the crop in logical viewport coordinates.
+    pub x: f64,
+    /// Top edge of the crop in logical viewport coordinates.
+    pub y: f64,
+    /// Width of the crop in logical viewport pixels.
+    pub width: u32,
+    /// Height of the crop in logical viewport pixels.
+    pub height: u32,
+    /// Stage-1 candidate horizontal center inside the crop (`0..=1000`).
+    pub stage1_rel_x: f64,
+    /// Stage-1 candidate vertical center inside the crop (`0..=1000`).
+    pub stage1_rel_y: f64,
+    /// True when viewport boundary clamping shifted the Stage-1 target away from center.
+    pub edge_clamped: bool,
+}
+
+impl RoiZoomCrop {
+    /// Builds the compact [`CropAnchor`] forwarded to Stage-2 prompting.
+    pub fn crop_anchor(&self) -> CropAnchor {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        // Clamped strictly to 0.0..=1000.0 before integer cast.
+        let rel_x_1000 = self.stage1_rel_x.round().clamp(0.0, 1000.0) as u16;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        // Clamped strictly to 0.0..=1000.0 before integer cast.
+        let rel_y_1000 = self.stage1_rel_y.round().clamp(0.0, 1000.0) as u16;
+        CropAnchor {
+            rel_x_1000,
+            rel_y_1000,
+            edge_clamped: self.edge_clamped,
+        }
+    }
+}
+
+/// Cropped full-resolution PNG slice produced by [`crop_png_roi`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CroppedRoiPng {
+    /// Encoded PNG bytes of the cropped ROI.
+    pub png: Vec<u8>,
+    /// Raster width of `png` in pixels.
+    pub width: u32,
+    /// Raster height of `png` in pixels.
+    pub height: u32,
+    /// Logical viewport crop geometry corresponding to `png`.
+    pub crop: RoiZoomCrop,
+}
+
+/// Returns `true` when two-stage ROI zoom refinement should run for a Stage-1
+/// visual prediction (either an explicit `zoom: true` request or a small/fine
+/// bounding box below the refinement threshold, excluding exact SoM badge hits).
+pub fn should_run_roi_zoom(
+    vp_w: u32,
+    vp_h: u32,
+    bbox: Option<[f64; 4]>,
+    som_id: Option<usize>,
+    zoom_requested: bool,
+) -> bool {
+    if som_id.is_some() {
+        return false;
+    }
+    if zoom_requested {
+        return true;
+    }
+    let Some([x1, y1, x2, y2]) = bbox else {
+        return false;
+    };
+    let bw = (x2 - x1).abs();
+    let bh = (y2 - y1).abs();
+    let w = f64::from(vp_w.max(1));
+    let h = f64::from(vp_h.max(1));
+    bw <= 64.0 || bh <= 64.0 || (bw / w < 0.12 && bh / h < 0.12)
+}
+
+/// Computes a padded ROI crop rectangle around Stage-1 `(cx, cy)` / `bbox`,
+/// clamped strictly within `[0, vp_w] x [0, vp_h]`.
+pub fn compute_roi_zoom_crop(
+    vp_w: u32,
+    vp_h: u32,
+    cx: f64,
+    cy: f64,
+    bbox: Option<[f64; 4]>,
+) -> RoiZoomCrop {
+    let w = f64::from(vp_w.max(1));
+    let h = f64::from(vp_h.max(1));
+    let (crop_w_f, crop_h_f) = match bbox {
+        Some([x1, y1, x2, y2]) => {
+            let bw = (x2 - x1).abs().max(16.0);
+            let bh = (y2 - y1).abs().max(16.0);
+            let min_w = (w * 0.25).clamp(160.0_f64.min(w), 320.0_f64.min(w));
+            let min_h = (h * 0.25).clamp(160.0_f64.min(h), 240.0_f64.min(h));
+            let max_w = (w * 0.50).max(min_w).min(w);
+            let max_h = (h * 0.50).max(min_h).min(h);
+            (
+                (bw * 4.0).clamp(min_w, max_w),
+                (bh * 4.0).clamp(min_h, max_h),
+            )
+        }
+        None => (
+            (w * 0.30).clamp(240.0_f64.min(w), 480.0_f64.min(w)),
+            (h * 0.30).clamp(200.0_f64.min(h), 360.0_f64.min(h)),
+        ),
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    // Clamped to 1..=vp_w.max(1) before integer cast.
+    let crop_w = (crop_w_f.round() as u32).clamp(1, vp_w.max(1));
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    // Clamped to 1..=vp_h.max(1) before integer cast.
+    let crop_h = (crop_h_f.round() as u32).clamp(1, vp_h.max(1));
+    let max_x = (w - f64::from(crop_w)).max(0.0);
+    let max_y = (h - f64::from(crop_h)).max(0.0);
+    let raw_crop_x = cx - f64::from(crop_w) / 2.0;
+    let raw_crop_y = cy - f64::from(crop_h) / 2.0;
+    let edge_clamped =
+        raw_crop_x < 0.0 || raw_crop_x > max_x || raw_crop_y < 0.0 || raw_crop_y > max_y;
+    let crop_x = raw_crop_x.clamp(0.0, max_x).floor();
+    let crop_y = raw_crop_y.clamp(0.0, max_y).floor();
+    let stage1_rel_x = ((cx - crop_x) / f64::from(crop_w) * 1000.0).clamp(0.0, 1000.0);
+    let stage1_rel_y = ((cy - crop_y) / f64::from(crop_h) * 1000.0).clamp(0.0, 1000.0);
+    RoiZoomCrop {
+        x: crop_x,
+        y: crop_y,
+        width: crop_w,
+        height: crop_h,
+        stage1_rel_x,
+        stage1_rel_y,
+        edge_clamped,
+    }
+}
+
+/// Maps refined Stage-2 coordinates from cropped ROI raster space (`cropped_size`)
+/// back into logical viewport space (`viewport`).
+pub fn map_roi_zoom_point(
+    viewport: (u32, u32),
+    crop: RoiZoomCrop,
+    cropped_size: (u32, u32),
+    local_point: (f64, f64),
+    local_bbox: Option<[f64; 4]>,
+) -> (f64, f64, Option<[f64; 4]>) {
+    let (vp_w, vp_h) = viewport;
+    let (cropped_w, cropped_h) = cropped_size;
+    let (local_x, local_y) = local_point;
+    let inv_x = f64::from(crop.width) / f64::from(cropped_w.max(1));
+    let inv_y = f64::from(crop.height) / f64::from(cropped_h.max(1));
+    let max_x = (f64::from(vp_w) - 0.001).max(0.0);
+    let max_y = (f64::from(vp_h) - 0.001).max(0.0);
+    let final_x = (crop.x + local_x * inv_x).clamp(0.0, max_x);
+    let final_y = (crop.y + local_y * inv_y).clamp(0.0, max_y);
+    let final_bbox = local_bbox.map(|[bx1, by1, bx2, by2]| {
+        [
+            (crop.x + bx1 * inv_x).clamp(0.0, f64::from(vp_w)),
+            (crop.y + by1 * inv_y).clamp(0.0, f64::from(vp_h)),
+            (crop.x + bx2 * inv_x).clamp(0.0, f64::from(vp_w)),
+            (crop.y + by2 * inv_y).clamp(0.0, f64::from(vp_h)),
+        ]
+    });
+    (final_x, final_y, final_bbox)
+}
+
+/// Crops `png_bytes` around `crop` (accounting for HiDPI scaling between logical
+/// `(vp_w, vp_h)` and raster PNG dimensions) and re-encodes the ROI slice as PNG.
+#[cfg(any(feature = "browser", feature = "android", feature = "desktop"))]
+pub fn crop_png_roi(
+    png_bytes: &[u8],
+    vp_w: u32,
+    vp_h: u32,
+    crop: RoiZoomCrop,
+) -> Result<CroppedRoiPng, String> {
+    use crate::drivers::vision::{VisionRegion, crop_rgba, decode_png, encode_png};
+
+    let img = decode_png(png_bytes)?;
+    let scale_x = f64::from(img.width) / f64::from(vp_w.max(1));
+    let scale_y = f64::from(img.height) / f64::from(vp_h.max(1));
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    // Clamped inside [0, img.width - 1].
+    let px = (crop.x * scale_x)
+        .floor()
+        .clamp(0.0, f64::from(img.width.saturating_sub(1))) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    // Clamped inside [0, img.height - 1].
+    let py = (crop.y * scale_y)
+        .floor()
+        .clamp(0.0, f64::from(img.height.saturating_sub(1))) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    // Clamped to at least 1 and at most remaining width.
+    let pw = (f64::from(crop.width) * scale_x)
+        .round()
+        .clamp(1.0, f64::from(img.width.saturating_sub(px).max(1))) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    // Clamped to at least 1 and at most remaining height.
+    let ph = (f64::from(crop.height) * scale_y)
+        .round()
+        .clamp(1.0, f64::from(img.height.saturating_sub(py).max(1))) as u32;
+
+    let (cropped, _, _) = crop_rgba(
+        &img,
+        VisionRegion {
+            x: px,
+            y: py,
+            width: pw,
+            height: ph,
+        },
+    )?;
+    let encoded = encode_png(&cropped)?;
+    Ok(CroppedRoiPng {
+        png: encoded,
+        width: cropped.width,
+        height: cropped.height,
+        crop,
+    })
+}
+
+/// Fallback stub when no image-bearing driver feature (`browser`, `desktop`, `android`) is compiled in.
+#[cfg(not(any(feature = "browser", feature = "android", feature = "desktop")))]
+pub fn crop_png_roi(
+    _png_bytes: &[u8],
+    _vp_w: u32,
+    _vp_h: u32,
+    _crop: RoiZoomCrop,
+) -> Result<CroppedRoiPng, String> {
+    Err(
+        "ROI PNG cropping requires a build with `browser`, `desktop`, or `android` feature"
+            .to_string(),
+    )
+}
+
+struct RoiRefineResult {
+    x: f64,
+    y: f64,
+    refined: bool,
+    meta: Value,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refine_act_visual_with_roi_zoom(
+    backend: &ModelBackend,
+    timeout_ms: u64,
+    session_id: &str,
+    visual_session_kind: &str,
+    query: &str,
+    capture: &MaskedViewportCapture,
+    coord_mode: CoordMode,
+    stage1_point: (f64, f64),
+    hint: &ActVisualHint,
+    secrets: &mut Secrets,
+    model_calls: &mut usize,
+    total_model_latency_ms: &mut u64,
+    max_model_latency_ms: &mut u64,
+    usage_totals: &mut ActUsageAccumulator,
+) -> Result<RoiRefineResult, HookError> {
+    let (x1, y1) = stage1_point;
+    let crop = compute_roi_zoom_crop(capture.width, capture.height, x1, y1, hint.bbox);
+    let cropped = match crop_png_roi(&capture.png, capture.width, capture.height, crop) {
+        Ok(c) => c,
+        Err(reason) => {
+            return Ok(RoiRefineResult {
+                x: x1,
+                y: y1,
+                refined: false,
+                meta: json!({
+                    "refined": false,
+                    "reason": secrets.redact(&reason),
+                }),
+            });
+        }
+    };
+    let anchor = crop.crop_anchor();
+    let stage2 = invoke_locate(
+        backend,
+        timeout_ms,
+        LocateParams {
+            session_id,
+            session_kind: visual_session_kind,
+            query,
+            masked_png: &cropped.png,
+            width: cropped.width,
+            height: cropped.height,
+            coord_mode,
+            som_marks: None,
+            crop_hint: Some("roi_zoom"),
+            crop_anchor: Some(anchor),
+        },
+        secrets,
+    )?;
+    *model_calls += 1;
+    *total_model_latency_ms = total_model_latency_ms.saturating_add(stage2.audit.latency_ms);
+    *max_model_latency_ms = (*max_model_latency_ms).max(stage2.audit.latency_ms);
+    if let Some(usage) = stage2.audit.usage.as_ref() {
+        usage_totals.add(usage);
+    }
+
+    match stage2.target {
+        Some(pt2) => {
+            let (rx, ry, rbbox) = map_roi_zoom_point(
+                (capture.width, capture.height),
+                crop,
+                (cropped.width, cropped.height),
+                (pt2.x, pt2.y),
+                pt2.bbox,
+            );
+            Ok(RoiRefineResult {
+                x: rx,
+                y: ry,
+                refined: true,
+                meta: json!({
+                    "refined": true,
+                    "stage1": { "x": x1, "y": y1 },
+                    "stage2": { "x": rx, "y": ry, "bbox": rbbox },
+                    "crop": {
+                        "x": crop.x,
+                        "y": crop.y,
+                        "width": crop.width,
+                        "height": crop.height,
+                        "image_width": cropped.width,
+                        "image_height": cropped.height,
+                        "edge_clamped": crop.edge_clamped,
+                    },
+                }),
+            })
+        }
+        None => Ok(RoiRefineResult {
+            x: x1,
+            y: y1,
+            refined: false,
+            meta: json!({
+                "refined": false,
+                "reason": stage2
+                    .refusal_reason
+                    .unwrap_or_else(|| "stage2_not_found".to_string()),
+                "stage1": { "x": x1, "y": y1 },
+            }),
+        }),
+    }
+}
+
+/// Returns `true` when `action` (with optional step arguments) is a deterministic
+/// read-only verification step satisfying `--verify-before-done`.
+fn is_verification_act_step(action: &str, args: Option<&Value>) -> bool {
+    let trimmed = action.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    match trimmed {
+        "cli.run"
+        | "shell.exec"
+        | "db.query"
+        | "desktop.read"
+        | "browser.read"
+        | "desktop.read_clipboard"
+        | "browser.read_clipboard"
+        | "desktop.list_windows"
+        | "android.read" => true,
+        "http.request" => {
+            let method = args
+                .and_then(|a| a.get("method"))
+                .and_then(Value::as_str)
+                .map(str::trim);
+            match method {
+                None | Some("") => true,
+                Some(m) => {
+                    m.eq_ignore_ascii_case("GET")
+                        || m.eq_ignore_ascii_case("HEAD")
+                        || m.eq_ignore_ascii_case("OPTIONS")
+                }
+            }
+        }
+        _ => trimmed.ends_with(".read") || trimmed.ends_with(".read_clipboard"),
+    }
+}
+
+fn url_origin(raw: &str) -> Option<String> {
+    let (scheme, rest) = raw.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if scheme.is_empty() || authority.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}://{}",
+        scheme.to_ascii_lowercase(),
+        authority.to_ascii_lowercase()
+    ))
+}
+
+fn snapshot_has_modal_role(val: &Value) -> bool {
+    fn scan_nodes(nodes: &[Value]) -> bool {
+        for node in nodes {
+            if let Some(role) = node.get("role").and_then(Value::as_str)
+                && (role.eq_ignore_ascii_case("dialog")
+                    || role.eq_ignore_ascii_case("alertdialog")
+                    || role.eq_ignore_ascii_case("modal"))
+            {
+                return true;
+            }
+            if let Some(children) = node.get("children").and_then(Value::as_array)
+                && scan_nodes(children)
+            {
+                return true;
+            }
+        }
+        false
+    }
+    if val.get("modal").and_then(Value::as_bool) == Some(true)
+        || val.get("alert").is_some_and(|v| !v.is_null())
+        || val.get("dialog").is_some_and(|v| !v.is_null())
+    {
+        return true;
+    }
+    if let Some(elements) = val.get("elements").and_then(Value::as_array)
+        && scan_nodes(elements)
+    {
+        return true;
+    }
+    if let Some(tree) = val.get("tree").and_then(Value::as_array)
+        && scan_nodes(tree)
+    {
+        return true;
+    }
+    false
+}
+
+fn desktop_window_identity(snap: &Value) -> Option<String> {
+    if let Some(hwnd) = snap.get("hwnd").filter(|v| !v.is_null()) {
+        return Some(format!("hwnd:{hwnd}"));
+    }
+    if let Some(title) = snap.get("window_title").and_then(Value::as_str) {
+        return Some(format!("window_title:{title}"));
+    }
+    None
+}
+
+fn detect_chunk_early_stop(
+    step_action: &str,
+    prev_snap: Option<&Value>,
+    post_snap: Option<&Value>,
+) -> Option<&'static str> {
+    let post = post_snap?;
+    let prev_had_modal = prev_snap.is_some_and(snapshot_has_modal_role);
+    if !prev_had_modal && snapshot_has_modal_role(post) {
+        return Some("unexpected_modal");
+    }
+    let allows_origin_change = matches!(
+        step_action,
+        "browser.open"
+            | "browser.navigate"
+            | "browser.goto"
+            | "browser.back"
+            | "browser.forward"
+            | "browser.switch_tab"
+            | "browser.switch_context"
+    );
+    if !allows_origin_change
+        && let Some(prev_url) = prev_snap.and_then(|s| s.get("url")).and_then(Value::as_str)
+        && let Some(post_url) = post.get("url").and_then(Value::as_str)
+        && let (Some(o1), Some(o2)) = (url_origin(prev_url), url_origin(post_url))
+        && o1 != o2
+    {
+        return Some("unexpected_origin_change");
+    }
+    let allows_window_change = matches!(
+        step_action,
+        "desktop.launch" | "desktop.attach" | "desktop.focus_window" | "desktop.close"
+    );
+    if !allows_window_change
+        && let Some(prev_win) = prev_snap.and_then(desktop_window_identity)
+        && let Some(post_win) = desktop_window_identity(post)
+        && prev_win != post_win
+    {
+        return Some("unexpected_window_change");
+    }
+    None
+}
+
+fn preferred_visual_handle_kind(handles: &BTreeMap<String, Value>) -> Option<String> {
+    for preferred in ["desktop", "browser", "android"] {
+        if handles.contains_key(preferred) {
+            return Some(preferred.to_string());
+        }
+    }
+    handles
+        .keys()
+        .find(|k| k.as_str() != "shell" && k.as_str() != "proc")
+        .cloned()
 }
 
 fn act_probe_visual_point_step(
@@ -4006,8 +4726,16 @@ fn act_probe_visual_point_step(
     Ok((step, None, viewport, synth_target))
 }
 
-#[allow(clippy::too_many_lines)]
 fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
+    handle_act_with_options(req, ActOptions::default(), registry)
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_act_with_options(
+    req: ActRequest,
+    options: ActOptions,
+    registry: &Registry,
+) -> SessionResponse {
     if req.goal.trim().is_empty() {
         return error_response(ExitCode::Usage, "usage", "`--goal` must not be empty");
     }
@@ -4025,6 +4753,11 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
             "`--timeout-ms` must be at least 1",
         );
     }
+    for constraint in &options.constraints {
+        if constraint.trim().is_empty() {
+            return error_response(ExitCode::Usage, "usage", "`--constraint` must not be empty");
+        }
+    }
 
     let (session_dir, _lock, mut state) = match acquire_existing(&req.sessions_dir, &req.id) {
         Ok(found) => found,
@@ -4036,6 +4769,11 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
         .extend(case::env_references(&Value::String(req.goal.clone())));
     if let Some(ev) = &req.evidence {
         state.env_names.extend(case::env_references(ev));
+    }
+    for constraint in &options.constraints {
+        state
+            .env_names
+            .extend(case::env_references(&Value::String(constraint.clone())));
     }
 
     let mut secrets = store::secrets_from_env_names(&state.env_names);
@@ -4063,8 +4801,24 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
             );
         }
     };
+    let mut expanded_constraints = Vec::with_capacity(options.constraints.len());
+    for constraint in &options.constraints {
+        match case::expand_env(constraint, &mut secrets) {
+            Ok(expanded) => expanded_constraints.push(secrets.redact(expanded.trim())),
+            Err(msg) => {
+                return error_response(
+                    ExitCode::InvalidCase,
+                    "invalid_input",
+                    secrets.redact(&format!("`--constraint`: {msg}")),
+                );
+            }
+        }
+    }
 
-    if (req.screenshot || req.som) && state.handles.is_empty() {
+    let capture_mask_policy = CaptureMaskPolicy::from_allow_unmasked(options.allow_unmasked);
+    let effective_hybrid = options.hybrid || state.handles.len() > 1;
+
+    if !effective_hybrid && (req.screenshot || req.som) && state.handles.is_empty() {
         return error_response(
             ExitCode::Environment,
             "environment",
@@ -4121,12 +4875,14 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
     let mut final_status = "max_steps_exceeded";
     let mut final_summary = String::new();
     let mut final_reason: Option<String> = None;
-    let mut final_session_kind = state
-        .handles
-        .keys()
-        .next()
-        .cloned()
+    let mut visual_session_kind = preferred_visual_handle_kind(&state.handles)
+        .or_else(|| state.handles.keys().next().cloned())
         .unwrap_or_else(|| "session".to_string());
+    let mut final_session_kind = if effective_hybrid {
+        "hybrid".to_string()
+    } else {
+        visual_session_kind.clone()
+    };
     let mut last_viewport: Option<Value> = None;
     let mut last_audit: Option<ModelAudit> = None;
     let mut model_calls: usize = 0;
@@ -4139,6 +4895,11 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
     let mut prev_step_expects_change = false;
     let mut consecutive_unchanged: usize = 0;
     let mut last_failed_sig: Option<(String, String)> = None;
+    let mut verified_since_last_mutation = false;
+    let mut verification_gate_interceptions: usize = 0;
+    let mut verification_gate_triggered = false;
+    let mut max_compacted_steps_count: usize = 0;
+    let mut roi_zoom_refinements: usize = 0;
 
     let mut last_preview = PreviewOutcome::default();
     for step_num in 1..=req.max_steps {
@@ -4146,7 +4907,7 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
             let _ = detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
             return paused_rejection_response(&state, &secrets);
         }
-        let (mut session_kind, snapshot) = match sessions.collect_snapshot(None, None, None) {
+        let (mut turn_visual_kind, snapshot) = match sessions.collect_snapshot(None, None, None) {
             Ok(Some((kind, snap))) => (kind, Some(secrets.redact_json(&snap))),
             Err(message) if is_allowed_origins_error(&message) => {
                 let _ = detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
@@ -4156,16 +4917,18 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
                     secrets.redact(&message),
                 );
             }
-            Ok(None) | Err(_) => (final_session_kind.clone(), None),
+            Ok(None) | Err(_) => (visual_session_kind.clone(), None),
         };
+        let mut capture_kind: Option<String> = None;
         let (masked_capture, som_marks): (
             Option<MaskedViewportCapture>,
             Option<Vec<MaskedSomMark>>,
         ) = if req.som {
             match sessions.collect_masked_som_capture() {
                 Ok(Some((cap_kind, som))) => {
-                    if session_kind == "session" {
-                        session_kind = cap_kind;
+                    capture_kind = Some(cap_kind.clone());
+                    if turn_visual_kind == "session" {
+                        turn_visual_kind = cap_kind;
                     }
                     last_viewport = Some(json!({
                         "width": som.capture.width,
@@ -4175,12 +4938,14 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
                 }
                 Ok(None) => match sessions.collect_masked_viewport_capture() {
                     Ok(Some((cap_kind, cap))) => {
-                        if session_kind == "session" {
-                            session_kind = cap_kind;
+                        capture_kind = Some(cap_kind.clone());
+                        if turn_visual_kind == "session" {
+                            turn_visual_kind = cap_kind;
                         }
                         last_viewport = Some(json!({ "width": cap.width, "height": cap.height }));
                         (Some(cap), None)
                     }
+                    Ok(None) if effective_hybrid => (None, None),
                     Ok(None) => {
                         let _ = detach_and_persist_handles(
                             &session_dir,
@@ -4221,12 +4986,14 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
         } else if req.screenshot {
             match sessions.collect_masked_viewport_capture() {
                 Ok(Some((cap_kind, cap))) => {
-                    if session_kind == "session" {
-                        session_kind = cap_kind;
+                    capture_kind = Some(cap_kind.clone());
+                    if turn_visual_kind == "session" {
+                        turn_visual_kind = cap_kind;
                     }
                     last_viewport = Some(json!({ "width": cap.width, "height": cap.height }));
                     (Some(cap), None)
                 }
+                Ok(None) if effective_hybrid => (None, None),
                 Ok(None) => {
                     let _ =
                         detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
@@ -4249,7 +5016,13 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
         } else {
             (None, None)
         };
-        final_session_kind = session_kind.clone();
+        visual_session_kind = turn_visual_kind;
+        let prompt_session_kind = if effective_hybrid {
+            "hybrid"
+        } else {
+            visual_session_kind.as_str()
+        };
+        final_session_kind = prompt_session_kind.to_string();
 
         let curr_obs_fp = if snapshot.is_some() || masked_capture.is_some() {
             Some(state_fingerprint(
@@ -4277,7 +5050,11 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
             }
         }
 
-        let available_actions = act_available_actions(effective_registry.as_ref(), &session_kind);
+        let available_actions = act_available_actions(
+            effective_registry.as_ref(),
+            prompt_session_kind,
+            effective_hybrid,
+        );
         let dyn_evidence = explicit_evidence.clone().or_else(|| {
             if state.vars.is_empty() {
                 None
@@ -4285,24 +5062,36 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
                 Some(secrets.redact_json(&json!({ "vars": state.vars })))
             }
         });
+        let compacted = compact_act_history(&history, &secrets);
+        max_compacted_steps_count = max_compacted_steps_count.max(compacted.compacted_steps_count);
+        let extras = ActStepExtras {
+            hybrid: effective_hybrid,
+            constraints: &expanded_constraints,
+            compacted_summary: compacted.compacted_summary.as_deref(),
+            compacted_steps_count: compacted.compacted_steps_count,
+            verify_before_done: options.verify_before_done,
+            allow_unmasked: !capture_mask_policy.mask_inputs,
+            roi_zoom: options.roi_zoom,
+        };
 
-        let outcome = match invoke_act_step(
+        let outcome = match invoke_act_step_with_extras(
             &backend,
             req.timeout_ms,
             ActStepParams {
                 session_id: &state.id,
-                session_kind: &session_kind,
+                session_kind: prompt_session_kind,
                 goal: &expanded_goal,
                 step_index: step_num,
                 max_steps: req.max_steps,
                 available_actions: &available_actions,
-                history: &history,
+                history: compacted.recent,
                 snapshot: snapshot.as_ref(),
                 evidence: dyn_evidence.as_ref(),
                 masked_capture: masked_capture.as_ref(),
                 coord_mode: req.coord_mode.unwrap_or_default(),
                 som_marks: som_marks.as_deref(),
             },
+            &extras,
             &mut secrets,
         ) {
             Ok(outcome) => outcome,
@@ -4353,6 +5142,28 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
 
         match outcome.status {
             ActStepStatus::Done => {
+                if options.verify_before_done
+                    && !verified_since_last_mutation
+                    && verification_gate_interceptions < MAX_VERIFY_BEFORE_DONE_INTERCEPTIONS
+                {
+                    verification_gate_triggered = true;
+                    verification_gate_interceptions += 1;
+                    history.push(json!({
+                        "iteration": step_num,
+                        "action_kind": "verify_before_done_gate",
+                        "use": Value::Null,
+                        "status": "rejected",
+                        "summary": "Premature `done` intercepted by verify-before-done gate",
+                        "note": "No deterministic read-only verification step (`cli.run`, `shell.exec`, `db.query`, `desktop.read`, `browser.read`, `http.request`, `desktop.read_clipboard`, `browser.read_clipboard`) has succeeded since the last mutating action. Verify persisted files or final UI state with a read-only check before returning `status: \"done\"`.",
+                    }));
+                    if step_num == req.max_steps {
+                        final_reason = Some(
+                            "verify-before-done gate intercepted premature `done` on the final step before deterministic verification could run"
+                                .to_string(),
+                        );
+                    }
+                    continue;
+                }
                 final_status = "done";
                 final_reason = outcome.reason;
                 break;
@@ -4363,7 +5174,12 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
                 break;
             }
             ActStepStatus::Continue => {
-                let Some(act_action) = outcome.action else {
+                let chunk_actions: Vec<ActStepAction> = if !outcome.actions.is_empty() {
+                    outcome.actions
+                } else {
+                    outcome.action.into_iter().collect()
+                };
+                if chunk_actions.is_empty() {
                     consecutive_invalid_outputs += 1;
                     let msg = "model `model/act_step` returned `continue` without an `action`";
                     if step_num < req.max_steps
@@ -4375,14 +5191,70 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
                             "use": Value::Null,
                             "status": "failed",
                             "summary": outcome.summary,
-                            "error": format!("{msg}. Include an `action` object when `status` is `continue`."),
+                            "error": format!("{msg}. Include an `action` object or non-empty `actions` array when `status` is `continue`."),
                         }));
                         continue;
                     }
                     let _ =
                         detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
                     return error_response(ExitCode::Environment, "environment", msg);
-                };
+                }
+
+                // Pre-validate all declarative `Step` entries before executing any action in the chunk
+                // so a malformed chunk fails cleanly as a recoverable invalid-action turn.
+                let mut pre_parsed_steps: Vec<Option<Step>> =
+                    Vec::with_capacity(chunk_actions.len());
+                let mut pre_validation_err: Option<(Option<String>, String)> = None;
+                for act_action in &chunk_actions {
+                    match act_action {
+                        ActStepAction::Step { use_action, with } => {
+                            if use_action.starts_with("model.")
+                                || effective_registry.get(use_action).is_none()
+                            {
+                                pre_validation_err = Some((
+                                    Some(use_action.clone()),
+                                    secrets.redact(&format!(
+                                        "model `model/act_step` requested unavailable or disallowed step action `{use_action}`"
+                                    )),
+                                ));
+                                break;
+                            }
+                            state.env_names.extend(case::env_references(with));
+                            secrets = store::secrets_from_env_names(&state.env_names);
+                            let step_json = json!({ use_action: with });
+                            match case::parse_single_step(&step_json.to_string()) {
+                                Ok(step) => pre_parsed_steps.push(Some(step)),
+                                Err(msg) => {
+                                    pre_validation_err =
+                                        Some((Some(use_action.clone()), secrets.redact(&msg)));
+                                    break;
+                                }
+                            }
+                        }
+                        ActStepAction::LocateClick { .. } | ActStepAction::LocateType { .. } => {
+                            pre_parsed_steps.push(None);
+                        }
+                    }
+                }
+                if let Some((bad_label, redacted_msg)) = pre_validation_err {
+                    consecutive_invalid_outputs += 1;
+                    if step_num < req.max_steps
+                        && consecutive_invalid_outputs <= MAX_CONSECUTIVE_INVALID_OUTPUTS
+                    {
+                        history.push(json!({
+                            "iteration": step_num,
+                            "action_kind": "invalid_action",
+                            "use": bad_label,
+                            "status": "failed",
+                            "summary": outcome.summary,
+                            "error": format!("{redacted_msg}. Choose actions from `available_actions` with valid arguments."),
+                        }));
+                        continue;
+                    }
+                    let _ =
+                        detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
+                    return error_response(ExitCode::Environment, "environment", redacted_msg);
+                }
 
                 struct ActStepSetup {
                     step: Step,
@@ -4390,221 +5262,312 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
                     viewport: Option<Value>,
                     synth: Option<SynthesizedTarget>,
                     kind_label: &'static str,
+                    roi_meta: Option<Value>,
                 }
 
-                let requested_action_label = match &act_action {
-                    ActStepAction::Step { use_action, .. } => Some(use_action.clone()),
-                    ActStepAction::LocateClick { .. } => Some("locate_click".to_string()),
-                    ActStepAction::LocateType { .. } => Some("locate_type".to_string()),
-                };
+                let chunk_len = chunk_actions.len();
+                let visual_hints = outcome.visual_hints;
+                let mut chunk_prev_snap = snapshot.clone();
+                let mut chunk_executed_records: Vec<Value> = Vec::with_capacity(chunk_len);
+                let mut chunk_action_names: Vec<String> = Vec::with_capacity(chunk_len);
+                let mut chunk_all_ok = true;
+                let mut chunk_any_mutated = false;
+                let mut chunk_last_err: Option<String> = None;
+                let mut chunk_last_action_label = String::new();
+                let mut chunk_last_kind_label: &'static str = "step";
+                let mut chunk_last_result: Option<Value> = None;
+                let mut chunk_last_roi_meta: Option<Value> = None;
+                let mut chunk_stopped_at: Option<usize> = None;
+                let mut chunk_remaining_skipped: usize = 0;
+                let mut chunk_stop_reason: Option<&'static str> = None;
+                let mut chunk_env_err: Option<String> = None;
+                let mut chunk_recoverable_invalid: Option<(Option<String>, String)> = None;
 
-                let step_setup: Result<ActStepSetup, HookError> = match act_action {
-                    ActStepAction::Step { use_action, with } => {
-                        if use_action.starts_with("model.")
-                            || effective_registry.get(&use_action).is_none()
-                        {
-                            Err(HookError::invalid_output(secrets.redact(&format!(
-                                "model `model/act_step` requested unavailable or disallowed step action `{use_action}`"
-                            ))))
-                        } else {
-                            state.env_names.extend(case::env_references(&with));
-                            secrets = store::secrets_from_env_names(&state.env_names);
-                            let step_json = json!({ use_action: with });
-                            case::parse_single_step(&step_json.to_string())
-                                .map(|step| ActStepSetup {
-                                    step,
-                                    followup_step: None,
-                                    viewport: None,
-                                    synth: None,
-                                    kind_label: "step",
-                                })
-                                .map_err(|msg| HookError::invalid_output(secrets.redact(&msg)))
-                        }
+                for (chunk_idx, (act_action, parsed_step_opt)) in
+                    chunk_actions.into_iter().zip(pre_parsed_steps).enumerate()
+                {
+                    if sync_pause_from_disk(&session_dir, &mut state, &secrets) {
+                        let _ = detach_and_persist_handles(
+                            &session_dir,
+                            &mut state,
+                            sessions,
+                            &secrets,
+                        );
+                        return paused_rejection_response(&state, &secrets);
                     }
-                    ActStepAction::LocateClick { x, y } => act_probe_visual_point_step(
-                        "locate_click",
-                        (x, y),
-                        None,
-                        &session_kind,
-                        effective_registry.as_ref(),
-                        masked_capture.as_ref(),
-                        &mut sessions,
-                    )
-                    .map(|(step, followup_step, vp, synth)| ActStepSetup {
+
+                    let action_hint = visual_hints.get(chunk_idx).and_then(Option::as_ref);
+                    let active_visual_kind = capture_kind
+                        .as_deref()
+                        .unwrap_or(visual_session_kind.as_str());
+                    let requested_action_label = match &act_action {
+                        ActStepAction::Step { use_action, .. } => Some(use_action.clone()),
+                        ActStepAction::LocateClick { .. } => Some("locate_click".to_string()),
+                        ActStepAction::LocateType { .. } => Some("locate_type".to_string()),
+                    };
+
+                    let step_setup: Result<ActStepSetup, HookError> = match act_action {
+                        ActStepAction::Step { .. } => match parsed_step_opt {
+                            Some(step) => Ok(ActStepSetup {
+                                step,
+                                followup_step: None,
+                                viewport: None,
+                                synth: None,
+                                kind_label: "step",
+                                roi_meta: None,
+                            }),
+                            None => Err(HookError::invalid_output(
+                                "internal step setup missing parsed step".to_string(),
+                            )),
+                        },
+                        ActStepAction::LocateClick { x, y } => {
+                            let mut target_pt = (x, y);
+                            let mut roi_meta = None;
+                            if options.roi_zoom
+                                && let Some(cap) = masked_capture.as_ref()
+                                && let Some(hint) = action_hint
+                                && should_run_roi_zoom(
+                                    cap.width,
+                                    cap.height,
+                                    hint.bbox,
+                                    hint.som_id,
+                                    hint.zoom,
+                                )
+                            {
+                                let refine_query =
+                                    hint.target_description.as_deref().unwrap_or_else(|| {
+                                        if !outcome.summary.is_empty() {
+                                            &outcome.summary
+                                        } else {
+                                            &expanded_goal
+                                        }
+                                    });
+                                match refine_act_visual_with_roi_zoom(
+                                    &backend,
+                                    req.timeout_ms,
+                                    &state.id,
+                                    active_visual_kind,
+                                    refine_query,
+                                    cap,
+                                    req.coord_mode.unwrap_or_default(),
+                                    (x, y),
+                                    hint,
+                                    &mut secrets,
+                                    &mut model_calls,
+                                    &mut total_model_latency_ms,
+                                    &mut max_model_latency_ms,
+                                    &mut usage_totals,
+                                ) {
+                                    Ok(refined) => {
+                                        target_pt = (refined.x, refined.y);
+                                        if refined.refined {
+                                            roi_zoom_refinements += 1;
+                                        }
+                                        roi_meta = Some(refined.meta);
+                                    }
+                                    Err(err) => {
+                                        let _ = detach_and_persist_handles(
+                                            &session_dir,
+                                            &mut state,
+                                            sessions,
+                                            &secrets,
+                                        );
+                                        let (code, kind, msg) = err.into_code_and_kind();
+                                        return error_response(code, kind, secrets.redact(&msg));
+                                    }
+                                }
+                            }
+                            let cached_cap = if chunk_idx == 0 {
+                                masked_capture.as_ref()
+                            } else {
+                                None
+                            };
+                            act_probe_visual_point_step(
+                                "locate_click",
+                                target_pt,
+                                None,
+                                active_visual_kind,
+                                effective_registry.as_ref(),
+                                cached_cap,
+                                &mut sessions,
+                            )
+                            .map(|(step, followup_step, vp, synth)| {
+                                ActStepSetup {
+                                    step,
+                                    followup_step,
+                                    viewport: Some(vp),
+                                    synth,
+                                    kind_label: "locate_click",
+                                    roi_meta,
+                                }
+                            })
+                        }
+                        ActStepAction::LocateType { x, y, text } => {
+                            state
+                                .env_names
+                                .extend(case::env_references(&Value::String(text.clone())));
+                            secrets = store::secrets_from_env_names(&state.env_names);
+                            let mut target_pt = (x, y);
+                            let mut roi_meta = None;
+                            if options.roi_zoom
+                                && let Some(cap) = masked_capture.as_ref()
+                                && let Some(hint) = action_hint
+                                && should_run_roi_zoom(
+                                    cap.width,
+                                    cap.height,
+                                    hint.bbox,
+                                    hint.som_id,
+                                    hint.zoom,
+                                )
+                            {
+                                let refine_query =
+                                    hint.target_description.as_deref().unwrap_or_else(|| {
+                                        if !outcome.summary.is_empty() {
+                                            &outcome.summary
+                                        } else {
+                                            &expanded_goal
+                                        }
+                                    });
+                                match refine_act_visual_with_roi_zoom(
+                                    &backend,
+                                    req.timeout_ms,
+                                    &state.id,
+                                    active_visual_kind,
+                                    refine_query,
+                                    cap,
+                                    req.coord_mode.unwrap_or_default(),
+                                    (x, y),
+                                    hint,
+                                    &mut secrets,
+                                    &mut model_calls,
+                                    &mut total_model_latency_ms,
+                                    &mut max_model_latency_ms,
+                                    &mut usage_totals,
+                                ) {
+                                    Ok(refined) => {
+                                        target_pt = (refined.x, refined.y);
+                                        if refined.refined {
+                                            roi_zoom_refinements += 1;
+                                        }
+                                        roi_meta = Some(refined.meta);
+                                    }
+                                    Err(err) => {
+                                        let _ = detach_and_persist_handles(
+                                            &session_dir,
+                                            &mut state,
+                                            sessions,
+                                            &secrets,
+                                        );
+                                        let (code, kind, msg) = err.into_code_and_kind();
+                                        return error_response(code, kind, secrets.redact(&msg));
+                                    }
+                                }
+                            }
+                            let cached_cap = if chunk_idx == 0 {
+                                masked_capture.as_ref()
+                            } else {
+                                None
+                            };
+                            act_probe_visual_point_step(
+                                "locate_type",
+                                target_pt,
+                                Some(&text),
+                                active_visual_kind,
+                                effective_registry.as_ref(),
+                                cached_cap,
+                                &mut sessions,
+                            )
+                            .map(|(step, followup_step, vp, synth)| {
+                                ActStepSetup {
+                                    step,
+                                    followup_step,
+                                    viewport: Some(vp),
+                                    synth,
+                                    kind_label: "locate_type",
+                                    roi_meta,
+                                }
+                            })
+                        }
+                    };
+
+                    let ActStepSetup {
                         step,
                         followup_step,
-                        viewport: Some(vp),
-                        synth,
-                        kind_label: "locate_click",
-                    }),
-                    ActStepAction::LocateType { x, y, text } => {
-                        state
-                            .env_names
-                            .extend(case::env_references(&Value::String(text.clone())));
-                        secrets = store::secrets_from_env_names(&state.env_names);
-                        act_probe_visual_point_step(
-                            "locate_type",
-                            (x, y),
-                            Some(&text),
-                            &session_kind,
-                            effective_registry.as_ref(),
-                            masked_capture.as_ref(),
-                            &mut sessions,
-                        )
-                        .map(|(step, followup_step, vp, synth)| {
-                            ActStepSetup {
-                                step,
-                                followup_step,
-                                viewport: Some(vp),
-                                synth,
-                                kind_label: "locate_type",
+                        viewport: step_vp,
+                        synth: synth_target,
+                        kind_label: action_kind_label,
+                        roi_meta,
+                    } = match step_setup {
+                        Ok(setup) => {
+                            consecutive_invalid_outputs = 0;
+                            setup
+                        }
+                        Err(HookError::InvalidOutput { message, .. }) => {
+                            if chunk_idx == 0 {
+                                chunk_recoverable_invalid =
+                                    Some((requested_action_label, secrets.redact(&message)));
+                                break;
                             }
-                        })
-                    }
-                };
-
-                let ActStepSetup {
-                    step,
-                    followup_step,
-                    viewport: step_vp,
-                    synth: synth_target,
-                    kind_label: action_kind_label,
-                } = match step_setup {
-                    Ok(setup) => {
-                        consecutive_invalid_outputs = 0;
-                        setup
-                    }
-                    Err(HookError::InvalidOutput { message, .. }) => {
-                        consecutive_invalid_outputs += 1;
-                        let redacted_msg = secrets.redact(&message);
-                        if step_num < req.max_steps
-                            && consecutive_invalid_outputs <= MAX_CONSECUTIVE_INVALID_OUTPUTS
-                        {
-                            history.push(json!({
-                                "iteration": step_num,
-                                "action_kind": "invalid_action",
+                            let redacted_msg = secrets.redact(&message);
+                            chunk_all_ok = false;
+                            chunk_last_err = Some(redacted_msg.clone());
+                            chunk_executed_records.push(json!({
+                                "index": chunk_idx,
                                 "use": requested_action_label,
                                 "status": "failed",
-                                "summary": outcome.summary,
-                                "error": format!("{redacted_msg}. Choose one action from `available_actions` with valid arguments."),
+                                "error": redacted_msg,
                             }));
-                            continue;
+                            chunk_stopped_at = Some(chunk_idx);
+                            chunk_remaining_skipped = chunk_len.saturating_sub(chunk_idx + 1);
+                            chunk_stop_reason = Some("invalid_action");
+                            break;
                         }
-                        let _ = detach_and_persist_handles(
-                            &session_dir,
-                            &mut state,
-                            sessions,
-                            &secrets,
-                        );
-                        return error_response(ExitCode::Environment, "environment", redacted_msg);
+                        Err(hook_err) => {
+                            let _ = detach_and_persist_handles(
+                                &session_dir,
+                                &mut state,
+                                sessions,
+                                &secrets,
+                            );
+                            let (code, kind, msg) = hook_err.into_code_and_kind();
+                            return error_response(code, kind, secrets.redact(&msg));
+                        }
+                    };
+
+                    if let Some(vp) = &step_vp {
+                        last_viewport = Some(vp.clone());
                     }
-                    Err(hook_err) => {
-                        let _ = detach_and_persist_handles(
-                            &session_dir,
-                            &mut state,
-                            sessions,
-                            &secrets,
-                        );
-                        let (code, kind, msg) = hook_err.into_code_and_kind();
-                        return error_response(code, kind, secrets.redact(&msg));
-                    }
-                };
-                if let Some(vp) = &step_vp {
-                    last_viewport = Some(vp.clone());
-                }
 
-                if sync_pause_from_disk(&session_dir, &mut state, &secrets) {
-                    let _ =
-                        detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
-                    return paused_rejection_response(&state, &secrets);
-                }
-                let (report, post_snap_kind, post_snap, step_rec) = execute_synthesized_step(
-                    &step,
-                    next_step_index,
-                    step_vp.as_ref(),
-                    synth_target.as_ref(),
-                    Some(&outcome.audit),
-                    effective_registry.as_ref(),
-                    &mut state,
-                    &mut secrets,
-                    &mut sessions,
-                );
-                let step_preview = maybe_write_preview_frame(
-                    &session_dir,
-                    &state,
-                    &step_rec,
-                    &report,
-                    post_snap_kind.as_deref(),
-                    post_snap.as_ref(),
-                    &mut sessions,
-                    &secrets,
-                );
-                if step_preview.preview_path.is_some() || step_preview.preview_error.is_some() {
-                    last_preview = step_preview;
-                }
-                if let Err(err) = store::append_step(&session_dir, &step_rec, &secrets) {
-                    let _ =
-                        detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
-                    return error_response(
-                        ExitCode::Environment,
-                        "environment",
-                        secrets.redact(&err),
-                    );
-                }
-                next_step_index += 1;
-
-                let mut step_ok = report.status == StepStatus::Passed;
-                let mut step_err = report.error.as_ref().map(|p| secrets.redact(&p.message));
-                let mut step_result = if step_ok {
-                    summarize_act_history_result(report.result.as_ref(), &secrets)
-                } else {
-                    None
-                };
-                let mut last_step_action = step.action.clone();
-                let mut last_step_env_err = matches!(
-                    report.error.as_ref().map(|p| p.kind),
-                    Some(ProblemKind::Environment)
-                );
-                let exec_entry = json!({
-                    "iteration": step_num,
-                    "step_index": step_rec.index,
-                    "action_kind": action_kind_label,
-                    "use": step.action,
-                    "status": step_rec.status,
-                    "used_ref": step_rec.used_ref,
-                    "synthesized_locator": step_rec.synthesized_locator,
-                    "fragile": step_rec.fragile,
-                    "summary": outcome.summary,
-                    "error": step_err,
-                });
-                executed_steps.push(exec_entry);
-
-                if step_ok && let Some(next_step) = followup_step {
-                    let (f_report, f_snap_kind, f_snap, f_rec) = execute_synthesized_step(
-                        &next_step,
+                    let (report, post_snap_kind, post_snap, step_rec) = execute_synthesized_step(
+                        &step,
                         next_step_index,
                         step_vp.as_ref(),
-                        None,
-                        None,
+                        synth_target.as_ref(),
+                        Some(&outcome.audit),
                         effective_registry.as_ref(),
                         &mut state,
                         &mut secrets,
                         &mut sessions,
                     );
-                    let f_preview = maybe_write_preview_frame(
+                    if let Some(ref kind) = post_snap_kind
+                        && visual_session_kind == "session"
+                    {
+                        visual_session_kind = kind.clone();
+                    }
+                    let step_preview = maybe_write_preview_frame(
                         &session_dir,
                         &state,
-                        &f_rec,
-                        &f_report,
-                        f_snap_kind.as_deref(),
-                        f_snap.as_ref(),
+                        &step_rec,
+                        &report,
+                        post_snap_kind.as_deref(),
+                        post_snap.as_ref(),
                         &mut sessions,
                         &secrets,
                     );
-                    if f_preview.preview_path.is_some() || f_preview.preview_error.is_some() {
-                        last_preview = f_preview;
+                    if step_preview.preview_path.is_some() || step_preview.preview_error.is_some() {
+                        last_preview = step_preview;
                     }
-                    if let Err(err) = store::append_step(&session_dir, &f_rec, &secrets) {
+                    if let Err(err) = store::append_step(&session_dir, &step_rec, &secrets) {
                         let _ = detach_and_persist_handles(
                             &session_dir,
                             &mut state,
@@ -4618,79 +5581,308 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
                         );
                     }
                     next_step_index += 1;
-                    step_ok = f_report.status == StepStatus::Passed;
-                    step_err = f_report.error.as_ref().map(|p| secrets.redact(&p.message));
-                    step_result = if step_ok {
-                        summarize_act_history_result(f_report.result.as_ref(), &secrets)
+
+                    let mut step_ok = report.status == StepStatus::Passed;
+                    let mut step_err = report.error.as_ref().map(|p| secrets.redact(&p.message));
+                    let mut step_result = if step_ok {
+                        summarize_act_history_result(report.result.as_ref(), &secrets)
                     } else {
                         None
                     };
-                    last_step_env_err = matches!(
-                        f_report.error.as_ref().map(|p| p.kind),
+                    let mut last_step_action = step.action.clone();
+                    let mut last_step_env_err = matches!(
+                        report.error.as_ref().map(|p| p.kind),
                         Some(ProblemKind::Environment)
                     );
-                    last_step_action = format!("{} + {}", step.action, next_step.action);
-                    executed_steps.push(json!({
+                    let mut latest_post_snap = post_snap;
+
+                    if step_ok && is_verification_act_step(&step.action, Some(&step.args)) {
+                        verified_since_last_mutation = true;
+                    } else if is_mutating_act_step(&step.action)
+                        && !is_verification_act_step(&step.action, Some(&step.args))
+                    {
+                        verified_since_last_mutation = false;
+                        if step_ok {
+                            chunk_any_mutated = true;
+                        }
+                    }
+
+                    let mut exec_entry = json!({
                         "iteration": step_num,
-                        "step_index": f_rec.index,
+                        "step_index": step_rec.index,
                         "action_kind": action_kind_label,
-                        "use": next_step.action,
-                        "status": f_rec.status,
-                        "used_ref": f_rec.used_ref,
-                        "synthesized_locator": f_rec.synthesized_locator,
-                        "fragile": f_rec.fragile,
+                        "use": step.action,
+                        "status": step_rec.status,
+                        "used_ref": step_rec.used_ref,
+                        "synthesized_locator": step_rec.synthesized_locator,
+                        "fragile": step_rec.fragile,
                         "summary": outcome.summary,
                         "error": step_err,
-                    }));
-                }
+                    });
+                    if chunk_len > 1 {
+                        exec_entry["chunk_index"] = json!(chunk_idx);
+                    }
+                    if let Some(ref meta) = roi_meta {
+                        exec_entry["roi_zoom"] = meta.clone();
+                    }
+                    executed_steps.push(exec_entry);
 
-                let mut history_entry = json!({
-                    "iteration": step_num,
-                    "action_kind": action_kind_label,
-                    "use": last_step_action,
-                    "status": if step_ok { "passed" } else { "failed" },
-                    "summary": outcome.summary,
-                    "error": step_err,
-                });
-                if let Some(res) = step_result
-                    && let Some(obj) = history_entry.as_object_mut()
-                {
-                    obj.insert("result".to_string(), res);
-                }
-                if step_ok {
-                    last_failed_sig = None;
-                    prev_obs_fp = curr_obs_fp;
-                    prev_step_expects_change = is_mutating_act_step(&last_step_action);
-                } else {
-                    consecutive_unchanged = 0;
-                    if let Some(err_msg) = &step_err {
-                        let sig = (last_step_action.clone(), err_msg.clone());
-                        if last_failed_sig.as_ref() == Some(&sig)
-                            && let Some(obj) = history_entry.as_object_mut()
-                        {
-                            obj.insert(
-                                "note".to_string(),
-                                Value::String(
-                                    "This action failed again with the same error. Switch strategy (e.g. dismiss an occluding overlay with `Escape` or use `locate_click` on a canvas/grid) instead of repeating it."
-                                        .to_string(),
-                                ),
+                    if step_ok && let Some(next_step) = followup_step {
+                        let (f_report, f_snap_kind, f_snap, f_rec) = execute_synthesized_step(
+                            &next_step,
+                            next_step_index,
+                            step_vp.as_ref(),
+                            None,
+                            None,
+                            effective_registry.as_ref(),
+                            &mut state,
+                            &mut secrets,
+                            &mut sessions,
+                        );
+                        let f_preview = maybe_write_preview_frame(
+                            &session_dir,
+                            &state,
+                            &f_rec,
+                            &f_report,
+                            f_snap_kind.as_deref(),
+                            f_snap.as_ref(),
+                            &mut sessions,
+                            &secrets,
+                        );
+                        if f_preview.preview_path.is_some() || f_preview.preview_error.is_some() {
+                            last_preview = f_preview;
+                        }
+                        if let Err(err) = store::append_step(&session_dir, &f_rec, &secrets) {
+                            let _ = detach_and_persist_handles(
+                                &session_dir,
+                                &mut state,
+                                sessions,
+                                &secrets,
+                            );
+                            return error_response(
+                                ExitCode::Environment,
+                                "environment",
+                                secrets.redact(&err),
                             );
                         }
-                        last_failed_sig = Some(sig);
+                        next_step_index += 1;
+                        step_ok = f_report.status == StepStatus::Passed;
+                        step_err = f_report.error.as_ref().map(|p| secrets.redact(&p.message));
+                        step_result = if step_ok {
+                            summarize_act_history_result(f_report.result.as_ref(), &secrets)
+                        } else {
+                            None
+                        };
+                        last_step_env_err = matches!(
+                            f_report.error.as_ref().map(|p| p.kind),
+                            Some(ProblemKind::Environment)
+                        );
+                        latest_post_snap = f_snap.or(latest_post_snap);
+                        if step_ok
+                            && is_verification_act_step(&next_step.action, Some(&next_step.args))
+                        {
+                            verified_since_last_mutation = true;
+                        } else if is_mutating_act_step(&next_step.action)
+                            && !is_verification_act_step(&next_step.action, Some(&next_step.args))
+                        {
+                            verified_since_last_mutation = false;
+                            if step_ok {
+                                chunk_any_mutated = true;
+                            }
+                        }
+                        last_step_action = format!("{} + {}", step.action, next_step.action);
+                        let mut f_exec = json!({
+                            "iteration": step_num,
+                            "step_index": f_rec.index,
+                            "action_kind": action_kind_label,
+                            "use": next_step.action,
+                            "status": f_rec.status,
+                            "used_ref": f_rec.used_ref,
+                            "synthesized_locator": f_rec.synthesized_locator,
+                            "fragile": f_rec.fragile,
+                            "summary": outcome.summary,
+                            "error": step_err,
+                        });
+                        if chunk_len > 1 {
+                            f_exec["chunk_index"] = json!(chunk_idx);
+                        }
+                        executed_steps.push(f_exec);
+                    }
+
+                    chunk_action_names.push(last_step_action.clone());
+                    chunk_last_action_label = last_step_action.clone();
+                    chunk_last_kind_label = action_kind_label;
+                    chunk_last_result = step_result.clone();
+                    chunk_last_roi_meta = roi_meta;
+
+                    let mut sub_rec = json!({
+                        "index": chunk_idx,
+                        "use": last_step_action,
+                        "status": if step_ok { "passed" } else { "failed" },
+                        "error": step_err,
+                    });
+                    if let Some(ref res) = step_result {
+                        sub_rec["result"] = res.clone();
+                    }
+                    chunk_executed_records.push(sub_rec);
+
+                    if last_step_env_err {
+                        chunk_all_ok = false;
+                        chunk_last_err = step_err.clone();
+                        if chunk_len > 1 {
+                            chunk_stopped_at = Some(chunk_idx);
+                            chunk_remaining_skipped = chunk_len.saturating_sub(chunk_idx + 1);
+                            chunk_stop_reason = Some("environment_error");
+                        }
+                        chunk_env_err = Some(step_err.unwrap_or_else(|| {
+                            "session step failed with environment error".to_string()
+                        }));
+                        break;
+                    }
+
+                    if !step_ok {
+                        chunk_all_ok = false;
+                        chunk_last_err = step_err;
+                        if chunk_len > 1 {
+                            chunk_stopped_at = Some(chunk_idx);
+                            chunk_remaining_skipped = chunk_len.saturating_sub(chunk_idx + 1);
+                            chunk_stop_reason = Some(
+                                if chunk_last_err
+                                    .as_deref()
+                                    .is_some_and(is_allowed_origins_error)
+                                {
+                                    "allowed_origins_error"
+                                } else {
+                                    "step_failed"
+                                },
+                            );
+                        }
+                        break;
+                    }
+
+                    if chunk_idx + 1 < chunk_len
+                        && let Some(stop_reason) = detect_chunk_early_stop(
+                            &step.action,
+                            chunk_prev_snap.as_ref(),
+                            latest_post_snap.as_ref(),
+                        )
+                    {
+                        chunk_stopped_at = Some(chunk_idx);
+                        chunk_remaining_skipped = chunk_len.saturating_sub(chunk_idx + 1);
+                        chunk_stop_reason = Some(stop_reason);
+                        break;
+                    }
+                    if latest_post_snap.is_some() {
+                        chunk_prev_snap = latest_post_snap;
                     }
                 }
-                history.push(history_entry);
 
-                if last_step_env_err {
+                if let Some((bad_label, redacted_msg)) = chunk_recoverable_invalid {
+                    consecutive_invalid_outputs += 1;
+                    if step_num < req.max_steps
+                        && consecutive_invalid_outputs <= MAX_CONSECUTIVE_INVALID_OUTPUTS
+                    {
+                        history.push(json!({
+                            "iteration": step_num,
+                            "action_kind": "invalid_action",
+                            "use": bad_label,
+                            "status": "failed",
+                            "summary": outcome.summary,
+                            "error": format!("{redacted_msg}. Choose one action from `available_actions` with valid arguments."),
+                        }));
+                        continue;
+                    }
                     let _ =
                         detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
-                    return error_response(
-                        ExitCode::Environment,
-                        "environment",
-                        step_err.unwrap_or_else(|| {
-                            "session step failed with environment error".to_string()
-                        }),
-                    );
+                    return error_response(ExitCode::Environment, "environment", redacted_msg);
+                }
+
+                if chunk_len == 1 {
+                    let mut history_entry = json!({
+                        "iteration": step_num,
+                        "action_kind": chunk_last_kind_label,
+                        "use": chunk_last_action_label,
+                        "status": if chunk_all_ok { "passed" } else { "failed" },
+                        "summary": outcome.summary,
+                        "error": chunk_last_err,
+                    });
+                    if let Some(res) = chunk_last_result
+                        && let Some(obj) = history_entry.as_object_mut()
+                    {
+                        obj.insert("result".to_string(), res);
+                    }
+                    if let Some(meta) = chunk_last_roi_meta
+                        && let Some(obj) = history_entry.as_object_mut()
+                    {
+                        obj.insert("roi_zoom".to_string(), meta);
+                    }
+                    if chunk_all_ok {
+                        last_failed_sig = None;
+                        prev_obs_fp = curr_obs_fp;
+                        prev_step_expects_change = chunk_any_mutated;
+                    } else {
+                        consecutive_unchanged = 0;
+                        if let Some(err_msg) = &chunk_last_err {
+                            let sig = (chunk_last_action_label.clone(), err_msg.clone());
+                            if last_failed_sig.as_ref() == Some(&sig)
+                                && let Some(obj) = history_entry.as_object_mut()
+                            {
+                                obj.insert(
+                                    "note".to_string(),
+                                    Value::String(
+                                        "This action failed again with the same error. Switch strategy (e.g. dismiss an occluding overlay with `Escape` or use `locate_click` on a canvas/grid) instead of repeating it."
+                                            .to_string(),
+                                    ),
+                                );
+                            }
+                            last_failed_sig = Some(sig);
+                        }
+                    }
+                    history.push(history_entry);
+                } else {
+                    let joined_actions = chunk_action_names.join(" + ");
+                    let mut history_entry = json!({
+                        "iteration": step_num,
+                        "action_kind": "chunk",
+                        "use": joined_actions,
+                        "status": if chunk_all_ok { "passed" } else { "failed" },
+                        "summary": outcome.summary,
+                        "chunk_size": chunk_len,
+                        "chunk_executed": chunk_executed_records,
+                        "error": chunk_last_err,
+                    });
+                    if let Some(stop_idx) = chunk_stopped_at
+                        && let Some(obj) = history_entry.as_object_mut()
+                    {
+                        obj.insert("chunk_stopped_at".to_string(), json!(stop_idx));
+                        obj.insert(
+                            "chunk_remaining_skipped".to_string(),
+                            json!(chunk_remaining_skipped),
+                        );
+                        if let Some(stop_reason) = chunk_stop_reason {
+                            obj.insert("chunk_stop_reason".to_string(), json!(stop_reason));
+                            obj.insert(
+                                "note".to_string(),
+                                Value::String(format!(
+                                    "Action chunk early-stopped at index {stop_idx} ({stop_reason}); {chunk_remaining_skipped} remaining action(s) were skipped. Inspect the current state and re-plan."
+                                )),
+                            );
+                        }
+                    }
+                    if chunk_all_ok {
+                        last_failed_sig = None;
+                        prev_obs_fp = curr_obs_fp;
+                        prev_step_expects_change = chunk_any_mutated;
+                    } else {
+                        consecutive_unchanged = 0;
+                    }
+                    history.push(history_entry);
+                }
+
+                if let Some(env_msg) = chunk_env_err {
+                    let _ =
+                        detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
+                    return error_response(ExitCode::Environment, "environment", env_msg);
                 }
             }
         }
@@ -4703,7 +5895,18 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
         ));
     }
 
-    let local_only_reason = sessions.local_only_reason();
+    let mut local_only_reasons: Vec<String> = Vec::new();
+    if let Some(reason) = sessions.local_only_reason() {
+        local_only_reasons.push(reason);
+    }
+    if !capture_mask_policy.mask_inputs {
+        local_only_reasons.push("unmasked sandbox capture enabled (--allow-unmasked)".to_string());
+    }
+    let local_only_reason = if local_only_reasons.is_empty() {
+        None
+    } else {
+        Some(local_only_reasons.join("; "))
+    };
     let detached = sessions.detach_all();
     state.handles = detached.handles;
     state.last_active_ms = store::now_ms();
@@ -4730,13 +5933,30 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
     if req.screenshot {
         raw_args["screenshot"] = json!(true);
     }
-    let diag_result = json!({
+    if effective_hybrid {
+        raw_args["hybrid"] = json!(true);
+    }
+    if !expanded_constraints.is_empty() {
+        raw_args["constraints"] = json!(expanded_constraints);
+    }
+    if options.verify_before_done {
+        raw_args["verify_before_done"] = json!(true);
+    }
+    if !capture_mask_policy.mask_inputs {
+        raw_args["allow_unmasked"] = json!(true);
+    }
+    if options.roi_zoom {
+        raw_args["roi_zoom"] = json!(true);
+    }
+
+    let mut diag_result = json!({
         "status": final_status,
         "summary": final_summary,
         "reason": final_reason,
         "steps_taken": executed_steps.len(),
         "max_steps": req.max_steps,
         "executed_steps": executed_steps,
+        "verification_gate_triggered": verification_gate_triggered,
         "model": diag_audit.model,
         "model_calls": model_calls,
         "latency_ms": total_model_latency_ms,
@@ -4744,6 +5964,21 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
         "confidence": diag_audit.confidence,
         "trace_id": diag_audit.trace_id,
     });
+    if effective_hybrid {
+        diag_result["hybrid"] = json!(true);
+    }
+    if max_compacted_steps_count > 0 {
+        diag_result["compacted_steps_count"] = json!(max_compacted_steps_count);
+    }
+    if !capture_mask_policy.mask_inputs {
+        diag_result["capture_policy"] = json!({
+            "mask_inputs": false,
+            "allow_unmasked": true,
+        });
+    }
+    if options.roi_zoom {
+        diag_result["roi_zoom_refinements"] = json!(roi_zoom_refinements);
+    }
     let diag_record = build_model_diagnostic_record(
         ModelDiagnosticSpec {
             index: next_step_index,
@@ -4792,6 +6027,7 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
         "steps_taken": executed_steps.len(),
         "max_steps": req.max_steps,
         "executed_steps": executed_steps,
+        "verification_gate_triggered": verification_gate_triggered,
         "model": diag_audit.model,
         "model_calls": model_calls,
         "latency_ms": total_model_latency_ms,
@@ -4800,6 +6036,26 @@ fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
         "confidence": diag_audit.confidence,
         "trace_id": diag_audit.trace_id,
     });
+    if effective_hybrid {
+        payload["hybrid"] = json!(true);
+    }
+    if !expanded_constraints.is_empty() {
+        payload["constraints"] = json!(expanded_constraints);
+    }
+    if max_compacted_steps_count > 0 {
+        payload["compacted_steps_count"] = json!(max_compacted_steps_count);
+    }
+    if !capture_mask_policy.mask_inputs {
+        payload["allow_unmasked"] = json!(true);
+        payload["capture_policy"] = json!({
+            "mask_inputs": false,
+            "allow_unmasked": true,
+        });
+    }
+    if options.roi_zoom {
+        payload["roi_zoom"] = json!(true);
+        payload["roi_zoom_refinements"] = json!(roi_zoom_refinements);
+    }
     if req.screenshot {
         payload["screenshot"] = json!(true);
         if let Some(vp) = &last_viewport {
@@ -6718,5 +7974,310 @@ mod tests {
         assert!(!is_mutating_act_step("browser.save_state"));
         assert!(!is_mutating_act_step("desktop.read"));
         assert!(!is_mutating_act_step("http.get"));
+    }
+
+    #[test]
+    fn act_available_actions_unlocks_all_drivers_in_hybrid_mode_and_preserves_legacy_isolation() {
+        use crate::core::registry::{StepDefinition, disallow_retry, no_lint_warnings};
+
+        let mut registry = Registry::new();
+        for name in [
+            "browser.click",
+            "browser.read",
+            "desktop.click",
+            "desktop.read",
+            "android.tap",
+            "cli.run",
+            "shell.exec",
+            "proc.start",
+            "db.query",
+            "http.request",
+            "model.act",
+        ] {
+            registry
+                .register(StepDefinition {
+                    name,
+                    description: "test stub",
+                    args_schema: json!({ "type": "object" }),
+                    validate: |_| Ok(()),
+                    check_retry: disallow_retry,
+                    lint_warnings: no_lint_warnings,
+                    run: |_, _| Ok(json!({})),
+                })
+                .expect("register step");
+        }
+
+        // Legacy single-driver browser session excludes desktop.* and android.* (and model.*).
+        let browser_only = act_available_actions(&registry, "browser", false);
+        assert!(browser_only.iter().any(|s| s == "browser.click"));
+        assert!(browser_only.iter().any(|s| s == "cli.run"));
+        assert!(browser_only.iter().any(|s| s == "shell.exec"));
+        assert!(!browser_only.iter().any(|s| s.starts_with("desktop.")));
+        assert!(!browser_only.iter().any(|s| s.starts_with("android.")));
+        assert!(!browser_only.iter().any(|s| s.starts_with("model.")));
+
+        // Legacy single-driver desktop session excludes browser.* and android.*.
+        let desktop_only = act_available_actions(&registry, "desktop", false);
+        assert!(desktop_only.iter().any(|s| s == "desktop.click"));
+        assert!(desktop_only.iter().any(|s| s == "shell.exec"));
+        assert!(!desktop_only.iter().any(|s| s.starts_with("browser.")));
+        assert!(!desktop_only.iter().any(|s| s.starts_with("android.")));
+
+        // Hybrid flag or session_kind == "hybrid" unlocks every non-model driver together.
+        for (kind, hybrid) in [("browser", true), ("desktop", true), ("hybrid", false)] {
+            let unlocked = act_available_actions(&registry, kind, hybrid);
+            for expected in [
+                "browser.click",
+                "desktop.click",
+                "android.tap",
+                "cli.run",
+                "shell.exec",
+                "proc.start",
+                "db.query",
+                "http.request",
+            ] {
+                assert!(
+                    unlocked.iter().any(|s| s == expected),
+                    "expected `{expected}` in hybrid actions for ({kind}, {hybrid}): {unlocked:?}"
+                );
+            }
+            assert!(!unlocked.iter().any(|s| s.starts_with("model.")));
+        }
+    }
+
+    #[test]
+    fn compact_act_history_keeps_short_verbatim_and_folds_long_runs_within_budget() {
+        let mut secrets = Secrets::new();
+        secrets.record("top-secret-xyz");
+
+        let short: Vec<Value> = (1..=ACT_HISTORY_COMPACT_THRESHOLD)
+            .map(|i| {
+                json!({
+                    "iteration": i,
+                    "use": "cli.run",
+                    "status": "passed",
+                    "summary": format!("Step {i}"),
+                })
+            })
+            .collect();
+        let short_view = compact_act_history(&short, &secrets);
+        assert_eq!(short_view.compacted_steps_count, 0);
+        assert_eq!(short_view.compacted_summary, None);
+        assert_eq!(short_view.recent.len(), ACT_HISTORY_COMPACT_THRESHOLD);
+
+        let medium: Vec<Value> = (1..=25)
+            .map(|i| {
+                json!({
+                    "iteration": i,
+                    "use": if i % 5 == 0 { "desktop.click" } else { "shell.exec" },
+                    "status": if i == 3 { "failed" } else { "passed" },
+                    "summary": format!("Step {i} with top-secret-xyz"),
+                    "error": if i == 3 { json!("boom top-secret-xyz") } else { Value::Null },
+                })
+            })
+            .collect();
+        let med_view = compact_act_history(&medium, &secrets);
+        assert_eq!(med_view.compacted_steps_count, 13);
+        assert_eq!(med_view.recent.len(), ACT_HISTORY_VERBATIM_WINDOW);
+        assert_eq!(med_view.recent[0]["iteration"], 14);
+        assert_eq!(med_view.recent[11]["iteration"], 25);
+        let summary = med_view.compacted_summary.expect("compacted summary");
+        assert!(
+            summary
+                .contains("Compacted 13 earlier turn(s) (iterations 1..=13; 12 passed, 1 failed)")
+        );
+        assert!(!summary.contains("top-secret-xyz"));
+        assert!(summary.contains("***"));
+
+        let long_run: Vec<Value> = (1..=250)
+            .map(|i| {
+                json!({
+                    "iteration": i,
+                    "use": "shell.exec",
+                    "status": "passed",
+                    "summary": format!("Long horizon turn {i} doing detailed filesystem update"),
+                })
+            })
+            .collect();
+        let long_view = compact_act_history(&long_run, &secrets);
+        assert_eq!(long_view.compacted_steps_count, 238);
+        assert_eq!(long_view.recent.len(), ACT_HISTORY_VERBATIM_WINDOW);
+        let long_summary = long_view.compacted_summary.expect("long compacted summary");
+        assert!(
+            long_summary.chars().count() <= MAX_COMPACTED_SUMMARY_CHARS + 64,
+            "summary exceeded budget: {}",
+            long_summary.chars().count()
+        );
+        assert!(long_summary.contains("intermediate turn(s) omitted"));
+    }
+
+    #[test]
+    fn verify_gate_classification_and_chunk_early_stop_rules_are_precise() {
+        for action in [
+            "cli.run",
+            "shell.exec",
+            "db.query",
+            "desktop.read",
+            "browser.read",
+            "desktop.read_clipboard",
+            "browser.read_clipboard",
+            "desktop.list_windows",
+        ] {
+            assert!(
+                is_verification_act_step(action, None),
+                "{action} must count as verification"
+            );
+        }
+        assert!(is_verification_act_step(
+            "http.request",
+            Some(&json!({ "method": "GET", "url": "http://127.0.0.1/status" }))
+        ));
+        assert!(is_verification_act_step(
+            "http.request",
+            Some(&json!({ "url": "http://127.0.0.1/status" }))
+        ));
+        assert!(!is_verification_act_step(
+            "http.request",
+            Some(&json!({ "method": "POST", "url": "http://127.0.0.1/items" }))
+        ));
+        assert!(!is_verification_act_step("desktop.click", None));
+        assert!(!is_verification_act_step("browser.type", None));
+
+        // Modal appearance trips early-stop; pre-existing modal does not.
+        let plain = json!({ "url": "http://127.0.0.1:8080/a", "elements": [{ "role": "button", "name": "OK" }] });
+        let with_modal = json!({ "url": "http://127.0.0.1:8080/a", "elements": [{ "role": "alertdialog", "name": "Confirm" }] });
+        assert_eq!(
+            detect_chunk_early_stop("browser.click", Some(&plain), Some(&with_modal)),
+            Some("unexpected_modal")
+        );
+        assert_eq!(
+            detect_chunk_early_stop("browser.click", Some(&with_modal), Some(&with_modal)),
+            None
+        );
+
+        // Cross-origin navigation mid-chunk trips early-stop unless step is a navigation action.
+        let other_origin = json!({ "url": "https://other.example/login", "elements": [] });
+        let same_origin = json!({ "url": "http://127.0.0.1:8080/b", "elements": [] });
+        assert_eq!(
+            detect_chunk_early_stop("browser.click", Some(&plain), Some(&other_origin)),
+            Some("unexpected_origin_change")
+        );
+        assert_eq!(
+            detect_chunk_early_stop("browser.open", Some(&plain), Some(&other_origin)),
+            None
+        );
+        assert_eq!(
+            detect_chunk_early_stop("browser.click", Some(&plain), Some(&same_origin)),
+            None
+        );
+
+        // Unexpected desktop window change trips early-stop unless step switches windows.
+        let win1 = json!({ "hwnd": 1001, "window_title": "Calc" });
+        let win2 = json!({ "hwnd": 2002, "window_title": "Save As" });
+        assert_eq!(
+            detect_chunk_early_stop("desktop.press", Some(&win1), Some(&win2)),
+            Some("unexpected_window_change")
+        );
+        assert_eq!(
+            detect_chunk_early_stop("desktop.focus_window", Some(&win1), Some(&win2)),
+            None
+        );
+    }
+
+    #[test]
+    fn roi_zoom_trigger_crop_math_and_png_crop_round_trip() {
+        assert!(should_run_roi_zoom(
+            1920,
+            1080,
+            Some([100.0, 100.0, 120.0, 120.0]),
+            None,
+            false
+        ));
+        assert!(should_run_roi_zoom(1920, 1080, None, None, true));
+        assert!(!should_run_roi_zoom(
+            1920,
+            1080,
+            Some([100.0, 100.0, 700.0, 500.0]),
+            None,
+            false
+        ));
+        assert!(!should_run_roi_zoom(
+            1920,
+            1080,
+            Some([100.0, 100.0, 120.0, 120.0]),
+            Some(5),
+            true
+        ));
+
+        let edge_crop = compute_roi_zoom_crop(1920, 1080, 10.0, 8.0, Some([4.0, 2.0, 16.0, 14.0]));
+        assert_eq!(edge_crop.x, 0.0);
+        assert_eq!(edge_crop.y, 0.0);
+        assert!(edge_crop.edge_clamped);
+        assert!(edge_crop.width <= 1920 && edge_crop.height <= 1080);
+
+        let crop = RoiZoomCrop {
+            x: 300.0,
+            y: 200.0,
+            width: 400,
+            height: 200,
+            stage1_rel_x: 500.0,
+            stage1_rel_y: 500.0,
+            edge_clamped: false,
+        };
+        // 2x HiDPI cropped raster (800x400) maps local pixel (200, 100) -> logical (300 + 100, 200 + 50) = (400, 250).
+        let (vx, vy, vbbox) = map_roi_zoom_point(
+            (1920, 1080),
+            crop,
+            (800, 400),
+            (200.0, 100.0),
+            Some([180.0, 80.0, 220.0, 120.0]),
+        );
+        assert!((vx - 400.0).abs() < 1e-6);
+        assert!((vy - 250.0).abs() < 1e-6);
+        assert_eq!(vbbox, Some([390.0, 240.0, 410.0, 260.0]));
+
+        assert!(CaptureMaskPolicy::default().mask_inputs);
+        assert!(CaptureMaskPolicy::from_allow_unmasked(false).mask_inputs);
+        assert!(!CaptureMaskPolicy::from_allow_unmasked(true).mask_inputs);
+
+        #[cfg(any(feature = "browser", feature = "android", feature = "desktop"))]
+        {
+            use crate::drivers::vision::{RgbaImage, decode_png, encode_png};
+
+            let w = 240u32;
+            let h = 160u32;
+            let mut rgba = vec![10u8; (w * h * 4) as usize];
+            // Paint a distinctive bright green marker pixel at logical (150, 90).
+            let idx = ((90 * w + 150) * 4) as usize;
+            rgba[idx] = 0;
+            rgba[idx + 1] = 255;
+            rgba[idx + 2] = 0;
+            rgba[idx + 3] = 255;
+            let full_png = encode_png(&RgbaImage {
+                width: w,
+                height: h,
+                rgba,
+            })
+            .expect("encode full png");
+
+            let roi = compute_roi_zoom_crop(w, h, 150.0, 90.0, Some([145.0, 85.0, 155.0, 95.0]));
+            let cropped = crop_png_roi(&full_png, w, h, roi).expect("crop png roi");
+            assert_eq!(cropped.width, roi.width);
+            assert_eq!(cropped.height, roi.height);
+            let decoded = decode_png(&cropped.png).expect("decode cropped png");
+            let local_x = (150.0 - roi.x) as u32;
+            let local_y = (90.0 - roi.y) as u32;
+            let c_idx = ((local_y * decoded.width + local_x) * 4) as usize;
+            assert_eq!(&decoded.rgba[c_idx..c_idx + 4], &[0, 255, 0, 255]);
+            let (mapped_x, mapped_y, _) = map_roi_zoom_point(
+                (w, h),
+                roi,
+                (cropped.width, cropped.height),
+                (f64::from(local_x), f64::from(local_y)),
+                None,
+            );
+            assert!((mapped_x - 150.0).abs() < 1e-6);
+            assert!((mapped_y - 90.0).abs() < 1e-6);
+        }
     }
 }

@@ -39,7 +39,7 @@ use do_anything::session::model_hook::{
     BuiltinModelSpec, CoordMode, DEFAULT_HOOK_TIMEOUT_MS, ModelHookSpec, validate_reasoning_effort,
 };
 use do_anything::session::{
-    self, ActRequest, DEFAULT_ACT_MAX_STEPS, DEFAULT_IDLE_TIMEOUT_MS,
+    self, ActOptions, ActRequest, DEFAULT_ACT_MAX_STEPS, DEFAULT_IDLE_TIMEOUT_MS,
     DEFAULT_REPLAY_HEAL_MAX_STEPS, DEFAULT_SESSIONS_DIR, DEFAULT_WAIT_FOR_INTERVAL_MS,
     DEFAULT_WAIT_FOR_TIMEOUT_MS, ExtractRequest, JudgeRequest, LocateRequest, ReplayOnFailure,
     ReplayRequest, SelectRefAction, SelectRefRequest, SessionRequest, StepInput, WaitForRequest,
@@ -777,7 +777,7 @@ struct SessionActArgs {
     /// High-level goal for the bounded exploration loop (redacted via `Secrets`).
     #[arg(long, value_name = "TEXT")]
     goal: String,
-    /// Maximum autonomous steps before stopping. Defaults to 8.
+    /// Maximum autonomous steps before stopping (1..=500). Defaults to 8.
     #[arg(long, value_name = "N", default_value_t = DEFAULT_ACT_MAX_STEPS)]
     max_steps: usize,
     /// Optional custom evidence as YAML or JSON supplied on each iteration.
@@ -792,6 +792,21 @@ struct SessionActArgs {
     /// Coordinate adapter override for visual actions (`auto`, `pixels`, `norm1000`, `norm1`, `bbox-pixels`, `bbox-1000`).
     #[arg(long, value_name = "MODE")]
     coord_mode: Option<String>,
+    /// Unlock hybrid multi-driver mode exposing all registered drivers (`desktop.*`, `browser.*`, `cli.run`, `shell.*`, `proc.*`, `db.query`, `http.request`) together.
+    #[arg(long)]
+    hybrid: bool,
+    /// Pinned constraint carried verbatim on every `act_step` iteration (repeatable; never compacted out).
+    #[arg(long = "constraint", value_name = "TEXT")]
+    constraints: Vec<String>,
+    /// Require at least one deterministic read-only verification step since the last mutating action before accepting `status: "done"` (bounded to 1 interception).
+    #[arg(long)]
+    verify_before_done: bool,
+    /// Opt-in sandbox flag allowing unmasked screenshot capture policy (`mask_inputs: false`; defaults to masked).
+    #[arg(long)]
+    allow_unmasked: bool,
+    /// Enable opt-in two-stage ROI PNG crop refinement for small or zoom-requested visual targets.
+    #[arg(long)]
+    roi_zoom: bool,
     #[command(flatten)]
     model: ModelCallArgs,
 }
@@ -2552,7 +2567,7 @@ fn run_session(
                 Err(message) => return session_usage_error(format, &message),
             };
             let base_directory = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            SessionRequest::Act(ActRequest {
+            ActRequest {
                 sessions_dir,
                 id: args.id,
                 base_directory,
@@ -2566,6 +2581,13 @@ fn run_session(
                 model_override: resolved_models.model,
                 reasoning_effort_override: resolved_models.reasoning_effort,
                 timeout_ms,
+            }
+            .with_options(ActOptions {
+                hybrid: args.hybrid,
+                constraints: args.constraints,
+                verify_before_done: args.verify_before_done,
+                allow_unmasked: args.allow_unmasked,
+                roi_zoom: args.roi_zoom,
             })
         }
         SessionCommand::Replay(args) => {

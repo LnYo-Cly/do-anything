@@ -26,7 +26,7 @@ use crate::session::model_hook::{
     validate_reasoning_effort,
 };
 use crate::session::{
-    self, ActRequest, DEFAULT_ACT_MAX_STEPS, DEFAULT_REPLAY_HEAL_MAX_STEPS,
+    self, ActOptions, ActRequest, DEFAULT_ACT_MAX_STEPS, DEFAULT_REPLAY_HEAL_MAX_STEPS,
     DEFAULT_WAIT_FOR_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS, ExtractRequest, JudgeRequest,
     LocateRequest, MAX_ACT_MAX_STEPS, MAX_WAIT_FOR_TIMEOUT_MS, MIN_WAIT_FOR_INTERVAL_MS,
     ReplayOnFailure, ReplayRequest, SelectRefAction, SelectRefRequest, SessionRequest, StepInput,
@@ -614,16 +614,21 @@ fn extract_definition() -> Value {
 fn act_definition() -> Value {
     model_tool_definition(
         "act",
-        "Runs a bounded observe → decide (`model/act_step`) → execute loop up to `max_steps` (default 8) toward `goal`, recording real deterministic UI steps (plus synthesized locators for visual actions) that export cleanly to YAML.",
+        "Runs a bounded observe → decide (`model/act_step`) → execute loop up to `max_steps` (default 8, up to 500) toward `goal`, supporting optional hybrid multi-driver routing, pinned constraints, automatic history compaction, bounded action chunking, verify-before-done gating, and ROI zoom-in grounding.",
         &["session_id", "goal"],
         json!({
             "session_id": {"type": "string", "description": "Identifier returned by `session_start`."},
             "goal": {"type": "string", "description": "Autonomous goal description (redacted via `Secrets`)."},
-            "max_steps": {"type": "integer", "minimum": 1, "maximum": MAX_ACT_MAX_STEPS, "description": "Maximum autonomous steps before stopping (default 8)."},
+            "max_steps": {"type": "integer", "minimum": 1, "maximum": MAX_ACT_MAX_STEPS, "description": "Maximum autonomous steps before stopping (1..=500; default 8)."},
             "evidence": {"description": "Optional extra JSON context made available to every iteration."},
             "screenshot": {"type": "boolean", "description": "Capture and attach an input-masked PNG screenshot on every iteration (default false)."},
             "som": {"type": "boolean", "description": "Draw Set-of-Mark (SoM) badges on each iteration's masked screenshot (implies `screenshot: true`)."},
             "coord_mode": {"type": "string", "enum": VALID_COORD_MODES, "description": "Coordinate adapter override for visual actions (`auto`, `pixels`, `norm1000`, `norm1`, `bbox-pixels`, `bbox-1000`)."},
+            "hybrid": {"type": "boolean", "description": "Expose all registered automation drivers together (`desktop.*`, `browser.*`, `cli.run`, `shell.*`, `proc.*`, `db.query`, `http.request`) with hybrid routing guidance (default false)."},
+            "constraints": {"type": "array", "items": {"type": "string"}, "description": "Pinned constraints carried verbatim in every `act_step` iteration so long-horizon runs never drop requirements."},
+            "verify_before_done": {"type": "boolean", "description": "Require at least one deterministic read-only verification step since the last mutating action before accepting `status: \"done\"` (bounded to 1 interception; default false)."},
+            "allow_unmasked": {"type": "boolean", "description": "Opt-in sandbox flag allowing unmasked screenshot capture policy (`mask_inputs: false`; input masking remains enabled by default)."},
+            "roi_zoom": {"type": "boolean", "description": "Enable opt-in two-stage ROI PNG crop refinement for small or zoom-requested visual targets (default false)."},
         }),
         "Per-iteration model/hook timeout in milliseconds (default 30000).",
     )
@@ -1219,6 +1224,11 @@ fn act(context: &Context, arguments: &Map<String, Value>) -> ToolOutcome {
             "screenshot",
             "som",
             "coord_mode",
+            "hybrid",
+            "constraints",
+            "verify_before_done",
+            "allow_unmasked",
+            "roi_zoom",
             "hook",
             "hook_args",
             "model",
@@ -1264,6 +1274,42 @@ fn act(context: &Context, arguments: &Map<String, Value>) -> ToolOutcome {
         Ok(mode) => mode,
         Err(message) => return ToolOutcome::failed(refusal(message)),
     };
+    let hybrid = match optional_flag(arguments, "hybrid") {
+        Ok(flag) => flag.unwrap_or(false),
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let constraints = match arguments.get("constraints") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(text) = item.as_str().filter(|s| !s.trim().is_empty()) else {
+                    return ToolOutcome::failed(refusal(
+                        "`constraints` must be an array of non-empty strings".to_string(),
+                    ));
+                };
+                out.push(text.to_string());
+            }
+            out
+        }
+        Some(_) => {
+            return ToolOutcome::failed(refusal(
+                "`constraints` must be an array of non-empty strings".to_string(),
+            ));
+        }
+    };
+    let verify_before_done = match optional_flag(arguments, "verify_before_done") {
+        Ok(flag) => flag.unwrap_or(false),
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let allow_unmasked = match optional_flag(arguments, "allow_unmasked") {
+        Ok(flag) => flag.unwrap_or(false),
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
+    let roi_zoom = match optional_flag(arguments, "roi_zoom") {
+        Ok(flag) => flag.unwrap_or(false),
+        Err(message) => return ToolOutcome::failed(refusal(message)),
+    };
     let resolved_models = match resolve_call_models(arguments, &CALL_MODEL_KEYS) {
         Ok(models) => models,
         Err(message) => return ToolOutcome::failed(refusal(message)),
@@ -1274,7 +1320,7 @@ fn act(context: &Context, arguments: &Map<String, Value>) -> ToolOutcome {
     };
     let base_directory = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     from_response(session::handle(
-        SessionRequest::Act(ActRequest {
+        ActRequest {
             sessions_dir: context.sessions_dir.to_path_buf(),
             id: session_id,
             base_directory,
@@ -1288,6 +1334,13 @@ fn act(context: &Context, arguments: &Map<String, Value>) -> ToolOutcome {
             model_override: resolved_models.model,
             reasoning_effort_override: resolved_models.reasoning_effort,
             timeout_ms,
+        }
+        .with_options(ActOptions {
+            hybrid,
+            constraints,
+            verify_before_done,
+            allow_unmasked,
+            roi_zoom,
         }),
         context.registry,
     ))
@@ -2328,5 +2381,56 @@ mod tests {
         let err = resolve_call_models(&orphan_endpoint, &CALL_MODEL_KEYS)
             .expect_err("endpoint without model must fail");
         assert!(err.contains("requires `model`"), "got: {err}");
+    }
+
+    #[test]
+    fn act_definition_and_validation_cover_hybrid_long_horizon_and_opt_in_flags() {
+        let def = act_definition();
+        let props = def["inputSchema"]["properties"]
+            .as_object()
+            .expect("act properties");
+        assert_eq!(props["max_steps"]["maximum"], json!(500));
+        for flag in ["hybrid", "verify_before_done", "allow_unmasked", "roi_zoom"] {
+            assert_eq!(
+                props[flag]["type"],
+                json!("boolean"),
+                "missing bool `{flag}`"
+            );
+        }
+        assert_eq!(props["constraints"]["type"], json!("array"));
+        assert_eq!(props["constraints"]["items"]["type"], json!("string"));
+
+        let registry = registry();
+        let ctx = context(&registry);
+
+        // Invalid constraints (empty entry or non-array) must be refused cleanly.
+        for bad_constraints in [json!("must be array"), json!([""]), json!([42])] {
+            let mut args = Map::new();
+            args.insert("session_id".to_string(), json!("s-1"));
+            args.insert("goal".to_string(), json!("do work"));
+            args.insert("constraints".to_string(), bad_constraints);
+            let outcome = call(&ctx, "act", &args).expect("act routed");
+            assert!(outcome.is_error, "{}", outcome.payload);
+            assert_eq!(outcome.payload["error"]["kind"], "invalid_arguments");
+        }
+
+        // max_steps > 500 must be refused cleanly; non-boolean opt-in flags must be refused cleanly.
+        let mut too_high = Map::new();
+        too_high.insert("session_id".to_string(), json!("s-1"));
+        too_high.insert("goal".to_string(), json!("do work"));
+        too_high.insert("max_steps".to_string(), json!(501));
+        let high_out = call(&ctx, "act", &too_high).expect("act routed");
+        assert!(high_out.is_error);
+        assert_eq!(high_out.payload["error"]["kind"], "invalid_arguments");
+
+        for flag in ["hybrid", "verify_before_done", "allow_unmasked", "roi_zoom"] {
+            let mut bad_flag = Map::new();
+            bad_flag.insert("session_id".to_string(), json!("s-1"));
+            bad_flag.insert("goal".to_string(), json!("do work"));
+            bad_flag.insert(flag.to_string(), json!("yes"));
+            let out = call(&ctx, "act", &bad_flag).expect("act routed");
+            assert!(out.is_error, "flag `{flag}` must reject string");
+            assert_eq!(out.payload["error"]["kind"], "invalid_arguments");
+        }
     }
 }
