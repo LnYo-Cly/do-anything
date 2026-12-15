@@ -10,7 +10,10 @@ use serde_json::Value;
 use crate::core::registry::StepError;
 use crate::core::session::{Evidence, MaskedViewportCapture, SynthesizedTarget};
 
-use super::{AttachArgs, ClickButton, DesktopLocator, DesktopPoint, LaunchArgs, WaitState};
+use super::{
+    AttachArgs, ClickButton, DesktopLocator, DesktopModifier, DesktopPoint, DragButton,
+    FocusWindowArgs, LaunchArgs, ListWindowsArgs, ResolvedDragEndpoint, WaitState,
+};
 
 pub const UNSUPPORTED_PLATFORM_ERROR: &str =
     "desktop.* is only supported on Windows, Linux, and macOS";
@@ -51,12 +54,68 @@ impl DesktopBackend {
         None
     }
 
+    pub fn mask_inputs(&self) -> bool {
+        true
+    }
+
+    pub fn set_mask_inputs(&mut self, _mask_inputs: bool) {}
+
+    // Matches the cross-platform DesktopBackend::click signature shared by all backends.
+    #[allow(clippy::too_many_arguments)]
     pub fn click(
         &mut self,
         _target: Option<&DesktopLocator>,
         _at: Option<&DesktopPoint>,
         _ref_id: Option<&str>,
         _button: ClickButton,
+        _modifiers: &[DesktopModifier],
+        _timeout_ms: u64,
+        _interactive: bool,
+    ) -> Result<Value, StepError> {
+        Err(StepError::Environment(
+            UNSUPPORTED_PLATFORM_ERROR.to_string(),
+        ))
+    }
+
+    pub fn hover(
+        &mut self,
+        _target: Option<&DesktopLocator>,
+        _at: Option<&DesktopPoint>,
+        _ref_id: Option<&str>,
+        _timeout_ms: u64,
+        _interactive: bool,
+    ) -> Result<Value, StepError> {
+        Err(StepError::Environment(
+            UNSUPPORTED_PLATFORM_ERROR.to_string(),
+        ))
+    }
+
+    // Matches the cross-platform DesktopBackend::scroll signature shared by all backends.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scroll(
+        &mut self,
+        _target: Option<&DesktopLocator>,
+        _at: Option<&DesktopPoint>,
+        _ref_id: Option<&str>,
+        _delta_x: f64,
+        _delta_y: f64,
+        _timeout_ms: u64,
+        _interactive: bool,
+    ) -> Result<Value, StepError> {
+        Err(StepError::Environment(
+            UNSUPPORTED_PLATFORM_ERROR.to_string(),
+        ))
+    }
+
+    // Matches the cross-platform DesktopBackend::drag signature shared by all backends.
+    #[allow(clippy::too_many_arguments)]
+    pub fn drag(
+        &mut self,
+        _from: &ResolvedDragEndpoint,
+        _to: &ResolvedDragEndpoint,
+        _button: DragButton,
+        _steps: u32,
+        _duration_ms: u64,
         _timeout_ms: u64,
         _interactive: bool,
     ) -> Result<Value, StepError> {
@@ -121,6 +180,42 @@ impl DesktopBackend {
         ))
     }
 
+    pub fn set_clipboard(_text: &str, _timeout_ms: u64) -> Result<Value, StepError> {
+        Err(StepError::Environment(
+            UNSUPPORTED_PLATFORM_ERROR.to_string(),
+        ))
+    }
+
+    pub fn read_clipboard(_timeout_ms: u64) -> Result<Value, StepError> {
+        Err(StepError::Environment(
+            UNSUPPORTED_PLATFORM_ERROR.to_string(),
+        ))
+    }
+
+    pub fn list_windows_standalone(_args: &ListWindowsArgs) -> Result<Value, StepError> {
+        Err(StepError::Environment(
+            UNSUPPORTED_PLATFORM_ERROR.to_string(),
+        ))
+    }
+
+    pub fn list_windows(&mut self, _args: &ListWindowsArgs) -> Result<Value, StepError> {
+        Err(StepError::Environment(
+            UNSUPPORTED_PLATFORM_ERROR.to_string(),
+        ))
+    }
+
+    pub fn focus_window(&mut self, _args: &FocusWindowArgs) -> Result<Value, StepError> {
+        Err(StepError::Environment(
+            UNSUPPORTED_PLATFORM_ERROR.to_string(),
+        ))
+    }
+
+    pub fn attach_focused(_args: &FocusWindowArgs) -> Result<(Self, Value), StepError> {
+        Err(StepError::Environment(
+            UNSUPPORTED_PLATFORM_ERROR.to_string(),
+        ))
+    }
+
     pub fn snapshot(
         &mut self,
         _scope_ref: Option<&str>,
@@ -142,7 +237,10 @@ impl DesktopBackend {
         None
     }
 
-    pub fn masked_viewport_capture(&mut self) -> Result<Option<MaskedViewportCapture>, String> {
+    pub fn viewport_capture(
+        &mut self,
+        _mask_inputs: bool,
+    ) -> Result<Option<MaskedViewportCapture>, String> {
         Err(UNSUPPORTED_PLATFORM_ERROR.to_string())
     }
 

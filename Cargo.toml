@@ -30,6 +30,9 @@ log = ["dep:schemars"]
 fs = ["dep:schemars"]
 # The `proc.*` steps for long-lived process sessions.
 proc = ["dep:schemars", "dep:process-wrap"]
+# Opt-in stateful `shell.*` steps (`shell.exec`, `shell.reset`) for sandboxed
+# automation workflows. Off by default to keep the default binary shell-free.
+shell = ["dep:schemars", "dep:wait-timeout", "dep:process-wrap"]
 # The `db.query` step and the two database clients it needs.
 db = [
     "dep:schemars",

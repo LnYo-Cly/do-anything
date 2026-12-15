@@ -64,6 +64,15 @@ pub const STEP_ACTION_ACT: &str = "model.act";
 /// Action name recorded in `steps.jsonl` for exploration-time `wait-for` loops.
 pub const STEP_ACTION_WAIT_FOR: &str = "model.wait_for";
 
+/// Maximum number of sequential actions allowed in one `model/act_step` `actions` chunk.
+pub const MAX_ACT_CHUNK_ACTIONS: usize = 5;
+
+/// History length above which `da session act` folds older turns into `compacted_summary`.
+pub const ACT_HISTORY_COMPACT_THRESHOLD: usize = 20;
+
+/// Number of most-recent history entries preserved verbatim during sliding-window compaction.
+pub const ACT_HISTORY_VERBATIM_WINDOW: usize = 12;
+
 /// Accepted reasoning effort keywords forwarded to the built-in `genai` model layer.
 pub const VALID_REASONING_EFFORTS: &[&str] = &[
     "none", "zero", "minimal", "low", "medium", "high", "xhigh", "max",
@@ -417,14 +426,62 @@ pub enum ActStepAction {
     LocateType { x: f64, y: f64, text: String },
 }
 
+/// Optional visual grounding metadata parsed alongside a `locate_click` / `locate_type` action.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ActVisualHint {
+    /// Logical viewport bounding box `[x1, y1, x2, y2]` when returned by the model or SoM legend.
+    pub bbox: Option<[f64; 4]>,
+    /// Matched Set-of-Mark badge identifier when the action targeted a SoM badge.
+    pub som_id: Option<usize>,
+    /// True when the model explicitly requested ROI zoom-in refinement (`"zoom": true`).
+    pub zoom: bool,
+    /// Optional redacted target description (`target` / `query`) used for Stage-2 ROI refinement.
+    pub target_description: Option<String>,
+}
+
+/// Optional extended context attached to [`METHOD_ACT_STEP`] requests for hybrid,
+/// long-horizon, verification-gated, unmasked-sandbox, and ROI-zoom sessions.
+#[derive(Debug, Clone, Default)]
+pub struct ActStepExtras<'a> {
+    /// Whether the session is running in hybrid multi-driver mode.
+    pub hybrid: bool,
+    /// Pinned constraints carried verbatim on every iteration (never compacted out).
+    pub constraints: &'a [String],
+    /// Structured summary of older history turns folded out of the verbatim window.
+    pub compacted_summary: Option<&'a str>,
+    /// Count of older history turns folded into `compacted_summary`.
+    pub compacted_steps_count: usize,
+    /// Whether the verify-before-done completion gate is enabled.
+    pub verify_before_done: bool,
+    /// Whether opt-in unmasked sandbox capture policy is enabled (`mask_inputs: false`).
+    pub allow_unmasked: bool,
+    /// Whether opt-in two-stage ROI zoom-in grounding refinement is enabled.
+    pub roi_zoom: bool,
+}
+
 /// Validated response from [`METHOD_ACT_STEP`].
 #[derive(Debug, Clone)]
 pub struct ActStepOutcome {
     pub status: ActStepStatus,
     pub summary: String,
     pub reason: Option<String>,
+    /// Primary (or sole) action returned when `status` is `continue`.
     pub action: Option<ActStepAction>,
+    /// Full bounded sequence (`1..=5`) of actions returned when `status` is `continue`.
+    pub actions: Vec<ActStepAction>,
+    /// Optional visual grounding metadata parallel to `actions`.
+    pub visual_hints: Vec<Option<ActVisualHint>>,
     pub audit: ModelAudit,
+}
+
+/// Parsed fields validated from a `model/act_step` JSON object.
+#[derive(Debug, Clone)]
+pub(crate) struct ValidatedActStep {
+    pub status: ActStepStatus,
+    pub summary: String,
+    pub reason: Option<String>,
+    pub actions: Vec<ActStepAction>,
+    pub visual_hints: Vec<Option<ActVisualHint>>,
 }
 
 /// Input parameters for [`METHOD_OPTIMIZE`].
@@ -726,7 +783,19 @@ pub(crate) fn build_extract_payload(params: &ExtractParams<'_>, secrets: &Secret
     secrets.redact_json(&Value::Object(map))
 }
 
+#[allow(
+    dead_code,
+    reason = "kept as zero-extras wrapper for callers without extended act options"
+)]
 pub(crate) fn build_act_step_payload(params: &ActStepParams<'_>, secrets: &Secrets) -> Value {
+    build_act_step_payload_with_extras(params, &ActStepExtras::default(), secrets)
+}
+
+pub(crate) fn build_act_step_payload_with_extras(
+    params: &ActStepParams<'_>,
+    extras: &ActStepExtras<'_>,
+    secrets: &Secrets,
+) -> Value {
     let mut map = Map::new();
     map.insert(
         "session_id".to_string(),
@@ -743,6 +812,39 @@ pub(crate) fn build_act_step_payload(params: &ActStepParams<'_>, secrets: &Secre
         "available_actions".to_string(),
         json!(params.available_actions),
     );
+    if extras.hybrid {
+        map.insert("hybrid".to_string(), Value::Bool(true));
+    }
+    if !extras.constraints.is_empty() {
+        map.insert("constraints".to_string(), json!(extras.constraints));
+    }
+    if extras.compacted_steps_count > 0 {
+        map.insert(
+            "compacted_steps_count".to_string(),
+            json!(extras.compacted_steps_count),
+        );
+        if let Some(summary) = extras.compacted_summary {
+            map.insert(
+                "compacted_summary".to_string(),
+                Value::String(summary.to_string()),
+            );
+        }
+    }
+    if extras.verify_before_done {
+        map.insert("verify_before_done".to_string(), Value::Bool(true));
+    }
+    if extras.allow_unmasked {
+        map.insert(
+            "capture_policy".to_string(),
+            json!({
+                "mask_inputs": false,
+                "allow_unmasked": true,
+            }),
+        );
+    }
+    if extras.roi_zoom {
+        map.insert("roi_zoom".to_string(), Value::Bool(true));
+    }
     map.insert("history".to_string(), Value::Array(params.history.to_vec()));
     insert_optional_json(&mut map, "snapshot", params.snapshot);
     insert_optional_json(&mut map, "evidence", params.evidence);
@@ -850,12 +952,23 @@ pub fn call_act_step(
     params: ActStepParams<'_>,
     secrets: &Secrets,
 ) -> Result<ActStepOutcome, HookError> {
+    call_act_step_with_extras(hook, timeout_ms, params, &ActStepExtras::default(), secrets)
+}
+
+/// Invokes `model/act_step` with extended hybrid/compaction/policy context.
+pub fn call_act_step_with_extras(
+    hook: &ModelHookSpec,
+    timeout_ms: u64,
+    params: ActStepParams<'_>,
+    extras: &ActStepExtras<'_>,
+    secrets: &Secrets,
+) -> Result<ActStepOutcome, HookError> {
     let effective_mode = if params.masked_capture.is_some() {
         params.coord_mode.resolve_for_hook()
     } else {
         CoordMode::Pixels
     };
-    let mut redacted_params = build_act_step_payload(&params, secrets);
+    let mut redacted_params = build_act_step_payload_with_extras(&params, extras, secrets);
     attach_masked_capture(&mut redacted_params, params.masked_capture, METHOD_ACT_STEP)?;
     if let Some(marks) = params.som_marks
         && let Some(map) = redacted_params.as_object_mut()
@@ -873,33 +986,32 @@ pub fn call_act_step(
         invoke_jsonrpc(hook, timeout_ms, METHOD_ACT_STEP, redacted_params, secrets)?;
     let obj = expect_result_object(&result, METHOD_ACT_STEP, secrets)?;
     let viewport = params.masked_capture.map(|c| (c.width, c.height));
-    let (status, summary, reason, action) = match validate_act_step_fields_with_mode(
-        obj,
-        viewport,
-        effective_mode,
-        params.som_marks,
-        secrets,
-    ) {
-        Ok(fields) => fields,
-        Err(HookError::InvalidOutput { message, audit }) => {
-            let best_audit = audit.or_else(|| {
-                parse_audit(obj, METHOD_ACT_STEP, elapsed_ms, secrets)
-                    .ok()
-                    .map(Box::new)
-            });
-            return Err(HookError::InvalidOutput {
-                message,
-                audit: best_audit,
-            });
-        }
-        Err(err) => return Err(err),
-    };
+    let validated =
+        match validate_act_step_with_mode(obj, viewport, effective_mode, params.som_marks, secrets)
+        {
+            Ok(fields) => fields,
+            Err(HookError::InvalidOutput { message, audit }) => {
+                let best_audit = audit.or_else(|| {
+                    parse_audit(obj, METHOD_ACT_STEP, elapsed_ms, secrets)
+                        .ok()
+                        .map(Box::new)
+                });
+                return Err(HookError::InvalidOutput {
+                    message,
+                    audit: best_audit,
+                });
+            }
+            Err(err) => return Err(err),
+        };
     let audit = parse_audit(obj, METHOD_ACT_STEP, elapsed_ms, secrets)?;
+    let action = validated.actions.first().cloned();
     Ok(ActStepOutcome {
-        status,
-        summary,
-        reason,
+        status: validated.status,
+        summary: validated.summary,
+        reason: validated.reason,
         action,
+        actions: validated.actions,
+        visual_hints: validated.visual_hints,
         audit,
     })
 }
@@ -1361,7 +1473,10 @@ pub(crate) fn validate_optimize_fields(
     Ok((optimized_yaml, summary, changes, suggestions))
 }
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "legacy single-action validation helper used by unit tests"
+)]
 pub(crate) fn validate_act_step_fields(
     obj: &Map<String, Value>,
     viewport: Option<(u32, u32)>,
@@ -1370,6 +1485,10 @@ pub(crate) fn validate_act_step_fields(
     validate_act_step_fields_with_mode(obj, viewport, CoordMode::Pixels, None, secrets)
 }
 
+#[allow(
+    dead_code,
+    reason = "legacy single-action validation helper used by unit tests"
+)]
 pub(crate) fn validate_act_step_fields_with_mode(
     obj: &Map<String, Value>,
     viewport: Option<(u32, u32)>,
@@ -1377,6 +1496,18 @@ pub(crate) fn validate_act_step_fields_with_mode(
     som_marks: Option<&[MaskedSomMark]>,
     secrets: &Secrets,
 ) -> Result<(ActStepStatus, String, Option<String>, Option<ActStepAction>), HookError> {
+    let validated = validate_act_step_with_mode(obj, viewport, coord_mode, som_marks, secrets)?;
+    let first = validated.actions.into_iter().next();
+    Ok((validated.status, validated.summary, validated.reason, first))
+}
+
+pub(crate) fn validate_act_step_with_mode(
+    obj: &Map<String, Value>,
+    viewport: Option<(u32, u32)>,
+    coord_mode: CoordMode,
+    som_marks: Option<&[MaskedSomMark]>,
+    secrets: &Secrets,
+) -> Result<ValidatedActStep, HookError> {
     let status_raw = required_non_empty_str(obj, "status", METHOD_ACT_STEP, secrets)?;
     let status = match status_raw.trim() {
         "continue" => ActStepStatus::Continue,
@@ -1407,6 +1538,7 @@ pub(crate) fn validate_act_step_fields_with_mode(
     };
 
     let raw_action = obj.get("action").filter(|v| !v.is_null());
+    let raw_actions = obj.get("actions").filter(|v| !v.is_null());
     match status {
         ActStepStatus::Done | ActStepStatus::Failed => {
             if raw_action.is_some() {
@@ -1415,28 +1547,101 @@ pub(crate) fn validate_act_step_fields_with_mode(
                     status.as_str()
                 )));
             }
-            Ok((status, summary, reason, None))
+            if let Some(actions_val) = raw_actions {
+                let Some(arr) = actions_val.as_array() else {
+                    return Err(HookError::invalid_output(format!(
+                        "model `{METHOD_ACT_STEP}` field `actions` must be an array"
+                    )));
+                };
+                if !arr.is_empty() {
+                    return Err(HookError::invalid_output(format!(
+                        "model `{METHOD_ACT_STEP}` must omit `actions` when `status` is `{}`",
+                        status.as_str()
+                    )));
+                }
+            }
+            Ok(ValidatedActStep {
+                status,
+                summary,
+                reason,
+                actions: Vec::new(),
+                visual_hints: Vec::new(),
+            })
         }
         ActStepStatus::Continue => {
+            if let Some(actions_val) = raw_actions {
+                let Some(arr) = actions_val.as_array() else {
+                    return Err(HookError::invalid_output(format!(
+                        "model `{METHOD_ACT_STEP}` field `actions` must be an array"
+                    )));
+                };
+                if raw_action.is_some() && !arr.is_empty() {
+                    return Err(HookError::invalid_output(format!(
+                        "model `{METHOD_ACT_STEP}` must provide either `action` or non-empty `actions`, not both"
+                    )));
+                }
+                if !arr.is_empty() {
+                    if arr.len() > MAX_ACT_CHUNK_ACTIONS {
+                        return Err(HookError::invalid_output(format!(
+                            "model `{METHOD_ACT_STEP}` `actions` chunk may contain at most {MAX_ACT_CHUNK_ACTIONS} actions per turn (got {})",
+                            arr.len()
+                        )));
+                    }
+                    let mut actions = Vec::with_capacity(arr.len());
+                    let mut visual_hints = Vec::with_capacity(arr.len());
+                    for (idx, item) in arr.iter().enumerate() {
+                        let Some(action_obj) = item.as_object() else {
+                            return Err(HookError::invalid_output(format!(
+                                "model `{METHOD_ACT_STEP}` `actions[{idx}]` must be a JSON object"
+                            )));
+                        };
+                        let (action, hint) = parse_act_step_action_with_hint(
+                            action_obj, viewport, coord_mode, som_marks, secrets,
+                        )?;
+                        actions.push(action);
+                        visual_hints.push(hint);
+                    }
+                    return Ok(ValidatedActStep {
+                        status,
+                        summary,
+                        reason,
+                        actions,
+                        visual_hints,
+                    });
+                }
+                if raw_action.is_none() {
+                    return Err(HookError::invalid_output(format!(
+                        "model `{METHOD_ACT_STEP}` `actions` must contain between 1 and {MAX_ACT_CHUNK_ACTIONS} actions when `status` is `continue`"
+                    )));
+                }
+            }
+
             let action_obj = raw_action.and_then(Value::as_object).ok_or_else(|| {
                 HookError::invalid_output(format!(
-                    "model `{METHOD_ACT_STEP}` must carry an `action` object when `status` is `continue`"
+                    "model `{METHOD_ACT_STEP}` must carry an `action` object or non-empty `actions` array when `status` is `continue`"
                 ))
             })?;
-            let action =
-                parse_act_step_action(action_obj, viewport, coord_mode, som_marks, secrets)?;
-            Ok((status, summary, reason, Some(action)))
+            let (action, hint) = parse_act_step_action_with_hint(
+                action_obj, viewport, coord_mode, som_marks, secrets,
+            )?;
+            Ok(ValidatedActStep {
+                status,
+                summary,
+                reason,
+                actions: vec![action],
+                visual_hints: vec![hint],
+            })
         }
     }
 }
 
-fn parse_act_step_action(
+fn parse_act_step_action_with_hint(
     action_obj: &Map<String, Value>,
     viewport: Option<(u32, u32)>,
     coord_mode: CoordMode,
     som_marks: Option<&[MaskedSomMark]>,
     secrets: &Secrets,
-) -> Result<ActStepAction, HookError> {
+) -> Result<(ActStepAction, Option<ActVisualHint>), HookError> {
     let kind = required_non_empty_str(action_obj, "kind", METHOD_ACT_STEP, secrets)?;
     match kind.trim() {
         "step" => {
@@ -1450,10 +1655,27 @@ fn parse_act_step_action(
                     )));
                 }
             };
-            Ok(ActStepAction::Step { use_action, with })
+            Ok((ActStepAction::Step { use_action, with }, None))
         }
         "locate_click" | "locate_type" => {
-            let (x, y) = if let Some((w, h)) = viewport {
+            let zoom = match action_obj.get("zoom") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(flag)) => *flag,
+                Some(_) => {
+                    return Err(HookError::invalid_output(format!(
+                        "model `{METHOD_ACT_STEP}` `{}` field `zoom` must be a boolean",
+                        kind.trim()
+                    )));
+                }
+            };
+            let target_description = ["target", "query"]
+                .iter()
+                .find_map(|key| action_obj.get(*key).and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| secrets.redact(s));
+
+            let (x, y, bbox, som_id) = if let Some((w, h)) = viewport {
                 match decode_locate_response(
                     action_obj,
                     w,
@@ -1463,7 +1685,7 @@ fn parse_act_step_action(
                     METHOD_ACT_STEP,
                     secrets,
                 )? {
-                    DecodedLocate::Found(pt) => (pt.x, pt.y),
+                    DecodedLocate::Found(pt) => (pt.x, pt.y, pt.bbox, pt.som_id),
                     DecodedLocate::NotFound { reason } => {
                         let detail = reason.unwrap_or_else(|| "target absent".to_string());
                         return Err(HookError::invalid_output(format!(
@@ -1496,10 +1718,24 @@ fn parse_act_step_action(
                         "model `{METHOD_ACT_STEP}` coordinates ({x}, {y}) must be non-negative"
                     )));
                 }
-                (x, y)
+                (x, y, None, None)
+            };
+            let hint = if bbox.is_some()
+                || som_id.is_some()
+                || zoom
+                || target_description.is_some()
+            {
+                Some(ActVisualHint {
+                    bbox,
+                    som_id,
+                    zoom,
+                    target_description,
+                })
+            } else {
+                None
             };
             if kind.trim() == "locate_click" {
-                Ok(ActStepAction::LocateClick { x, y })
+                Ok((ActStepAction::LocateClick { x, y }, hint))
             } else {
                 let text = action_obj
                     .get("text")
@@ -1509,11 +1745,14 @@ fn parse_act_step_action(
                             "model `{METHOD_ACT_STEP}` `locate_type` action must carry string `text`"
                         ))
                     })?;
-                Ok(ActStepAction::LocateType {
-                    x,
-                    y,
-                    text: secrets.redact(text),
-                })
+                Ok((
+                    ActStepAction::LocateType {
+                        x,
+                        y,
+                        text: secrets.redact(text),
+                    },
+                    hint,
+                ))
             }
         }
         other => Err(HookError::invalid_output(secrets.redact(&format!(
@@ -2444,5 +2683,177 @@ mod tests {
             ),
             Err(HookError::InvalidOutput { .. })
         ));
+    }
+
+    #[test]
+    fn validate_act_step_with_mode_handles_action_chunks_limits_and_visual_hints() {
+        let mut secrets = Secrets::new();
+        secrets.record("super-secret-val");
+
+        // 1. Bounded chunk of 3 actions succeeds and preserves order + visual hints.
+        let chunk_ok = json!({
+            "status": "continue",
+            "summary": "Focus, type, and press Enter",
+            "actions": [
+                { "kind": "locate_click", "bbox": [100, 200, 120, 220], "zoom": true, "target": "search box super-secret-val" },
+                { "kind": "step", "use": "desktop.type", "with": { "text": "hello super-secret-val" } },
+                { "kind": "step", "use": "desktop.press", "with": { "key": "Enter" } }
+            ]
+        });
+        let validated = validate_act_step_with_mode(
+            chunk_ok.as_object().expect("obj"),
+            Some((1000, 500)),
+            CoordMode::Bbox1000,
+            None,
+            &secrets,
+        )
+        .expect("valid 3-action chunk");
+        assert_eq!(validated.status, ActStepStatus::Continue);
+        assert_eq!(validated.actions.len(), 3);
+        assert_eq!(validated.visual_hints.len(), 3);
+        let hint0 = validated.visual_hints[0]
+            .as_ref()
+            .expect("visual hint on locate_click");
+        assert!(hint0.zoom);
+        assert_eq!(hint0.bbox, Some([100.0, 100.0, 120.0, 110.0]));
+        assert_eq!(hint0.target_description.as_deref(), Some("search box ***"));
+        assert_eq!(
+            validated.actions[1],
+            ActStepAction::Step {
+                use_action: "desktop.type".to_string(),
+                with: json!({ "text": "hello ***" }),
+            }
+        );
+
+        // 2. Chunk with 6 actions (> MAX_ACT_CHUNK_ACTIONS) is cleanly rejected.
+        let six_actions: Vec<Value> = (0..6)
+            .map(|i| json!({ "kind": "step", "use": "desktop.press", "with": { "key": format!("F{}", i + 1) } }))
+            .collect();
+        let too_many = json!({
+            "status": "continue",
+            "summary": "Too many actions",
+            "actions": six_actions,
+        });
+        assert!(matches!(
+            validate_act_step_with_mode(
+                too_many.as_object().expect("obj"),
+                None,
+                CoordMode::Pixels,
+                None,
+                &secrets,
+            ),
+            Err(HookError::InvalidOutput { .. })
+        ));
+
+        // 3. Providing both `action` and non-empty `actions` is cleanly rejected.
+        let both = json!({
+            "status": "continue",
+            "summary": "Ambiguous",
+            "action": { "kind": "step", "use": "desktop.press", "with": { "key": "Enter" } },
+            "actions": [{ "kind": "step", "use": "desktop.press", "with": { "key": "Escape" } }]
+        });
+        assert!(matches!(
+            validate_act_step_with_mode(
+                both.as_object().expect("obj"),
+                None,
+                CoordMode::Pixels,
+                None,
+                &secrets,
+            ),
+            Err(HookError::InvalidOutput { .. })
+        ));
+
+        // 4. Empty `actions` without `action` on `continue` is rejected; `actions: []` on `done` is allowed; non-empty `actions` on `done` is rejected.
+        let empty_continue = json!({ "status": "continue", "summary": "Empty", "actions": [] });
+        assert!(matches!(
+            validate_act_step_with_mode(
+                empty_continue.as_object().expect("obj"),
+                None,
+                CoordMode::Pixels,
+                None,
+                &secrets,
+            ),
+            Err(HookError::InvalidOutput { .. })
+        ));
+        let done_empty_actions = json!({ "status": "done", "summary": "Finished", "actions": [] });
+        assert!(
+            validate_act_step_with_mode(
+                done_empty_actions.as_object().expect("obj"),
+                None,
+                CoordMode::Pixels,
+                None,
+                &secrets,
+            )
+            .is_ok()
+        );
+        let done_nonempty_actions = json!({
+            "status": "done",
+            "summary": "Finished",
+            "actions": [{ "kind": "step", "use": "cli.run", "with": {} }]
+        });
+        assert!(matches!(
+            validate_act_step_with_mode(
+                done_nonempty_actions.as_object().expect("obj"),
+                None,
+                CoordMode::Pixels,
+                None,
+                &secrets,
+            ),
+            Err(HookError::InvalidOutput { .. })
+        ));
+    }
+
+    #[test]
+    fn build_act_step_payload_with_extras_redacts_and_omits_default_fields() {
+        let mut secrets = Secrets::new();
+        secrets.record("secret-token-77");
+        let actions = vec!["shell.exec".to_string(), "desktop.click".to_string()];
+        let history = vec![json!({ "iteration": 1, "status": "passed" })];
+        let params = ActStepParams {
+            session_id: "s-1",
+            session_kind: "hybrid",
+            goal: "Complete task",
+            step_index: 25,
+            max_steps: 500,
+            available_actions: &actions,
+            history: &history,
+            snapshot: None,
+            evidence: None,
+            masked_capture: None,
+            coord_mode: CoordMode::Pixels,
+            som_marks: None,
+        };
+
+        let legacy =
+            build_act_step_payload_with_extras(&params, &ActStepExtras::default(), &secrets);
+        assert!(legacy.get("hybrid").is_none());
+        assert!(legacy.get("constraints").is_none());
+        assert!(legacy.get("compacted_summary").is_none());
+        assert!(legacy.get("compacted_steps_count").is_none());
+        assert!(legacy.get("verify_before_done").is_none());
+        assert!(legacy.get("capture_policy").is_none());
+        assert!(legacy.get("roi_zoom").is_none());
+
+        let constraints = vec!["Write output using secret-token-77".to_string()];
+        let extras = ActStepExtras {
+            hybrid: true,
+            constraints: &constraints,
+            compacted_summary: Some("Compacted 13 turns with secret-token-77"),
+            compacted_steps_count: 13,
+            verify_before_done: true,
+            allow_unmasked: true,
+            roi_zoom: true,
+        };
+        let rich = build_act_step_payload_with_extras(&params, &extras, &secrets);
+        assert_eq!(rich["hybrid"], true);
+        assert_eq!(rich["constraints"], json!(["Write output using ***"]));
+        assert_eq!(rich["compacted_steps_count"], 13);
+        assert_eq!(rich["compacted_summary"], "Compacted 13 turns with ***");
+        assert_eq!(rich["verify_before_done"], true);
+        assert_eq!(
+            rich["capture_policy"],
+            json!({ "mask_inputs": false, "allow_unmasked": true })
+        );
+        assert_eq!(rich["roi_zoom"], true);
     }
 }

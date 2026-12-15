@@ -26,13 +26,14 @@ use crate::core::session::MaskedViewportCapture;
 use crate::report::base64_encode;
 
 use super::model_hook::{
-    ActStepOutcome, ActStepParams, BuiltinModelSpec, CoordMode, CropAnchor, DecodedLocate,
-    ExtractOutcome, ExtractParams, HookError, JudgeOutcome, JudgeParams, LocateOutcome,
-    LocateParams, METHOD_ACT_STEP, METHOD_EXTRACT, METHOD_JUDGE, METHOD_LOCATE, METHOD_OPTIMIZE,
-    METHOD_SELECT_REF, ModelAudit, OptimizeModelOutcome, OptimizeParams, SelectRefOutcome,
-    SelectRefParams, build_act_step_payload, build_extract_payload, build_judge_payload,
+    ActStepExtras, ActStepOutcome, ActStepParams, BuiltinModelSpec, CoordMode, CropAnchor,
+    DecodedLocate, ExtractOutcome, ExtractParams, HookError, JudgeOutcome, JudgeParams,
+    LocateOutcome, LocateParams, MAX_ACT_CHUNK_ACTIONS, METHOD_ACT_STEP, METHOD_EXTRACT,
+    METHOD_JUDGE, METHOD_LOCATE, METHOD_OPTIMIZE, METHOD_SELECT_REF, ModelAudit,
+    OptimizeModelOutcome, OptimizeParams, SelectRefOutcome, SelectRefParams,
+    build_act_step_payload_with_extras, build_extract_payload, build_judge_payload,
     build_optimize_payload, decode_locate_response, extract_confidence, som_legend_json,
-    validate_act_step_fields_with_mode, validate_extract_fields, validate_judge_fields,
+    validate_act_step_with_mode, validate_extract_fields, validate_judge_fields,
     validate_optimize_fields, validate_reasoning_effort, validate_select_ref_choice,
 };
 
@@ -662,16 +663,70 @@ pub(crate) fn call_optimize(
     })
 }
 
+/// Appends concise prompt clauses for opt-in `act` runtime features without mutating legacy prompts.
+fn append_act_extras_prompt(prompt: &mut String, extras: &ActStepExtras<'_>) {
+    if !extras.constraints.is_empty() {
+        prompt.push_str(
+            "\nPinned constraints: satisfy every item in `constraints` on all steps and before returning `done`.",
+        );
+    }
+    if extras.compacted_steps_count > 0 {
+        prompt.push_str(
+            "\nCompacted history: earlier turns are folded into `compacted_summary` (`compacted_steps_count`); rely on it plus recent `history` and do not repeat completed work.",
+        );
+    }
+    if extras.verify_before_done {
+        prompt.push_str(
+            "\nVerification gate: before returning `status: \"done\"`, run at least one deterministic read-only verification step (`shell.exec`, `cli.run`, `db.query`, `desktop.read`, `browser.read`, `http.request`, `desktop.read_clipboard`, or `browser.read_clipboard`) after the final mutating action to verify persisted state.",
+        );
+    }
+    if extras.roi_zoom {
+        prompt.push_str(
+            "\nROI zoom: for small or dense visual controls, return a tight `bbox` (or set `\"zoom\": true` on `locate_click`/`locate_type`) so the runner can perform a two-stage high-resolution crop refinement.",
+        );
+    }
+    if extras.allow_unmasked {
+        prompt.push_str(
+            "\nCapture policy: sandbox `allow_unmasked` is active (`mask_inputs: false`).",
+        );
+    }
+}
+
 /// Requests the next bounded autonomous action or terminal verdict from `genai`.
 fn build_act_step_system_prompt(
     session_kind: &str,
     has_visual: bool,
     visual_coord_hint: &str,
     som_hint: &str,
+    extras: &ActStepExtras<'_>,
 ) -> String {
-    if has_visual && matches!(session_kind, "android" | "ios" | "harmony") {
+    if session_kind == "hybrid" || extras.hybrid {
+        let capture_note = if extras.allow_unmasked {
+            "optional unmasked sandbox screenshot"
+        } else {
+            "optional masked screenshot"
+        };
+        let mut prompt = format!(
+            "You drive a bounded hybrid OS automation loop to accomplish `goal` (see `step_index` of `max_steps`, `constraints`, `snapshot`, `compacted_summary`, `history`, `available_actions`, and {capture_note}). Reply ONLY with a JSON object.\n\
+             When continuing, set `status` to \"continue\" and return EITHER a single `action` OR a bounded `actions` chunk (1..={MAX_ACT_CHUNK_ACTIONS} sequential actions; never both; stops early on any error or unexpected modal/window/origin change):\n\
+             - Single: {{\"status\":\"continue\",\"summary\":\"<short step note>\",\"action\":{{\"kind\":\"step\",\"use\":\"<action from available_actions>\",\"with\":{{...}}}},\"confidence\":<0..1 or null>}}\n\
+             - Chunk:  {{\"status\":\"continue\",\"summary\":\"<short chunk note>\",\"actions\":[{{\"kind\":\"step\",\"use\":\"...\",\"with\":{{...}}}}, ...],\"confidence\":<0..1 or null>}}\n\
+             - {visual_coord_hint}:\n\
+               {{\"kind\":\"locate_click\",\"x\":<number>,\"y\":<number>}} OR {{\"kind\":\"locate_type\",\"x\":<number>,\"y\":<number>,\"text\":\"<text>\"}} (may include `\"bbox\":[x1,y1,x2,y2]` or `\"zoom\":true` for small targets){som_hint}\n\
+             Hybrid routing preference (always pick the fastest, most deterministic layer in `available_actions`):\n\
+             1. Shell/CLI (`shell.exec` with `{{\"command\":\"...\"}}`, `cli.run`, `db.query`, `http.request`): prefer for file edits, config changes, scripts, batch transforms, data inspection, and verifying persisted files/state.\n\
+             2. Browser CDP (`browser.*`): prefer for web tasks using snapshot `ref` (`{{\"ref\":\"eN\"}}`), `browser.select`, `browser.wait`, and `browser.read`.\n\
+             3. Native Desktop (`desktop.*`): prefer AT-SPI2/UIA semantic `ref`/locators, keyboard shortcuts (`desktop.press`), window management (`desktop.list_windows`/`desktop.focus_window`), clipboard (`desktop.set_clipboard`/`desktop.read_clipboard`), and `desktop.read`; use `locate_click`/`locate_type` only for custom-drawn canvas or controls absent from `snapshot.elements`.\n\
+             Always honor every pinned entry in `constraints`. When `goal` is complete and verified, return {{\"status\":\"done\",\"summary\":\"<what succeeded>\",\"reason\":\"<evidence>\",\"action\":null,\"confidence\":<0..1 or null>}}.\n\
+             If `goal` cannot succeed, return {{\"status\":\"failed\",\"summary\":\"<what blocked progress>\",\"reason\":\"<details>\",\"action\":null,\"confidence\":<0..1 or null>}}."
+        );
+        append_act_extras_prompt(&mut prompt, extras);
+        return prompt;
+    }
+
+    let mut prompt = if has_visual && matches!(session_kind, "android" | "ios" | "harmony") {
         let prefix = session_kind;
-        return format!(
+        format!(
             "You drive one step of a bounded {prefix} mobile automation loop to accomplish `goal` (see `step_index` of `max_steps`, `snapshot`, `history`, `available_actions`, and optional screenshot). Reply ONLY with a JSON object.\n\
          When another action is needed, set `status` to \"continue\" and return ONE `action`:\n\
          - {{\"status\":\"continue\",\"summary\":\"<short step note>\",\"action\":{{\"kind\":\"step\",\"use\":\"<action from available_actions>\",\"with\":{{...}}}},\"confidence\":<0..1 or null>}}\n\
@@ -686,10 +741,9 @@ fn build_act_step_system_prompt(
          - For opaque WebView/canvas controls missing from `snapshot.elements`, use `locate_click` or `locate_type`.\n\
          When `goal` is complete and verified from the current screen/snapshot, return {{\"status\":\"done\",\"summary\":\"<what succeeded>\",\"reason\":\"<evidence>\",\"action\":null,\"confidence\":<0..1 or null>}}.\n\
          If `goal` cannot succeed, return {{\"status\":\"failed\",\"summary\":\"<what blocked progress>\",\"reason\":\"<details>\",\"action\":null,\"confidence\":<0..1 or null>}}."
-        );
-    }
-    if has_visual && session_kind == "desktop" {
-        return format!(
+        )
+    } else if has_visual && session_kind == "desktop" {
+        format!(
             "You drive one step of a bounded native desktop automation loop to accomplish `goal` (see `step_index` of `max_steps`, `snapshot`, `history`, `available_actions`, and optional masked screenshot). Reply ONLY with a JSON object.\n\
          When another action is needed, set `status` to \"continue\" and return ONE `action`:\n\
          - {{\"status\":\"continue\",\"summary\":\"<short step note>\",\"action\":{{\"kind\":\"step\",\"use\":\"<action from available_actions>\",\"with\":{{...}}}},\"confidence\":<0..1 or null>}}\n\
@@ -704,9 +758,8 @@ fn build_act_step_system_prompt(
          - Use `locate_click` or `locate_type` only for custom-drawn canvas or pane surfaces missing from `snapshot.elements`.\n\
          When `goal` is complete and verified from the current snapshot/screen, return {{\"status\":\"done\",\"summary\":\"<what succeeded>\",\"reason\":\"<evidence>\",\"action\":null,\"confidence\":<0..1 or null>}}.\n\
          If `goal` cannot succeed, return {{\"status\":\"failed\",\"summary\":\"<what blocked progress>\",\"reason\":\"<details>\",\"action\":null,\"confidence\":<0..1 or null>}}."
-        );
-    }
-    if has_visual {
+        )
+    } else if has_visual {
         format!(
             "You drive one step of a bounded interactive automation loop to accomplish `goal` (see `step_index` of `max_steps`, `snapshot`, `history`, `available_actions`, and optional masked screenshot). Reply ONLY with a JSON object.\n\
          When another action is needed, set `status` to \"continue\" and return ONE `action`:\n\
@@ -725,13 +778,25 @@ fn build_act_step_system_prompt(
          - Next step: {\"status\":\"continue\",\"summary\":\"<short note>\",\"action\":{\"kind\":\"step\",\"use\":\"<action from available_actions>\",\"with\":{...}},\"confidence\":<0..1 or null>}\n\
          - Complete: {\"status\":\"done\",\"summary\":\"<what succeeded>\",\"reason\":\"<evidence>\",\"action\":null,\"confidence\":<0..1 or null>}\n\
          - Impossible/blocked: {\"status\":\"failed\",\"summary\":\"<what failed>\",\"reason\":\"<details>\",\"action\":null,\"confidence\":<0..1 or null>}.".to_string()
-    }
+    };
+    append_act_extras_prompt(&mut prompt, extras);
+    prompt
 }
 
 pub(crate) fn call_act_step(
     spec: &BuiltinModelSpec,
     timeout_ms: u64,
     params: ActStepParams<'_>,
+    secrets: &mut Secrets,
+) -> Result<ActStepOutcome, HookError> {
+    call_act_step_with_extras(spec, timeout_ms, params, &ActStepExtras::default(), secrets)
+}
+
+pub(crate) fn call_act_step_with_extras(
+    spec: &BuiltinModelSpec,
+    timeout_ms: u64,
+    params: ActStepParams<'_>,
+    extras: &ActStepExtras<'_>,
     secrets: &mut Secrets,
 ) -> Result<ActStepOutcome, HookError> {
     let requested_mode = if params.coord_mode != CoordMode::Auto {
@@ -745,7 +810,7 @@ pub(crate) fn call_act_step(
     } else {
         CoordMode::Pixels
     };
-    let mut payload = build_act_step_payload(&params, secrets);
+    let mut payload = build_act_step_payload_with_extras(&params, extras, secrets);
     prepare_viewport_payload(&mut payload, params.masked_capture, METHOD_ACT_STEP)?;
     if let Some(marks) = params.som_marks
         && !marks.is_empty()
@@ -758,9 +823,10 @@ pub(crate) fn call_act_step(
     }
 
     let has_visual = has_capture
+        || extras.hybrid
         || matches!(
             params.session_kind,
-            "browser" | "desktop" | "android" | "ios" | "harmony"
+            "hybrid" | "browser" | "desktop" | "android" | "ios" | "harmony"
         );
     let has_som = has_capture && params.som_marks.is_some_and(|m| !m.is_empty());
     let visual_coord_hint = if !has_capture {
@@ -786,8 +852,13 @@ pub(crate) fn call_act_step(
     } else {
         ""
     };
-    let system_prompt =
-        build_act_step_system_prompt(params.session_kind, has_visual, visual_coord_hint, som_hint);
+    let system_prompt = build_act_step_system_prompt(
+        params.session_kind,
+        has_visual,
+        visual_coord_hint,
+        som_hint,
+        extras,
+    );
 
     let (obj, audit) = exec_structured_op(
         spec,
@@ -802,7 +873,7 @@ pub(crate) fn call_act_step(
         secrets,
     )?;
     let viewport = params.masked_capture.map(|c| (c.width, c.height));
-    let (status, summary, reason, action) = match validate_act_step_fields_with_mode(
+    let validated = match validate_act_step_with_mode(
         &obj,
         viewport,
         effective_mode,
@@ -815,11 +886,14 @@ pub(crate) fn call_act_step(
         }
         Err(err) => return Err(err),
     };
+    let action = validated.actions.first().cloned();
     Ok(ActStepOutcome {
-        status,
-        summary,
-        reason,
+        status: validated.status,
+        summary: validated.summary,
+        reason: validated.reason,
         action,
+        actions: validated.actions,
+        visual_hints: validated.visual_hints,
         audit,
     })
 }
@@ -1595,7 +1669,9 @@ mod tests {
 
     #[test]
     fn act_step_system_prompt_documents_browser_wait_and_async_modal_conventions() {
-        let prompt = build_act_step_system_prompt("browser", true, "visual hint", "");
+        let default_extras = ActStepExtras::default();
+        let prompt =
+            build_act_step_system_prompt("browser", true, "visual hint", "", &default_extras);
         assert!(prompt.contains("browser.wait"));
         assert!(prompt.contains("\"timeout_ms\":5000"));
         assert!(prompt.contains("never `\"timeout\"`"));
@@ -1620,13 +1696,15 @@ mod tests {
         assert!(prompt.contains("Escape"));
         assert!(!prompt.contains("\"clear\""));
 
-        let android_prompt = build_act_step_system_prompt("android", true, "visual hint", "");
+        let android_prompt =
+            build_act_step_system_prompt("android", true, "visual hint", "", &default_extras);
         assert!(android_prompt.contains("android.tap_on"));
         assert!(android_prompt.contains("android.swipe"));
         assert!(android_prompt.contains("android.input_text"));
         assert!(android_prompt.contains("locate_type"));
 
-        let desktop_prompt = build_act_step_system_prompt("desktop", true, "visual hint", "");
+        let desktop_prompt =
+            build_act_step_system_prompt("desktop", true, "visual hint", "", &default_extras);
         assert!(desktop_prompt.contains("desktop.click"));
         assert!(desktop_prompt.contains("desktop.type"));
         assert!(desktop_prompt.contains("desktop.press"));
@@ -1635,6 +1713,29 @@ mod tests {
         assert!(desktop_prompt.contains("automation_id"));
         assert!(!desktop_prompt.contains("browser.click"));
         assert!(!desktop_prompt.contains("url_contains"));
+
+        let constraints = vec!["Save file as /tmp/out.csv".to_string()];
+        let hybrid_extras = ActStepExtras {
+            hybrid: true,
+            constraints: &constraints,
+            compacted_summary: Some("Compacted 10 earlier turn(s)"),
+            compacted_steps_count: 10,
+            verify_before_done: true,
+            allow_unmasked: true,
+            roi_zoom: true,
+        };
+        let hybrid_prompt =
+            build_act_step_system_prompt("hybrid", true, "visual hint", "", &hybrid_extras);
+        assert!(hybrid_prompt.contains("shell.exec"));
+        assert!(hybrid_prompt.contains("cli.run"));
+        assert!(hybrid_prompt.contains("browser.*"));
+        assert!(hybrid_prompt.contains("desktop.*"));
+        assert!(hybrid_prompt.contains("\"actions\""));
+        assert!(hybrid_prompt.contains("Pinned constraints"));
+        assert!(hybrid_prompt.contains("Compacted history"));
+        assert!(hybrid_prompt.contains("Verification gate"));
+        assert!(hybrid_prompt.contains("ROI zoom"));
+        assert!(hybrid_prompt.contains("allow_unmasked"));
 
         let stage1_refusal = build_locate_refusal_clause(false);
         assert!(stage1_refusal.contains("genuinely absent from the screenshot"));

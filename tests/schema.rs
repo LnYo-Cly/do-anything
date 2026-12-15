@@ -379,7 +379,8 @@ fn step_definition(name: &str) -> do_anything::core::registry::StepRef<'static> 
     feature = "fs",
     feature = "http",
     feature = "proc",
-    feature = "redis"
+    feature = "redis",
+    feature = "shell"
 ))]
 fn built_in_registry() -> do_anything::core::registry::Registry {
     let mut registry = do_anything::core::registry::Registry::new();
@@ -401,7 +402,8 @@ fn built_in_registry() -> do_anything::core::registry::Registry {
     feature = "desktop",
     feature = "http",
     feature = "proc",
-    feature = "redis"
+    feature = "redis",
+    feature = "shell"
 ))]
 fn valid_arguments(step: &str) -> Value {
     match step {
@@ -439,16 +441,25 @@ fn valid_arguments(step: &str) -> Value {
         "desktop.launch" => json!({"command": "notepad.exe"}),
         "desktop.attach" => json!({"pid": 1234}),
         "desktop.click" => json!({"automation_id": "ok"}),
+        "desktop.scroll" => json!({"automation_id": "list", "delta_y": 240}),
+        "desktop.drag" => json!({"from": {"x": 10, "y": 20}, "to": {"x": 100, "y": 120}}),
+        "desktop.hover" => json!({"automation_id": "ok"}),
         "desktop.type" => json!({"automation_id": "user", "text": "alice"}),
         "desktop.press" => json!({"key": "Enter"}),
         "desktop.wait" => json!({"automation_id": "status"}),
         "desktop.read" => json!({"automation_id": "status"}),
         "desktop.screenshot" => json!({"path": "out.png"}),
+        "desktop.set_clipboard" => json!({"text": "hello"}),
+        "desktop.read_clipboard" => json!({}),
+        "desktop.list_windows" => json!({}),
+        "desktop.focus_window" => json!({"title_contains": "Main"}),
         "proc.start" => json!({"command": "da"}),
         "proc.send" => json!({"input": "x"}),
         "proc.wait_output" => json!({"pattern": "ok"}),
         "proc.stop" => json!({}),
         "redis.command" => json!({"url": "redis://127.0.0.1:6379/0", "command": "PING"}),
+        "shell.exec" => json!({"command": "echo ok"}),
+        "shell.reset" => json!({}),
         "ai.judge" => json!({"rubric": "Page shows confirmation banner"}),
         "ai.extract" => json!({"query": "Extract the order total"}),
         other => panic!("add the valid arguments of `{other}` to this test"),
@@ -467,7 +478,8 @@ fn valid_arguments(step: &str) -> Value {
     feature = "desktop",
     feature = "http",
     feature = "proc",
-    feature = "redis"
+    feature = "redis",
+    feature = "shell"
 ))]
 fn declared_bounds(schema: &Value) -> Vec<(&'static str, Value)> {
     ["minimum", "minLength", "pattern"]
@@ -486,7 +498,8 @@ fn declared_bounds(schema: &Value) -> Vec<(&'static str, Value)> {
     feature = "desktop",
     feature = "http",
     feature = "proc",
-    feature = "redis"
+    feature = "redis",
+    feature = "shell"
 ))]
 fn bound_values(keyword: &str, bound: &Value) -> (Value, Option<Value>) {
     match keyword {
@@ -531,7 +544,8 @@ fn bound_values(keyword: &str, bound: &Value) -> (Value, Option<Value>) {
     feature = "desktop",
     feature = "http",
     feature = "proc",
-    feature = "redis"
+    feature = "redis",
+    feature = "shell"
 ))]
 #[test]
 fn every_declared_argument_bound_is_enforced_by_validate() {
@@ -596,7 +610,8 @@ fn every_declared_argument_bound_is_enforced_by_validate() {
         + usize::from(cfg!(feature = "desktop"))
         + usize::from(cfg!(feature = "http"))
         + usize::from(cfg!(feature = "proc"))
-        + usize::from(cfg!(feature = "redis"));
+        + usize::from(cfg!(feature = "redis"))
+        + usize::from(cfg!(feature = "shell"));
     assert!(
         checked >= drivers,
         "expected at least one bounded argument per built-in driver, checked {checked}"
@@ -1136,7 +1151,8 @@ fn the_schema_embeds_each_registered_step_with_its_description() {
     feature = "desktop",
     feature = "http",
     feature = "proc",
-    feature = "redis"
+    feature = "redis",
+    feature = "shell"
 )))]
 #[test]
 fn the_schema_is_valid_when_no_step_is_registered() {
@@ -1439,12 +1455,21 @@ fn desktop_steps_schema_accepts_valid_cases_and_rejects_unknown_fields() {
         "steps": [
             { "desktop.launch": { "command": "app.exe", "window_title_contains": "Main" } },
             { "desktop.attach": { "pid": 42, "timeout_ms": 5000 } },
+            { "desktop.attach": { "screen": true, "mask_inputs": false } },
             { "desktop.click": { "at": { "x": 10, "y": 20, "window": { "width": 440, "height": 320 } } } },
+            { "desktop.click": { "automation_id": "row1", "button": "triple", "modifiers": ["ctrl", "shift"] } },
+            { "desktop.scroll": { "delta_y": 240, "at": { "x": 10, "y": 20, "window": { "width": 440, "height": 320 } } } },
+            { "desktop.drag": { "from": { "x": 10, "y": 20 }, "to": { "automation_id": "dropZone" }, "button": "left", "steps": 8, "duration_ms": 120 } },
+            { "desktop.hover": { "automation_id": "menuItem" } },
             { "desktop.type": { "automation_id": "userBox", "text": "alice" } },
             { "desktop.press": { "key": "Ctrl+S" } },
             { "desktop.wait": { "automation_id": "status", "state": "present" } },
             { "desktop.read": { "automation_id": "status" } },
-            { "desktop.screenshot": { "path": "shot.png", "mask_inputs": true } }
+            { "desktop.screenshot": { "path": "shot.png", "mask_inputs": true } },
+            { "desktop.set_clipboard": { "text": "copied text" } },
+            { "desktop.read_clipboard": {} },
+            { "desktop.list_windows": { "title_contains": "Main", "limit": 20 } },
+            { "desktop.focus_window": { "title_contains": "Main", "timeout_ms": 2000 } }
         ]
     });
     assert!(
@@ -1469,6 +1494,22 @@ fn desktop_steps_schema_accepts_valid_cases_and_rejects_unknown_fields() {
         (
             "session-only ref in case schema",
             json!({ "desktop.click": { "ref": "e1" } }),
+        ),
+        (
+            "unknown click modifier",
+            json!({ "desktop.click": { "automation_id": "ok", "modifiers": ["hyper"] } }),
+        ),
+        (
+            "zero drag steps",
+            json!({ "desktop.drag": { "from": { "x": 1, "y": 1 }, "to": { "x": 10, "y": 10 }, "steps": 0 } }),
+        ),
+        (
+            "zero list_windows limit",
+            json!({ "desktop.list_windows": { "limit": 0 } }),
+        ),
+        (
+            "unknown field on focus_window",
+            json!({ "desktop.focus_window": { "pid": 10, "extra": true } }),
         ),
         (
             "unknown field",

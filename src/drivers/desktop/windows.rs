@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use uiautomation::UIAutomation;
 use uiautomation::core::{UICacheRequest, UIElement};
-use uiautomation::inputs::{Keyboard, Mouse};
+use uiautomation::inputs::Keyboard;
 use uiautomation::patterns::{
     UIExpandCollapsePattern, UIInvokePattern, UILegacyIAccessiblePattern, UIPatternType,
     UISelectionItemPattern, UITogglePattern, UIValuePattern, UIWindowPattern,
@@ -33,15 +33,19 @@ use uiautomation::types::{
     ControlType, ElementMode, Handle, Point, Rect, TreeScope, UIProperty, WindowVisualState,
 };
 use uiautomation::variants::Value as UiaValue;
-use winsafe::{FILETIME, HPROCESS, co, guard::CloseHandleGuard};
+use winsafe::prelude::Handle as _;
+use winsafe::{
+    FILETIME, HPROCESS, HWND, HwKbMouse, KEYBDINPUT, MOUSEINPUT, co, guard::CloseHandleGuard,
+};
 
 use crate::core::paths;
 use crate::core::registry::StepError;
 use crate::core::session::{Evidence, MaskedViewportCapture, SynthesizedTarget};
 
 use super::{
-    AttachArgs, ClickButton, DesktopLocator, DesktopPoint, DesktopRole, LaunchArgs, LocatorFilter,
-    WaitState,
+    AttachArgs, ClickButton, DesktopLocator, DesktopModifier, DesktopPoint, DesktopRole,
+    DragButton, FocusWindowArgs, LaunchArgs, ListWindowsArgs, LocatorFilter, ResolvedDragEndpoint,
+    ResolvedDragPoint, WaitState,
 };
 
 const E_ACCESSDENIED_HRESULT: i32 = 0x8007_0005_u32 as i32;
@@ -302,11 +306,25 @@ struct StoredRef {
     fragile: bool,
 }
 
+fn win_default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedHandle {
     pid: u32,
     hwnd: isize,
     owned_launch: bool,
+    /// Originally launched PID when `owned_launch` is true so `desktop.focus_window`
+    /// switching active windows never misattributes teardown ownership to another process.
+    #[serde(default)]
+    owned_pid: Option<u32>,
+    /// Full-screen desktop mode enabled via `desktop.attach { screen: true }`.
+    #[serde(default)]
+    screen_mode: bool,
+    /// Opt-in input masking setting; defaults to `true`.
+    #[serde(default = "win_default_true")]
+    mask_inputs: bool,
     /// Kernel creation timestamp in 100ns UTC `FILETIME` ticks (`StartTime.ToFileTimeUtc()`).
     /// Required (`Some(> 0)`) when `owned_launch` is `true` so `reattach`, `close`, and
     /// `dispose_handle` never interact with or terminate an unrelated process after PID reuse.
@@ -370,13 +388,16 @@ struct LiveTree {
     elements: Vec<UIElement>,
 }
 
-/// Native Windows UI Automation backend managing one target desktop window.
+/// Native Windows UI Automation backend managing one target desktop window or full screen.
 pub struct DesktopBackend {
     worker: MtaWorker,
     child: Option<Child>,
     pid: u32,
     hwnd: isize,
     owned_launch: bool,
+    owned_pid: Option<u32>,
+    screen_mode: bool,
+    mask_inputs: bool,
     process_start_filetime: Option<i64>,
     close_window_only: bool,
     detached: bool,
@@ -521,6 +542,9 @@ impl DesktopBackend {
                         pid: win.pid,
                         hwnd: win.hwnd,
                         owned_launch: final_owned,
+                        owned_pid: final_owned.then_some(win.pid),
+                        screen_mode: false,
+                        mask_inputs: true,
                         process_start_filetime: final_start_filetime,
                         close_window_only,
                         detached: false,
@@ -550,9 +574,47 @@ impl DesktopBackend {
         }
     }
 
-    /// Attaches to an already-running top-level window without owning its lifetime.
+    /// Attaches to an already-running top-level window or full desktop screen without owning its lifetime.
     pub fn attach(args: &AttachArgs) -> Result<(Self, Value), StepError> {
         let worker = MtaWorker::new().map_err(StepError::Environment)?;
+
+        if args.screen {
+            let (sx, sy, sw, sh) = virtual_screen_bounds();
+            let title = "Desktop Screen".to_string();
+            let reason = "desktop.attach connected to full local desktop screen; pre-existing local desktop state is not managed by `da`".to_string();
+            let result = json!({
+                "pid": 0,
+                "hwnd": 0,
+                "title": title,
+                "bounds": { "x": sx, "y": sy, "width": sw, "height": sh },
+                "window": { "width": sw, "height": sh },
+                "viewport": { "width": sw, "height": sh },
+                "screen": true,
+                "mask_inputs": args.mask_inputs,
+                "owned": false,
+                "local_only": true,
+            });
+            let backend = Self {
+                worker,
+                child: None,
+                pid: 0,
+                hwnd: 0,
+                owned_launch: false,
+                owned_pid: None,
+                screen_mode: true,
+                mask_inputs: args.mask_inputs,
+                process_start_filetime: None,
+                close_window_only: false,
+                detached: false,
+                local_only_reason: Some(reason),
+                title,
+                refs: BTreeMap::new(),
+                last_step_meta: None,
+                last_target_bounds: None,
+            };
+            return Ok((backend, result));
+        }
+
         let deadline = Instant::now() + Duration::from_millis(args.timeout_ms);
 
         loop {
@@ -564,6 +626,7 @@ impl DesktopBackend {
                 find_top_level_window(
                     &ctx.automation,
                     pid_filter,
+                    None,
                     exe_filter.as_deref(),
                     title_filter.as_deref(),
                 )
@@ -580,6 +643,8 @@ impl DesktopBackend {
                     "title": win.title,
                     "window": { "width": win.width, "height": win.height },
                     "viewport": { "width": win.width, "height": win.height },
+                    "screen": false,
+                    "mask_inputs": args.mask_inputs,
                     "owned": false,
                     "local_only": true,
                 });
@@ -589,6 +654,9 @@ impl DesktopBackend {
                     pid: win.pid,
                     hwnd: win.hwnd,
                     owned_launch: false,
+                    owned_pid: None,
+                    screen_mode: false,
+                    mask_inputs: args.mask_inputs,
                     process_start_filetime: None,
                     close_window_only: false,
                     detached: false,
@@ -615,28 +683,65 @@ impl DesktopBackend {
     pub fn reattach(handle: &Value) -> Result<Self, String> {
         let parsed: PersistedHandle = serde_json::from_value(handle.clone())
             .map_err(|err| format!("invalid persisted desktop session handle: {err}"))?;
+
+        if parsed.screen_mode {
+            let worker = MtaWorker::new()?;
+            let mut pid = parsed.pid;
+            let mut hwnd = parsed.hwnd;
+            if hwnd != 0 && pid != 0 {
+                let alive = worker
+                    .exec(move |ctx| ensure_window_alive(&ctx.automation, hwnd, pid, None).is_ok())
+                    .unwrap_or(false);
+                if !alive {
+                    pid = 0;
+                    hwnd = 0;
+                }
+            }
+            return Ok(Self {
+                worker,
+                child: None,
+                pid,
+                hwnd,
+                owned_launch: false,
+                owned_pid: None,
+                screen_mode: true,
+                mask_inputs: parsed.mask_inputs,
+                process_start_filetime: None,
+                close_window_only: false,
+                detached: false,
+                local_only_reason: parsed.local_only_reason,
+                title: if parsed.title.is_empty() {
+                    "Desktop Screen".to_string()
+                } else {
+                    parsed.title
+                },
+                refs: parsed.refs,
+                last_step_meta: None,
+                last_target_bounds: None,
+            });
+        }
+
         if parsed.pid == 0 {
             return Err(
                 "invalid persisted desktop session handle: `pid` must be non-zero".to_string(),
             );
         }
+        let owned_pid = parsed.owned_pid.unwrap_or(parsed.pid);
         if parsed.owned_launch {
             let expected_ticks =
-                validate_owned_start_filetime(parsed.pid, parsed.process_start_filetime)?;
+                validate_owned_start_filetime(owned_pid, parsed.process_start_filetime)?;
             let mut probe = probe_windows_process_identity;
             let mut sleep = thread::sleep;
-            match settle_process_identity_with(parsed.pid, expected_ticks, &mut probe, &mut sleep) {
+            match settle_process_identity_with(owned_pid, expected_ticks, &mut probe, &mut sleep) {
                 ProcessIdentityMatch::Matches => {}
                 ProcessIdentityMatch::NotRunning | ProcessIdentityMatch::Reused => {
                     return Err(format!(
-                        "desktop window closed: target process (PID {}) is no longer active",
-                        parsed.pid
+                        "desktop window closed: target process (PID {owned_pid}) is no longer active"
                     ));
                 }
                 ProcessIdentityMatch::Unknown => {
                     return Err(format!(
-                        "could not verify process identity for owned desktop session PID {}",
-                        parsed.pid
+                        "could not verify process identity for owned desktop session PID {owned_pid}"
                     ));
                 }
             }
@@ -659,6 +764,9 @@ impl DesktopBackend {
             pid,
             hwnd,
             owned_launch: parsed.owned_launch,
+            owned_pid: parsed.owned_launch.then_some(owned_pid),
+            screen_mode: false,
+            mask_inputs: parsed.mask_inputs,
             process_start_filetime: parsed.process_start_filetime,
             close_window_only: parsed.close_window_only,
             detached: false,
@@ -675,7 +783,8 @@ impl DesktopBackend {
         let parsed: PersistedHandle = serde_json::from_value(handle.clone())
             .map_err(|err| format!("invalid persisted desktop session handle: {err}"))?;
         if parsed.owned_launch {
-            terminate_owned_detached_pid(parsed.pid, parsed.process_start_filetime)?;
+            let owned_pid = parsed.owned_pid.unwrap_or(parsed.pid);
+            terminate_owned_detached_pid(owned_pid, parsed.process_start_filetime)?;
         } else if parsed.close_window_only && parsed.hwnd != 0 && parsed.pid != 0 {
             let _ = close_window_via_uia_oneshot(parsed.hwnd, parsed.pid);
         }
@@ -686,8 +795,17 @@ impl DesktopBackend {
         self.local_only_reason.clone()
     }
 
+    pub fn mask_inputs(&self) -> bool {
+        self.mask_inputs
+    }
+
+    pub fn set_mask_inputs(&mut self, mask_inputs: bool) {
+        self.mask_inputs = mask_inputs;
+    }
+
     pub fn detach(&mut self) -> Result<Option<Value>, String> {
         let mut owned_launch = self.owned_launch;
+        let owned_pid = self.owned_pid.unwrap_or(self.pid);
         if owned_launch && self.process_start_filetime.is_none() {
             if let Some(child) = &mut self.child
                 && child.try_wait().map_err(|e| e.to_string())?.is_some()
@@ -696,14 +814,17 @@ impl DesktopBackend {
                 self.owned_launch = false;
             } else {
                 // `self.child` (if present) still holds an open Win32 process HANDLE here,
-                // so `self.pid` cannot be recycled before its creation FILETIME is read.
-                self.process_start_filetime = Some(query_exact_process_start_filetime(self.pid)?);
+                // so `owned_pid` cannot be recycled before its creation FILETIME is read.
+                self.process_start_filetime = Some(query_exact_process_start_filetime(owned_pid)?);
             }
         }
         let handle = PersistedHandle {
             pid: self.pid,
             hwnd: self.hwnd,
             owned_launch,
+            owned_pid: owned_launch.then_some(owned_pid),
+            screen_mode: self.screen_mode,
+            mask_inputs: self.mask_inputs,
             process_start_filetime: self.process_start_filetime,
             close_window_only: self.close_window_only,
             local_only_reason: self.local_only_reason.clone(),
@@ -722,10 +843,11 @@ impl DesktopBackend {
     pub fn close(&mut self) -> Result<(), String> {
         self.detached = true;
         if self.owned_launch {
+            let owned_pid = self.owned_pid.unwrap_or(self.pid);
             if let Some(mut child) = self.child.take() {
-                terminate_owned_child(&mut child, self.pid)?;
+                terminate_owned_child(&mut child, owned_pid)?;
             } else {
-                terminate_owned_detached_pid(self.pid, self.process_start_filetime)?;
+                terminate_owned_detached_pid(owned_pid, self.process_start_filetime)?;
             }
         } else if self.close_window_only {
             let hwnd = self.hwnd;
@@ -745,28 +867,33 @@ impl DesktopBackend {
         self.last_target_bounds.take()
     }
 
+    // Matches the cross-platform DesktopBackend::click signature shared by all backends.
+    #[allow(clippy::too_many_arguments)]
     pub fn click(
         &mut self,
         target: Option<&DesktopLocator>,
         at: Option<&DesktopPoint>,
         ref_id: Option<&str>,
         button: ClickButton,
+        modifiers: &[DesktopModifier],
         timeout_ms: u64,
         interactive: bool,
     ) -> Result<Value, StepError> {
         self.last_step_meta = None;
         if let Some(point) = at {
-            return self.click_at(point, button, timeout_ms, interactive);
+            return self.click_at(point, button, modifiers, timeout_ms, interactive);
         }
 
         let target_clone = target.cloned();
         let ref_clone = ref_id.map(str::to_string);
         let refs_clone = self.refs.clone();
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let semantic_allowed = button == ClickButton::Left && modifiers.is_empty();
 
         loop {
             let hwnd = self.hwnd;
             let pid = self.pid;
+            let screen_mode = self.screen_mode;
             let exit_status = self.try_child_status();
             let t = target_clone.clone();
             let r = ref_clone.clone();
@@ -775,10 +902,10 @@ impl DesktopBackend {
             let (found_tx, found_rx) = mpsc::sync_channel::<(TreeData, NodeData)>(1);
 
             let use_isolated_helper =
-                button == ClickButton::Left && is_internal_uia_invoke_helper_enabled();
+                semantic_allowed && !screen_mode && is_internal_uia_invoke_helper_enabled();
             let res_rx = self.worker.dispatch(move |ctx| {
-                let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
-                let live = collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?;
+                let live =
+                    collect_active_tree(&ctx.automation, screen_mode, hwnd, pid, exit_status)?;
                 let Some(idx) = resolve_node_in_tree(&live.data, t.as_ref(), r.as_deref(), &refs)?
                 else {
                     return Ok(ClickJobOutcome::NotFound);
@@ -796,7 +923,7 @@ impl DesktopBackend {
                         node,
                     });
                 }
-                if button == ClickButton::Left {
+                if semantic_allowed && idx < live.elements.len() {
                     // Notify the caller right before `try_pattern_click` so it can
                     // detect modal dialogs (`ShowDialog` / `MessageBox`) whose nested
                     // Win32 message loop blocks synchronous `UIInvokePattern::invoke()`.
@@ -855,6 +982,7 @@ impl DesktopBackend {
                         pid,
                         ref_id,
                         button,
+                        modifiers,
                         timeout_ms,
                         interactive,
                         tree_data,
@@ -872,6 +1000,7 @@ impl DesktopBackend {
                         pid,
                         ref_id,
                         button,
+                        modifiers,
                         timeout_ms,
                         interactive,
                         tree_data,
@@ -944,7 +1073,7 @@ impl DesktopBackend {
                     return Ok(false);
                 }
             }
-            Ok(send_mouse_click(pt, ClickButton::Left).is_ok())
+            Ok(send_mouse_click(pt, ClickButton::Left, &[]).is_ok())
         })?
     }
 
@@ -956,6 +1085,7 @@ impl DesktopBackend {
         pid: u32,
         ref_id: Option<&str>,
         button: ClickButton,
+        modifiers: &[DesktopModifier],
         timeout_ms: u64,
         interactive: bool,
         tree_data: TreeData,
@@ -976,11 +1106,20 @@ impl DesktopBackend {
             let cx = node.screen_rect.0 + (node.screen_rect.2 - node.screen_rect.0) / 2;
             let cy = node.screen_rect.1 + (node.screen_rect.3 - node.screen_rect.1) / 2;
             let exit_status2 = self.try_child_status();
+            let screen_mode = self.screen_mode;
+            let mods_vec = modifiers.to_vec();
             self.worker.exec(move |ctx| {
-                let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status2)?;
-                focus_window(&win_el)
-                    .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
-                send_mouse_click(Point::new(cx, cy), button).map_err(|msg| {
+                if !screen_mode {
+                    let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status2)?;
+                    focus_window(&win_el)
+                        .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
+                } else if hwnd != 0
+                    && pid != 0
+                    && let Ok(win_el) = ensure_window_alive(&ctx.automation, hwnd, pid, None)
+                {
+                    let _ = focus_window(&win_el);
+                }
+                send_mouse_click(Point::new(cx, cy), button, &mods_vec).map_err(|msg| {
                     StepError::Execution(format_desktop_input_error("desktop mouse click", &msg))
                 })
             })??;
@@ -995,14 +1134,23 @@ impl DesktopBackend {
             tree_data.win_height,
         ));
 
-        Ok(json!({
+        let mut out = json!({
             "clicked": true,
             "button": click_button_name(button),
             "role": node.role.as_str(),
             "name": node.name,
             "automation_id": node.automation_id,
             "window": { "width": tree_data.win_width, "height": tree_data.win_height },
-        }))
+        });
+        if !modifiers.is_empty()
+            && let Some(obj) = out.as_object_mut()
+        {
+            obj.insert(
+                "modifiers".to_string(),
+                json!(modifiers.iter().map(|m| m.as_str()).collect::<Vec<_>>()),
+            );
+        }
+        Ok(out)
     }
 
     // Waits on an in-flight click job with bounded timeout enforcement and modal-dialog detection.
@@ -1089,29 +1237,36 @@ impl DesktopBackend {
         &mut self,
         point: &DesktopPoint,
         button: ClickButton,
+        modifiers: &[DesktopModifier],
         timeout_ms: u64,
         interactive: bool,
     ) -> Result<Value, StepError> {
         let hwnd = self.hwnd;
         let pid = self.pid;
+        let screen_mode = self.screen_mode;
         let exit_status = self.try_child_status();
         let point_clone = point.clone();
+        let mods_vec = modifiers.to_vec();
 
         let _lock = acquire_desktop_input_lock(timeout_ms)?;
         let (win_width, win_height, reverse_meta) = self.worker.exec(move |ctx| {
-            let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
-            focus_window(&win_el)
-                .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
-            let live = collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?;
+            let live = if screen_mode {
+                collect_screen_tree(&ctx.automation, hwnd, pid)?
+            } else {
+                let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
+                focus_window(&win_el)
+                    .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
+                collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?
+            };
             check_window_point_bounds(&live.data, &point_clone)?;
             let sx = live.data.win_left + point_clone.x;
             let sy = live.data.win_top + point_clone.y;
-            let meta = if interactive {
+            let meta = if interactive && !screen_mode {
                 reverse_lookup_at(&ctx.automation, &live.data, pid, Point::new(sx, sy))
             } else {
                 None
             };
-            send_mouse_click(Point::new(sx, sy), button).map_err(|msg| {
+            send_mouse_click(Point::new(sx, sy), button, &mods_vec).map_err(|msg| {
                 StepError::Execution(format_desktop_input_error("desktop mouse click", &msg))
             })?;
             Ok::<(u32, u32, Option<(Value, bool)>), StepError>((
@@ -1132,13 +1287,567 @@ impl DesktopBackend {
             point.x, point.y, win_width, win_height,
         ));
 
-        Ok(json!({
+        let mut out = json!({
             "clicked": true,
             "button": click_button_name(button),
             "at": { "x": point.x, "y": point.y },
             "window": { "width": win_width, "height": win_height },
             "viewport": { "width": win_width, "height": win_height },
+        });
+        if !modifiers.is_empty()
+            && let Some(obj) = out.as_object_mut()
+        {
+            obj.insert(
+                "modifiers".to_string(),
+                json!(modifiers.iter().map(|m| m.as_str()).collect::<Vec<_>>()),
+            );
+        }
+        Ok(out)
+    }
+
+    pub fn hover(
+        &mut self,
+        target: Option<&DesktopLocator>,
+        at: Option<&DesktopPoint>,
+        ref_id: Option<&str>,
+        timeout_ms: u64,
+        interactive: bool,
+    ) -> Result<Value, StepError> {
+        self.last_step_meta = None;
+        if let Some(point) = at {
+            let hwnd = self.hwnd;
+            let pid = self.pid;
+            let screen_mode = self.screen_mode;
+            let exit_status = self.try_child_status();
+            let point_clone = point.clone();
+            let _lock = acquire_desktop_input_lock(timeout_ms)?;
+            let (win_width, win_height, reverse_meta) = self.worker.exec(move |ctx| {
+                let live = if screen_mode {
+                    collect_screen_tree(&ctx.automation, hwnd, pid)?
+                } else {
+                    let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
+                    focus_window(&win_el)
+                        .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
+                    collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?
+                };
+                check_window_point_bounds(&live.data, &point_clone)?;
+                let sx = live.data.win_left + point_clone.x;
+                let sy = live.data.win_top + point_clone.y;
+                let meta = if interactive && !screen_mode {
+                    reverse_lookup_at(&ctx.automation, &live.data, pid, Point::new(sx, sy))
+                } else {
+                    None
+                };
+                send_mouse_move(Point::new(sx, sy)).map_err(|msg| {
+                    StepError::Execution(format_desktop_input_error("desktop mouse hover", &msg))
+                })?;
+                Ok::<(u32, u32, Option<(Value, bool)>), StepError>((
+                    live.data.win_width,
+                    live.data.win_height,
+                    meta,
+                ))
+            })??;
+            if let Some((locator, fragile)) = reverse_meta {
+                self.last_step_meta = Some(json!({
+                    "synthesized_locator": locator,
+                    "fragile": fragile,
+                }));
+            }
+            self.last_target_bounds = Some(super::desktop_point_target_bounds(
+                point.x, point.y, win_width, win_height,
+            ));
+            return Ok(json!({
+                "hovered": true,
+                "at": { "x": point.x, "y": point.y },
+                "window": { "width": win_width, "height": win_height },
+                "viewport": { "width": win_width, "height": win_height },
+            }));
+        }
+
+        let (tree, node_idx) = self.poll_tree_node(target, ref_id, timeout_ms)?;
+        let node = tree.nodes[node_idx].clone();
+        if interactive {
+            let (locator, fragile) = synthesize_locator(node_idx, &tree.nodes);
+            self.last_step_meta = Some(json!({
+                "ref": ref_id,
+                "synthesized_locator": locator,
+                "fragile": fragile,
+            }));
+        }
+        let cx = node.screen_rect.0 + (node.screen_rect.2 - node.screen_rect.0) / 2;
+        let cy = node.screen_rect.1 + (node.screen_rect.3 - node.screen_rect.1) / 2;
+        let rel_x = cx - tree.win_left;
+        let rel_y = cy - tree.win_top;
+        let hwnd = self.hwnd;
+        let pid = self.pid;
+        let screen_mode = self.screen_mode;
+        let exit_status = self.try_child_status();
+        let _lock = acquire_desktop_input_lock(timeout_ms)?;
+        self.worker.exec(move |ctx| {
+            if !screen_mode {
+                let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
+                focus_window(&win_el)
+                    .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
+            }
+            send_mouse_move(Point::new(cx, cy)).map_err(|msg| {
+                StepError::Execution(format_desktop_input_error("desktop mouse hover", &msg))
+            })
+        })??;
+
+        self.last_target_bounds = Some(super::desktop_rect_target_bounds(
+            node.bounds.x,
+            node.bounds.y,
+            node.bounds.width,
+            node.bounds.height,
+            tree.win_width,
+            tree.win_height,
+        ));
+        Ok(json!({
+            "hovered": true,
+            "at": { "x": rel_x, "y": rel_y },
+            "role": node.role.as_str(),
+            "name": node.name,
+            "automation_id": node.automation_id,
+            "window": { "width": tree.win_width, "height": tree.win_height },
+            "viewport": { "width": tree.win_width, "height": tree.win_height },
         }))
+    }
+
+    // Matches the cross-platform DesktopBackend::scroll signature shared by all backends.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scroll(
+        &mut self,
+        target: Option<&DesktopLocator>,
+        at: Option<&DesktopPoint>,
+        ref_id: Option<&str>,
+        delta_x: f64,
+        delta_y: f64,
+        timeout_ms: u64,
+        interactive: bool,
+    ) -> Result<Value, StepError> {
+        self.last_step_meta = None;
+        if let Some(point) = at {
+            let hwnd = self.hwnd;
+            let pid = self.pid;
+            let screen_mode = self.screen_mode;
+            let exit_status = self.try_child_status();
+            let point_clone = point.clone();
+            let _lock = acquire_desktop_input_lock(timeout_ms)?;
+            let (win_width, win_height) = self.worker.exec(move |ctx| {
+                let live = if screen_mode {
+                    collect_screen_tree(&ctx.automation, hwnd, pid)?
+                } else {
+                    let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
+                    focus_window(&win_el)
+                        .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
+                    collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?
+                };
+                check_window_point_bounds(&live.data, &point_clone)?;
+                let sx = live.data.win_left + point_clone.x;
+                let sy = live.data.win_top + point_clone.y;
+                send_mouse_scroll(Point::new(sx, sy), delta_x, delta_y).map_err(|msg| {
+                    StepError::Execution(format_desktop_input_error("desktop scroll", &msg))
+                })?;
+                Ok::<(u32, u32), StepError>((live.data.win_width, live.data.win_height))
+            })??;
+            self.last_target_bounds = Some(super::desktop_point_target_bounds(
+                point.x, point.y, win_width, win_height,
+            ));
+            return Ok(json!({
+                "scrolled": true,
+                "delta_x": delta_x,
+                "delta_y": delta_y,
+                "at": { "x": point.x, "y": point.y },
+                "window": { "width": win_width, "height": win_height },
+                "viewport": { "width": win_width, "height": win_height },
+            }));
+        }
+
+        if target.is_some() || ref_id.is_some() {
+            let (tree, node_idx) = self.poll_tree_node(target, ref_id, timeout_ms)?;
+            let node = tree.nodes[node_idx].clone();
+            if interactive {
+                let (locator, fragile) = synthesize_locator(node_idx, &tree.nodes);
+                self.last_step_meta = Some(json!({
+                    "ref": ref_id,
+                    "synthesized_locator": locator,
+                    "fragile": fragile,
+                }));
+            }
+            let cx = node.screen_rect.0 + (node.screen_rect.2 - node.screen_rect.0) / 2;
+            let cy = node.screen_rect.1 + (node.screen_rect.3 - node.screen_rect.1) / 2;
+            let rel_x = cx - tree.win_left;
+            let rel_y = cy - tree.win_top;
+            let hwnd = self.hwnd;
+            let pid = self.pid;
+            let screen_mode = self.screen_mode;
+            let exit_status = self.try_child_status();
+            let _lock = acquire_desktop_input_lock(timeout_ms)?;
+            self.worker.exec(move |ctx| {
+                if !screen_mode {
+                    let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
+                    focus_window(&win_el)
+                        .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
+                }
+                send_mouse_scroll(Point::new(cx, cy), delta_x, delta_y).map_err(|msg| {
+                    StepError::Execution(format_desktop_input_error("desktop scroll", &msg))
+                })
+            })??;
+            self.last_target_bounds = Some(super::desktop_rect_target_bounds(
+                node.bounds.x,
+                node.bounds.y,
+                node.bounds.width,
+                node.bounds.height,
+                tree.win_width,
+                tree.win_height,
+            ));
+            return Ok(json!({
+                "scrolled": true,
+                "delta_x": delta_x,
+                "delta_y": delta_y,
+                "at": { "x": rel_x, "y": rel_y },
+                "role": node.role.as_str(),
+                "name": node.name,
+                "automation_id": node.automation_id,
+                "window": { "width": tree.win_width, "height": tree.win_height },
+                "viewport": { "width": tree.win_width, "height": tree.win_height },
+            }));
+        }
+
+        // Scroll at center of active window or full screen.
+        let hwnd = self.hwnd;
+        let pid = self.pid;
+        let screen_mode = self.screen_mode;
+        let exit_status = self.try_child_status();
+        let _lock = acquire_desktop_input_lock(timeout_ms)?;
+        let (rel_x, rel_y, win_width, win_height) = self.worker.exec(move |ctx| {
+            let live = if screen_mode {
+                collect_screen_tree(&ctx.automation, hwnd, pid)?
+            } else {
+                let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
+                focus_window(&win_el)
+                    .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
+                collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?
+            };
+            let rx = (live.data.win_width / 2) as i32;
+            let ry = (live.data.win_height / 2) as i32;
+            let sx = live.data.win_left + rx;
+            let sy = live.data.win_top + ry;
+            send_mouse_scroll(Point::new(sx, sy), delta_x, delta_y).map_err(|msg| {
+                StepError::Execution(format_desktop_input_error("desktop scroll", &msg))
+            })?;
+            Ok::<(i32, i32, u32, u32), StepError>((
+                rx,
+                ry,
+                live.data.win_width,
+                live.data.win_height,
+            ))
+        })??;
+        self.last_target_bounds = Some(super::desktop_point_target_bounds(
+            rel_x, rel_y, win_width, win_height,
+        ));
+        Ok(json!({
+            "scrolled": true,
+            "delta_x": delta_x,
+            "delta_y": delta_y,
+            "at": { "x": rel_x, "y": rel_y },
+            "window": { "width": win_width, "height": win_height },
+            "viewport": { "width": win_width, "height": win_height },
+        }))
+    }
+
+    // Matches the cross-platform DesktopBackend::drag signature shared by all backends.
+    #[allow(clippy::too_many_arguments)]
+    pub fn drag(
+        &mut self,
+        from: &ResolvedDragEndpoint,
+        to: &ResolvedDragEndpoint,
+        button: DragButton,
+        steps: u32,
+        duration_ms: u64,
+        timeout_ms: u64,
+        _interactive: bool,
+    ) -> Result<Value, StepError> {
+        self.last_step_meta = None;
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let from_pt = self.resolve_drag_point(from, deadline)?;
+        let to_pt = self.resolve_drag_point(to, deadline)?;
+
+        let hwnd = self.hwnd;
+        let pid = self.pid;
+        let screen_mode = self.screen_mode;
+        let exit_status = self.try_child_status();
+        let _lock = acquire_desktop_input_lock(timeout_ms)?;
+        self.worker.exec(move |ctx| {
+            if !screen_mode {
+                let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
+                focus_window(&win_el)
+                    .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
+            }
+            send_mouse_drag(
+                Point::new(from_pt.screen.0, from_pt.screen.1),
+                Point::new(to_pt.screen.0, to_pt.screen.1),
+                button,
+                steps,
+                duration_ms,
+            )
+            .map_err(|msg| {
+                StepError::Execution(format_desktop_input_error("desktop mouse drag", &msg))
+            })
+        })??;
+
+        self.last_target_bounds = Some(super::desktop_point_target_bounds(
+            to_pt.rel.0,
+            to_pt.rel.1,
+            from_pt.win_width,
+            from_pt.win_height,
+        ));
+        Ok(json!({
+            "dragged": true,
+            "button": button.as_str(),
+            "steps": steps,
+            "duration_ms": duration_ms,
+            "from": { "x": from_pt.rel.0, "y": from_pt.rel.1 },
+            "to": { "x": to_pt.rel.0, "y": to_pt.rel.1 },
+            "window": { "width": from_pt.win_width, "height": from_pt.win_height },
+            "viewport": { "width": from_pt.win_width, "height": from_pt.win_height },
+        }))
+    }
+
+    fn resolve_drag_point(
+        &mut self,
+        ep: &ResolvedDragEndpoint,
+        deadline: Instant,
+    ) -> Result<ResolvedDragPoint, StepError> {
+        let rem = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .max(1) as u64;
+        match ep {
+            ResolvedDragEndpoint::Point(pt) => {
+                let hwnd = self.hwnd;
+                let pid = self.pid;
+                let screen_mode = self.screen_mode;
+                let exit_status = self.try_child_status();
+                let pt_clone = pt.clone();
+                self.worker.exec(move |ctx| {
+                    let live =
+                        collect_active_tree(&ctx.automation, screen_mode, hwnd, pid, exit_status)?;
+                    check_window_point_bounds(&live.data, &pt_clone)?;
+                    let sx = live.data.win_left + pt_clone.x;
+                    let sy = live.data.win_top + pt_clone.y;
+                    Ok::<_, StepError>(ResolvedDragPoint {
+                        screen: (sx, sy),
+                        rel: (pt_clone.x, pt_clone.y),
+                        win_width: live.data.win_width,
+                        win_height: live.data.win_height,
+                    })
+                })?
+            }
+            ResolvedDragEndpoint::Locator(locator) => {
+                let (tree, idx) = self.poll_tree_node(Some(locator), None, rem)?;
+                let node = &tree.nodes[idx];
+                let cx = node.screen_rect.0 + (node.screen_rect.2 - node.screen_rect.0) / 2;
+                let cy = node.screen_rect.1 + (node.screen_rect.3 - node.screen_rect.1) / 2;
+                Ok(ResolvedDragPoint {
+                    screen: (cx, cy),
+                    rel: (cx - tree.win_left, cy - tree.win_top),
+                    win_width: tree.win_width,
+                    win_height: tree.win_height,
+                })
+            }
+            ResolvedDragEndpoint::Ref(ref_id) => {
+                let (tree, idx) = self.poll_tree_node(None, Some(ref_id), rem)?;
+                let node = &tree.nodes[idx];
+                let cx = node.screen_rect.0 + (node.screen_rect.2 - node.screen_rect.0) / 2;
+                let cy = node.screen_rect.1 + (node.screen_rect.3 - node.screen_rect.1) / 2;
+                Ok(ResolvedDragPoint {
+                    screen: (cx, cy),
+                    rel: (cx - tree.win_left, cy - tree.win_top),
+                    win_width: tree.win_width,
+                    win_height: tree.win_height,
+                })
+            }
+        }
+    }
+
+    pub fn set_clipboard(text: &str, timeout_ms: u64) -> Result<Value, StepError> {
+        let _lock = acquire_desktop_input_lock(timeout_ms)?;
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut bytes = Vec::with_capacity((text.len() + 1) * 2);
+        for unit in text.encode_utf16().chain(std::iter::once(0u16)) {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let clip = open_windows_clipboard(deadline)?;
+        clip.EmptyClipboard().map_err(|err| {
+            StepError::Execution(format!("failed to clear Windows clipboard: {err}"))
+        })?;
+        clip.SetClipboardData(co::CF::UNICODETEXT, &bytes)
+            .map_err(|err| {
+                StepError::Execution(format!("failed to write text to Windows clipboard: {err}"))
+            })?;
+        Ok(json!({
+            "set": true,
+            "characters": text.chars().count(),
+        }))
+    }
+
+    pub fn read_clipboard(timeout_ms: u64) -> Result<Value, StepError> {
+        let _lock = acquire_desktop_input_lock(timeout_ms)?;
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let clip = open_windows_clipboard(deadline)?;
+        // Clear any stale thread-local Win32 error (e.g., ERROR_ALREADY_EXISTS from
+        // opening the desktop input lock file) because GetClipboardData returns NULL
+        // with ERROR_SUCCESS or ERROR_NOT_FOUND (1168 on fresh Windows runners) when
+        // CF_UNICODETEXT is absent.
+        winsafe::SetLastError(co::ERROR::SUCCESS);
+        let text = match clip.GetClipboardData(co::CF::UNICODETEXT) {
+            Ok(raw) => decode_utf16_le_nul_terminated(&raw),
+            Err(co::ERROR::SUCCESS | co::ERROR::NOT_FOUND) => String::new(),
+            Err(err) => {
+                return Err(StepError::Execution(format!(
+                    "failed to read text from Windows clipboard: {err}"
+                )));
+            }
+        };
+        Ok(json!({ "text": text }))
+    }
+
+    pub fn list_windows_standalone(args: &ListWindowsArgs) -> Result<Value, StepError> {
+        let fg_hwnd = HWND::GetForegroundWindow()
+            .map(|h| h.ptr() as isize)
+            .unwrap_or(0);
+        let all = enumerate_top_level_windows();
+        let pids: Vec<u32> = all.iter().map(|w| w.pid).collect();
+        let exe_map = pid_executable_map_for_pids(&pids);
+
+        let title_lower = args.title_contains.as_deref().map(str::to_ascii_lowercase);
+        let exe_lower = args.executable.as_deref().map(str::to_ascii_lowercase);
+
+        let mut windows = Vec::new();
+        for w in all {
+            if w.title.is_empty() || w.width == 0 || w.height == 0 {
+                continue;
+            }
+            if let Some(needle) = &title_lower
+                && !w.title.to_ascii_lowercase().contains(needle)
+            {
+                continue;
+            }
+            let exe = exe_map.get(&w.pid).cloned();
+            if let Some(needle) = &exe_lower {
+                let matched = exe
+                    .as_deref()
+                    .is_some_and(|name| name.to_ascii_lowercase() == *needle);
+                if !matched {
+                    continue;
+                }
+            }
+            let mut item = json!({
+                "pid": w.pid,
+                "hwnd": w.hwnd as i64,
+                "title": w.title,
+                "bounds": {
+                    "x": w.left,
+                    "y": w.top,
+                    "width": w.width,
+                    "height": w.height,
+                },
+                "active": fg_hwnd != 0 && w.hwnd == fg_hwnd,
+            });
+            if let Some(name) = exe
+                && let Some(obj) = item.as_object_mut()
+            {
+                obj.insert("executable".to_string(), json!(name));
+            }
+            windows.push(item);
+            if windows.len() >= args.limit {
+                break;
+            }
+        }
+        Ok(json!({
+            "count": windows.len(),
+            "windows": windows,
+        }))
+    }
+
+    pub fn list_windows(&mut self, args: &ListWindowsArgs) -> Result<Value, StepError> {
+        Self::list_windows_standalone(args)
+    }
+
+    pub fn focus_window(&mut self, args: &FocusWindowArgs) -> Result<Value, StepError> {
+        self.last_step_meta = None;
+        let win = poll_focus_window(&self.worker, args)?;
+        bring_windows_hwnd_to_front(&self.worker, win.hwnd, win.pid)?;
+        self.pid = win.pid;
+        self.hwnd = win.hwnd;
+        self.title = win.title.clone();
+        self.refs.clear();
+        if self.owned_pid.is_none_or(|owned| owned != win.pid) && self.local_only_reason.is_none() {
+            self.local_only_reason = Some(format!(
+                "desktop.focus_window switched to window \"{}\" (PID {}); pre-existing local desktop state is not managed by `da`",
+                win.title, win.pid
+            ));
+        }
+        Ok(json!({
+            "focused": true,
+            "pid": win.pid,
+            "hwnd": win.hwnd as i64,
+            "title": win.title,
+            "bounds": {
+                "x": win.left,
+                "y": win.top,
+                "width": win.width,
+                "height": win.height,
+            },
+            "window": { "width": win.width, "height": win.height },
+            "viewport": { "width": win.width, "height": win.height },
+            "screen": self.screen_mode,
+        }))
+    }
+
+    pub fn attach_focused(args: &FocusWindowArgs) -> Result<(Self, Value), StepError> {
+        let worker = MtaWorker::new().map_err(StepError::Environment)?;
+        let win = poll_focus_window(&worker, args)?;
+        bring_windows_hwnd_to_front(&worker, win.hwnd, win.pid)?;
+        let reason = format!(
+            "desktop.focus_window connected to existing window \"{}\" (PID {}); pre-existing local desktop state is not managed by `da`",
+            win.title, win.pid
+        );
+        let result = json!({
+            "focused": true,
+            "pid": win.pid,
+            "hwnd": win.hwnd as i64,
+            "title": win.title,
+            "bounds": {
+                "x": win.left,
+                "y": win.top,
+                "width": win.width,
+                "height": win.height,
+            },
+            "window": { "width": win.width, "height": win.height },
+            "viewport": { "width": win.width, "height": win.height },
+            "screen": false,
+        });
+        let backend = Self {
+            worker,
+            child: None,
+            pid: win.pid,
+            hwnd: win.hwnd,
+            owned_launch: false,
+            owned_pid: None,
+            screen_mode: false,
+            mask_inputs: true,
+            process_start_filetime: None,
+            close_window_only: false,
+            detached: false,
+            local_only_reason: Some(reason),
+            title: win.title,
+            refs: BTreeMap::new(),
+            last_step_meta: None,
+            last_target_bounds: None,
+        };
+        Ok((backend, result))
     }
 
     pub fn type_text(
@@ -1155,25 +1864,30 @@ impl DesktopBackend {
         if let Some(point) = at {
             let hwnd = self.hwnd;
             let pid = self.pid;
+            let screen_mode = self.screen_mode;
             let exit_status = self.try_child_status();
             let point_clone = point.clone();
             let owned_text = text.to_string();
 
             let _lock = acquire_desktop_input_lock(timeout_ms)?;
             let (win_width, win_height, reverse_meta) = self.worker.exec(move |ctx| {
-                let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
-                focus_window(&win_el)
-                    .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
-                let live = collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?;
+                let live = if screen_mode {
+                    collect_screen_tree(&ctx.automation, hwnd, pid)?
+                } else {
+                    let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
+                    focus_window(&win_el)
+                        .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
+                    collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?
+                };
                 check_window_point_bounds(&live.data, &point_clone)?;
                 let sx = live.data.win_left + point_clone.x;
                 let sy = live.data.win_top + point_clone.y;
-                let meta = if interactive {
+                let meta = if interactive && !screen_mode {
                     reverse_lookup_at(&ctx.automation, &live.data, pid, Point::new(sx, sy))
                 } else {
                     None
                 };
-                send_mouse_click(Point::new(sx, sy), ClickButton::Left).map_err(|msg| {
+                send_mouse_click(Point::new(sx, sy), ClickButton::Left, &[]).map_err(|msg| {
                     StepError::Execution(format_desktop_input_error("desktop focus click", &msg))
                 })?;
                 Keyboard::new()
@@ -1218,6 +1932,7 @@ impl DesktopBackend {
         loop {
             let hwnd = self.hwnd;
             let pid = self.pid;
+            let screen_mode = self.screen_mode;
             let exit_status = self.try_child_status();
             let t = target_clone.clone();
             let r = ref_clone.clone();
@@ -1225,8 +1940,8 @@ impl DesktopBackend {
             let owned_text = text.to_string();
 
             let outcome = self.worker.exec(move |ctx| {
-                let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
-                let live = collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?;
+                let live =
+                    collect_active_tree(&ctx.automation, screen_mode, hwnd, pid, exit_status)?;
                 let Some(idx) = resolve_node_in_tree(&live.data, t.as_ref(), r.as_deref(), &refs)?
                 else {
                     return Ok(None);
@@ -1235,23 +1950,27 @@ impl DesktopBackend {
                 if !node.enabled {
                     return Ok(Some((false, live.data, node, false)));
                 }
-                let el = &live.elements[idx];
-                // Prefer cached ValuePattern when non-readonly so typing avoids an
-                // extra cross-process pattern lookup and succeeds without moving
-                // the cursor or stealing foreground focus.
-                let cached_readonly = el
-                    .get_cached_property_value(UIProperty::ValueIsReadOnly)
-                    .ok()
-                    .and_then(|v| match v.get_value().ok() {
-                        Some(UiaValue::BOOL(b)) => Some(b),
-                        _ => None,
-                    });
-                let typed_via_pattern = if let Ok(vp) = el
-                    .get_cached_pattern::<UIValuePattern>()
-                    .or_else(|_| el.get_pattern::<UIValuePattern>())
-                    && !cached_readonly.unwrap_or_else(|| vp.is_readonly().unwrap_or(false))
-                {
-                    vp.set_value(&owned_text).is_ok()
+                let typed_via_pattern = if idx < live.elements.len() {
+                    let el = &live.elements[idx];
+                    // Prefer cached ValuePattern when non-readonly so typing avoids an
+                    // extra cross-process pattern lookup and succeeds without moving
+                    // the cursor or stealing foreground focus.
+                    let cached_readonly = el
+                        .get_cached_property_value(UIProperty::ValueIsReadOnly)
+                        .ok()
+                        .and_then(|v| match v.get_value().ok() {
+                            Some(UiaValue::BOOL(b)) => Some(b),
+                            _ => None,
+                        });
+                    if let Ok(vp) = el
+                        .get_cached_pattern::<UIValuePattern>()
+                        .or_else(|_| el.get_pattern::<UIValuePattern>())
+                        && !cached_readonly.unwrap_or_else(|| vp.is_readonly().unwrap_or(false))
+                    {
+                        vp.set_value(&owned_text).is_ok()
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 };
@@ -1277,12 +1996,16 @@ impl DesktopBackend {
                         let owned_text2 = text.to_string();
                         let exit_status2 = self.try_child_status();
                         self.worker.exec(move |ctx| {
-                            let win_el =
-                                ensure_window_alive(&ctx.automation, hwnd, pid, exit_status2)?;
-                            focus_window(&win_el).map_err(|err| {
-                                classify_uia_error(&ctx.automation, hwnd, pid, err)
-                            })?;
-                            let live = collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?;
+                            let live = if screen_mode {
+                                collect_screen_tree(&ctx.automation, hwnd, pid)?
+                            } else {
+                                let win_el =
+                                    ensure_window_alive(&ctx.automation, hwnd, pid, exit_status2)?;
+                                focus_window(&win_el).map_err(|err| {
+                                    classify_uia_error(&ctx.automation, hwnd, pid, err)
+                                })?;
+                                collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?
+                            };
                             let idx = resolve_node_in_tree(
                                 &live.data,
                                 t2.as_ref(),
@@ -1295,7 +2018,9 @@ impl DesktopBackend {
                                         .to_string(),
                                 )
                             })?;
-                            let _ = live.elements[idx].set_focus();
+                            if idx < live.elements.len() {
+                                let _ = live.elements[idx].set_focus();
+                            }
                             Keyboard::new()
                                 .interval(5)
                                 .send_keys("{ctrl}(a){BACKSPACE}")
@@ -1355,13 +2080,21 @@ impl DesktopBackend {
         let _lock = acquire_desktop_input_lock(timeout_ms)?;
         let hwnd = self.hwnd;
         let pid = self.pid;
+        let screen_mode = self.screen_mode;
         let exit_status = self.try_child_status();
         let expr = uia_key_expr.to_string();
 
         self.worker.exec(move |ctx| {
-            let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
-            focus_window(&win_el)
-                .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
+            if !screen_mode {
+                let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
+                focus_window(&win_el)
+                    .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
+            } else if hwnd != 0
+                && pid != 0
+                && let Ok(win_el) = ensure_window_alive(&ctx.automation, hwnd, pid, None)
+            {
+                let _ = focus_window(&win_el);
+            }
             Keyboard::new().interval(5).send_keys(&expr).map_err(|err| {
                 StepError::Execution(format_desktop_input_error(
                     "desktop key press",
@@ -1388,9 +2121,14 @@ impl DesktopBackend {
         loop {
             let hwnd = self.hwnd;
             let pid = self.pid;
+            let screen_mode = self.screen_mode;
             let exit_status = self.try_child_status();
 
             let check = self.worker.exec(move |ctx| {
+                if screen_mode {
+                    return collect_screen_tree(&ctx.automation, hwnd, pid)
+                        .map(|live| (false, Some(live.data)));
+                }
                 match ensure_window_alive(&ctx.automation, hwnd, pid, exit_status) {
                     Ok(win_el) => collect_live_tree(&ctx.automation, &win_el, pid, hwnd)
                         .map(|live| (false, Some(live.data))),
@@ -1488,12 +2226,24 @@ impl DesktopBackend {
         self.last_step_meta = None;
         let hwnd = self.hwnd;
         let pid = self.pid;
+        let screen_mode = self.screen_mode;
         let exit_status = self.try_child_status();
 
         let (png_bytes, width, height, masked_count) = self.worker.exec(move |ctx| {
-            let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
-            let live = collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?;
-            capture_window_png(&live.data, hwnd, mask_inputs)
+            if screen_mode {
+                let tree = if mask_inputs {
+                    collect_screen_tree(&ctx.automation, hwnd, pid)
+                        .ok()
+                        .map(|live| live.data)
+                } else {
+                    None
+                };
+                capture_display_png(tree.as_ref(), mask_inputs)
+            } else {
+                let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
+                let live = collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?;
+                capture_window_png(&live.data, hwnd, mask_inputs)
+            }
         })??;
 
         if let Some(parent) = path.parent()
@@ -1530,13 +2280,14 @@ impl DesktopBackend {
     ) -> Result<Option<Value>, String> {
         let hwnd = self.hwnd;
         let pid = self.pid;
+        let screen_mode = self.screen_mode;
         let exit_status = self.try_child_status();
 
         let tree = self
             .worker
             .exec(move |ctx| {
-                let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
-                collect_live_tree(&ctx.automation, &win_el, pid, hwnd).map(|live| live.data)
+                collect_active_tree(&ctx.automation, screen_mode, hwnd, pid, exit_status)
+                    .map(|live| live.data)
             })
             .map_err(|e| step_error_message(&e).to_string())?
             .map_err(|e| step_error_message(&e).to_string())?;
@@ -1554,10 +2305,11 @@ impl DesktopBackend {
     pub fn snapshot_after_step(&mut self) -> Result<Option<Value>, String> {
         let hwnd = self.hwnd;
         let pid = self.pid;
+        let screen_mode = self.screen_mode;
         let exit_status = self.try_child_status();
         let Ok(Ok(tree)) = self.worker.exec(move |ctx| {
-            let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
-            collect_live_tree(&ctx.automation, &win_el, pid, hwnd).map(|live| live.data)
+            collect_active_tree(&ctx.automation, screen_mode, hwnd, pid, exit_status)
+                .map(|live| live.data)
         }) else {
             return Ok(None);
         };
@@ -1574,15 +2326,22 @@ impl DesktopBackend {
     pub fn evidence(&mut self) -> Result<Vec<Evidence>, String> {
         let hwnd = self.hwnd;
         let pid = self.pid;
+        let screen_mode = self.screen_mode;
         let exit_status = self.try_child_status();
 
         let captured = self
             .worker
             .exec(move |ctx| {
-                let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
-                let live = collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?;
-                let (png_bytes, _, _, _) = capture_window_png(&live.data, hwnd, true)?;
-                Ok::<(TreeData, Vec<u8>), StepError>((live.data, png_bytes))
+                if screen_mode {
+                    let live = collect_screen_tree(&ctx.automation, hwnd, pid)?;
+                    let (png_bytes, _, _, _) = capture_display_png(Some(&live.data), true)?;
+                    Ok::<(TreeData, Vec<u8>), StepError>((live.data, png_bytes))
+                } else {
+                    let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
+                    let live = collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?;
+                    let (png_bytes, _, _, _) = capture_window_png(&live.data, hwnd, true)?;
+                    Ok::<(TreeData, Vec<u8>), StepError>((live.data, png_bytes))
+                }
             })
             .map_err(|e| step_error_message(&e).to_string())?;
 
@@ -1619,17 +2378,33 @@ impl DesktopBackend {
         Ok(items)
     }
 
-    pub fn masked_viewport_capture(&mut self) -> Result<Option<MaskedViewportCapture>, String> {
+    pub fn viewport_capture(
+        &mut self,
+        mask_inputs: bool,
+    ) -> Result<Option<MaskedViewportCapture>, String> {
         let hwnd = self.hwnd;
         let pid = self.pid;
+        let screen_mode = self.screen_mode;
         let exit_status = self.try_child_status();
         let (png, width, height) = self
             .worker
             .exec(move |ctx| {
-                let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
-                let live = collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?;
-                let (png_bytes, w, h, _) = capture_window_png(&live.data, hwnd, true)?;
-                Ok::<(Vec<u8>, u32, u32), StepError>((png_bytes, w, h))
+                if screen_mode {
+                    let tree = if mask_inputs {
+                        collect_screen_tree(&ctx.automation, hwnd, pid)
+                            .ok()
+                            .map(|live| live.data)
+                    } else {
+                        None
+                    };
+                    let (png_bytes, w, h, _) = capture_display_png(tree.as_ref(), mask_inputs)?;
+                    Ok::<(Vec<u8>, u32, u32), StepError>((png_bytes, w, h))
+                } else {
+                    let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
+                    let live = collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?;
+                    let (png_bytes, w, h, _) = capture_window_png(&live.data, hwnd, mask_inputs)?;
+                    Ok::<(Vec<u8>, u32, u32), StepError>((png_bytes, w, h))
+                }
             })
             .map_err(|e| step_error_message(&e).to_string())?
             .map_err(|e| step_error_message(&e).to_string())?;
@@ -1639,14 +2414,15 @@ impl DesktopBackend {
     pub fn synthesize_ref(&mut self, ref_id: &str) -> Result<Option<SynthesizedTarget>, String> {
         let hwnd = self.hwnd;
         let pid = self.pid;
+        let screen_mode = self.screen_mode;
         let exit_status = self.try_child_status();
         let refs = self.refs.clone();
         let key = ref_id.to_string();
         let (locator, fragile) = self
             .worker
             .exec(move |ctx| {
-                let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
-                let live = collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?;
+                let live =
+                    collect_active_tree(&ctx.automation, screen_mode, hwnd, pid, exit_status)?;
                 let idx = resolve_node_in_tree(&live.data, None, Some(&key), &refs)?
                     .ok_or_else(|| {
                         StepError::Execution(format!(
@@ -1670,22 +2446,29 @@ impl DesktopBackend {
         }
         let hwnd = self.hwnd;
         let pid = self.pid;
+        let screen_mode = self.screen_mode;
         let exit_status = self.try_child_status();
         let px = x.round() as i32;
         let py = y.round() as i32;
         let found = self
             .worker
             .exec(move |ctx| {
-                let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
-                let live = collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?;
+                let live =
+                    collect_active_tree(&ctx.automation, screen_mode, hwnd, pid, exit_status)?;
                 let sx = live.data.win_left + px;
                 let sy = live.data.win_top + py;
-                Ok::<Option<(Value, bool)>, StepError>(reverse_lookup_at(
-                    &ctx.automation,
-                    &live.data,
-                    pid,
-                    Point::new(sx, sy),
-                ))
+                if screen_mode {
+                    Ok::<Option<(Value, bool)>, StepError>(reverse_lookup_in_tree_rect(
+                        &live.data, sx, sy,
+                    ))
+                } else {
+                    Ok::<Option<(Value, bool)>, StepError>(reverse_lookup_at(
+                        &ctx.automation,
+                        &live.data,
+                        pid,
+                        Point::new(sx, sy),
+                    ))
+                }
             })
             .map_err(|e| step_error_message(&e).to_string())?
             .map_err(|e| step_error_message(&e).to_string())?;
@@ -1792,10 +2575,11 @@ impl DesktopBackend {
         loop {
             let hwnd = self.hwnd;
             let pid = self.pid;
+            let screen_mode = self.screen_mode;
             let exit_status = self.try_child_status();
             let tree = self.worker.exec(move |ctx| {
-                let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
-                collect_live_tree(&ctx.automation, &win_el, pid, hwnd).map(|live| live.data)
+                collect_active_tree(&ctx.automation, screen_mode, hwnd, pid, exit_status)
+                    .map(|live| live.data)
             })??;
 
             if let Some(idx) = resolve_node_in_tree(&tree, target, ref_id, &self.refs)? {
@@ -1822,10 +2606,11 @@ impl Drop for DesktopBackend {
             return;
         }
         if self.owned_launch {
+            let owned_pid = self.owned_pid.unwrap_or(self.pid);
             if let Some(child) = &mut self.child {
-                let _ = terminate_owned_child(child, self.pid);
+                let _ = terminate_owned_child(child, owned_pid);
             } else {
-                let _ = terminate_owned_detached_pid(self.pid, self.process_start_filetime);
+                let _ = terminate_owned_detached_pid(owned_pid, self.process_start_filetime);
             }
         } else if self.close_window_only {
             let hwnd = self.hwnd;
@@ -2007,6 +2792,8 @@ struct FoundWindow {
     pid: u32,
     hwnd: isize,
     title: String,
+    left: i32,
+    top: i32,
     width: u32,
     height: u32,
 }
@@ -2034,6 +2821,8 @@ struct EnumeratedWindow {
     pid: u32,
     title: String,
     class_name: String,
+    left: i32,
+    top: i32,
     width: u32,
     height: u32,
 }
@@ -2066,20 +2855,24 @@ fn enumerate_top_level_windows() -> Vec<EnumeratedWindow> {
         }
         let title = hwnd.GetWindowText().unwrap_or_default();
         let class_name = hwnd.GetClassName().unwrap_or_default();
-        let (width, height) = hwnd
+        let (left, top, width, height) = hwnd
             .GetWindowRect()
             .map(|rc| {
                 (
+                    rc.left,
+                    rc.top,
                     (rc.right - rc.left).max(0) as u32,
                     (rc.bottom - rc.top).max(0) as u32,
                 )
             })
-            .unwrap_or((0, 0));
+            .unwrap_or((0, 0, 0, 0));
         out.push(EnumeratedWindow {
             hwnd: hwnd.ptr() as isize,
             pid,
             title,
             class_name,
+            left,
+            top,
             width,
             height,
         });
@@ -2147,6 +2940,8 @@ fn collect_visible_window_candidates(
             pid,
             hwnd,
             title,
+            left: rect.get_left(),
+            top: rect.get_top(),
             width,
             height,
         });
@@ -2205,6 +3000,7 @@ fn find_launch_window(
 fn find_top_level_window(
     automation: &UIAutomation,
     pid_filter: Option<u32>,
+    hwnd_filter: Option<isize>,
     exe_filter: Option<&str>,
     title_contains: Option<&str>,
 ) -> Result<Option<FoundWindow>, StepError> {
@@ -2221,6 +3017,11 @@ fn find_top_level_window(
         {
             continue;
         }
+        if let Some(expected_hwnd) = hwnd_filter
+            && win.hwnd != expected_hwnd
+        {
+            continue;
+        }
         if let (Some(needle_exe), Some(map)) = (&exe_lower, &exe_map) {
             let matches_exe = map
                 .get(&win.pid)
@@ -2232,6 +3033,220 @@ fn find_top_level_window(
         return Ok(Some(win));
     }
     Ok(None)
+}
+
+fn poll_focus_window(worker: &MtaWorker, args: &FocusWindowArgs) -> Result<FoundWindow, StepError> {
+    let deadline = Instant::now() + Duration::from_millis(args.timeout_ms);
+    let target_hwnd = args.hwnd.and_then(|h| isize::try_from(h).ok());
+    loop {
+        let pid_filter = args.pid;
+        let exe_filter = args.executable.clone();
+        let title_filter = args.title_contains.clone();
+        let found = worker.exec(move |ctx| {
+            find_top_level_window(
+                &ctx.automation,
+                pid_filter,
+                target_hwnd,
+                exe_filter.as_deref(),
+                title_filter.as_deref(),
+            )
+        })??;
+        if let Some(win) = found {
+            return Ok(win);
+        }
+        if Instant::now() >= deadline {
+            return Err(StepError::Timeout(format!(
+                "timed out after {}ms waiting for desktop window matching focus criteria",
+                args.timeout_ms
+            )));
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn bring_windows_hwnd_to_front(worker: &MtaWorker, hwnd: isize, pid: u32) -> Result<(), StepError> {
+    let _ = winsafe::EnumWindows(|h| {
+        if h.ptr() as isize == hwnd {
+            let _ = h.BringWindowToTop();
+            let _ = h.SetForegroundWindow();
+            return false;
+        }
+        true
+    });
+    worker.exec(move |ctx| {
+        let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, None)?;
+        let _ = focus_window(&win_el);
+        Ok::<(), StepError>(())
+    })?
+}
+
+fn virtual_screen_bounds() -> (i32, i32, u32, u32) {
+    let vx = winsafe::GetSystemMetrics(co::SM::XVIRTUALSCREEN);
+    let vy = winsafe::GetSystemMetrics(co::SM::YVIRTUALSCREEN);
+    let vw = winsafe::GetSystemMetrics(co::SM::CXVIRTUALSCREEN);
+    let vh = winsafe::GetSystemMetrics(co::SM::CYVIRTUALSCREEN);
+    if vw > 0 && vh > 0 {
+        return (vx, vy, vw as u32, vh as u32);
+    }
+    let pw = winsafe::GetSystemMetrics(co::SM::CXSCREEN).max(1) as u32;
+    let ph = winsafe::GetSystemMetrics(co::SM::CYSCREEN).max(1) as u32;
+    (0, 0, pw, ph)
+}
+
+fn collect_active_tree(
+    automation: &UIAutomation,
+    screen_mode: bool,
+    hwnd: isize,
+    pid: u32,
+    exit_status: Option<String>,
+) -> Result<LiveTree, StepError> {
+    if screen_mode {
+        collect_screen_tree(automation, hwnd, pid)
+    } else {
+        let win_el = ensure_window_alive(automation, hwnd, pid, exit_status)?;
+        collect_live_tree(automation, &win_el, pid, hwnd)
+    }
+}
+
+fn collect_screen_tree(
+    automation: &UIAutomation,
+    preferred_hwnd: isize,
+    preferred_pid: u32,
+) -> Result<LiveTree, StepError> {
+    let (sx, sy, sw, sh) = virtual_screen_bounds();
+    let mut nodes = Vec::new();
+    let mut elements = Vec::new();
+    let mut seen_hwnds: HashSet<isize> = HashSet::new();
+    let mut truncated = false;
+
+    let root_el = automation
+        .get_root_element()
+        .map_err(|e| StepError::Environment(format!("UIA GetRootElement failed: {e}")))?;
+
+    nodes.push(NodeData {
+        index: 0,
+        parent: None,
+        depth: 0,
+        subtree_end: 1,
+        runtime_id: Vec::new(),
+        role: DesktopRole::Window,
+        name: "Desktop Screen".to_string(),
+        automation_id: None,
+        class_name: "DesktopScreen".to_string(),
+        value: None,
+        enabled: true,
+        offscreen: false,
+        is_password: false,
+        native_hwnd: 0,
+        screen_rect: (
+            sx,
+            sy,
+            sx.saturating_add(sw as i32),
+            sy.saturating_add(sh as i32),
+        ),
+        bounds: BoundsRect {
+            x: 0,
+            y: 0,
+            width: sw as i32,
+            height: sh as i32,
+        },
+    });
+    elements.push(root_el);
+
+    let active_target = if preferred_hwnd != 0 && preferred_pid != 0 {
+        ensure_window_alive(automation, preferred_hwnd, preferred_pid, None)
+            .ok()
+            .map(|el| (el, preferred_hwnd))
+    } else {
+        None
+    }
+    .or_else(|| {
+        let fg = HWND::GetForegroundWindow()?;
+        let raw = fg.ptr() as isize;
+        if raw == 0 {
+            return None;
+        }
+        automation
+            .element_from_handle(Handle::from(raw))
+            .ok()
+            .map(|el| (el, raw))
+    });
+
+    if let Some((win_el, target_hwnd)) = active_target
+        && let Ok(cache) = build_tree_cache_request(automation)
+        && let Ok(cached_win) = win_el.build_updated_cache(&cache)
+    {
+        seen_hwnds.insert(target_hwnd);
+        flatten_cached_element(
+            &cached_win,
+            Some(0),
+            1,
+            sx,
+            sy,
+            &mut nodes,
+            &mut elements,
+            &mut seen_hwnds,
+            &mut truncated,
+        );
+    }
+
+    for w in enumerate_top_level_windows() {
+        if seen_hwnds.contains(&w.hwnd)
+            || w.title.is_empty()
+            || w.width == 0
+            || w.height == 0
+            || nodes.len() >= MAX_COLLECTED_NODES
+        {
+            continue;
+        }
+        seen_hwnds.insert(w.hwnd);
+        let idx = nodes.len();
+        nodes.push(NodeData {
+            index: idx,
+            parent: Some(0),
+            depth: 1,
+            subtree_end: idx + 1,
+            runtime_id: Vec::new(),
+            role: DesktopRole::Window,
+            name: w.title,
+            automation_id: None,
+            class_name: w.class_name,
+            value: None,
+            enabled: true,
+            offscreen: false,
+            is_password: false,
+            native_hwnd: w.hwnd,
+            screen_rect: (
+                w.left,
+                w.top,
+                w.left.saturating_add(w.width as i32),
+                w.top.saturating_add(w.height as i32),
+            ),
+            bounds: BoundsRect {
+                x: w.left.saturating_sub(sx),
+                y: w.top.saturating_sub(sy),
+                width: w.width as i32,
+                height: w.height as i32,
+            },
+        });
+    }
+
+    if !nodes.is_empty() {
+        nodes[0].subtree_end = nodes.len();
+    }
+
+    Ok(LiveTree {
+        data: TreeData {
+            win_left: sx,
+            win_top: sy,
+            win_width: sw,
+            win_height: sh,
+            title: "Desktop Screen".to_string(),
+            nodes,
+            truncated,
+        },
+        elements,
+    })
 }
 
 fn ensure_window_alive(
@@ -2347,20 +3362,24 @@ fn enumerate_owned_visible_hwnds(owner_hwnd: isize, pid: u32) -> Vec<isize> {
         if !owned_by_other_visible_window {
             let title = hwnd.GetWindowText().unwrap_or_default();
             let class_name = hwnd.GetClassName().unwrap_or_default();
-            let (width, height) = hwnd
+            let (left, top, width, height) = hwnd
                 .GetWindowRect()
                 .map(|rc| {
                     (
+                        rc.left,
+                        rc.top,
                         (rc.right - rc.left).max(0) as u32,
                         (rc.bottom - rc.top).max(0) as u32,
                     )
                 })
-                .unwrap_or((0, 0));
+                .unwrap_or((0, 0, 0, 0));
             let summary = EnumeratedWindow {
                 hwnd: raw,
                 pid: win_pid,
                 title,
                 class_name,
+                left,
+                top,
                 width,
                 height,
             };
@@ -2874,6 +3893,51 @@ fn reverse_lookup_at(
     None
 }
 
+fn reverse_lookup_in_tree_rect(tree: &TreeData, sx: i32, sy: i32) -> Option<(Value, bool)> {
+    let hit_idx = tree
+        .nodes
+        .iter()
+        .skip(1)
+        .filter(|n| {
+            !n.offscreen
+                && n.screen_rect.0 <= sx
+                && sx < n.screen_rect.2
+                && n.screen_rect.1 <= sy
+                && sy < n.screen_rect.3
+        })
+        .max_by_key(|n| {
+            (
+                n.depth,
+                std::cmp::Reverse(
+                    (n.screen_rect.2 - n.screen_rect.0)
+                        .saturating_mul(n.screen_rect.3 - n.screen_rect.1),
+                ),
+            )
+        })?
+        .index;
+
+    let mut cur = Some(hit_idx);
+    for _ in 0..=2 {
+        let idx = cur?;
+        if idx == 0 {
+            break;
+        }
+        let node = &tree.nodes[idx];
+        if node.role.is_interactive() {
+            let (loc, fragile) = synthesize_locator(idx, &tree.nodes);
+            if !fragile {
+                return Some((loc, false));
+            }
+            return None;
+        }
+        if !matches!(node.role, DesktopRole::Text | DesktopRole::Image) {
+            return None;
+        }
+        cur = node.parent;
+    }
+    None
+}
+
 fn check_window_point_bounds(tree: &TreeData, point: &DesktopPoint) -> Result<(), StepError> {
     if let Some(expected) = point.window
         && (expected.width != tree.win_width || expected.height != tree.win_height)
@@ -2954,14 +4018,363 @@ fn is_point_within_primary_screen(cx: i32, cy: i32) -> bool {
     cx >= 0 && cy >= 0 && cx < screen_w && cy < screen_h
 }
 
-fn send_mouse_click(pt: Point, button: ClickButton) -> Result<(), String> {
-    let mouse = Mouse::new().move_time(0).interval(10);
-    match button {
-        ClickButton::Left => mouse.click(&pt),
-        ClickButton::Right => mouse.right_click(&pt),
-        ClickButton::Double => mouse.double_click(&pt),
+fn map_windows_modifier_vk(modifier: DesktopModifier) -> co::VK {
+    match modifier {
+        DesktopModifier::Ctrl => co::VK::CONTROL,
+        DesktopModifier::Shift => co::VK::SHIFT,
+        DesktopModifier::Alt => co::VK::MENU,
+        DesktopModifier::Meta => co::VK::LWIN,
     }
-    .map_err(|err| err.to_string())
+}
+
+fn send_winsafe_inputs(inputs: &[HwKbMouse]) -> Result<(), String> {
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    let sent = winsafe::SendInput(inputs).map_err(|err| err.to_string())?;
+    if sent as usize != inputs.len() {
+        return Err(format!(
+            "SendInput dispatched {sent}/{} input events",
+            inputs.len()
+        ));
+    }
+    Ok(())
+}
+
+struct ModifierHoldGuard {
+    vks: Vec<co::VK>,
+}
+
+impl ModifierHoldGuard {
+    fn acquire(modifiers: &[DesktopModifier]) -> Result<Self, String> {
+        let mut guard = Self {
+            vks: Vec::with_capacity(modifiers.len()),
+        };
+        for &m in modifiers {
+            let vk = map_windows_modifier_vk(m);
+            send_winsafe_inputs(&[HwKbMouse::Kb(KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: co::KEYEVENTF::NoValue,
+                time: 0,
+                dwExtraInfo: 0,
+            })])?;
+            guard.vks.push(vk);
+        }
+        Ok(guard)
+    }
+
+    fn release(mut self) -> Result<(), String> {
+        let mut last_err = None;
+        while let Some(vk) = self.vks.pop() {
+            if let Err(err) = send_winsafe_inputs(&[HwKbMouse::Kb(KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: co::KEYEVENTF::KEYUP,
+                time: 0,
+                dwExtraInfo: 0,
+            })]) {
+                last_err = Some(err);
+            }
+        }
+        match last_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for ModifierHoldGuard {
+    fn drop(&mut self) {
+        while let Some(vk) = self.vks.pop() {
+            let _ = send_winsafe_inputs(&[HwKbMouse::Kb(KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: co::KEYEVENTF::KEYUP,
+                time: 0,
+                dwExtraInfo: 0,
+            })]);
+        }
+    }
+}
+
+struct MouseButtonHoldGuard {
+    up_flag: Option<co::MOUSEEVENTF>,
+}
+
+impl MouseButtonHoldGuard {
+    fn press(down_flag: co::MOUSEEVENTF, up_flag: co::MOUSEEVENTF) -> Result<Self, String> {
+        send_winsafe_inputs(&[HwKbMouse::Mouse(MOUSEINPUT {
+            dx: 0,
+            dy: 0,
+            mouseData: 0,
+            dwFlags: down_flag,
+            time: 0,
+            dwExtraInfo: 0,
+        })])?;
+        Ok(Self {
+            up_flag: Some(up_flag),
+        })
+    }
+
+    fn release(mut self) -> Result<(), String> {
+        if let Some(flag) = self.up_flag.take() {
+            send_winsafe_inputs(&[HwKbMouse::Mouse(MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: flag,
+                time: 0,
+                dwExtraInfo: 0,
+            })])?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MouseButtonHoldGuard {
+    fn drop(&mut self) {
+        if let Some(flag) = self.up_flag.take() {
+            let _ = send_winsafe_inputs(&[HwKbMouse::Mouse(MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: flag,
+                time: 0,
+                dwExtraInfo: 0,
+            })]);
+        }
+    }
+}
+
+fn normalize_virtual_coord_in_bounds(
+    x: i32,
+    y: i32,
+    vx: i32,
+    vy: i32,
+    vw: u32,
+    vh: u32,
+) -> (i32, i32) {
+    let max_x = f64::from(vw.saturating_sub(1).max(1));
+    let max_y = f64::from(vh.saturating_sub(1).max(1));
+    let dx = ((f64::from(x - vx) * 65535.0) / max_x)
+        .round()
+        .clamp(0.0, 65535.0) as i32;
+    let dy = ((f64::from(y - vy) * 65535.0) / max_y)
+        .round()
+        .clamp(0.0, 65535.0) as i32;
+    (dx, dy)
+}
+
+fn normalized_virtual_desktop_coords(pt: Point) -> (i32, i32) {
+    let (vx, vy, vw, vh) = virtual_screen_bounds();
+    normalize_virtual_coord_in_bounds(pt.get_x(), pt.get_y(), vx, vy, vw, vh)
+}
+
+fn send_mouse_move(pt: Point) -> Result<(), String> {
+    let (dx, dy) = normalized_virtual_desktop_coords(pt);
+    send_winsafe_inputs(&[HwKbMouse::Mouse(MOUSEINPUT {
+        dx,
+        dy,
+        mouseData: 0,
+        dwFlags: co::MOUSEEVENTF::MOVE | co::MOUSEEVENTF::ABSOLUTE | co::MOUSEEVENTF::VIRTUALDESK,
+        time: 0,
+        dwExtraInfo: 0,
+    })])
+}
+
+fn send_mouse_click(
+    pt: Point,
+    button: ClickButton,
+    modifiers: &[DesktopModifier],
+) -> Result<(), String> {
+    send_mouse_move(pt)?;
+    let mod_guard = ModifierHoldGuard::acquire(modifiers)?;
+
+    let (down, up, count) = match button {
+        ClickButton::Left => (co::MOUSEEVENTF::LEFTDOWN, co::MOUSEEVENTF::LEFTUP, 1usize),
+        ClickButton::Right => (co::MOUSEEVENTF::RIGHTDOWN, co::MOUSEEVENTF::RIGHTUP, 1usize),
+        ClickButton::Double => (co::MOUSEEVENTF::LEFTDOWN, co::MOUSEEVENTF::LEFTUP, 2usize),
+        ClickButton::Triple => (co::MOUSEEVENTF::LEFTDOWN, co::MOUSEEVENTF::LEFTUP, 3usize),
+    };
+
+    for idx in 0..count {
+        if idx > 0 {
+            thread::sleep(Duration::from_millis(30));
+        }
+        send_winsafe_inputs(&[
+            HwKbMouse::Mouse(MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: down,
+                time: 0,
+                dwExtraInfo: 0,
+            }),
+            HwKbMouse::Mouse(MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: up,
+                time: 0,
+                dwExtraInfo: 0,
+            }),
+        ])?;
+    }
+
+    mod_guard.release()
+}
+
+fn send_mouse_scroll(pt: Point, delta_x: f64, delta_y: f64) -> Result<(), String> {
+    send_mouse_move(pt)?;
+    let v_notches = super::scroll_delta_to_notches(delta_y);
+    let h_notches = super::scroll_delta_to_notches(delta_x);
+
+    // Win32 WM_MOUSEWHEEL: +120 scrolls UP, -120 scrolls DOWN (opposite of delta_y).
+    if v_notches != 0 {
+        let step_data = if v_notches > 0 { -120i32 } else { 120i32 } as u32;
+        let events: Vec<HwKbMouse> = (0..v_notches.unsigned_abs())
+            .map(|_| {
+                HwKbMouse::Mouse(MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: step_data,
+                    dwFlags: co::MOUSEEVENTF::WHEEL,
+                    time: 0,
+                    dwExtraInfo: 0,
+                })
+            })
+            .collect();
+        send_winsafe_inputs(&events)?;
+    }
+
+    // Win32 WM_MOUSEHWHEEL: +120 scrolls RIGHT, -120 scrolls LEFT (same sign as delta_x).
+    if h_notches != 0 {
+        let step_data = if h_notches > 0 { 120i32 } else { -120i32 } as u32;
+        let events: Vec<HwKbMouse> = (0..h_notches.unsigned_abs())
+            .map(|_| {
+                HwKbMouse::Mouse(MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: step_data,
+                    dwFlags: co::MOUSEEVENTF::HWHEEL,
+                    time: 0,
+                    dwExtraInfo: 0,
+                })
+            })
+            .collect();
+        send_winsafe_inputs(&events)?;
+    }
+    Ok(())
+}
+
+fn send_mouse_drag(
+    from: Point,
+    to: Point,
+    button: DragButton,
+    steps: u32,
+    duration_ms: u64,
+) -> Result<(), String> {
+    let (down, up) = match button {
+        DragButton::Left => (co::MOUSEEVENTF::LEFTDOWN, co::MOUSEEVENTF::LEFTUP),
+        DragButton::Right => (co::MOUSEEVENTF::RIGHTDOWN, co::MOUSEEVENTF::RIGHTUP),
+        DragButton::Middle => (co::MOUSEEVENTF::MIDDLEDOWN, co::MOUSEEVENTF::MIDDLEUP),
+    };
+    send_mouse_move(from)?;
+    let btn_guard = MouseButtonHoldGuard::press(down, up)?;
+    let delay = super::drag_step_delay(duration_ms, steps);
+    for (x, y) in super::interpolate_drag_points(
+        (from.get_x(), from.get_y()),
+        (to.get_x(), to.get_y()),
+        steps,
+    ) {
+        if !delay.is_zero() {
+            thread::sleep(delay);
+        }
+        send_mouse_move(Point::new(x, y))?;
+    }
+    btn_guard.release()
+}
+
+fn open_windows_clipboard(
+    deadline: Instant,
+) -> Result<winsafe::guard::CloseClipboardGuard, StepError> {
+    loop {
+        match HWND::NULL.OpenClipboard() {
+            Ok(guard) => return Ok(guard),
+            Err(err) => {
+                if Instant::now() >= deadline {
+                    return Err(StepError::Timeout(format!(
+                        "timed out opening Windows clipboard: {err}"
+                    )));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+fn decode_utf16_le_nul_terminated(raw: &[u8]) -> String {
+    let mut units = Vec::with_capacity(raw.len() / 2);
+    for chunk in raw.as_chunks::<2>().0 {
+        let unit = u16::from_le_bytes(*chunk);
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+    }
+    String::from_utf16_lossy(&units)
+}
+
+fn capture_display_png(
+    tree: Option<&TreeData>,
+    mask_inputs: bool,
+) -> Result<(Vec<u8>, u32, u32, usize), StepError> {
+    let mut rgb = win_screenshot::capture::capture_display().map_err(|err| {
+        StepError::Environment(format!(
+            "failed to capture full Windows desktop screen ({err:?}): ensure `da` runs on an unlocked active interactive desktop"
+        ))
+    })?;
+    let width = rgb.width;
+    let height = rgb.height;
+    let expected_len = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if rgb.pixels.len() < expected_len {
+        return Err(StepError::Environment(
+            "desktop screen capture returned incomplete RGBA buffer".to_string(),
+        ));
+    }
+    for px in rgb.pixels[..expected_len].as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+
+    let mut masked_count = 0usize;
+    if mask_inputs && let Some(tree) = tree {
+        for node in &tree.nodes {
+            if !should_mask_node(node) {
+                continue;
+            }
+            if mask_rgba_rect(&mut rgb.pixels[..expected_len], width, height, node.bounds) {
+                masked_count += 1;
+            }
+        }
+    }
+
+    let mut png_bytes = Vec::new();
+    {
+        let writer = BufWriter::new(&mut png_bytes);
+        let mut encoder = png::Encoder::new(writer, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut png_writer = encoder
+            .write_header()
+            .map_err(|err| StepError::Execution(format!("PNG header error: {err}")))?;
+        png_writer
+            .write_image_data(&rgb.pixels[..expected_len])
+            .map_err(|err| StepError::Execution(format!("PNG encode error: {err}")))?;
+    }
+    Ok((png_bytes, width, height, masked_count))
 }
 
 fn format_desktop_input_error(action: &str, raw_err: &str) -> String {
@@ -3953,6 +5366,7 @@ fn click_button_name(button: ClickButton) -> &'static str {
         ClickButton::Left => "left",
         ClickButton::Right => "right",
         ClickButton::Double => "double",
+        ClickButton::Triple => "triple",
     }
 }
 
@@ -4492,6 +5906,8 @@ mod tests {
             pid,
             hwnd,
             title: title.to_string(),
+            left: 0,
+            top: 0,
             width: 640,
             height: 480,
         };
@@ -4558,6 +5974,8 @@ mod tests {
             pid: 100,
             title: title.to_string(),
             class_name: class_name.to_string(),
+            left: 0,
+            top: 0,
             width,
             height,
         };
@@ -4664,5 +6082,55 @@ mod tests {
 
         // Full-painted buffer returns None.
         assert_eq!(detect_unpainted_l_border(&pixels, w, h, 96, 120), None);
+    }
+
+    #[test]
+    fn windows_virtual_coord_utf16_clipboard_and_input_helpers_are_exact() {
+        // Primary monitor (0, 0) 1920x1080 corners & midpoint.
+        assert_eq!(
+            normalize_virtual_coord_in_bounds(0, 0, 0, 0, 1920, 1080),
+            (0, 0)
+        );
+        assert_eq!(
+            normalize_virtual_coord_in_bounds(1919, 1079, 0, 0, 1920, 1080),
+            (65535, 65535)
+        );
+        // Multi-monitor negative origin (-1920, 0) spanning 3840x1080.
+        assert_eq!(
+            normalize_virtual_coord_in_bounds(-1920, 0, -1920, 0, 3840, 1080),
+            (0, 0)
+        );
+        assert_eq!(
+            normalize_virtual_coord_in_bounds(1919, 1079, -1920, 0, 3840, 1080),
+            (65535, 65535)
+        );
+        // Out-of-bounds values clamp safely within 0..=65535.
+        assert_eq!(
+            normalize_virtual_coord_in_bounds(-5000, 99999, 0, 0, 1920, 1080),
+            (0, 65535)
+        );
+
+        // UTF-16LE clipboard decoding handles ASCII, CJK, NUL termination, and odd trailing bytes.
+        let mut raw = Vec::new();
+        for u in "Hello 世界!".encode_utf16() {
+            raw.extend_from_slice(&u.to_le_bytes());
+        }
+        raw.extend_from_slice(&0u16.to_le_bytes());
+        raw.extend_from_slice(&u16::from(b'X').to_le_bytes());
+        raw.push(0xAA); // odd trailing byte ignored cleanly
+        assert_eq!(decode_utf16_le_nul_terminated(&raw), "Hello 世界!");
+        assert_eq!(decode_utf16_le_nul_terminated(&[]), "");
+
+        // Modifier VK mapping covers every DesktopModifier variant.
+        assert_eq!(
+            map_windows_modifier_vk(DesktopModifier::Ctrl),
+            co::VK::CONTROL
+        );
+        assert_eq!(
+            map_windows_modifier_vk(DesktopModifier::Shift),
+            co::VK::SHIFT
+        );
+        assert_eq!(map_windows_modifier_vk(DesktopModifier::Alt), co::VK::MENU);
+        assert_eq!(map_windows_modifier_vk(DesktopModifier::Meta), co::VK::LWIN);
     }
 }
