@@ -379,7 +379,8 @@ fn step_definition(name: &str) -> do_anything::core::registry::StepRef<'static> 
     feature = "fs",
     feature = "http",
     feature = "proc",
-    feature = "redis"
+    feature = "redis",
+    feature = "shell"
 ))]
 fn built_in_registry() -> do_anything::core::registry::Registry {
     let mut registry = do_anything::core::registry::Registry::new();
@@ -401,7 +402,8 @@ fn built_in_registry() -> do_anything::core::registry::Registry {
     feature = "desktop",
     feature = "http",
     feature = "proc",
-    feature = "redis"
+    feature = "redis",
+    feature = "shell"
 ))]
 fn valid_arguments(step: &str) -> Value {
     match step {
@@ -449,6 +451,8 @@ fn valid_arguments(step: &str) -> Value {
         "proc.wait_output" => json!({"pattern": "ok"}),
         "proc.stop" => json!({}),
         "redis.command" => json!({"url": "redis://127.0.0.1:6379/0", "command": "PING"}),
+        "shell.exec" => json!({"command": "echo ok"}),
+        "shell.reset" => json!({}),
         "ai.judge" => json!({"rubric": "Page shows confirmation banner"}),
         "ai.extract" => json!({"query": "Extract the order total"}),
         other => panic!("add the valid arguments of `{other}` to this test"),
@@ -467,7 +471,8 @@ fn valid_arguments(step: &str) -> Value {
     feature = "desktop",
     feature = "http",
     feature = "proc",
-    feature = "redis"
+    feature = "redis",
+    feature = "shell"
 ))]
 fn declared_bounds(schema: &Value) -> Vec<(&'static str, Value)> {
     ["minimum", "minLength", "pattern"]
@@ -486,7 +491,8 @@ fn declared_bounds(schema: &Value) -> Vec<(&'static str, Value)> {
     feature = "desktop",
     feature = "http",
     feature = "proc",
-    feature = "redis"
+    feature = "redis",
+    feature = "shell"
 ))]
 fn bound_values(keyword: &str, bound: &Value) -> (Value, Option<Value>) {
     match keyword {
@@ -531,7 +537,8 @@ fn bound_values(keyword: &str, bound: &Value) -> (Value, Option<Value>) {
     feature = "desktop",
     feature = "http",
     feature = "proc",
-    feature = "redis"
+    feature = "redis",
+    feature = "shell"
 ))]
 #[test]
 fn every_declared_argument_bound_is_enforced_by_validate() {
@@ -596,7 +603,8 @@ fn every_declared_argument_bound_is_enforced_by_validate() {
         + usize::from(cfg!(feature = "desktop"))
         + usize::from(cfg!(feature = "http"))
         + usize::from(cfg!(feature = "proc"))
-        + usize::from(cfg!(feature = "redis"));
+        + usize::from(cfg!(feature = "redis"))
+        + usize::from(cfg!(feature = "shell"));
     assert!(
         checked >= drivers,
         "expected at least one bounded argument per built-in driver, checked {checked}"
@@ -1136,7 +1144,8 @@ fn the_schema_embeds_each_registered_step_with_its_description() {
     feature = "desktop",
     feature = "http",
     feature = "proc",
-    feature = "redis"
+    feature = "redis",
+    feature = "shell"
 )))]
 #[test]
 fn the_schema_is_valid_when_no_step_is_registered() {

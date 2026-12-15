@@ -25,6 +25,8 @@ pub mod log;
 pub mod proc;
 #[cfg(feature = "redis")]
 pub mod redis;
+#[cfg(feature = "shell")]
+pub mod shell;
 #[cfg(any(feature = "browser", feature = "android", feature = "desktop"))]
 pub mod vision;
 
@@ -62,6 +64,10 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
     {
         redis::register(registry)?;
     }
+    #[cfg(feature = "shell")]
+    {
+        shell::register(registry)?;
+    }
     #[cfg(feature = "ai")]
     {
         crate::run_ai::register_schema_steps(registry)?;
@@ -75,7 +81,8 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
         feature = "desktop",
         feature = "http",
         feature = "proc",
-        feature = "redis"
+        feature = "redis",
+        feature = "shell"
     )))]
     {
         let _ = registry;
