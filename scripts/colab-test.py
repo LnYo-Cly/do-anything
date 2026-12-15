@@ -187,7 +187,7 @@ def preset_commands(preset: str, custom_cmd: str | None = None, with_browser: bo
                     "c = DaMcpClient.from_subprocess(da_bin, sessions_dir=td, model_hook=sys.executable, default_timeout_s=30.0); "
                     "init = c.initialize(); tools = c.list_tools(); sid = c.session_start(); "
                     "c.step(sid, 'shell.exec', {'command': 'cd /tmp && export DA_SMOKE=ok'}); "
-                    "sh2 = c.step(sid, 'shell.exec', {'command': 'pwd && echo $DA_SMOKE'}); "
+                    "sh2 = c.step(sid, 'shell.exec', {'command': 'pwd && printenv DA_SMOKE'}); "
                     "att = c.step(sid, 'desktop.attach', {'screen': True, 'mask_inputs': False}); "
                     "shot_path = os.path.join(td, 'screen.png'); "
                     "c.step(sid, 'desktop.screenshot', {'path': shot_path, 'mask_inputs': False}); "
