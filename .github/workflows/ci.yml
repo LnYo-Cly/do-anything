@@ -236,7 +236,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Test against PostgreSQL, MySQL and Redis
-        run: cargo test --features mysql,redis --test it_drivers -- db:: redis::
+        run: "cargo test --features mysql,redis --test it_drivers -- db:: redis::"
 
   action_self_test:
     name: Action self-test (${{ matrix.os }})
