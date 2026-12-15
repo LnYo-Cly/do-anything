@@ -63,6 +63,11 @@ pub fn maybe_run_internal_uia_invoke() -> Option<u8> {
 const DEFAULT_LAUNCH_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_ATTACH_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_STEP_TIMEOUT_MS: u64 = 5_000;
+const DEFAULT_DRAG_STEPS: u32 = 10;
+const MAX_DRAG_STEPS: u32 = 200;
+const DEFAULT_DRAG_DURATION_MS: u64 = 200;
+const MAX_DRAG_DURATION_MS: u64 = 30_000;
+const DEFAULT_LIST_WINDOWS_LIMIT: usize = 50;
 const VISUAL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 fn default_launch_timeout_ms() -> u64 {
@@ -75,6 +80,18 @@ fn default_attach_timeout_ms() -> u64 {
 
 fn default_step_timeout_ms() -> u64 {
     DEFAULT_STEP_TIMEOUT_MS
+}
+
+fn default_drag_steps() -> u32 {
+    DEFAULT_DRAG_STEPS
+}
+
+fn default_drag_duration_ms() -> u64 {
+    DEFAULT_DRAG_DURATION_MS
+}
+
+fn default_list_windows_limit() -> usize {
+    DEFAULT_LIST_WINDOWS_LIMIT
 }
 
 fn default_true() -> bool {
@@ -423,7 +440,7 @@ pub struct LaunchArgs {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AttachArgs {
-    /// Exact Windows process id to attach to.
+    /// Exact process id to attach to.
     #[schemars(extend("minimum" = 1))]
     #[serde(default)]
     pub pid: Option<u32>,
@@ -435,6 +452,12 @@ pub struct AttachArgs {
     #[schemars(extend("minLength" = 1))]
     #[serde(default)]
     pub title_contains: Option<String>,
+    /// Attach to the full desktop root screen instead of binding to a single window PID. Defaults to false.
+    #[serde(default)]
+    pub screen: bool,
+    /// Whether viewport captures mask `Edit` and `IsPassword` inputs. Defaults to true.
+    #[serde(default = "default_true")]
+    pub mask_inputs: bool,
     /// How long to wait for a matching window in milliseconds. Defaults to 10000.
     #[schemars(extend("minimum" = 1))]
     #[serde(default = "default_attach_timeout_ms")]
@@ -453,6 +476,87 @@ pub enum ClickButton {
     Right,
     /// Left-button double click.
     Double,
+    /// Left-button triple click (for example selecting a paragraph or line).
+    Triple,
+}
+
+/// Keyboard modifier held while clicking a desktop target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DesktopModifier {
+    /// Control key (`ctrl`).
+    Ctrl,
+    /// Shift key (`shift`).
+    Shift,
+    /// Alt / Option key (`alt`).
+    Alt,
+    /// Meta / Win / Command / Super key (`meta`).
+    Meta,
+}
+
+impl DesktopModifier {
+    /// Parses a modifier name case-insensitively.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => Ok(Self::Ctrl),
+            "shift" => Ok(Self::Shift),
+            "alt" | "option" | "opt" => Ok(Self::Alt),
+            "meta" | "win" | "windows" | "cmd" | "command" | "super" => Ok(Self::Meta),
+            _ => Err(format!(
+                "invalid arguments: unknown click modifier `{raw}`; expected `ctrl`, `shift`, `alt`, or `meta`"
+            )),
+        }
+    }
+
+    /// Canonical lowercase modifier name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ctrl => "ctrl",
+            Self::Shift => "shift",
+            Self::Alt => "alt",
+            Self::Meta => "meta",
+        }
+    }
+
+    /// Validates and deduplicates a list of modifier names.
+    pub fn parse_list(raw: &[String]) -> Result<Vec<Self>, String> {
+        let mut parsed = Vec::with_capacity(raw.len());
+        let mut seen = HashSet::with_capacity(raw.len());
+        for token in raw {
+            let m = Self::parse(token)?;
+            if !seen.insert(m) {
+                return Err(format!(
+                    "invalid arguments: duplicate modifier `{token}` in `modifiers`"
+                ));
+            }
+            parsed.push(m);
+        }
+        Ok(parsed)
+    }
+}
+
+/// Mouse button held during `desktop.drag`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[schemars(inline)]
+pub enum DragButton {
+    /// Left mouse button (default).
+    #[default]
+    Left,
+    /// Right mouse button.
+    Right,
+    /// Middle mouse button.
+    Middle,
+}
+
+impl DragButton {
+    /// Canonical lowercase drag button name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Middle => "middle",
+        }
+    }
 }
 
 /// Arguments of `desktop.click`.
@@ -488,9 +592,254 @@ struct ClickArgs {
     ocr: Option<OcrLocator>,
     #[serde(default)]
     button: ClickButton,
+    /// Optional modifier keys held during the click (`ctrl`, `shift`, `alt`, `meta`).
+    #[schemars(extend(
+        "items" = {
+            "type": "string",
+            "enum": ["ctrl", "control", "shift", "alt", "option", "meta", "cmd", "command", "super", "win"]
+        }
+    ))]
+    #[serde(default)]
+    modifiers: Vec<String>,
     #[schemars(extend("minimum" = 1))]
     #[serde(default = "default_step_timeout_ms")]
     timeout_ms: u64,
+}
+
+/// Arguments of `desktop.scroll`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ScrollArgs {
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    automation_id: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    name: Option<String>,
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    text: Option<String>,
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    class_name: Option<String>,
+    #[serde(default)]
+    within: Option<WithinArgs>,
+    #[schemars(extend("minimum" = 0))]
+    #[serde(default)]
+    nth: Option<usize>,
+    #[serde(default)]
+    at: Option<DesktopPoint>,
+    /// Local PNG image template anchor locator.
+    #[serde(default)]
+    image: Option<ImageLocator>,
+    /// Local zero-token OCR text locator.
+    #[serde(default)]
+    ocr: Option<OcrLocator>,
+    /// Horizontal scroll delta in pixels (~120 px per wheel notch; positive scrolls right, negative scrolls left).
+    #[serde(default)]
+    delta_x: Option<f64>,
+    /// Vertical scroll delta in pixels (~120 px per wheel notch; positive scrolls down, negative scrolls up).
+    #[serde(default)]
+    delta_y: Option<f64>,
+    #[schemars(extend("minimum" = 1))]
+    #[serde(default = "default_step_timeout_ms")]
+    timeout_ms: u64,
+}
+
+/// Arguments of `desktop.hover`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct HoverArgs {
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    automation_id: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    name: Option<String>,
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    text: Option<String>,
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    class_name: Option<String>,
+    #[serde(default)]
+    within: Option<WithinArgs>,
+    #[schemars(extend("minimum" = 0))]
+    #[serde(default)]
+    nth: Option<usize>,
+    #[serde(default)]
+    at: Option<DesktopPoint>,
+    /// Local PNG image template anchor locator.
+    #[serde(default)]
+    image: Option<ImageLocator>,
+    /// Local zero-token OCR text locator.
+    #[serde(default)]
+    ocr: Option<OcrLocator>,
+    #[schemars(extend("minimum" = 1))]
+    #[serde(default = "default_step_timeout_ms")]
+    timeout_ms: u64,
+}
+
+/// One endpoint (`from` or `to`) of `desktop.drag`.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+pub struct DragEndpointArgs {
+    /// Direct window/screen-relative X coordinate (paired with `y`).
+    #[schemars(extend("minimum" = 0))]
+    #[serde(default)]
+    pub x: Option<i32>,
+    /// Direct window/screen-relative Y coordinate (paired with `x`).
+    #[schemars(extend("minimum" = 0))]
+    #[serde(default)]
+    pub y: Option<i32>,
+    /// Optional recorded target window size paired with direct `x`/`y`.
+    #[serde(default)]
+    pub window: Option<WindowSize>,
+    /// Explicit coordinate target (`{ x, y, window? }`), matching `browser.drag`.
+    #[serde(default)]
+    pub at: Option<DesktopPoint>,
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    pub automation_id: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    pub name: Option<String>,
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    pub text: Option<String>,
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    pub class_name: Option<String>,
+    #[serde(default)]
+    pub within: Option<WithinArgs>,
+    #[schemars(extend("minimum" = 0))]
+    #[serde(default)]
+    pub nth: Option<usize>,
+    /// Local PNG image template anchor locator.
+    #[serde(default)]
+    pub image: Option<ImageLocator>,
+    /// Local zero-token OCR text locator.
+    #[serde(default)]
+    pub ocr: Option<OcrLocator>,
+    /// Interactive session element reference, only allowed inside `da session`.
+    #[serde(rename = "ref", default)]
+    #[schemars(skip)]
+    pub ref_id: Option<String>,
+}
+
+/// Arguments of `desktop.drag`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DragArgs {
+    /// Start endpoint: `{ x, y }`, `{ at }`, accessibility locator, `image`, or `ocr`.
+    from: DragEndpointArgs,
+    /// Destination endpoint: `{ x, y }`, `{ at }`, accessibility locator, `image`, or `ocr`.
+    to: DragEndpointArgs,
+    /// Mouse button held during the drag. Defaults to `left`.
+    #[serde(default)]
+    button: DragButton,
+    /// Number of interpolated motion steps between `from` and `to`. Defaults to 10.
+    #[schemars(extend("minimum" = 1, "maximum" = 200))]
+    #[serde(default = "default_drag_steps")]
+    steps: u32,
+    /// Total drag motion duration in milliseconds. Defaults to 200.
+    #[schemars(extend("minimum" = 0, "maximum" = 30000))]
+    #[serde(default = "default_drag_duration_ms")]
+    duration_ms: u64,
+    #[schemars(extend("minimum" = 1))]
+    #[serde(default = "default_step_timeout_ms")]
+    timeout_ms: u64,
+}
+
+/// Resolved drag endpoint passed from platform-neutral validation into backends.
+#[derive(Debug, Clone)]
+pub enum ResolvedDragEndpoint {
+    /// Explicit window/screen-relative point.
+    Point(DesktopPoint),
+    /// Accessibility tree locator.
+    Locator(Box<DesktopLocator>),
+    /// Interactive snapshot ref.
+    Ref(String),
+}
+
+/// Resolved drag endpoint coordinates (screen-space, window/screen-relative, and viewport size).
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ResolvedDragPoint {
+    pub(super) screen: (i32, i32),
+    pub(super) rel: (i32, i32),
+    pub(super) win_width: u32,
+    pub(super) win_height: u32,
+}
+
+/// Arguments of `desktop.set_clipboard`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SetClipboardArgs {
+    /// Plain text to write into the host OS clipboard (supports `${env:NAME}` secrets).
+    text: String,
+    #[schemars(extend("minimum" = 1))]
+    #[serde(default = "default_step_timeout_ms")]
+    timeout_ms: u64,
+}
+
+/// Arguments of `desktop.read_clipboard`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReadClipboardArgs {
+    #[schemars(extend("minimum" = 1))]
+    #[serde(default = "default_step_timeout_ms")]
+    timeout_ms: u64,
+}
+
+/// Arguments of `desktop.list_windows`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListWindowsArgs {
+    /// Optional case-insensitive substring matched against top-level window titles.
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    pub title_contains: Option<String>,
+    /// Optional case-insensitive process executable filename.
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    pub executable: Option<String>,
+    /// Maximum number of windows to return. Defaults to 50.
+    #[schemars(extend("minimum" = 1))]
+    #[serde(default = "default_list_windows_limit")]
+    pub limit: usize,
+}
+
+/// Arguments of `desktop.focus_window`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FocusWindowArgs {
+    /// Exact process id of the window to focus.
+    #[schemars(extend("minimum" = 1))]
+    #[serde(default)]
+    pub pid: Option<u32>,
+    /// Native window handle (Win32 HWND, X11 Window ID, or macOS CGWindowNumber).
+    #[schemars(extend("minimum" = 1))]
+    #[serde(default)]
+    pub hwnd: Option<i64>,
+    /// Case-insensitive substring matched against top-level window titles.
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    pub title_contains: Option<String>,
+    /// Case-insensitive process executable filename.
+    #[schemars(extend("minLength" = 1))]
+    #[serde(default)]
+    pub executable: Option<String>,
+    #[schemars(extend("minimum" = 1))]
+    #[serde(default = "default_step_timeout_ms")]
+    pub timeout_ms: u64,
 }
 
 /// Arguments of `desktop.type`.
@@ -652,6 +1001,30 @@ struct RefClickArgs {
     ref_id: String,
     #[serde(default)]
     button: ClickButton,
+    #[serde(default)]
+    modifiers: Vec<String>,
+    #[serde(default = "default_step_timeout_ms")]
+    timeout_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefScrollArgs {
+    #[serde(rename = "ref")]
+    ref_id: String,
+    #[serde(default)]
+    delta_x: Option<f64>,
+    #[serde(default)]
+    delta_y: Option<f64>,
+    #[serde(default = "default_step_timeout_ms")]
+    timeout_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefHoverArgs {
+    #[serde(rename = "ref")]
+    ref_id: String,
     #[serde(default = "default_step_timeout_ms")]
     timeout_ms: u64,
 }
@@ -693,6 +1066,7 @@ struct RefReadArgs {
 pub struct DesktopSession {
     backend: Option<backend::DesktopBackend>,
     override_target_bounds: Option<Value>,
+    mask_inputs: bool,
 }
 
 impl DesktopSession {
@@ -700,14 +1074,46 @@ impl DesktopSession {
         Self {
             backend: None,
             override_target_bounds: None,
+            mask_inputs: true,
         }
     }
 
     fn from_backend(inner: backend::DesktopBackend) -> Self {
+        let mask_inputs = inner.mask_inputs();
         Self {
             backend: Some(inner),
             override_target_bounds: None,
+            mask_inputs,
         }
+    }
+
+    /// Returns whether viewport captures on this session mask `Edit` and `IsPassword` rectangles.
+    ///
+    /// Defaults to `true`.
+    pub fn mask_inputs(&self) -> bool {
+        self.mask_inputs
+    }
+
+    /// Sets whether viewport captures mask `Edit` and `IsPassword` rectangles.
+    ///
+    /// Callers in isolated sandboxes may explicitly opt into `false`; failure
+    /// evidence captures always remain masked.
+    pub fn set_mask_inputs(&mut self, mask_inputs: bool) {
+        self.mask_inputs = mask_inputs;
+        if let Some(inner) = self.backend.as_mut() {
+            inner.set_mask_inputs(mask_inputs);
+        }
+    }
+
+    /// Captures the active desktop surface with explicit input-masking control.
+    pub fn viewport_capture(
+        &mut self,
+        mask_inputs: bool,
+    ) -> Result<Option<MaskedViewportCapture>, String> {
+        let inner = self.backend.as_mut().ok_or_else(|| {
+            "no active desktop window; run `desktop.launch` or `desktop.attach` first".to_string()
+        })?;
+        inner.viewport_capture(mask_inputs)
     }
 
     fn active_mut(&mut self) -> Result<&mut backend::DesktopBackend, StepError> {
@@ -802,11 +1208,12 @@ impl Session for DesktopSession {
     }
 
     fn masked_viewport_capture(&mut self) -> Result<Option<MaskedViewportCapture>, String> {
+        let mask_inputs = self.mask_inputs;
         let inner = self.backend.as_mut().ok_or_else(|| {
             "no active desktop window; run `desktop.launch` or `desktop.attach` before `locate`"
                 .to_string()
         })?;
-        inner.masked_viewport_capture()
+        inner.viewport_capture(mask_inputs)
     }
 
     fn synthesize_ref(&mut self, ref_id: &str) -> Result<Option<SynthesizedTarget>, String> {
@@ -884,7 +1291,7 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
         },
         StepDefinition {
             name: "desktop.attach",
-            description: "Attach to an already-running desktop window (marks session local_only).",
+            description: "Attach to an already-running desktop window or full root screen (`screen: true`).",
             args_schema: schema_value::<AttachArgs>()?,
             validate: validate_attach,
             check_retry: disallow_retry,
@@ -893,12 +1300,39 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
         },
         StepDefinition {
             name: "desktop.click",
-            description: "Click a desktop control by accessibility locator, session ref, image template, OCR text, or window coordinates.",
+            description: "Click a desktop control by accessibility locator, session ref, image template, OCR text, or coordinates.",
             args_schema: schema_value::<ClickArgs>()?,
             validate: validate_click,
             check_retry: disallow_retry,
             lint_warnings: coordinate_lint_warnings,
             run: run_click,
+        },
+        StepDefinition {
+            name: "desktop.scroll",
+            description: "Scroll at the active window/screen center, a matched desktop control, visual target, or explicit coordinates.",
+            args_schema: schema_value::<ScrollArgs>()?,
+            validate: validate_scroll,
+            check_retry: disallow_retry,
+            lint_warnings: coordinate_lint_warnings,
+            run: run_scroll,
+        },
+        StepDefinition {
+            name: "desktop.drag",
+            description: "Drag the pointer from `from` to `to` across desktop controls, visual targets, or explicit coordinates.",
+            args_schema: schema_value::<DragArgs>()?,
+            validate: validate_drag,
+            check_retry: disallow_retry,
+            lint_warnings: drag_lint_warnings,
+            run: run_drag,
+        },
+        StepDefinition {
+            name: "desktop.hover",
+            description: "Move the pointer onto a desktop control, visual target, or explicit coordinates without clicking.",
+            args_schema: schema_value::<HoverArgs>()?,
+            validate: validate_hover,
+            check_retry: disallow_retry,
+            lint_warnings: coordinate_lint_warnings,
+            run: run_hover,
         },
         StepDefinition {
             name: "desktop.type",
@@ -938,21 +1372,61 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
         },
         StepDefinition {
             name: "desktop.screenshot",
-            description: "Capture the desktop window as PNG while masking Edit and IsPassword inputs.",
+            description: "Capture the desktop window or screen as PNG while masking Edit and IsPassword inputs by default.",
             args_schema: schema_value::<ScreenshotArgs>()?,
             validate: validate_screenshot,
             check_retry: allow_retry,
             lint_warnings: no_lint_warnings,
             run: run_screenshot,
         },
+        StepDefinition {
+            name: "desktop.set_clipboard",
+            description: "Write plain text into the host OS clipboard (redacted in reports and logs).",
+            args_schema: schema_value::<SetClipboardArgs>()?,
+            validate: validate_set_clipboard,
+            check_retry: disallow_retry,
+            lint_warnings: no_lint_warnings,
+            run: run_set_clipboard,
+        },
+        StepDefinition {
+            name: "desktop.read_clipboard",
+            description: "Read plain text from the host OS clipboard; safe to pair with `retry`.",
+            args_schema: schema_value::<ReadClipboardArgs>()?,
+            validate: validate_read_clipboard,
+            check_retry: allow_retry,
+            lint_warnings: no_lint_warnings,
+            run: run_read_clipboard,
+        },
+        StepDefinition {
+            name: "desktop.list_windows",
+            description: "List visible top-level desktop windows with pid, hwnd, title, bounds, and active flag.",
+            args_schema: schema_value::<ListWindowsArgs>()?,
+            validate: validate_list_windows,
+            check_retry: allow_retry,
+            lint_warnings: no_lint_warnings,
+            run: run_list_windows,
+        },
+        StepDefinition {
+            name: "desktop.focus_window",
+            description: "Focus a visible top-level window and switch the active target window on the desktop session.",
+            args_schema: schema_value::<FocusWindowArgs>()?,
+            validate: validate_focus_window,
+            check_retry: disallow_retry,
+            lint_warnings: no_lint_warnings,
+            run: run_focus_window,
+        },
     ] {
         registry.register(definition)?;
     }
 
     registry.register_session_validator("desktop.click", validate_click_session)?;
+    registry.register_session_validator("desktop.scroll", validate_scroll_session)?;
+    registry.register_session_validator("desktop.drag", validate_drag_session)?;
+    registry.register_session_validator("desktop.hover", validate_hover_session)?;
     registry.register_session_validator("desktop.type", validate_type_session)?;
     registry.register_session_validator("desktop.wait", validate_wait_session)?;
     registry.register_session_validator("desktop.read", validate_read_session)?;
+    registry.register_arg_redactor("desktop.set_clipboard", redact_set_clipboard_args)?;
 
     Ok(())
 }
@@ -1148,9 +1622,18 @@ fn validate_attach(args: &Value) -> Result<(), String> {
     }
     check_non_empty("executable", &parsed.executable)?;
     check_non_empty("title_contains", &parsed.title_contains)?;
+    if parsed.screen {
+        if parsed.pid.is_some() || parsed.executable.is_some() || parsed.title_contains.is_some() {
+            return Err(
+                "invalid arguments: `screen: true` cannot be combined with `pid`, `executable`, or `title_contains`"
+                    .to_string(),
+            );
+        }
+        return Ok(());
+    }
     if parsed.pid.is_none() && parsed.executable.is_none() && parsed.title_contains.is_none() {
         return Err(
-            "invalid arguments: `desktop.attach` requires at least one of `pid`, `executable`, or `title_contains`"
+            "invalid arguments: `desktop.attach` requires `screen: true` or at least one of `pid`, `executable`, or `title_contains`"
                 .to_string(),
         );
     }
@@ -1160,6 +1643,7 @@ fn validate_attach(args: &Value) -> Result<(), String> {
 fn validate_click(args: &Value) -> Result<(), String> {
     let parsed: ClickArgs = parse_validate(args)?;
     check_timeout(parsed.timeout_ms)?;
+    DesktopModifier::parse_list(&parsed.modifiers)?;
     let has_uia = has_any_locator_parts(
         &parsed.automation_id,
         &parsed.role,
@@ -1200,6 +1684,278 @@ fn validate_click(args: &Value) -> Result<(), String> {
         &parsed.within,
         parsed.nth,
     )?;
+    Ok(())
+}
+
+fn check_scroll_deltas(delta_x: Option<f64>, delta_y: Option<f64>) -> Result<(f64, f64), String> {
+    if let Some(dx) = delta_x
+        && !dx.is_finite()
+    {
+        return Err("invalid arguments: `delta_x` must be a finite number".to_string());
+    }
+    if let Some(dy) = delta_y
+        && !dy.is_finite()
+    {
+        return Err("invalid arguments: `delta_y` must be a finite number".to_string());
+    }
+    let dx = delta_x.unwrap_or(0.0);
+    let dy = delta_y.unwrap_or(0.0);
+    if (delta_x.is_none() && delta_y.is_none()) || (dx == 0.0 && dy == 0.0) {
+        return Err(
+            "invalid arguments: `desktop.scroll` requires a non-zero `delta_x` or `delta_y`"
+                .to_string(),
+        );
+    }
+    Ok((dx, dy))
+}
+
+fn validate_scroll(args: &Value) -> Result<(), String> {
+    let parsed: ScrollArgs = parse_validate(args)?;
+    check_timeout(parsed.timeout_ms)?;
+    check_scroll_deltas(parsed.delta_x, parsed.delta_y)?;
+    let has_uia = has_any_locator_parts(
+        &parsed.automation_id,
+        &parsed.role,
+        &parsed.name,
+        &parsed.text,
+        &parsed.class_name,
+        &parsed.within,
+        parsed.nth,
+    );
+    let mode_count = usize::from(parsed.at.is_some())
+        + usize::from(parsed.image.is_some())
+        + usize::from(parsed.ocr.is_some())
+        + usize::from(has_uia);
+    if mode_count > 1 {
+        return Err(
+            "invalid arguments: choose at most one target mode in `desktop.scroll` (`at`, `image`, `ocr`, or accessibility locator fields)"
+                .to_string(),
+        );
+    }
+    if let Some(at) = &parsed.at {
+        check_at_point(at)?;
+    } else if let Some(image) = &parsed.image {
+        check_image_locator(image)?;
+    } else if let Some(ocr) = &parsed.ocr {
+        check_ocr_locator(ocr, true)?;
+    } else if has_uia {
+        build_locator(
+            &parsed.automation_id,
+            &parsed.role,
+            &parsed.name,
+            &parsed.text,
+            &parsed.class_name,
+            &parsed.within,
+            parsed.nth,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_hover(args: &Value) -> Result<(), String> {
+    let parsed: HoverArgs = parse_validate(args)?;
+    check_timeout(parsed.timeout_ms)?;
+    let has_uia = has_any_locator_parts(
+        &parsed.automation_id,
+        &parsed.role,
+        &parsed.name,
+        &parsed.text,
+        &parsed.class_name,
+        &parsed.within,
+        parsed.nth,
+    );
+    let mode_count = usize::from(parsed.at.is_some())
+        + usize::from(parsed.image.is_some())
+        + usize::from(parsed.ocr.is_some())
+        + usize::from(has_uia);
+    if mode_count > 1 {
+        return Err(
+            "invalid arguments: choose only one target mode in `desktop.hover` (`at`, `image`, `ocr`, or accessibility locator fields)"
+                .to_string(),
+        );
+    }
+    if let Some(at) = &parsed.at {
+        check_at_point(at)?;
+        return Ok(());
+    }
+    if let Some(image) = &parsed.image {
+        check_image_locator(image)?;
+        return Ok(());
+    }
+    if let Some(ocr) = &parsed.ocr {
+        check_ocr_locator(ocr, true)?;
+        return Ok(());
+    }
+    build_locator(
+        &parsed.automation_id,
+        &parsed.role,
+        &parsed.name,
+        &parsed.text,
+        &parsed.class_name,
+        &parsed.within,
+        parsed.nth,
+    )?;
+    Ok(())
+}
+
+fn drag_endpoint_direct_point(
+    side: &str,
+    ep: &DragEndpointArgs,
+) -> Result<Option<DesktopPoint>, String> {
+    if ep.x.is_none() && ep.y.is_none() && ep.window.is_none() {
+        return Ok(None);
+    }
+    let (Some(x), Some(y)) = (ep.x, ep.y) else {
+        return Err(format!(
+            "invalid arguments: `desktop.drag` `{side}` requires both `x` and `y` when giving direct point coordinates"
+        ));
+    };
+    let pt = DesktopPoint {
+        x,
+        y,
+        window: ep.window,
+    };
+    check_at_point(&pt)?;
+    Ok(Some(pt))
+}
+
+fn validate_drag_endpoint(
+    side: &str,
+    ep: &DragEndpointArgs,
+    allow_ref: bool,
+) -> Result<(), String> {
+    if let Some(ref_id) = &ep.ref_id {
+        if !allow_ref {
+            return Err(format!(
+                "invalid arguments: `desktop.drag` `{side}.ref` is only valid inside an interactive `da session`"
+            ));
+        }
+        check_ref_id(ref_id)?;
+    }
+
+    let has_xy = ep.x.is_some() || ep.y.is_some() || ep.window.is_some();
+    let has_uia = has_any_locator_parts(
+        &ep.automation_id,
+        &ep.role,
+        &ep.name,
+        &ep.text,
+        &ep.class_name,
+        &ep.within,
+        ep.nth,
+    );
+    let mode_count = usize::from(has_xy)
+        + usize::from(ep.at.is_some())
+        + usize::from(ep.image.is_some())
+        + usize::from(ep.ocr.is_some())
+        + usize::from(has_uia)
+        + usize::from(ep.ref_id.is_some());
+    if mode_count == 0 {
+        return Err(format!(
+            "invalid arguments: `desktop.drag` `{side}` requires coordinates (`x`/`y` or `at`), `image`, `ocr`, or accessibility locator fields"
+        ));
+    }
+    if mode_count > 1 {
+        return Err(format!(
+            "invalid arguments: choose only one target mode in `desktop.drag` `{side}` (`x`/`y`, `at`, `image`, `ocr`, `ref`, or accessibility locator fields)"
+        ));
+    }
+
+    if has_xy {
+        drag_endpoint_direct_point(side, ep)?;
+        return Ok(());
+    }
+    if let Some(at) = &ep.at {
+        check_at_point(at)?;
+        return Ok(());
+    }
+    if let Some(image) = &ep.image {
+        check_image_locator(image)?;
+        return Ok(());
+    }
+    if let Some(ocr) = &ep.ocr {
+        check_ocr_locator(ocr, true)?;
+        return Ok(());
+    }
+    if ep.ref_id.is_some() {
+        return Ok(());
+    }
+    build_locator(
+        &ep.automation_id,
+        &ep.role,
+        &ep.name,
+        &ep.text,
+        &ep.class_name,
+        &ep.within,
+        ep.nth,
+    )?;
+    Ok(())
+}
+
+fn validate_drag_inner(args: &Value, allow_ref: bool) -> Result<(), String> {
+    let parsed: DragArgs = parse_validate(args)?;
+    check_timeout(parsed.timeout_ms)?;
+    if parsed.steps == 0 || parsed.steps > MAX_DRAG_STEPS {
+        return Err(format!(
+            "invalid arguments: `steps` must be between 1 and {MAX_DRAG_STEPS}"
+        ));
+    }
+    if parsed.duration_ms > MAX_DRAG_DURATION_MS {
+        return Err(format!(
+            "invalid arguments: `duration_ms` must be at most {MAX_DRAG_DURATION_MS}"
+        ));
+    }
+    validate_drag_endpoint("from", &parsed.from, allow_ref)?;
+    validate_drag_endpoint("to", &parsed.to, allow_ref)?;
+    Ok(())
+}
+
+fn validate_drag(args: &Value) -> Result<(), String> {
+    validate_drag_inner(args, false)
+}
+
+fn validate_set_clipboard(args: &Value) -> Result<(), String> {
+    let parsed: SetClipboardArgs = parse_validate(args)?;
+    check_timeout(parsed.timeout_ms)?;
+    Ok(())
+}
+
+fn validate_read_clipboard(args: &Value) -> Result<(), String> {
+    let parsed: ReadClipboardArgs = parse_validate(args)?;
+    check_timeout(parsed.timeout_ms)?;
+    Ok(())
+}
+
+fn validate_list_windows(args: &Value) -> Result<(), String> {
+    let parsed: ListWindowsArgs = parse_validate(args)?;
+    check_non_empty("title_contains", &parsed.title_contains)?;
+    check_non_empty("executable", &parsed.executable)?;
+    if parsed.limit == 0 {
+        return Err("invalid arguments: `limit` must be at least 1".to_string());
+    }
+    Ok(())
+}
+
+fn validate_focus_window(args: &Value) -> Result<(), String> {
+    let parsed: FocusWindowArgs = parse_validate(args)?;
+    check_timeout(parsed.timeout_ms)?;
+    if parsed.pid == Some(0) {
+        return Err("invalid arguments: `pid` must be at least 1".to_string());
+    }
+    if parsed.hwnd.is_some_and(|h| h <= 0) {
+        return Err("invalid arguments: `hwnd` must be at least 1".to_string());
+    }
+    check_non_empty("title_contains", &parsed.title_contains)?;
+    check_non_empty("executable", &parsed.executable)?;
+    if parsed.pid.is_none()
+        && parsed.hwnd.is_none()
+        && parsed.title_contains.is_none()
+        && parsed.executable.is_none()
+    {
+        return Err(
+            "invalid arguments: `desktop.focus_window` requires at least one of `pid`, `hwnd`, `title_contains`, or `executable`"
+                .to_string(),
+        );
+    }
     Ok(())
 }
 
@@ -1407,9 +2163,33 @@ fn validate_click_session(args: &Value) -> Result<(), String> {
     if has_ref_field(args) {
         let parsed: RefClickArgs = parse_validate(args)?;
         check_ref_id(&parsed.ref_id)?;
+        DesktopModifier::parse_list(&parsed.modifiers)?;
         return check_timeout(parsed.timeout_ms);
     }
     validate_click(args)
+}
+
+fn validate_scroll_session(args: &Value) -> Result<(), String> {
+    if has_ref_field(args) {
+        let parsed: RefScrollArgs = parse_validate(args)?;
+        check_ref_id(&parsed.ref_id)?;
+        check_scroll_deltas(parsed.delta_x, parsed.delta_y)?;
+        return check_timeout(parsed.timeout_ms);
+    }
+    validate_scroll(args)
+}
+
+fn validate_drag_session(args: &Value) -> Result<(), String> {
+    validate_drag_inner(args, true)
+}
+
+fn validate_hover_session(args: &Value) -> Result<(), String> {
+    if has_ref_field(args) {
+        let parsed: RefHoverArgs = parse_validate(args)?;
+        check_ref_id(&parsed.ref_id)?;
+        return check_timeout(parsed.timeout_ms);
+    }
+    validate_hover(args)
 }
 
 fn validate_type_session(args: &Value) -> Result<(), String> {
@@ -1466,6 +2246,210 @@ fn coordinate_lint_warnings(args: &Value) -> Vec<String> {
         );
     }
     warnings
+}
+
+fn drag_lint_warnings(args: &Value) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for side in ["from", "to"] {
+        let Some(ep) = args.get(side).and_then(Value::as_object) else {
+            continue;
+        };
+        if let Some(at) = ep.get("at") {
+            warnings.push(format!(
+                "`{side}` uses explicit coordinates `at`; prefer accessibility locators when controls exist"
+            ));
+            if at.get("window").is_none() {
+                warnings.push(format!(
+                    "`{side}.at` records no `window` size; record `{{ width, height }}` so replay fails instead of dragging across a resized surface"
+                ));
+            }
+        } else if ep.contains_key("x") || ep.contains_key("y") {
+            warnings.push(format!(
+                "`{side}` uses explicit coordinates (`x`, `y`); prefer accessibility locators when controls exist"
+            ));
+            if !ep.contains_key("window") {
+                warnings.push(format!(
+                    "`{side}` records no `window` size; record `{{ width, height }}` so replay fails instead of dragging across a resized surface"
+                ));
+            }
+        }
+    }
+    warnings
+}
+
+fn is_template_placeholder(value: &str) -> bool {
+    let Some(inner) = value
+        .strip_prefix("${")
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
+        return false;
+    };
+    if inner.is_empty() || inner.contains(['{', '}']) {
+        return false;
+    }
+    match inner.strip_prefix("env:") {
+        Some(env_name) => {
+            let mut chars = env_name.chars();
+            chars
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+                && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        }
+        None => true,
+    }
+}
+
+/// Redacts `text` in `desktop.set_clipboard` arguments before they enter
+/// reports, diagnostics, terminals, or failure bundles.
+///
+/// When `preserve_placeholders` is true (unexpanded session `raw_args`),
+/// whole-string `${env:NAME}` and `${var}` placeholders remain intact for
+/// deterministic `da session export`, while inline or mixed literals are
+/// replaced with `***`.
+pub fn redact_set_clipboard_args(args: &Value, preserve_placeholders: bool) -> Value {
+    let mut redacted = args.clone();
+    if let Some(root) = redacted.as_object_mut()
+        && let Some(slot) = root.get_mut("text")
+    {
+        match slot {
+            Value::String(s) if preserve_placeholders && is_template_placeholder(s) => {}
+            _ => *slot = Value::String(crate::core::secrets::MARKER.to_string()),
+        }
+    }
+    redacted
+}
+
+/// Converts a pixel-based scroll delta (~120 px per mouse wheel notch) into a
+/// signed wheel notch count (`±1..=50`), returning `0` only for zero/non-finite input.
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
+pub(super) fn scroll_delta_to_notches(delta: f64) -> i32 {
+    if !delta.is_finite() || delta == 0.0 {
+        return 0;
+    }
+    let sign = if delta > 0.0 { 1 } else { -1 };
+    let notches = ((delta.abs() / 120.0).round() as i32).clamp(1, 50);
+    sign * notches
+}
+
+/// Interpolates `steps` intermediate points from `from` to `to`, ending exactly at `to`.
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
+pub(super) fn interpolate_drag_points(
+    from: (i32, i32),
+    to: (i32, i32),
+    steps: u32,
+) -> Vec<(i32, i32)> {
+    let count = steps.max(1);
+    let mut out = Vec::with_capacity(count as usize);
+    for idx in 1..=count {
+        if idx == count {
+            out.push(to);
+        } else {
+            let t = f64::from(idx) / f64::from(count);
+            let x = (f64::from(from.0) + f64::from(to.0 - from.0) * t).round() as i32;
+            let y = (f64::from(from.1) + f64::from(to.1 - from.1) * t).round() as i32;
+            out.push((x, y));
+        }
+    }
+    out
+}
+
+/// Computes per-step sleep interval for a drag gesture across `steps` segments.
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
+pub(super) fn drag_step_delay(duration_ms: u64, steps: u32) -> Duration {
+    if duration_ms == 0 {
+        return Duration::ZERO;
+    }
+    let count = u64::from(steps.max(1));
+    Duration::from_micros(duration_ms.saturating_mul(1_000) / count)
+}
+
+/// Pure cached X11 keyboard mapping lookup table built once from `GetKeyboardMapping`.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone)]
+pub(super) struct X11KeymapTable {
+    lookup: std::collections::HashMap<u32, (u8, bool)>,
+    scratch_keycode: Option<u8>,
+    scratch_keysym: Option<u32>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl X11KeymapTable {
+    /// Builds an O(1) lookup table from a `GetKeyboardMapping` reply payload.
+    pub(super) fn from_reply(
+        min_keycode: u8,
+        keysyms_per_keycode: u8,
+        keysyms: &[u32],
+    ) -> Result<Self, StepError> {
+        let per = usize::from(keysyms_per_keycode);
+        if per == 0 {
+            return Err(StepError::Execution(
+                "X11 server reported zero keysyms_per_keycode".to_string(),
+            ));
+        }
+        let keycode_count = keysyms.len() / per;
+        let mut lookup = std::collections::HashMap::with_capacity(keycode_count * 2);
+        let mut scratch_keycode = None;
+
+        // First pass: index unshifted keysyms (column 0) so unshifted keys always win.
+        for idx in 0..keycode_count {
+            let Some(kc) = min_keycode.checked_add(idx as u8) else {
+                break;
+            };
+            let slice = &keysyms[idx * per..(idx + 1) * per];
+            if let Some(&sym) = slice.first()
+                && sym != 0
+            {
+                lookup.entry(sym).or_insert((kc, false));
+            }
+            if scratch_keycode.is_none() && slice.iter().all(|&s| s == 0) {
+                scratch_keycode = Some(kc);
+            }
+        }
+        // Second pass: index shifted keysyms (column 1) when not directly available unshifted.
+        if per > 1 {
+            for idx in 0..keycode_count {
+                let Some(kc) = min_keycode.checked_add(idx as u8) else {
+                    break;
+                };
+                let slice = &keysyms[idx * per..(idx + 1) * per];
+                if let Some(&sym) = slice.get(1)
+                    && sym != 0
+                {
+                    lookup.entry(sym).or_insert((kc, true));
+                }
+            }
+        }
+
+        Ok(Self {
+            lookup,
+            scratch_keycode,
+            scratch_keysym: None,
+        })
+    }
+
+    /// Resolves a keysym from the cached table or the currently bound scratch keycode.
+    pub(super) fn resolve(&self, keysym: u32) -> Option<(u8, bool)> {
+        if let Some(&pair) = self.lookup.get(&keysym) {
+            return Some(pair);
+        }
+        if self.scratch_keysym == Some(keysym)
+            && let Some(kc) = self.scratch_keycode
+        {
+            return Some((kc, false));
+        }
+        None
+    }
+
+    /// Returns the scratch keycode to bind to `keysym` and records it as active.
+    pub(super) fn claim_scratch_keycode(&mut self, keysym: u32) -> Result<u8, StepError> {
+        let kc = self.scratch_keycode.ok_or_else(|| {
+            StepError::Execution(format!(
+                "no unused X11 keycode available to map keysym `0x{keysym:x}`"
+            ))
+        })?;
+        self.scratch_keysym = Some(keysym);
+        Ok(kc)
+    }
 }
 
 /// Parses a human-readable key or modifier chord into a validated UIAutomation `send_keys` string.
@@ -1658,6 +2642,7 @@ fn run_launch(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError>
     if let Some(mut old) = session.backend.take() {
         let _ = old.close();
     }
+    session.mask_inputs = backend.mask_inputs();
     session.backend = Some(backend);
     Ok(result)
 }
@@ -1674,6 +2659,7 @@ fn run_attach(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError>
     if let Some(mut old) = session.backend.take() {
         let _ = old.close();
     }
+    session.mask_inputs = backend.mask_inputs();
     session.backend = Some(backend);
     Ok(result)
 }
@@ -1708,9 +2694,10 @@ fn load_template_image(path: &Path) -> Result<vision::RgbaImage, StepError> {
 }
 
 fn capture_live_rgba(session: &mut DesktopSession) -> Result<vision::RgbaImage, StepError> {
+    let mask_inputs = session.mask_inputs;
     let cap = session
         .active_mut()?
-        .masked_viewport_capture()
+        .viewport_capture(mask_inputs)
         .map_err(|msg| {
             if msg.contains("unsupported") || msg.contains("no active desktop") {
                 StepError::Environment(msg)
@@ -1922,11 +2909,14 @@ fn run_click(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> 
         let parsed: RefClickArgs = parse_args(args)?;
         check_ref_id(&parsed.ref_id).map_err(StepError::InvalidArguments)?;
         check_timeout(parsed.timeout_ms).map_err(StepError::InvalidArguments)?;
+        let modifiers =
+            DesktopModifier::parse_list(&parsed.modifiers).map_err(StepError::InvalidArguments)?;
         return session.active_mut()?.click(
             None,
             None,
             Some(&parsed.ref_id),
             parsed.button,
+            &modifiers,
             parsed.timeout_ms,
             interactive,
         );
@@ -1934,12 +2924,15 @@ fn run_click(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> 
 
     validate_click(args).map_err(StepError::InvalidArguments)?;
     let parsed: ClickArgs = parse_args(args)?;
+    let modifiers =
+        DesktopModifier::parse_list(&parsed.modifiers).map_err(StepError::InvalidArguments)?;
     if let Some(at) = &parsed.at {
         return session.active_mut()?.click(
             None,
             Some(at),
             None,
             parsed.button,
+            &modifiers,
             parsed.timeout_ms,
             interactive,
         );
@@ -1965,6 +2958,7 @@ fn run_click(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> 
             Some(&point),
             None,
             parsed.button,
+            &modifiers,
             remaining_timeout_ms(deadline),
             interactive,
         )?;
@@ -2006,6 +3000,7 @@ fn run_click(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> 
             Some(&point),
             None,
             parsed.button,
+            &modifiers,
             remaining_timeout_ms(deadline),
             interactive,
         )?;
@@ -2040,9 +3035,423 @@ fn run_click(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> 
         None,
         None,
         parsed.button,
+        &modifiers,
         parsed.timeout_ms,
         interactive,
     )
+}
+
+fn run_scroll(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    let base = base_dir(sessions);
+    let (interactive, session) = active_backend(sessions)?;
+    session.override_target_bounds = None;
+    if has_ref_field(args) {
+        if !interactive {
+            return Err(StepError::InvalidArguments(
+                "`ref` is only valid inside an interactive `da session`".to_string(),
+            ));
+        }
+        validate_scroll_session(args).map_err(StepError::InvalidArguments)?;
+        let parsed: RefScrollArgs = parse_args(args)?;
+        let (dx, dy) = check_scroll_deltas(parsed.delta_x, parsed.delta_y)
+            .map_err(StepError::InvalidArguments)?;
+        return session.active_mut()?.scroll(
+            None,
+            None,
+            Some(&parsed.ref_id),
+            dx,
+            dy,
+            parsed.timeout_ms,
+            interactive,
+        );
+    }
+
+    validate_scroll(args).map_err(StepError::InvalidArguments)?;
+    let parsed: ScrollArgs = parse_args(args)?;
+    let (dx, dy) =
+        check_scroll_deltas(parsed.delta_x, parsed.delta_y).map_err(StepError::InvalidArguments)?;
+    if let Some(at) = &parsed.at {
+        return session.active_mut()?.scroll(
+            None,
+            Some(at),
+            None,
+            dx,
+            dy,
+            parsed.timeout_ms,
+            interactive,
+        );
+    }
+    if let Some(image) = &parsed.image {
+        let deadline = Instant::now() + Duration::from_millis(parsed.timeout_ms);
+        let tpl_path = resolve_from_base(&base, &image.path);
+        let display_path = paths::display(&tpl_path);
+        let template = load_template_image(&tpl_path)?;
+        let (matched, all, win_w, win_h) =
+            poll_image_match(session, &template, &display_path, image, parsed.timeout_ms)?;
+        let point = visual_click_point(
+            matched.x,
+            matched.y,
+            matched.width,
+            matched.height,
+            image.offset,
+            win_w,
+            win_h,
+        )?;
+        let mut result = session.active_mut()?.scroll(
+            None,
+            Some(&point),
+            None,
+            dx,
+            dy,
+            remaining_timeout_ms(deadline),
+            interactive,
+        )?;
+        session.set_visual_target_bounds(
+            matched.x,
+            matched.y,
+            matched.width,
+            matched.height,
+            win_w,
+            win_h,
+        );
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert(
+                "image".to_string(),
+                image_match_json(&display_path, &matched, all.len()),
+            );
+        }
+        return Ok(result);
+    }
+    if let Some(ocr_loc) = &parsed.ocr {
+        let query = ocr_loc
+            .text
+            .as_deref()
+            .ok_or_else(|| StepError::InvalidArguments("`ocr.text` is required".to_string()))?;
+        let deadline = Instant::now() + Duration::from_millis(parsed.timeout_ms);
+        let (matched, all, engine, win_w, win_h) =
+            poll_ocr_match(session, ocr_loc, query, parsed.timeout_ms)?;
+        let point = visual_click_point(
+            matched.bounds.x,
+            matched.bounds.y,
+            matched.bounds.width,
+            matched.bounds.height,
+            ocr_loc.offset,
+            win_w,
+            win_h,
+        )?;
+        let mut result = session.active_mut()?.scroll(
+            None,
+            Some(&point),
+            None,
+            dx,
+            dy,
+            remaining_timeout_ms(deadline),
+            interactive,
+        )?;
+        session.set_visual_target_bounds(
+            matched.bounds.x,
+            matched.bounds.y,
+            matched.bounds.width,
+            matched.bounds.height,
+            win_w,
+            win_h,
+        );
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert(
+                "ocr".to_string(),
+                ocr_match_json(&engine, &matched, all.len()),
+            );
+        }
+        return Ok(result);
+    }
+    let has_uia = has_any_locator_parts(
+        &parsed.automation_id,
+        &parsed.role,
+        &parsed.name,
+        &parsed.text,
+        &parsed.class_name,
+        &parsed.within,
+        parsed.nth,
+    );
+    if has_uia {
+        let locator = build_locator(
+            &parsed.automation_id,
+            &parsed.role,
+            &parsed.name,
+            &parsed.text,
+            &parsed.class_name,
+            &parsed.within,
+            parsed.nth,
+        )
+        .map_err(StepError::InvalidArguments)?;
+        return session.active_mut()?.scroll(
+            Some(&locator),
+            None,
+            None,
+            dx,
+            dy,
+            parsed.timeout_ms,
+            interactive,
+        );
+    }
+    session
+        .active_mut()?
+        .scroll(None, None, None, dx, dy, parsed.timeout_ms, interactive)
+}
+
+fn run_hover(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    let base = base_dir(sessions);
+    let (interactive, session) = active_backend(sessions)?;
+    session.override_target_bounds = None;
+    if has_ref_field(args) {
+        if !interactive {
+            return Err(StepError::InvalidArguments(
+                "`ref` is only valid inside an interactive `da session`".to_string(),
+            ));
+        }
+        validate_hover_session(args).map_err(StepError::InvalidArguments)?;
+        let parsed: RefHoverArgs = parse_args(args)?;
+        return session.active_mut()?.hover(
+            None,
+            None,
+            Some(&parsed.ref_id),
+            parsed.timeout_ms,
+            interactive,
+        );
+    }
+
+    validate_hover(args).map_err(StepError::InvalidArguments)?;
+    let parsed: HoverArgs = parse_args(args)?;
+    if let Some(at) = &parsed.at {
+        return session
+            .active_mut()?
+            .hover(None, Some(at), None, parsed.timeout_ms, interactive);
+    }
+    if let Some(image) = &parsed.image {
+        let deadline = Instant::now() + Duration::from_millis(parsed.timeout_ms);
+        let tpl_path = resolve_from_base(&base, &image.path);
+        let display_path = paths::display(&tpl_path);
+        let template = load_template_image(&tpl_path)?;
+        let (matched, all, win_w, win_h) =
+            poll_image_match(session, &template, &display_path, image, parsed.timeout_ms)?;
+        let point = visual_click_point(
+            matched.x,
+            matched.y,
+            matched.width,
+            matched.height,
+            image.offset,
+            win_w,
+            win_h,
+        )?;
+        let mut result = session.active_mut()?.hover(
+            None,
+            Some(&point),
+            None,
+            remaining_timeout_ms(deadline),
+            interactive,
+        )?;
+        session.set_visual_target_bounds(
+            matched.x,
+            matched.y,
+            matched.width,
+            matched.height,
+            win_w,
+            win_h,
+        );
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert(
+                "image".to_string(),
+                image_match_json(&display_path, &matched, all.len()),
+            );
+        }
+        return Ok(result);
+    }
+    if let Some(ocr_loc) = &parsed.ocr {
+        let query = ocr_loc
+            .text
+            .as_deref()
+            .ok_or_else(|| StepError::InvalidArguments("`ocr.text` is required".to_string()))?;
+        let deadline = Instant::now() + Duration::from_millis(parsed.timeout_ms);
+        let (matched, all, engine, win_w, win_h) =
+            poll_ocr_match(session, ocr_loc, query, parsed.timeout_ms)?;
+        let point = visual_click_point(
+            matched.bounds.x,
+            matched.bounds.y,
+            matched.bounds.width,
+            matched.bounds.height,
+            ocr_loc.offset,
+            win_w,
+            win_h,
+        )?;
+        let mut result = session.active_mut()?.hover(
+            None,
+            Some(&point),
+            None,
+            remaining_timeout_ms(deadline),
+            interactive,
+        )?;
+        session.set_visual_target_bounds(
+            matched.bounds.x,
+            matched.bounds.y,
+            matched.bounds.width,
+            matched.bounds.height,
+            win_w,
+            win_h,
+        );
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert(
+                "ocr".to_string(),
+                ocr_match_json(&engine, &matched, all.len()),
+            );
+        }
+        return Ok(result);
+    }
+    let locator = build_locator(
+        &parsed.automation_id,
+        &parsed.role,
+        &parsed.name,
+        &parsed.text,
+        &parsed.class_name,
+        &parsed.within,
+        parsed.nth,
+    )
+    .map_err(StepError::InvalidArguments)?;
+    session
+        .active_mut()?
+        .hover(Some(&locator), None, None, parsed.timeout_ms, interactive)
+}
+
+fn resolve_drag_endpoint_arg(
+    side: &str,
+    ep: &DragEndpointArgs,
+    session: &mut DesktopSession,
+    base: &Path,
+    deadline: Instant,
+) -> Result<ResolvedDragEndpoint, StepError> {
+    if let Some(pt) = drag_endpoint_direct_point(side, ep).map_err(StepError::InvalidArguments)? {
+        return Ok(ResolvedDragEndpoint::Point(pt));
+    }
+    if let Some(at) = &ep.at {
+        return Ok(ResolvedDragEndpoint::Point(at.clone()));
+    }
+    if let Some(ref_id) = &ep.ref_id {
+        return Ok(ResolvedDragEndpoint::Ref(ref_id.clone()));
+    }
+    if let Some(image) = &ep.image {
+        let tpl_path = resolve_from_base(base, &image.path);
+        let display_path = paths::display(&tpl_path);
+        let template = load_template_image(&tpl_path)?;
+        let (matched, _, win_w, win_h) = poll_image_match(
+            session,
+            &template,
+            &display_path,
+            image,
+            remaining_timeout_ms(deadline),
+        )?;
+        let pt = visual_click_point(
+            matched.x,
+            matched.y,
+            matched.width,
+            matched.height,
+            image.offset,
+            win_w,
+            win_h,
+        )?;
+        return Ok(ResolvedDragEndpoint::Point(pt));
+    }
+    if let Some(ocr_loc) = &ep.ocr {
+        let query = ocr_loc
+            .text
+            .as_deref()
+            .ok_or_else(|| StepError::InvalidArguments("`ocr.text` is required".to_string()))?;
+        let (matched, _, _, win_w, win_h) =
+            poll_ocr_match(session, ocr_loc, query, remaining_timeout_ms(deadline))?;
+        let pt = visual_click_point(
+            matched.bounds.x,
+            matched.bounds.y,
+            matched.bounds.width,
+            matched.bounds.height,
+            ocr_loc.offset,
+            win_w,
+            win_h,
+        )?;
+        return Ok(ResolvedDragEndpoint::Point(pt));
+    }
+    let locator = build_locator(
+        &ep.automation_id,
+        &ep.role,
+        &ep.name,
+        &ep.text,
+        &ep.class_name,
+        &ep.within,
+        ep.nth,
+    )
+    .map_err(StepError::InvalidArguments)?;
+    Ok(ResolvedDragEndpoint::Locator(Box::new(locator)))
+}
+
+fn run_drag(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    let base = base_dir(sessions);
+    let (interactive, session) = active_backend(sessions)?;
+    session.override_target_bounds = None;
+    validate_drag_inner(args, interactive).map_err(StepError::InvalidArguments)?;
+    let parsed: DragArgs = parse_args(args)?;
+    let deadline = Instant::now() + Duration::from_millis(parsed.timeout_ms);
+    let from = resolve_drag_endpoint_arg("from", &parsed.from, session, &base, deadline)?;
+    let to = resolve_drag_endpoint_arg("to", &parsed.to, session, &base, deadline)?;
+    session.active_mut()?.drag(
+        &from,
+        &to,
+        parsed.button,
+        parsed.steps,
+        parsed.duration_ms,
+        remaining_timeout_ms(deadline),
+        interactive,
+    )
+}
+
+fn run_set_clipboard(args: &Value, _sessions: &mut Sessions) -> Result<Value, StepError> {
+    validate_set_clipboard(args).map_err(StepError::InvalidArguments)?;
+    let parsed: SetClipboardArgs = parse_args(args)?;
+    backend::DesktopBackend::set_clipboard(&parsed.text, parsed.timeout_ms)
+}
+
+fn run_read_clipboard(args: &Value, _sessions: &mut Sessions) -> Result<Value, StepError> {
+    validate_read_clipboard(args).map_err(StepError::InvalidArguments)?;
+    let parsed: ReadClipboardArgs = parse_args(args)?;
+    backend::DesktopBackend::read_clipboard(parsed.timeout_ms)
+}
+
+fn run_list_windows(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    validate_list_windows(args).map_err(StepError::InvalidArguments)?;
+    let parsed: ListWindowsArgs = parse_args(args)?;
+    if let Ok(Some(session)) = sessions.get::<DesktopSession>(SESSION_KIND)
+        && let Some(inner) = session.backend.as_mut()
+    {
+        return inner.list_windows(&parsed);
+    }
+    backend::DesktopBackend::list_windows_standalone(&parsed)
+}
+
+fn run_focus_window(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    validate_focus_window(args).map_err(StepError::InvalidArguments)?;
+    let parsed: FocusWindowArgs = parse_args(args)?;
+    if let Ok(Some(session)) = sessions.get::<DesktopSession>(SESSION_KIND)
+        && let Some(inner) = session.backend.as_mut()
+    {
+        session.override_target_bounds = None;
+        return inner.focus_window(&parsed);
+    }
+    let (backend, result) = backend::DesktopBackend::attach_focused(&parsed)?;
+    let session = sessions
+        .get_or_create::<DesktopSession>(SESSION_KIND, || Ok(DesktopSession::empty()))
+        .map_err(StepError::Environment)?;
+    if let Some(mut old) = session.backend.take() {
+        let _ = old.close();
+    }
+    session.mask_inputs = backend.mask_inputs();
+    session.backend = Some(backend);
+    Ok(result)
 }
 
 fn resolve_from_base(base: &Path, raw: &str) -> PathBuf {
@@ -2590,12 +3999,22 @@ pub(super) mod shared {
         pub fragile: bool,
     }
 
+    fn shared_default_true() -> bool {
+        true
+    }
+
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub(super) struct PersistedHandle {
         pub pid: u32,
         #[serde(default)]
         pub hwnd: i64,
         pub owned_launch: bool,
+        #[serde(default)]
+        pub owned_pid: Option<u32>,
+        #[serde(default)]
+        pub screen_mode: bool,
+        #[serde(default = "shared_default_true")]
+        pub mask_inputs: bool,
         #[serde(default)]
         pub process_start_token: Option<String>,
         #[serde(default)]
@@ -2803,6 +4222,7 @@ pub(super) mod shared {
             ClickButton::Left => "left",
             ClickButton::Right => "right",
             ClickButton::Double => "double",
+            ClickButton::Triple => "triple",
         }
     }
 
@@ -4034,6 +5454,7 @@ mod shared_tests {
         assert_eq!(click_button_name(ClickButton::Left), "left");
         assert_eq!(click_button_name(ClickButton::Right), "right");
         assert_eq!(click_button_name(ClickButton::Double), "double");
+        assert_eq!(click_button_name(ClickButton::Triple), "triple");
         assert_eq!(wait_state_name(WaitState::Present), "present");
         assert_eq!(wait_state_name(WaitState::Gone), "gone");
         assert_eq!(wait_state_name(WaitState::Enabled), "enabled");
@@ -4058,6 +5479,9 @@ mod shared_tests {
             pid: 42,
             hwnd: 7,
             owned_launch: true,
+            owned_pid: Some(42),
+            screen_mode: false,
+            mask_inputs: true,
             process_start_token: Some("tok".to_string()),
             local_only_reason: None,
             title: "Sample".to_string(),
@@ -4068,6 +5492,9 @@ mod shared_tests {
         assert_eq!(round.pid, 42);
         assert_eq!(round.hwnd, 7);
         assert!(round.owned_launch);
+        assert_eq!(round.owned_pid, Some(42));
+        assert!(!round.screen_mode);
+        assert!(round.mask_inputs);
         assert_eq!(round.process_start_token.as_deref(), Some("tok"));
         assert!(round.local_only_reason.is_none());
         assert_eq!(round.title, "Sample");
@@ -4138,5 +5565,142 @@ mod shared_tests {
         assert_eq!(&logical[pw_idx..pw_idx + 4], &[0, 0, 0, 255]);
         let bg_idx = ((10 * tree.win_width + 10) * 4) as usize;
         assert_eq!(&logical[bg_idx..bg_idx + 4], &[30, 190, 210, 255]);
+    }
+
+    #[test]
+    fn x11_keymap_table_caches_unshifted_shifted_and_scratch_bindings() {
+        use super::X11KeymapTable;
+
+        // 4 keycodes starting at min_keycode=8, 2 keysyms per keycode:
+        // kc=8: ('a', 'A'), kc=9: ('1', '!'), kc=10: (0, 0) [scratch], kc=11: ('b', 'B')
+        let syms = vec![
+            u32::from(b'a'),
+            u32::from(b'A'),
+            u32::from(b'1'),
+            u32::from(b'!'),
+            0,
+            0,
+            u32::from(b'b'),
+            u32::from(b'B'),
+        ];
+        let mut table = X11KeymapTable::from_reply(8, 2, &syms).expect("build keymap table");
+        assert_eq!(table.resolve(u32::from(b'a')), Some((8, false)));
+        assert_eq!(table.resolve(u32::from(b'A')), Some((8, true)));
+        assert_eq!(table.resolve(u32::from(b'!')), Some((9, true)));
+        assert_eq!(table.resolve(u32::from(b'b')), Some((11, false)));
+
+        let unmapped = 0x0100_4e2d; // '中'
+        assert_eq!(table.resolve(unmapped), None);
+        let scratch = table
+            .claim_scratch_keycode(unmapped)
+            .expect("claim scratch keycode");
+        assert_eq!(scratch, 10);
+        // Once bound, repeated lookups hit cache without rebinding.
+        assert_eq!(table.resolve(unmapped), Some((10, false)));
+
+        // Rebinding scratch to another keysym replaces the previous scratch binding.
+        let unmapped2 = 0x0100_6587; // '文'
+        assert_eq!(table.resolve(unmapped2), None);
+        assert_eq!(table.claim_scratch_keycode(unmapped2).unwrap(), 10);
+        assert_eq!(table.resolve(unmapped), None);
+        assert_eq!(table.resolve(unmapped2), Some((10, false)));
+
+        // Zero keysyms_per_keycode is rejected cleanly.
+        assert!(X11KeymapTable::from_reply(8, 0, &[]).is_err());
+
+        // Table without any empty keycode returns an error on scratch claim.
+        let mut full = X11KeymapTable::from_reply(8, 1, &[u32::from(b'a')]).unwrap();
+        assert!(full.claim_scratch_keycode(unmapped).is_err());
+    }
+
+    #[test]
+    fn scroll_drag_modifier_and_clipboard_redaction_helpers_behave_deterministically() {
+        use super::{
+            DesktopModifier, drag_step_delay, interpolate_drag_points, redact_set_clipboard_args,
+            scroll_delta_to_notches,
+        };
+        use serde_json::json;
+        use std::time::Duration;
+
+        assert_eq!(scroll_delta_to_notches(0.0), 0);
+        assert_eq!(scroll_delta_to_notches(f64::NAN), 0);
+        assert_eq!(scroll_delta_to_notches(10.0), 1);
+        assert_eq!(scroll_delta_to_notches(-10.0), -1);
+        assert_eq!(scroll_delta_to_notches(240.0), 2);
+        assert_eq!(scroll_delta_to_notches(-360.0), -3);
+        assert_eq!(scroll_delta_to_notches(99_999.0), 50);
+
+        let pts = interpolate_drag_points((10, 20), (110, 220), 4);
+        assert_eq!(pts, vec![(35, 70), (60, 120), (85, 170), (110, 220)]);
+        assert_eq!(interpolate_drag_points((0, 0), (50, 60), 0), vec![(50, 60)]);
+
+        assert_eq!(drag_step_delay(0, 10), Duration::ZERO);
+        assert_eq!(drag_step_delay(200, 10), Duration::from_millis(20));
+
+        assert_eq!(
+            DesktopModifier::parse_list(&["Ctrl".to_string(), "Shift".to_string()]).unwrap(),
+            vec![DesktopModifier::Ctrl, DesktopModifier::Shift]
+        );
+        assert_eq!(
+            DesktopModifier::parse_list(&["command".to_string(), "option".to_string()]).unwrap(),
+            vec![DesktopModifier::Meta, DesktopModifier::Alt]
+        );
+        assert!(
+            DesktopModifier::parse_list(&["ctrl".to_string(), "control".to_string()]).is_err(),
+            "duplicate modifier aliases must be rejected"
+        );
+        assert!(DesktopModifier::parse_list(&["bogus".to_string()]).is_err());
+
+        // Clipboard argument redaction scrubs literal and mixed text while preserving whole-string templates.
+        let literal = json!({ "text": "s3cr3t-token", "timeout_ms": 2000 });
+        assert_eq!(
+            redact_set_clipboard_args(&literal, false),
+            json!({ "text": "***", "timeout_ms": 2000 })
+        );
+        assert_eq!(
+            redact_set_clipboard_args(&literal, true),
+            json!({ "text": "***", "timeout_ms": 2000 })
+        );
+
+        let env_tpl = json!({ "text": "${env:API_KEY}" });
+        assert_eq!(
+            redact_set_clipboard_args(&env_tpl, true),
+            json!({ "text": "${env:API_KEY}" })
+        );
+        assert_eq!(
+            redact_set_clipboard_args(&env_tpl, false),
+            json!({ "text": "***" })
+        );
+
+        let var_tpl = json!({ "text": "${saved_secret}" });
+        assert_eq!(
+            redact_set_clipboard_args(&var_tpl, true),
+            json!({ "text": "${saved_secret}" })
+        );
+
+        let mixed = json!({ "text": "Bearer ${env:API_KEY}" });
+        assert_eq!(
+            redact_set_clipboard_args(&mixed, true),
+            json!({ "text": "***" })
+        );
+    }
+
+    #[test]
+    fn desktop_session_defaults_to_masked_inputs_and_supports_opt_in_unmasked() {
+        use super::DesktopSession;
+
+        let mut session = DesktopSession::empty();
+        assert!(session.mask_inputs(), "default mask_inputs must be true");
+        session.set_mask_inputs(false);
+        assert!(
+            !session.mask_inputs(),
+            "explicit opt-in must disable viewport input masking"
+        );
+        session.set_mask_inputs(true);
+        assert!(session.mask_inputs());
+        assert!(
+            session.viewport_capture(false).is_err(),
+            "empty session must return explicit error before attach/launch"
+        );
     }
 }
