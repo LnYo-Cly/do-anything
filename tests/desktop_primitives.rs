@@ -9,7 +9,9 @@
 mod support;
 
 use do_anything::core::registry::Registry;
-use serde_json::{Value, json};
+#[cfg(windows)]
+use serde_json::Value;
+use serde_json::json;
 
 fn built_in_registry() -> Registry {
     let mut registry = Registry::new();
