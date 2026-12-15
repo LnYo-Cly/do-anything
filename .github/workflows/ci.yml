@@ -59,32 +59,20 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Clippy
+      - name: Clippy (default features)
         run: cargo clippy --all-targets -- -D warnings
       - name: Clippy (no default features)
         run: cargo clippy --all-targets --no-default-features -- -D warnings
-      - name: Clippy (ai only)
-        run: cargo clippy --all-targets --no-default-features --features ai -- -D warnings
-      - name: Clippy (db only)
-        run: cargo clippy --all-targets --no-default-features --features db -- -D warnings
-      - name: Clippy (mysql feature)
-        run: cargo clippy --all-targets --no-default-features --features mysql -- -D warnings
-      - name: Clippy (default features with mysql)
-        run: cargo clippy --features mysql --all-targets -- -D warnings
-      - name: Clippy (redis feature)
-        run: cargo clippy --all-targets --no-default-features --features redis -- -D warnings
-      - name: Clippy (default features with redis)
-        run: cargo clippy --features redis --all-targets -- -D warnings
-      - name: Clippy (log only)
-        run: cargo clippy --all-targets --no-default-features --features log -- -D warnings
-      - name: Clippy (browser only)
-        run: cargo clippy --all-targets --no-default-features --features browser -- -D warnings
-      - name: Clippy (android feature)
-        run: cargo clippy --all-targets --no-default-features --features android -- -D warnings
-      - name: Clippy (desktop feature)
-        run: cargo clippy --all-targets --no-default-features --features desktop -- -D warnings
-      - name: Clippy (default features with desktop)
-        run: cargo clippy --features desktop --all-targets -- -D warnings
+      - name: Clippy (all optional features)
+        run: cargo clippy --all-targets --features desktop,shell,mysql,redis,android -- -D warnings
+      - name: Clippy (isolated single-feature lib checks)
+        shell: bash
+        run: |
+          for feat in ai db mysql redis log browser android desktop shell; do
+            echo "::group::clippy --no-default-features --features $feat --lib"
+            cargo clippy --no-default-features --features "$feat" --lib -- -D warnings
+            echo "::endgroup::"
+          done
 
   browser:
     name: Browser tests (${{ matrix.os }})
@@ -118,12 +106,10 @@ jobs:
     name: Other tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     env:
-      # `other_tests` also executes Chrome-launching suites (`browser_session`,
-      # `shadow_dom`, `live_preview`, `repair`, etc.) under both default and
-      # `--features browser` matrices. Match the `browser` job's thread cap and
-      # runner-contention timeouts; explicit `--test-threads=1` on desktop steps
-      # still takes precedence.
-      RUST_TEST_THREADS: "2"
+      # `it_sessions` runs Chrome-launching suites (`browser_session`,
+      # `shadow_dom`, `live_preview`, `repair`, etc.) and caps its own
+      # `RUST_TEST_THREADS=2` step while pure-memory `it_core`/`it_drivers` run
+      # at full CPU parallelism.
       DA_BROWSER_NAVIGATION_TIMEOUT_MS: "90000"
       DA_BROWSER_LAUNCH_TIMEOUT_MS: "90000"
     strategy:
@@ -134,54 +120,80 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Select non-browser test targets
-        id: targets
-        shell: bash
-        run: |
-          args="--lib --bins"
-          for f in tests/*.rs; do
-            name=$(basename "$f" .rs)
-            if [ "$name" != "browser" ] && [ "$name" != "desktop" ]; then
-              args="$args --test $name"
-            fi
-          done
-          echo "args=$args" >> "$GITHUB_OUTPUT"
-      - name: Test
-        run: cargo test ${{ steps.targets.outputs.args }}
+      - name: Test (default core, drivers, schema, architecture — full parallelism)
+        run: cargo test --lib --bins --test architecture --test schema --test it_core --test it_drivers
+      - name: Test (default sessions & Chrome-backed suites — bounded parallelism)
+        env:
+          RUST_TEST_THREADS: "2"
+        run: cargo test --test it_sessions
       - name: Test (no default features)
-        run: cargo test --no-default-features ${{ steps.targets.outputs.args }}
-      - name: Test (ai only)
-        run: cargo test --no-default-features --features ai ${{ steps.targets.outputs.args }}
-      - name: Test (db only)
-        run: cargo test --no-default-features --features db ${{ steps.targets.outputs.args }}
-      - name: Test (mysql feature)
-        run: cargo test --no-default-features --features mysql --lib --test db --test schema
-      - name: Test (redis feature)
-        run: cargo test --no-default-features --features redis --lib --test redis --test schema
-      - name: Test (log only)
-        run: cargo test --no-default-features --features log ${{ steps.targets.outputs.args }}
-      - name: Test (browser only)
-        run: cargo test --no-default-features --features browser ${{ steps.targets.outputs.args }}
-      - name: Test (android feature)
-        run: cargo test --no-default-features --features android ${{ steps.targets.outputs.args }}
-      - name: Test (desktop feature)
-        run: cargo test --no-default-features --features desktop ${{ steps.targets.outputs.args }} -- --test-threads=1
+        run: cargo test --no-default-features --lib --test architecture --test schema --test it_core --test it_sessions --test it_drivers
       - name: Install Linux desktop test dependencies
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb at-spi2-core dbus-x11 python3-gi gir1.2-gtk-3.0
-      - name: Test (desktop on Linux)
+          sudo apt-get install -y --no-install-recommends xvfb at-spi2-core dbus-x11 xclip python3-gi gir1.2-gtk-3.0
+      - name: Test (optional features on Linux — single combined build)
         if: matrix.os == 'ubuntu-latest'
-        run: xvfb-run -a dbus-run-session -- cargo test --features desktop --test desktop -- --test-threads=1
-      - name: Test (desktop on Windows)
-        if: matrix.os == 'windows-latest'
-        run: cargo test --features desktop --test desktop -- --test-threads=1
-      - name: Test (desktop on macOS)
-        if: matrix.os == 'macos-latest'
-        run: cargo test --features desktop --test desktop -- --test-threads=1
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --features desktop,shell,mysql,redis,android --test schema
+          cargo test --features desktop,shell,mysql,redis,android --test it_drivers -- shell:: android:: db:: redis::
+          xvfb-run -a -s '-screen 0 1280x800x24' dbus-run-session -- cargo test --features desktop,shell,mysql,redis,android --test desktop -- --test-threads=1
+          xvfb-run -a -s '-screen 0 1280x800x24' dbus-run-session -- cargo test --features desktop,shell,mysql,redis,android --test it_drivers desktop_primitives:: -- --test-threads=1
+      - name: Test (optional features on Windows/macOS — single combined build)
+        if: matrix.os != 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --features desktop,shell,mysql,redis,android --test schema
+          cargo test --features desktop,shell,mysql,redis,android --test it_drivers -- shell:: android:: db:: redis::
+          cargo test --features desktop,shell,mysql,redis,android --test desktop -- --test-threads=1
+          cargo test --features desktop,shell,mysql,redis,android --test it_drivers desktop_primitives:: -- --test-threads=1
       - name: Doctests
         run: cargo test --doc
+      - name: Python suites (OSWorld adapter & scripts)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=python3
+          command -v python3 >/dev/null 2>&1 || PY=python
+          "$PY" -m unittest discover -s benchmarks/osworld/tests -v
+          "$PY" -m unittest scripts/test_colab_test.py -v
+          "$PY" -m unittest discover -s scripts/release -p 'test_*.py' -v
+
+  # Verify every optional Cargo feature compiles and passes its unit/schema/driver
+  # tests when enabled alone with `--no-default-features`, running in parallel with
+  # `other_tests` so isolated feature recompiles never sit on the critical path.
+  feature_isolation:
+    name: Feature isolation (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test isolated single features
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --no-default-features --features ai --lib --test schema
+          cargo test --no-default-features --features ai --test it_sessions allow_ai::
+          cargo test --no-default-features --features db --lib --test schema
+          cargo test --no-default-features --features db --test it_drivers db::
+          cargo test --no-default-features --features mysql --lib --test schema
+          cargo test --no-default-features --features mysql --test it_drivers db::
+          cargo test --no-default-features --features redis --lib --test schema
+          cargo test --no-default-features --features redis --test it_drivers redis::
+          cargo test --no-default-features --features log --lib --test schema
+          cargo test --no-default-features --features log --test it_core observers::
+          cargo test --no-default-features --features browser --lib --test schema
+          cargo test --no-default-features --features android --lib --test schema
+          cargo test --no-default-features --features android --test it_drivers android::
+          cargo test --no-default-features --features shell --lib --test schema
+          cargo test --no-default-features --features shell --test it_drivers shell::
+          cargo test --no-default-features --features desktop --lib --test schema -- --test-threads=1
+          cargo test --no-default-features --features desktop --test it_drivers desktop_primitives:: -- --test-threads=1
 
   # The PostgreSQL and MySQL halves of `db.query` need real servers, which the
   # check job does not have: there the tests skip and print why. This job runs
@@ -236,7 +248,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Test against PostgreSQL, MySQL and Redis
-        run: cargo test --features mysql,redis --test db --test redis
+        run: "cargo test --features mysql,redis --test it_drivers -- db:: redis::"
 
   action_self_test:
     name: Action self-test (${{ matrix.os }})
@@ -303,7 +315,7 @@ jobs:
   check_ubuntu:
     name: Check (ubuntu-latest)
     runs-on: ubuntu-latest
-    needs: [fmt, package, clippy, browser, other_tests, action_self_test]
+    needs: [fmt, package, clippy, browser, other_tests, feature_isolation, action_self_test]
     if: always()
     steps:
       - name: Verify split jobs
@@ -314,6 +326,7 @@ jobs:
             "${{ needs.clippy.result }}" \
             "${{ needs.browser.result }}" \
             "${{ needs.other_tests.result }}" \
+            "${{ needs.feature_isolation.result }}" \
             "${{ needs.action_self_test.result }}"; do
             if [ "$result" != "success" ]; then
               echo "::error::Required job did not succeed (result: $result)"
