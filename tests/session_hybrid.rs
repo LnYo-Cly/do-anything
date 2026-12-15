@@ -1464,3 +1464,107 @@ fn cli_and_mcp_wire_hybrid_constraints_verify_unmasked_and_roi_zoom() {
     let status = child.wait().expect("wait da mcp");
     assert!(status.success());
 }
+
+#[cfg(all(feature = "desktop", feature = "shell"))]
+#[test]
+fn built_in_desktop_and_shell_drivers_interoperate_in_hybrid_act() {
+    let dir = TempDir::new("builtin-desktop-shell-hybrid");
+    let sessions_dir = dir.path().join("sessions");
+
+    let mut registry = Registry::new();
+    do_anything::drivers::register(&mut registry).expect("register built-in drivers");
+
+    let hook = MockQueueHook::new(
+        dir.path(),
+        "builtin-hybrid",
+        &[
+            json!({
+                "status": "continue",
+                "summary": "Verify environment via real shell.exec",
+                "action": {
+                    "kind": "step",
+                    "use": "shell.exec",
+                    "with": { "command": "echo hybrid-osworld-ok" }
+                },
+                "model": "mock-builtin"
+            }),
+            json!({
+                "status": "done",
+                "summary": "Shell check succeeded",
+                "reason": "verified via real shell.exec",
+                "model": "mock-builtin"
+            }),
+        ],
+    );
+    let id = start_session_with_hook(&sessions_dir, &registry, &hook.spec);
+
+    let resp = session::handle(
+        base_act_request(
+            &sessions_dir,
+            &id,
+            dir.path(),
+            "Run real shell.exec with full desktop+shell hybrid action catalog",
+        )
+        .with_options(ActOptions {
+            hybrid: true,
+            verify_before_done: true,
+            allow_unmasked: true,
+            ..ActOptions::default()
+        }),
+        &registry,
+    );
+    assert_eq!(resp.exit_code, ExitCode::Success, "{}", resp.payload);
+    assert_eq!(resp.payload["status"], "done");
+    assert_eq!(resp.payload["hybrid"], true);
+    assert_eq!(resp.payload["allow_unmasked"], true);
+    assert_eq!(resp.payload["verification_gate_triggered"], false);
+    assert_eq!(resp.payload["steps_taken"], 1);
+    assert_eq!(resp.payload["executed_steps"][0]["use"], "shell.exec");
+
+    let reqs = hook.requests();
+    assert_eq!(reqs.len(), 2);
+    let actions: Vec<&str> = reqs[0]["params"]["available_actions"]
+        .as_array()
+        .expect("available_actions")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for expected in [
+        "shell.exec",
+        "shell.reset",
+        "desktop.attach",
+        "desktop.click",
+        "desktop.scroll",
+        "desktop.drag",
+        "desktop.hover",
+        "desktop.set_clipboard",
+        "desktop.read_clipboard",
+        "desktop.list_windows",
+        "desktop.focus_window",
+    ] {
+        assert!(
+            actions.contains(&expected),
+            "hybrid available_actions missing `{expected}`: {actions:?}"
+        );
+    }
+    #[cfg(feature = "browser")]
+    assert!(
+        actions.contains(&"browser.click"),
+        "hybrid available_actions missing `browser.click`: {actions:?}"
+    );
+
+    let persisted = store::load_steps(&sessions_dir.join(&id)).expect("load steps.jsonl");
+    assert!(!persisted.is_empty());
+    assert_eq!(persisted[0].action, "shell.exec");
+    assert_eq!(persisted[0].status, "passed");
+    let stdout = persisted[0]
+        .result
+        .as_ref()
+        .and_then(|o| o.get("stdout"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        stdout.contains("hybrid-osworld-ok"),
+        "expected shell.exec stdout to contain marker, got: {stdout:?}"
+    );
+}

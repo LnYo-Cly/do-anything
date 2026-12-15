@@ -237,6 +237,42 @@ impl CaptureMaskPolicy {
     }
 }
 
+/// Captures a viewport frame for `act`, temporarily overriding an already-attached
+/// desktop session's input masking when opt-in `--allow-unmasked` is active, and
+/// restoring the prior masking state immediately afterward so persisted handles
+/// retain their default-masked policy.
+fn collect_act_viewport_capture(
+    sessions: &mut Sessions,
+    policy: CaptureMaskPolicy,
+) -> Result<Option<(String, MaskedViewportCapture)>, String> {
+    if policy.mask_inputs {
+        return sessions.collect_masked_viewport_capture();
+    }
+    #[cfg(feature = "desktop")]
+    {
+        let mut restore_mask_inputs = None;
+        if let Ok(Some(desktop)) =
+            sessions.get::<crate::drivers::desktop::DesktopSession>("desktop")
+            && desktop.mask_inputs()
+        {
+            desktop.set_mask_inputs(false);
+            restore_mask_inputs = Some(true);
+        }
+        let result = sessions.collect_masked_viewport_capture();
+        if let Some(prev) = restore_mask_inputs
+            && let Ok(Some(desktop)) =
+                sessions.get::<crate::drivers::desktop::DesktopSession>("desktop")
+        {
+            desktop.set_mask_inputs(prev);
+        }
+        result
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        sessions.collect_masked_viewport_capture()
+    }
+}
+
 /// Request arguments for [`SessionRequest::WaitFor`].
 #[derive(Debug, Clone)]
 pub struct WaitForRequest {
@@ -4936,43 +4972,46 @@ fn handle_act_with_options(
                     }));
                     (Some(som.capture), Some(som.marks))
                 }
-                Ok(None) => match sessions.collect_masked_viewport_capture() {
-                    Ok(Some((cap_kind, cap))) => {
-                        capture_kind = Some(cap_kind.clone());
-                        if turn_visual_kind == "session" {
-                            turn_visual_kind = cap_kind;
+                Ok(None) => {
+                    match collect_act_viewport_capture(&mut sessions, capture_mask_policy) {
+                        Ok(Some((cap_kind, cap))) => {
+                            capture_kind = Some(cap_kind.clone());
+                            if turn_visual_kind == "session" {
+                                turn_visual_kind = cap_kind;
+                            }
+                            last_viewport =
+                                Some(json!({ "width": cap.width, "height": cap.height }));
+                            (Some(cap), None)
                         }
-                        last_viewport = Some(json!({ "width": cap.width, "height": cap.height }));
-                        (Some(cap), None)
+                        Ok(None) if effective_hybrid => (None, None),
+                        Ok(None) => {
+                            let _ = detach_and_persist_handles(
+                                &session_dir,
+                                &mut state,
+                                sessions,
+                                &secrets,
+                            );
+                            return error_response(
+                                ExitCode::Environment,
+                                "environment",
+                                "active session has no visual surface for `--som`",
+                            );
+                        }
+                        Err(message) => {
+                            let _ = detach_and_persist_handles(
+                                &session_dir,
+                                &mut state,
+                                sessions,
+                                &secrets,
+                            );
+                            return error_response(
+                                ExitCode::Environment,
+                                "environment",
+                                secrets.redact(&message),
+                            );
+                        }
                     }
-                    Ok(None) if effective_hybrid => (None, None),
-                    Ok(None) => {
-                        let _ = detach_and_persist_handles(
-                            &session_dir,
-                            &mut state,
-                            sessions,
-                            &secrets,
-                        );
-                        return error_response(
-                            ExitCode::Environment,
-                            "environment",
-                            "active session has no visual surface for `--som`",
-                        );
-                    }
-                    Err(message) => {
-                        let _ = detach_and_persist_handles(
-                            &session_dir,
-                            &mut state,
-                            sessions,
-                            &secrets,
-                        );
-                        return error_response(
-                            ExitCode::Environment,
-                            "environment",
-                            secrets.redact(&message),
-                        );
-                    }
-                },
+                }
                 Err(message) => {
                     let _ =
                         detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
@@ -4984,7 +5023,7 @@ fn handle_act_with_options(
                 }
             }
         } else if req.screenshot {
-            match sessions.collect_masked_viewport_capture() {
+            match collect_act_viewport_capture(&mut sessions, capture_mask_policy) {
                 Ok(Some((cap_kind, cap))) => {
                     capture_kind = Some(cap_kind.clone());
                     if turn_visual_kind == "session" {
@@ -8239,6 +8278,53 @@ mod tests {
         assert!(CaptureMaskPolicy::default().mask_inputs);
         assert!(CaptureMaskPolicy::from_allow_unmasked(false).mask_inputs);
         assert!(!CaptureMaskPolicy::from_allow_unmasked(true).mask_inputs);
+
+        #[cfg(feature = "desktop")]
+        {
+            use crate::drivers::desktop::DesktopSession;
+
+            let mut sessions = Sessions::new();
+            let desktop = sessions
+                .get_or_create("desktop", || Ok(DesktopSession::empty()))
+                .expect("insert desktop session");
+            assert!(desktop.mask_inputs());
+
+            // Unmasked capture on an unattached DesktopSession errors cleanly and restores
+            // the default `mask_inputs = true` policy so future calls do not leak unmasked mode.
+            assert!(
+                collect_act_viewport_capture(
+                    &mut sessions,
+                    CaptureMaskPolicy::from_allow_unmasked(true),
+                )
+                .is_err()
+            );
+            let desktop = sessions
+                .get::<DesktopSession>("desktop")
+                .expect("get desktop")
+                .expect("desktop present");
+            assert!(
+                desktop.mask_inputs(),
+                "default-masked desktop session must be restored after scoped unmasked capture"
+            );
+
+            // An explicitly unmasked desktop session retains `mask_inputs = false`.
+            desktop.set_mask_inputs(false);
+            assert!(
+                collect_act_viewport_capture(
+                    &mut sessions,
+                    CaptureMaskPolicy::from_allow_unmasked(true),
+                )
+                .is_err()
+            );
+            let desktop = sessions
+                .get::<DesktopSession>("desktop")
+                .expect("get desktop")
+                .expect("desktop present");
+            assert!(
+                !desktop.mask_inputs(),
+                "explicitly unmasked desktop session must remain unmasked"
+            );
+        }
 
         #[cfg(any(feature = "browser", feature = "android", feature = "desktop"))]
         {

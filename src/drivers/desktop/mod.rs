@@ -1070,7 +1070,7 @@ pub struct DesktopSession {
 }
 
 impl DesktopSession {
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             backend: None,
             override_target_bounds: None,
