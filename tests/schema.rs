@@ -372,6 +372,7 @@ fn step_definition(name: &str) -> do_anything::core::registry::StepRef<'static> 
 /// Every registered step definition, keyed by name.
 #[cfg(any(
     feature = "ai",
+    feature = "android",
     feature = "browser",
     feature = "cli",
     feature = "db",
@@ -396,6 +397,7 @@ fn built_in_registry() -> do_anything::core::registry::Registry {
 /// starting the program or opening a connection.
 #[cfg(any(
     feature = "ai",
+    feature = "android",
     feature = "browser",
     feature = "cli",
     feature = "db",
@@ -438,6 +440,15 @@ fn valid_arguments(step: &str) -> Value {
         "android.screenshot" => json!({"path": "screen.png"}),
         "android.dump" => json!({}),
         "android.tap_on" => json!({"text": "OK"}),
+        "android.swipe" => json!({"from_x": 0, "from_y": 0, "to_x": 100, "to_y": 100}),
+        "android.press" => json!({"key": "back"}),
+        "android.read" => json!({"text": "OK"}),
+        "android.wait" => json!({"text": "OK"}),
+        "android.devices" => json!({}),
+        "android.stop" => json!({"package": "com.android.example"}),
+        "android.clear" => json!({"package": "com.android.example", "confirm": true}),
+        "android.forward" => json!({"local": "tcp:8080", "remote": "tcp:8080"}),
+        "android.long_press" => json!({"text": "OK"}),
         "desktop.launch" => json!({"command": "notepad.exe"}),
         "desktop.attach" => json!({"pid": 1234}),
         "desktop.click" => json!({"automation_id": "ok"}),
@@ -472,6 +483,7 @@ fn valid_arguments(step: &str) -> Value {
 /// caught by the assertion on the constructed value, which fails loudly.
 #[cfg(any(
     feature = "ai",
+    feature = "android",
     feature = "browser",
     feature = "cli",
     feature = "db",
@@ -492,6 +504,7 @@ fn declared_bounds(schema: &Value) -> Vec<(&'static str, Value)> {
 /// constructed generically.
 #[cfg(any(
     feature = "ai",
+    feature = "android",
     feature = "browser",
     feature = "cli",
     feature = "db",
@@ -538,6 +551,7 @@ fn bound_values(keyword: &str, bound: &Value) -> (Value, Option<Value>) {
 /// `*_timeout_of_zero_*` tests above.
 #[cfg(any(
     feature = "ai",
+    feature = "android",
     feature = "browser",
     feature = "cli",
     feature = "db",
@@ -575,10 +589,32 @@ fn every_declared_argument_bound_is_enforced_by_validate() {
                 )
             });
         for (argument, schema) in properties {
+            let arg_base = match (name, argument.as_str()) {
+                // `android.dump` requires a locator when `nth` is supplied, while its primary
+                // locator fields (`text`, `contains`, `resource_id`, `content_desc`) are mutually
+                // exclusive across Android locator steps.
+                ("android.dump", "nth") => json!({"text": "OK"}),
+                (
+                    "android.tap_on" | "android.read" | "android.wait" | "android.long_press",
+                    "text" | "contains" | "resource_id" | "content_desc",
+                ) => json!({}),
+                // `android.long_press` accepts either `(x, y)` coordinates or a UI locator.
+                ("android.long_press", "x" | "y") => json!({"x": 0, "y": 0}),
+                // `android.wait` accepts either a locator (`text` + optional `nth`) or a fixed
+                // sleep (`ms`), never both at once.
+                ("android.wait", "ms") => json!({"ms": 100}),
+                _ => base.clone(),
+            };
             for (keyword, bound) in declared_bounds(schema) {
-                let (violating, allowed) = bound_values(keyword, &bound);
+                let (violating, default_allowed) = bound_values(keyword, &bound);
+                let allowed = match (name, argument.as_str(), keyword) {
+                    // `android.press` requires a named key, `KEYCODE_*`, or numeric keycode `0..=1000`;
+                    // `"0"` sits right on the `minLength: 1` boundary.
+                    ("android.press", "key", "minLength") => Some(json!("0")),
+                    _ => default_allowed,
+                };
 
-                let mut args = base.clone();
+                let mut args = arg_base.clone();
                 args[argument] = violating;
                 assert!(
                     !jsonschema::is_valid(definition.args_schema, &args),
@@ -592,7 +628,7 @@ fn every_declared_argument_bound_is_enforced_by_validate() {
                 // The value on the boundary itself must be accepted, so that
                 // `da schema` does not promise a value that `da run` refuses.
                 if let Some(allowed) = allowed {
-                    let mut args = base.clone();
+                    let mut args = arg_base.clone();
                     args[argument] = allowed;
                     assert!(
                         definition.validate(&args).is_ok(),
@@ -605,6 +641,7 @@ fn every_declared_argument_bound_is_enforced_by_validate() {
     }
 
     let drivers = usize::from(cfg!(feature = "ai"))
+        + usize::from(cfg!(feature = "android"))
         + usize::from(cfg!(feature = "browser"))
         + usize::from(cfg!(feature = "cli"))
         + usize::from(cfg!(feature = "desktop"))
