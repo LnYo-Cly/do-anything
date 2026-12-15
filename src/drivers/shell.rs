@@ -557,12 +557,10 @@ enum ShellFlavor {
 }
 
 fn detect_shell_flavor(shell_bin: &str) -> ShellFlavor {
-    let stem = Path::new(shell_bin)
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .unwrap_or(shell_bin)
-        .to_ascii_lowercase();
-    match stem.as_str() {
+    let file_name = shell_bin.rsplit(['/', '\\']).next().unwrap_or(shell_bin);
+    let lower = file_name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    match stem {
         "pwsh" | "powershell" => ShellFlavor::PowerShell,
         "cmd" => ShellFlavor::Cmd,
         _ => ShellFlavor::Posix,

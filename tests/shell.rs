@@ -267,8 +267,8 @@ fn persistent_cwd_and_env_survive_across_calls_and_reset_clears_state() {
         (
             "cd sub_a && export DA_PERSIST_VAR=alpha_123 && export DA_DROP_ME=initial && printf 's1\n'",
             "printf 'S2:%s:%s\n' \"$DA_PERSIST_VAR\" \"$DA_DROP_ME\" && cd nested && unset DA_DROP_ME",
-            "printf 'S3:%s:[%s]:%s\n' \"$DA_PERSIST_VAR\" \"${DA_DROP_ME:-}\" \"$(pwd)\"",
-            "printf 'S5:[%s]:%s\n' \"${DA_PERSIST_VAR:-}\" \"$(pwd)\"",
+            "printf 'S3:%s:[%s]:%s\n' \"$DA_PERSIST_VAR\" \"$DA_DROP_ME\" \"$(pwd)\"",
+            "printf 'S5:[%s]:%s\n' \"$DA_PERSIST_VAR\" \"$(pwd)\"",
         )
     };
 
@@ -342,7 +342,7 @@ fn explicit_cwd_and_env_act_as_non_clobbering_overrides() {
         (
             "cd sub1 && export MY_KEY=persisted",
             "printf 'OVR:%s:%s\n' \"$MY_KEY\" \"$ONE_SHOT\"",
-            "printf 'AFTER:%s:[%s]\n' \"$MY_KEY\" \"${ONE_SHOT:-}\"",
+            "printf 'AFTER:%s:[%s]\n' \"$MY_KEY\" \"$ONE_SHOT\"",
         )
     };
 
