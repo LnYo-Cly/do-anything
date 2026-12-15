@@ -1696,6 +1696,10 @@ impl DesktopBackend {
         let _lock = acquire_desktop_input_lock(timeout_ms)?;
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let clip = open_windows_clipboard(deadline)?;
+        // Clear any stale thread-local Win32 error (e.g., ERROR_ALREADY_EXISTS from
+        // opening the desktop input lock file) because GetClipboardData returns NULL
+        // without updating LastError when CF_UNICODETEXT is absent.
+        winsafe::SetLastError(co::ERROR::SUCCESS);
         let text = match clip.GetClipboardData(co::CF::UNICODETEXT) {
             Ok(raw) => decode_utf16_le_nul_terminated(&raw),
             Err(co::ERROR::SUCCESS) => String::new(),
