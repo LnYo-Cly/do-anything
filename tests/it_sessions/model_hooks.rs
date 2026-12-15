@@ -4,6 +4,7 @@
 //! deterministic locator write-back vs `<canvas>` coordinate fallback,
 //! `steps.jsonl` audit metadata, and bounded timeout/crash child cleanup.
 
+#[cfg(feature = "http")]
 use crate::support;
 
 use std::fs::{self, OpenOptions};

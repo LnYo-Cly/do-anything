@@ -1,6 +1,7 @@
 //! End-to-end CLI tests for `da session` with non-browser steps, locking,
 //! secrets hygiene, idle reaping, and YAML export.
 
+#[cfg(feature = "http")]
 use crate::support;
 
 #[cfg(feature = "http")]

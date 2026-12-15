@@ -1,5 +1,6 @@
 //! End-to-end tests for run recording and the single-file HTML report.
 
+#[cfg(any(feature = "browser", all(feature = "http", feature = "cli")))]
 use crate::support;
 
 use std::fs;

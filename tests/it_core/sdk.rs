@@ -806,12 +806,12 @@ fn cli_step_and_fs_observer_run_in_process() {
                     CliStep::new(exe.to_string_lossy().into_owned())
                         .arg("--list")
                         .arg("--exact")
-                        .arg("cli_step_and_fs_observer_run_in_process")
+                        .arg("sdk::cli_step_and_fs_observer_run_in_process")
                         .cwd(&dir)
                         .timeout_ms(10_000)
                         .into_step()
                         .expect_eq("$.exit_code", 0)
-                        .expect_contains("$.stdout", "cli_step_and_fs_observer_run_in_process")
+                        .expect_contains("$.stdout", "sdk::cli_step_and_fs_observer_run_in_process")
                         .expect_len("$.observed.workspace.created", 0),
                 ),
         )
