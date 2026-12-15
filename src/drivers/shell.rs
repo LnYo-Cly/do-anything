@@ -223,9 +223,35 @@ struct ShellSession {
     history: VecDeque<CommandLog>,
 }
 
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(stripped) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{stripped}"))
+    } else if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn normalize_initial_cwd(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        fs::canonicalize(&path)
+            .map(|canon| strip_windows_verbatim_prefix(&canon))
+            .unwrap_or(path)
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
 impl ShellSession {
     fn new() -> Result<Self, String> {
         let initial_cwd = std::env::current_dir()
+            .map(normalize_initial_cwd)
             .map_err(|error| format!("could not determine current working directory: {error}"))?;
         Ok(Self {
             cwd: initial_cwd.clone(),
@@ -1959,5 +1985,21 @@ mod tests {
         assert_eq!(concrete.env.get("FOO").map(String::as_str), Some("bar"));
         assert!(concrete.unset_env.contains("DROPPED"));
         assert_eq!(concrete.shell_bin.as_deref(), Some("bash"));
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_normalizes_drive_and_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\runneradmin\Temp")),
+            PathBuf::from(r"C:\Users\runneradmin\Temp")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\dir")),
+            PathBuf::from(r"\\server\share\dir")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"C:\Users\plain")),
+            PathBuf::from(r"C:\Users\plain")
+        );
     }
 }
