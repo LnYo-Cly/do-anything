@@ -1698,11 +1698,12 @@ impl DesktopBackend {
         let clip = open_windows_clipboard(deadline)?;
         // Clear any stale thread-local Win32 error (e.g., ERROR_ALREADY_EXISTS from
         // opening the desktop input lock file) because GetClipboardData returns NULL
-        // without updating LastError when CF_UNICODETEXT is absent.
+        // with ERROR_SUCCESS or ERROR_NOT_FOUND (1168 on fresh Windows runners) when
+        // CF_UNICODETEXT is absent.
         winsafe::SetLastError(co::ERROR::SUCCESS);
         let text = match clip.GetClipboardData(co::CF::UNICODETEXT) {
             Ok(raw) => decode_utf16_le_nul_terminated(&raw),
-            Err(co::ERROR::SUCCESS) => String::new(),
+            Err(co::ERROR::SUCCESS | co::ERROR::NOT_FOUND) => String::new(),
             Err(err) => {
                 return Err(StepError::Execution(format!(
                     "failed to read text from Windows clipboard: {err}"
