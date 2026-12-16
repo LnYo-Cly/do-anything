@@ -24,6 +24,7 @@ from typing import Sequence
 
 DEFAULT_SESSION_PREFIX = "da-colab"
 DEFAULT_TIMEOUT_S = 600
+RESULT_MARKER_PREFIX = "COLAB_RESULT_JSON="
 EXCLUDED_TOP_DIRS = {
     ".git",
     ".da",
@@ -300,13 +301,17 @@ def main() -> int:
             if label.startswith("clippy-") or label == "fmt":
                 break
 
+    exit_code = 1 if failures else 0
     print("\\n==================== COLAB SUMMARY ====================", flush=True)
     print(json.dumps({{"results": results, "failed_count": len(failures)}}, indent=2), flush=True)
-    return 1 if failures else 0
+    print(f"{RESULT_MARKER_PREFIX}{{json.dumps({{'exit_code': exit_code, 'failed_count': len(failures)}})}}", flush=True)
+    if exit_code != 0:
+        raise RuntimeError(f"colab suite failed ({{len(failures)}} failing step(s))")
+    return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
 """
 
 
@@ -348,18 +353,57 @@ def pack_repository(repo_root: Path, archive_path: Path, *, include_dirty: bool 
     return archive_path
 
 
+def parse_colab_result_exit_code(output_lines: Sequence[str]) -> int | None:
+    """Extract the remote suite exit code from `COLAB_RESULT_JSON=...` lines."""
+    parsed_code: int | None = None
+    for raw in output_lines:
+        line = raw.strip()
+        if not line.startswith(RESULT_MARKER_PREFIX):
+            continue
+        payload_str = line[len(RESULT_MARKER_PREFIX) :].strip()
+        try:
+            payload = json.loads(payload_str)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict) and isinstance(payload.get("exit_code"), int):
+            parsed_code = int(payload["exit_code"])
+    return parsed_code
+
+
 def run_colab_cli(
     args: Sequence[str],
     env: dict[str, str],
     *,
     stream: bool = False,
+    expect_result_marker: bool = False,
     timeout_s: int | None = 120,
 ) -> int:
     """Invoke the `colab` CLI, streaming output when requested."""
     cmd = ["colab", *args]
     if stream:
-        proc = subprocess.Popen(cmd, env=env)
-        return proc.wait()
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=1,
+            errors="replace",
+        )
+        assert proc.stdout is not None
+        captured: list[str] = []
+        for line in proc.stdout:
+            print(line, end="", flush=True)
+            if RESULT_MARKER_PREFIX in line:
+                captured.append(line)
+        rc = proc.wait()
+        if expect_result_marker:
+            remote_rc = parse_colab_result_exit_code(captured)
+            if remote_rc is None:
+                return rc if rc != 0 else 1
+            if remote_rc != 0:
+                return remote_rc
+        return rc
     try:
         proc = subprocess.run(
             cmd,
@@ -477,6 +521,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ["exec", "-s", session, "--timeout", str(args.timeout), "-f", str(remote_script)],
                 env,
                 stream=True,
+                expect_result_marker=True,
             )
             return exit_code
         finally:

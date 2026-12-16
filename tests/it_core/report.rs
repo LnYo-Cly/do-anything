@@ -661,30 +661,17 @@ fn a_record_directory_that_already_has_files_is_refused_without_touching_them() 
 }
 
 #[cfg(feature = "browser")]
-fn browser_ready(server: &support::TestServer) -> bool {
-    let dir = TempDir::new("report-browser-probe");
-    let case = dir.write(
-        "probe.yaml",
-        &format!(
-            "name: browser probe\nsteps:\n  - browser.open:\n      url: \"{}\"\n",
-            server.url("/browser/form?case=probe")
-        ),
-    );
-    let output = run_da(&["run", path_str(&case), "--no-bundle"]);
-    if exit_code(&output) == Some(0) {
+fn browser_ready(_server: &support::TestServer) -> bool {
+    if support::ensure_browser_pool().is_ok() {
         return true;
     }
     if std::env::var("DA_TEST_BROWSER").as_deref() == Ok("1") {
-        panic!(
-            "DA_TEST_BROWSER=1 requires a working Chrome: stdout: {}\nstderr: {}",
-            stdout(&output),
-            stderr(&output)
-        );
+        panic!("DA_TEST_BROWSER=1 requires a working Chrome");
     }
     let mut stderr = std::io::stderr().lock();
     let _ = writeln!(
         stderr,
-        "skipping browser report test: Chrome could not open the probe page; set DA_TEST_BROWSER=1 to fail instead"
+        "skipping browser report test: Chrome could not open the warm pool; set DA_TEST_BROWSER=1 to fail instead"
     );
     false
 }
@@ -724,7 +711,7 @@ steps:
     );
     let record = dir.path().join("record");
 
-    let output = Command::new(da())
+    let output = support::da_pooled_command(da())
         .current_dir(dir.path())
         .args(["run", path_str(&case), "--record", path_str(&record)])
         .env("RECORD_SECRET", secret)
@@ -1500,7 +1487,7 @@ steps:
         ),
     );
     let record = dir.path().join("record");
-    let output = Command::new(da())
+    let output = support::da_pooled_command(da())
         .current_dir(dir.path())
         .args([
             "run",
@@ -1613,7 +1600,7 @@ steps:
         }
     })
     .to_string();
-    let open_out = Command::new(da())
+    let open_out = support::da_pooled_command(da())
         .current_dir(dir.path())
         .args([
             "session",

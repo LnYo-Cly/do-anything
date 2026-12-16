@@ -6,7 +6,7 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -24,7 +24,8 @@ fn da() -> &'static str {
 }
 
 fn run_da_in(dir: &Path, args: &[&str]) -> Output {
-    Command::new(da())
+    let _ = crate::support::ensure_browser_pool();
+    crate::support::da_pooled_command(da())
         .current_dir(dir)
         .args(args)
         .output()

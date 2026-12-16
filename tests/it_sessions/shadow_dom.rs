@@ -16,9 +16,9 @@
 use std::fs;
 use std::path::Path;
 use std::process::Output;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{OnceLock, RwLock, RwLockReadGuard};
 
-use crate::support::{TempDir, TestServer};
+use crate::support::{self, TempDir, TestServer};
 use serde_json::Value;
 
 /// The binary under test, as an absolute path.
@@ -28,7 +28,7 @@ fn da() -> &'static str {
 
 /// Runs the binary with `dir` as its working directory.
 fn run_da_in(dir: &Path, args: &[&str]) -> Output {
-    std::process::Command::new(da())
+    support::da_pooled_command(da())
         .current_dir(dir)
         .args(args)
         .output()
@@ -72,42 +72,18 @@ fn note(message: &str) {
     let _ = writeln!(stderr, "{message}");
 }
 
-/// Serializes the tests that launch Chrome in this binary.
-static CHROME_TESTS: Mutex<()> = Mutex::new(());
+/// Coordinates shadow-DOM browser tests against the shared warm Chrome pool.
+static CHROME_TESTS: RwLock<()> = RwLock::new(());
 
-/// Takes the Chrome-test lock, or `None` when Chrome is unavailable.
-fn chrome_test(server: &TestServer) -> Option<MutexGuard<'static, ()>> {
+/// Takes a shared read lock for pooled shadow-DOM tests, or `None` when Chrome
+/// is unavailable.
+fn chrome_test(_server: &TestServer) -> Option<RwLockReadGuard<'static, ()>> {
     static READY: OnceLock<Result<(), String>> = OnceLock::new();
-    let ready = READY.get_or_init(|| {
-        let dir = TempDir::new("shadow-dom-probe");
-        let case = dir.write(
-            "probe.yaml",
-            &format!(
-                "name: shadow probe\nsteps:\n  - browser.open:\n      url: \"{}\"\n",
-                server.url("/browser/shadow")
-            ),
-        );
-        let output = run_da_in(
-            dir.path(),
-            &["--output", "json", "run", path_str(&case), "--no-bundle"],
-        );
-        if exit_code(&output) == Some(0) {
-            return Ok(());
-        }
-        let detail = serde_json::from_slice::<Value>(&output.stdout)
-            .ok()
-            .and_then(|value| {
-                value["cases"][0]["error"]["message"]
-                    .as_str()
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| format!("{}{}", stdout(&output), stderr(&output)));
-        Err(format!("exit {:?}: {detail}", exit_code(&output)))
-    });
+    let ready = READY.get_or_init(|| support::ensure_browser_pool().map(|_| ()));
     match ready {
         Ok(()) => Some(
             CHROME_TESTS
-                .lock()
+                .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         ),
         Err(message) => {

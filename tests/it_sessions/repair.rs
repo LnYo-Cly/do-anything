@@ -943,7 +943,7 @@ fn repair_cli_usage_validation_and_help_work() {
     let case_path = tmp.path().join("sample.yaml");
     fs::write(&case_path, "name: Sample\nsteps: []\n").expect("write dummy");
 
-    let help = Command::new(da())
+    let help = crate::support::da_pooled_command(da())
         .args(["repair", "--help"])
         .output()
         .expect("run da repair --help");
@@ -954,7 +954,7 @@ fn repair_cli_usage_validation_and_help_work() {
     assert!(stdout.contains("--no-verify"));
 
     // Missing model config fails fast with usage exit code 2.
-    let no_model = Command::new(da())
+    let no_model = crate::support::da_pooled_command(da())
         .args(["--output", "json", "repair"])
         .arg(&case_path)
         .env_remove("DA_MODEL")
@@ -966,7 +966,7 @@ fn repair_cli_usage_validation_and_help_work() {
     assert_eq!(parsed["error"]["kind"], json!("usage"));
 
     // Mutually exclusive `--in-place` and `--out` fails with usage exit code 2.
-    let conflict = Command::new(da())
+    let conflict = crate::support::da_pooled_command(da())
         .args(["--output", "json", "repair"])
         .arg(&case_path)
         .args(["--in-place", "--out"])
