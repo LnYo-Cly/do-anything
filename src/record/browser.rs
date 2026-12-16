@@ -2650,7 +2650,16 @@ mod tests {
     use super::*;
     use std::io::BufRead;
     use std::net::TcpListener;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    /// Serializes the four live-Chrome recorder unit tests so running `cargo test --lib`
+    /// at full CPU parallelism never stampedes four simultaneous cold Chrome boots.
+    fn live_cdp_record_guard() -> MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     use crate::core::case::{self, LoadedCase};
     use crate::core::events::EventBus;
@@ -2802,7 +2811,7 @@ mod tests {
         require_element: &str,
     ) -> String {
         let wait_start = Instant::now();
-        while wait_start.elapsed() < Duration::from_secs(10) {
+        while wait_start.elapsed() < Duration::from_secs(20) {
             let targets = driver
                 .call(
                     "Target.getTargets",
@@ -2964,6 +2973,7 @@ mod tests {
 
     #[test]
     fn live_cdp_records_trusted_interactions_masks_secrets_and_replays() {
+        let _guard = live_cdp_record_guard();
         let launched = match Launched::launch_with_mode_and_profile(
             true,
             800,
@@ -3154,6 +3164,7 @@ mod tests {
 
     #[test]
     fn live_cdp_records_multi_context_incognito_extraction_network_and_replays() {
+        let _guard = live_cdp_record_guard();
         let launched = match Launched::launch_with_mode_and_profile(
             true,
             800,
@@ -3444,6 +3455,7 @@ mod tests {
 
     #[test]
     fn live_cdp_records_popup_switch_tab_and_copy_to_paste_correlation_and_replays() {
+        let _guard = live_cdp_record_guard();
         let launched = match Launched::launch_with_mode_and_profile(
             true,
             800,
@@ -3839,6 +3851,7 @@ mod tests {
 
     #[test]
     fn live_cdp_records_self_closing_popup_and_sensitive_read_without_leaks_and_replays() {
+        let _guard = live_cdp_record_guard();
         let launched = match Launched::launch_with_mode_and_profile(
             true,
             800,

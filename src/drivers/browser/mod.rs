@@ -12981,8 +12981,9 @@ fn read_checked_url(
 ) -> Result<String, StepError> {
     let scope = session.scope();
     let connection = session.connection_mut()?;
-    let url = page_evaluate(connection, &scope, "location.href", deadline, dialog)
-        .map_err(|failure| failure.environment("could not read the current URL"))?;
+    let url = page_evaluate(connection, &scope, "location.href", deadline, dialog).map_err(
+        |failure| failure.step("could not read the current URL", timeout_or_environment),
+    )?;
     let url_text = url.as_str().unwrap_or_default().to_string();
     if let Err(err) = session.ensure_origin_allowed(&url_text) {
         if url_text == "about:blank" {
@@ -13390,7 +13391,9 @@ fn run_wait(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
         let scope = session.scope();
         let connection = session.connection_mut()?;
         let url = page_evaluate(connection, &scope, "location.href", deadline, &mut dialog)
-            .map_err(|failure| failure.environment("could not read the current URL"))?;
+            .map_err(|failure| {
+                failure.step("could not read the current URL", timeout_or_environment)
+            })?;
         let url_text = url.as_str().unwrap_or_default();
         if let Err(err) = session.ensure_origin_allowed(url_text) {
             if url_text == "about:blank" {
@@ -13423,7 +13426,9 @@ fn run_wait(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
             let scope = session.scope();
             let connection = session.connection_mut()?;
             let url = page_evaluate(connection, &scope, "location.href", deadline, &mut dialog)
-                .map_err(|failure| failure.environment("could not read the current URL"))?;
+                .map_err(|failure| {
+                    failure.step("could not read the current URL", timeout_or_environment)
+                })?;
             let url_text = url.as_str().unwrap_or_default();
             if let Err(err) = session.ensure_origin_allowed(url_text) {
                 if url_text == "about:blank" {
