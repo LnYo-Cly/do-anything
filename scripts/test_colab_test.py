@@ -57,6 +57,19 @@ class TestColabTestScript(unittest.TestCase):
         compile(code, "remote_colab_script.py", "exec")
         self.assertIn("CARGO_PROFILE_DEV_DEBUG", code)
         self.assertIn("COLAB SUMMARY", code)
+        self.assertIn("COLAB_RESULT_JSON=", code)
+
+    def test_parse_colab_result_exit_code(self) -> None:
+        mod = load_module()
+        self.assertIsNone(mod.parse_colab_result_exit_code(["plain line"]))
+        self.assertEqual(
+            mod.parse_colab_result_exit_code(['COLAB_RESULT_JSON={"exit_code": 0, "failed_count": 0}\n']),
+            0,
+        )
+        self.assertEqual(
+            mod.parse_colab_result_exit_code(['COLAB_RESULT_JSON={"exit_code": 1, "failed_count": 2}\n']),
+            1,
+        )
 
     def test_build_colab_env_respects_explicit_proxy(self) -> None:
         mod = load_module()

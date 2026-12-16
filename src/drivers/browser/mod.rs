@@ -112,6 +112,12 @@ const NAVIGATION_TIMEOUT_ENV: &str = "DA_BROWSER_NAVIGATION_TIMEOUT_MS";
 
 /// Environment variable that overrides the browser launch budget.
 const LAUNCH_TIMEOUT_ENV: &str = "DA_BROWSER_LAUNCH_TIMEOUT_MS";
+/// Optional loopback DevTools endpoint (`http://127.0.0.1:<port>`) of a warm
+/// headless Chrome pool. When set and `browser.open` launches an ephemeral
+/// headless session (`headless: true`, no `profile`, no `connect`), `da`
+/// allocates an isolated CDP `BrowserContext` on that warm browser and disposes
+/// only that context and its tabs on teardown.
+const POOL_ENDPOINT_ENV: &str = "DA_BROWSER_POOL_ENDPOINT";
 const DEFAULT_WIDTH: u32 = 1280;
 const DEFAULT_HEIGHT: u32 = 800;
 /// How long starting the browser and opening its page may take.
@@ -4291,6 +4297,22 @@ enum Origin {
     Detached { pid: u32, profile: PathBuf },
     /// The case connected to the user's browser and closes only its own tab.
     Connected,
+    /// Isolated CDP `BrowserContext` allocated from an opt-in loopback warm pool.
+    Pooled,
+}
+
+fn parse_pool_endpoint(raw: Option<&str>) -> Result<Option<Endpoint>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    Endpoint::parse(trimmed).map(Some).map_err(|err| {
+        format!("`{POOL_ENDPOINT_ENV}` is not a valid loopback DevTools endpoint: {err}")
+    })
+}
+
+fn pool_endpoint_from_env() -> Result<Option<Endpoint>, String> {
+    let raw = std::env::var(POOL_ENDPOINT_ENV).ok();
+    parse_pool_endpoint(raw.as_deref())
 }
 
 /// One case's browser, its page, and the options that created it.
@@ -4403,6 +4425,12 @@ impl BrowserSession {
         allowed_origins: Vec<String>,
         detached: bool,
     ) -> Result<Self, String> {
+        if args.headless
+            && args.profile.is_none()
+            && let Some(pool_endpoint) = pool_endpoint_from_env()?
+        {
+            return Self::open_pooled(&pool_endpoint, args, allowed_origins);
+        }
         let incognito = args.incognito.unwrap_or(false);
         let deadline = Deadline::after(launch_timeout());
         let (browser, (connection, page, tabs, browser_context_id)) = launch_browser_with_retry(
@@ -4499,6 +4527,94 @@ impl BrowserSession {
                 let _ = session.close();
                 return Err(step_error_text(err));
             }
+        }
+        Ok(session)
+    }
+
+    /// Allocates an isolated CDP `BrowserContext` and page on a loopback warm
+    /// headless Chrome pool (`DA_BROWSER_POOL_ENDPOINT`).
+    fn open_pooled(
+        endpoint: &Endpoint,
+        args: &OpenArgs,
+        allowed_origins: Vec<String>,
+    ) -> Result<Self, String> {
+        let websocket_url = endpoint.websocket_url(connect::CONNECT_TIMEOUT)?;
+        let deadline = Deadline::after(launch_timeout());
+        let mut connection = Connection::connect(&websocket_url, deadline).map_err(|error| {
+            format!(
+                "could not open DevTools connection to warm browser pool `{}` (`{POOL_ENDPOINT_ENV}`): {error}",
+                endpoint.name()
+            )
+        })?;
+        let bc_id = create_browser_context(&mut connection, deadline)?;
+        let (page, target_id) =
+            match attach_in_new_window_context(&mut connection, &bc_id, deadline) {
+                Ok(attached) => attached,
+                Err(err) => {
+                    let mut ignored = Vec::new();
+                    send_dispose_browser_context(&mut connection, &bc_id, &mut ignored);
+                    return Err(err);
+                }
+            };
+        let tabs = match tabs::Tabs::start(
+            &mut connection,
+            &target_id,
+            deadline.capped(TAB_QUERY_TIMEOUT),
+        ) {
+            Ok(tabs) => tabs,
+            Err(err) => {
+                let mut ignored = Vec::new();
+                send_target_close(&mut connection, &target_id, &mut ignored);
+                send_dispose_browser_context(&mut connection, &bc_id, &mut ignored);
+                return Err(err);
+            }
+        };
+        let network = network::NetworkState::new(&page);
+        let emulation = EmulationConfig::from_open_args(args);
+        let mut session = Self {
+            connection: Some(connection),
+            origin: Some(Origin::Pooled),
+            tabs,
+            page,
+            network,
+            port: endpoint.port(),
+            websocket_url,
+            headless: true,
+            width: args.width,
+            height: args.height,
+            connect: None,
+            profile: None,
+            incognito: args.incognito.unwrap_or(false),
+            browser_context_id: Some(bc_id),
+            pending_local_storage_scripts: Vec::new(),
+            testid_attribute: args
+                .testid_attribute
+                .clone()
+                .unwrap_or_else(|| DEFAULT_TESTID_ATTRIBUTE.to_string()),
+            refs: snapshot::RefStore::default(),
+            step_metadata: None,
+            last_target_bounds: None,
+            snapshot_pending: false,
+            clipboard_focus_page: None,
+            clipboard_origins: Vec::new(),
+            allowed_origins,
+            emulation,
+            mock_rules: Vec::new(),
+        };
+        let emu_deadline = Deadline::after(Duration::from_millis(args.timeout_ms));
+        let mut dialog = DialogContext::fail_fast();
+        if session.emulation.device_scale_factor.is_none()
+            && session.emulation.mobile.is_none()
+            && let Err(err) = session.apply_pooled_viewport(emu_deadline, &mut dialog)
+        {
+            let _ = session.close();
+            return Err(step_error_text(err));
+        }
+        if !session.emulation.is_empty()
+            && let Err(err) = session.apply_emulation(emu_deadline, &mut dialog)
+        {
+            let _ = session.close();
+            return Err(step_error_text(err));
         }
         Ok(session)
     }
@@ -4617,6 +4733,17 @@ impl BrowserSession {
                     parsed.target_id.clone(),
                     None,
                 ),
+                ValidatedHandle::Pooled {
+                    port,
+                    websocket_url,
+                    ..
+                } => (
+                    Origin::Pooled,
+                    port,
+                    websocket_url.to_string(),
+                    parsed.target_id.clone(),
+                    None,
+                ),
             };
         let deadline = Deadline::after(connect::CONNECT_TIMEOUT);
         let mut connection = Connection::connect(&websocket_url, deadline).map_err(|error| {
@@ -4687,6 +4814,14 @@ impl BrowserSession {
             mock_rules: parsed.mock_rules,
         };
         let mut dialog = DialogContext::fail_fast();
+        if matches!(session.origin, Some(Origin::Pooled))
+            && session.emulation.device_scale_factor.is_none()
+            && session.emulation.mobile.is_none()
+        {
+            session
+                .apply_pooled_viewport(deadline, &mut dialog)
+                .map_err(step_error_text)?;
+        }
         if session.connect.is_none() && !session.emulation.is_empty() {
             session
                 .apply_emulation(deadline, &mut dialog)
@@ -4842,6 +4977,39 @@ impl BrowserSession {
             "`browser.open` changed {} after the browser session was created; the initial browser step sets `connect`, `profile`, `headless`, `width`, `height` and emulation options, so call `browser.open` first with those options or open the page in a new case",
             changes.join(", ")
         )))
+    }
+
+    /// Applies the exact requested CSS viewport dimensions on a pooled page so
+    /// cases with custom `width`/`height` match dedicated Chrome window sizes.
+    fn apply_pooled_viewport(
+        &mut self,
+        deadline: Deadline,
+        dialog: &mut DialogContext,
+    ) -> Result<(), StepError> {
+        let scope = self.scope();
+        let width = self.width;
+        let height = self.height;
+        let connection = self.connection_mut()?;
+        page_call(
+            connection,
+            &scope,
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": width,
+                "height": height,
+                "deviceScaleFactor": 1.0,
+                "mobile": false,
+            }),
+            deadline,
+            dialog,
+        )
+        .map(|_| ())
+        .map_err(|failure| {
+            failure.step(
+                "could not apply pooled browser viewport dimensions",
+                timeout_or_execution,
+            )
+        })
     }
 
     /// Applies session-level device, UA, locale, timezone, geolocation, and permission emulation via CDP.
@@ -7055,6 +7223,24 @@ fn attach_in_context(
     attach_with_enable_timeout_in_context(
         connection,
         browser_context_id,
+        false,
+        deadline,
+        ATTACH_ENABLE_TIMEOUT,
+    )
+}
+
+/// Like [`attach_in_context`], creating the target inside its own top-level
+/// window (`newWindow: true`) so concurrent pooled contexts never push each
+/// other into background tabs.
+fn attach_in_new_window_context(
+    connection: &mut Connection,
+    browser_context_id: &str,
+    deadline: Deadline,
+) -> Result<(String, String), String> {
+    attach_with_enable_timeout_in_context(
+        connection,
+        Some(browser_context_id),
+        true,
         deadline,
         ATTACH_ENABLE_TIMEOUT,
     )
@@ -7068,18 +7254,25 @@ fn attach_with_enable_timeout(
     deadline: Deadline,
     enable_timeout: Duration,
 ) -> Result<(String, String), String> {
-    attach_with_enable_timeout_in_context(connection, None, deadline, enable_timeout)
+    attach_with_enable_timeout_in_context(connection, None, false, deadline, enable_timeout)
 }
 
 fn attach_with_enable_timeout_in_context(
     connection: &mut Connection,
     browser_context_id: Option<&str>,
+    new_window: bool,
     deadline: Deadline,
     enable_timeout: Duration,
 ) -> Result<(String, String), String> {
     let mut attempt_errors = Vec::with_capacity(MAX_ATTACH_ATTEMPTS);
     for attempt in 1..=MAX_ATTACH_ATTEMPTS {
-        match attach_once(connection, browser_context_id, deadline, enable_timeout) {
+        match attach_once(
+            connection,
+            browser_context_id,
+            new_window,
+            deadline,
+            enable_timeout,
+        ) {
             Ok(attached) => return Ok(attached),
             Err(failure) => {
                 let mut effective_kind = failure.kind;
@@ -7185,13 +7378,17 @@ where
 fn attach_once(
     connection: &mut Connection,
     browser_context_id: Option<&str>,
+    new_window: bool,
     deadline: Deadline,
     enable_timeout: Duration,
 ) -> Result<(String, String), AttachAttemptFailure> {
-    let create_params = match browser_context_id {
-        Some(bc_id) => json!({ "url": "about:blank", "browserContextId": bc_id }),
-        None => json!({ "url": "about:blank" }),
-    };
+    let mut create_params = json!({ "url": "about:blank" });
+    if let Some(bc_id) = browser_context_id {
+        create_params["browserContextId"] = json!(bc_id);
+    }
+    if new_window {
+        create_params["newWindow"] = json!(true);
+    }
     let target = attach_call(
         connection,
         AttachStep::CreateTarget,
@@ -8325,6 +8522,14 @@ enum ValidatedHandle<'a> {
         /// Optional CDP incognito BrowserContext ID to dispose after closing tabs.
         browser_context_id: Option<&'a str>,
     },
+    Pooled {
+        port: u16,
+        websocket_url: &'a str,
+        /// Every tab the case owns inside its isolated pooled BrowserContext.
+        target_ids: Vec<&'a str>,
+        /// Required CDP BrowserContext ID to dispose after closing tabs.
+        browser_context_id: &'a str,
+    },
 }
 
 fn validate_detached_handle<'a>(
@@ -8402,6 +8607,28 @@ fn validate_detached_handle<'a>(
                 websocket_url: &parsed.websocket_url,
                 target_ids: managed_tabs(parsed)?,
                 browser_context_id: parsed.browser_context_id.as_deref(),
+            })
+        }
+        "pooled" => {
+            if parsed.pid.is_some()
+                || parsed.profile.is_some()
+                || parsed.profile_name.is_some()
+                || parsed.connect.is_some()
+            {
+                return Err(
+                    "pooled browser session handle must not specify `pid`, `profile`, or `connect`"
+                        .to_string(),
+                );
+            }
+            let browser_context_id = parsed.browser_context_id.as_deref().ok_or_else(|| {
+                "pooled browser session handle is missing `browser_context_id`".to_string()
+            })?;
+            validate_connected_ws_url(&parsed.websocket_url)?;
+            Ok(ValidatedHandle::Pooled {
+                port: parsed.port,
+                websocket_url: &parsed.websocket_url,
+                target_ids: managed_tabs(parsed)?,
+                browser_context_id,
             })
         }
         other => Err(format!("unknown browser session mode `{other}`")),
@@ -8508,6 +8735,24 @@ where
             if let Some(bc_id) = browser_context_id {
                 dispose_context(websocket_url, bc_id, &mut errors);
             }
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(errors.join("; "))
+            }
+        }
+        ValidatedHandle::Pooled {
+            port,
+            websocket_url,
+            target_ids,
+            browser_context_id,
+        } => {
+            on_record_close(port);
+            let mut errors = Vec::new();
+            for target_id in target_ids {
+                close_target(websocket_url, target_id, &mut errors);
+            }
+            dispose_context(websocket_url, browser_context_id, &mut errors);
             if errors.is_empty() {
                 Ok(())
             } else {
@@ -8638,6 +8883,14 @@ impl BrowserSession {
             ),
             Some(Origin::Connected) => (
                 "connected".to_string(),
+                None,
+                None,
+                None,
+                self.port,
+                self.websocket_url.clone(),
+            ),
+            Some(Origin::Pooled) => (
+                "pooled".to_string(),
                 None,
                 None,
                 None,
@@ -9038,11 +9291,11 @@ impl Session for BrowserSession {
                     );
                 }
             }
-            Some(Origin::Connected) => {
+            Some(Origin::Connected | Origin::Pooled) => {
                 // Only the tabs this case owns are ours: the one `browser.open`
                 // created and the ones its pages opened. `Browser.close` is
-                // never sent: the browser belongs to the user, whose own tabs
-                // are not in the set and must keep running.
+                // never sent: the browser belongs to the user or the warm pool,
+                // whose other tabs/contexts must keep running.
                 let _ = connection.poll_messages();
                 self.tabs.absorb(&mut connection);
                 for target_id in self.tabs.ids() {
@@ -21274,5 +21527,142 @@ mod navigation_timeout_tests {
         let other_err = super::validate_click_session(&json!({ "ref": "e2", "bogus": 1 }))
             .expect_err("unknown field rejected");
         assert!(!other_err.contains("browser.select"), "{other_err}");
+    }
+
+    #[test]
+    fn pool_endpoint_validation_accepts_loopback_and_rejects_remote_or_malformed() {
+        assert!(super::parse_pool_endpoint(None).unwrap().is_none());
+        assert!(super::parse_pool_endpoint(Some("   ")).unwrap().is_none());
+        let ep = super::parse_pool_endpoint(Some("http://127.0.0.1:9444"))
+            .expect("loopback endpoint accepted")
+            .expect("some endpoint");
+        assert_eq!(ep.port(), 9444);
+        assert_eq!(ep.name(), "http://127.0.0.1:9444");
+
+        for bad in [
+            "http://192.168.1.10:9222",
+            "https://127.0.0.1:9222",
+            "http://127.0.0.1:0",
+            "ws://127.0.0.1:9222/devtools/browser/abc",
+        ] {
+            let err = super::parse_pool_endpoint(Some(bad))
+                .expect_err("non-loopback or malformed pool endpoint must fail");
+            assert!(err.contains(super::POOL_ENDPOINT_ENV), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn validate_and_dispose_pooled_handle_closes_targets_and_context_without_closing_browser() {
+        use serde_json::json;
+        let valid = json!({
+            "mode": "pooled",
+            "websocket_url": "ws://127.0.0.1:9333/devtools/browser/pool",
+            "target_id": "tab-1",
+            "tabs": ["tab-1", "tab-2"],
+            "port": 9333,
+            "browser_context_id": "bc-pool-42",
+            "headless": true,
+            "width": 1280,
+            "height": 800,
+            "connect": null,
+            "testid_attribute": "data-testid",
+            "refs": {}
+        });
+        let mut recorded_ports = Vec::new();
+        let mut closed_browsers = Vec::new();
+        let mut closed_targets = Vec::new();
+        let mut disposed_contexts = Vec::new();
+        let mut disposed_detached = 0usize;
+
+        super::dispose_handle_with_context(
+            &valid,
+            &std::env::temp_dir(),
+            |port| recorded_ports.push(port),
+            |_| true,
+            |_, _, _| Ok(true),
+            |ws, _| closed_browsers.push(ws.to_string()),
+            |ws, target, _| closed_targets.push((ws.to_string(), target.to_string())),
+            |ws, bc_id, _| disposed_contexts.push((ws.to_string(), bc_id.to_string())),
+            |_, _, _| {
+                disposed_detached += 1;
+                Ok(())
+            },
+        )
+        .expect("pooled handle disposal must succeed");
+
+        assert_eq!(recorded_ports, vec![9333]);
+        assert!(
+            closed_browsers.is_empty(),
+            "pooled disposal must NEVER send Browser.close"
+        );
+        assert_eq!(disposed_detached, 0);
+        assert_eq!(
+            closed_targets,
+            vec![
+                (
+                    "ws://127.0.0.1:9333/devtools/browser/pool".to_string(),
+                    "tab-1".to_string()
+                ),
+                (
+                    "ws://127.0.0.1:9333/devtools/browser/pool".to_string(),
+                    "tab-2".to_string()
+                ),
+            ]
+        );
+        assert_eq!(
+            disposed_contexts,
+            vec![(
+                "ws://127.0.0.1:9333/devtools/browser/pool".to_string(),
+                "bc-pool-42".to_string()
+            )]
+        );
+
+        // Missing browser_context_id or hybrid pid/profile/connect must be rejected.
+        for bad in [
+            json!({
+                "mode": "pooled",
+                "websocket_url": "ws://127.0.0.1:9333/devtools/browser/pool",
+                "target_id": "tab-1",
+                "port": 9333,
+                "headless": true,
+                "width": 1280,
+                "height": 800,
+                "testid_attribute": "data-testid",
+                "refs": {}
+            }),
+            json!({
+                "mode": "pooled",
+                "websocket_url": "ws://127.0.0.1:9333/devtools/browser/pool",
+                "target_id": "tab-1",
+                "port": 9333,
+                "pid": 1234,
+                "browser_context_id": "bc-pool-42",
+                "headless": true,
+                "width": 1280,
+                "height": 800,
+                "testid_attribute": "data-testid",
+                "refs": {}
+            }),
+            json!({
+                "mode": "pooled",
+                "websocket_url": "ws://127.0.0.1:9333/devtools/browser/pool",
+                "target_id": "tab-1",
+                "port": 9333,
+                "connect": "http://127.0.0.1:9333",
+                "browser_context_id": "bc-pool-42",
+                "headless": true,
+                "width": 1280,
+                "height": 800,
+                "testid_attribute": "data-testid",
+                "refs": {}
+            }),
+        ] {
+            let parsed: super::DetachedBrowserHandle =
+                serde_json::from_value(bad.clone()).expect("deserialize test handle");
+            assert!(
+                super::validate_detached_handle(&parsed, &std::env::temp_dir()).is_err(),
+                "invalid pooled handle must be rejected: {bad}"
+            );
+        }
     }
 }

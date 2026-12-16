@@ -2252,3 +2252,488 @@ fn is_chrome_restricted_port(port: u16) -> bool {
             | 6665..=6669 | 6697 | 10080
     )
 }
+
+/// Returns a `Command` targeting `bin` with `DA_BROWSER_POOL_ENDPOINT` attached
+/// whenever this test process has an active shared warm Chrome pool.
+pub fn da_pooled_command(bin: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(bin);
+    attach_active_browser_pool(&mut cmd);
+    cmd
+}
+
+/// Returns a `Command` targeting `bin` with `DA_BROWSER_POOL_ENDPOINT` stripped
+/// so the invocation always launches a dedicated Chrome process.
+pub fn da_dedicated_command(bin: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.env_remove("DA_BROWSER_POOL_ENDPOINT");
+    cmd
+}
+
+/// Attaches `DA_BROWSER_POOL_ENDPOINT` to `cmd` if a warm browser pool is active.
+pub fn attach_active_browser_pool(cmd: &mut std::process::Command) {
+    #[cfg(feature = "browser")]
+    if let Some(endpoint) = current_browser_pool_endpoint() {
+        cmd.env("DA_BROWSER_POOL_ENDPOINT", endpoint);
+    }
+    #[cfg(not(feature = "browser"))]
+    let _ = cmd;
+}
+
+/// Ensures the per-test-binary warm headless Chrome pool is running and returns
+/// its loopback `http://127.0.0.1:<port>` DevTools endpoint.
+#[cfg(feature = "browser")]
+pub fn ensure_browser_pool() -> Result<String, String> {
+    browser_pool::ensure_endpoint()
+}
+
+/// Returns the active loopback pool endpoint if one is already running (never
+/// launches Chrome on demand, so non-browser tests remain zero-cost).
+#[cfg(feature = "browser")]
+pub fn current_browser_pool_endpoint() -> Option<String> {
+    browser_pool::current_endpoint()
+}
+
+/// Appends Linux container/root sandbox flags (`--no-sandbox` and
+/// `--disable-dev-shm-usage`) to a Chrome launch command when required.
+#[cfg(feature = "browser")]
+pub fn apply_linux_container_chrome_flags(cmd: &mut std::process::Command) {
+    if browser_pool::should_add_linux_no_sandbox() {
+        cmd.arg("--no-sandbox");
+        cmd.arg("--disable-dev-shm-usage");
+    }
+}
+
+#[cfg(feature = "browser")]
+mod browser_pool {
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::path::{Path, PathBuf};
+    #[cfg(not(all(windows, any(feature = "proc", feature = "shell"))))]
+    use std::process::ChildStdin;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::thread;
+    use std::time::{Duration, Instant, SystemTime};
+
+    #[cfg(all(windows, any(feature = "proc", feature = "shell")))]
+    use process_wrap::std::{ChildWrapper, CommandWrap, JobObject, KillOnDrop};
+
+    const POOL_ENDPOINT_ENV: &str = "DA_BROWSER_POOL_ENDPOINT";
+    const POOL_PROFILE_PREFIX: &str = "da-test-browser-pool-";
+
+    enum PoolChild {
+        #[cfg(all(windows, any(feature = "proc", feature = "shell")))]
+        Job(Box<dyn ChildWrapper>),
+        #[cfg(not(all(windows, any(feature = "proc", feature = "shell"))))]
+        Std {
+            child: std::process::Child,
+            _watchdog_stdin: Option<ChildStdin>,
+        },
+    }
+
+    impl PoolChild {
+        fn is_alive(&mut self) -> bool {
+            match self {
+                #[cfg(all(windows, any(feature = "proc", feature = "shell")))]
+                Self::Job(child) => matches!(child.try_wait(), Ok(None)),
+                #[cfg(not(all(windows, any(feature = "proc", feature = "shell"))))]
+                Self::Std { child, .. } => matches!(child.try_wait(), Ok(None)),
+            }
+        }
+
+        fn kill_and_wait(&mut self) {
+            match self {
+                #[cfg(all(windows, any(feature = "proc", feature = "shell")))]
+                Self::Job(child) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                #[cfg(not(all(windows, any(feature = "proc", feature = "shell"))))]
+                Self::Std {
+                    child,
+                    _watchdog_stdin,
+                } => {
+                    let _ = _watchdog_stdin.take();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+    }
+
+    struct PooledBrowser {
+        child: PoolChild,
+        profile: PathBuf,
+        endpoint: String,
+    }
+
+    impl Drop for PooledBrowser {
+        fn drop(&mut self) {
+            self.child.kill_and_wait();
+            let _ = fs::remove_dir_all(&self.profile);
+        }
+    }
+
+    static POOL: OnceLock<Mutex<Option<PooledBrowser>>> = OnceLock::new();
+    static POOL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn pool_slot() -> &'static Mutex<Option<PooledBrowser>> {
+        POOL.get_or_init(|| Mutex::new(None))
+    }
+
+    fn inherited_endpoint() -> Option<String> {
+        std::env::var(POOL_ENDPOINT_ENV)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
+    pub(super) fn current_endpoint() -> Option<String> {
+        if let Some(ep) = inherited_endpoint() {
+            return Some(ep);
+        }
+        let slot = POOL.get()?;
+        let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pooled = guard.as_mut()?;
+        if pooled.child.is_alive() {
+            Some(pooled.endpoint.clone())
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn ensure_endpoint() -> Result<String, String> {
+        if let Some(ep) = inherited_endpoint() {
+            return Ok(ep);
+        }
+        let mut guard = pool_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pooled) = guard.as_mut() {
+            if pooled.child.is_alive() {
+                return Ok(pooled.endpoint.clone());
+            }
+            *guard = None;
+        }
+        let started = start_pooled_browser()?;
+        let endpoint = started.endpoint.clone();
+        *guard = Some(started);
+        Ok(endpoint)
+    }
+
+    fn sweep_stale_pool_profiles() {
+        let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
+            return;
+        };
+        let cutoff = SystemTime::now().checked_sub(Duration::from_secs(600));
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with(POOL_PROFILE_PREFIX) || !path.is_dir() {
+                continue;
+            }
+            if let (Some(cutoff), Ok(meta)) = (cutoff, entry.metadata())
+                && meta.modified().is_ok_and(|mtime| mtime < cutoff)
+            {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    }
+
+    fn start_pooled_browser() -> Result<PooledBrowser, String> {
+        sweep_stale_pool_profiles();
+        let exe = find_chrome_executable()?;
+        let profile = std::env::temp_dir().join(format!(
+            "{POOL_PROFILE_PREFIX}{}-{}",
+            std::process::id(),
+            POOL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&profile)
+            .map_err(|err| format!("could not create warm browser pool profile: {err}"))?;
+
+        let mut command = Command::new(&exe);
+        command
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg("--remote-debugging-port=0")
+            .arg("--headless=new")
+            .arg("--disable-gpu")
+            .arg("--disable-extensions")
+            .arg("--disable-background-timer-throttling")
+            .arg("--disable-backgrounding-occluded-windows")
+            .arg("--disable-renderer-backgrounding")
+            .arg("--disable-ipc-flooding-protection")
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--window-size=1280,800");
+        if should_add_linux_no_sandbox() {
+            command.arg("--no-sandbox");
+            command.arg("--disable-dev-shm-usage");
+        }
+        command
+            .arg("about:blank")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+
+        let mut child = spawn_pool_child(command, &exe, &profile)?;
+        let port = match wait_for_pool_port(&mut child, &profile, &exe) {
+            Ok(port) => port,
+            Err(err) => {
+                child.kill_and_wait();
+                let _ = fs::remove_dir_all(&profile);
+                return Err(err);
+            }
+        };
+        Ok(PooledBrowser {
+            child,
+            profile,
+            endpoint: format!("http://127.0.0.1:{port}"),
+        })
+    }
+
+    #[cfg(all(windows, any(feature = "proc", feature = "shell")))]
+    fn spawn_pool_child(
+        command: Command,
+        exe: &Path,
+        _profile: &Path,
+    ) -> Result<PoolChild, String> {
+        let mut wrapped = CommandWrap::from(command);
+        wrapped.wrap(KillOnDrop);
+        wrapped.wrap(JobObject);
+        let child = wrapped.spawn().map_err(|err| {
+            format!(
+                "could not start `{}` for test browser pool: {err}",
+                exe.display()
+            )
+        })?;
+        Ok(PoolChild::Job(child))
+    }
+
+    #[cfg(all(windows, not(any(feature = "proc", feature = "shell"))))]
+    fn spawn_pool_child(
+        mut command: Command,
+        exe: &Path,
+        _profile: &Path,
+    ) -> Result<PoolChild, String> {
+        let child = command.spawn().map_err(|err| {
+            format!(
+                "could not start `{}` for test browser pool: {err}",
+                exe.display()
+            )
+        })?;
+        let pid = child.id();
+        let watchdog_stdin = Command::new("cmd.exe")
+            .args([
+                "/C",
+                &format!("findstr ^ >NUL & taskkill /F /T /PID {pid} >NUL 2>&1"),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+            .and_then(|mut w| w.stdin.take());
+        Ok(PoolChild::Std {
+            child,
+            _watchdog_stdin: watchdog_stdin,
+        })
+    }
+
+    #[cfg(unix)]
+    fn spawn_pool_child(
+        mut command: Command,
+        exe: &Path,
+        profile: &Path,
+    ) -> Result<PoolChild, String> {
+        let child = command.spawn().map_err(|err| {
+            format!(
+                "could not start `{}` for test browser pool: {err}",
+                exe.display()
+            )
+        })?;
+        let pid = child.id();
+        let watchdog_stdin = Command::new("sh")
+            .args([
+                "-c",
+                "cat >/dev/null 2>&1; kill -TERM -$1 2>/dev/null || true; sleep 1; kill -KILL -$1 2>/dev/null || true; rm -rf \"$2\" 2>/dev/null || true",
+                "--",
+                &pid.to_string(),
+                &profile.to_string_lossy(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+            .and_then(|mut w| w.stdin.take());
+        Ok(PoolChild::Std {
+            child,
+            _watchdog_stdin: watchdog_stdin,
+        })
+    }
+
+    fn wait_for_pool_port(
+        child: &mut PoolChild,
+        profile: &Path,
+        exe: &Path,
+    ) -> Result<u16, String> {
+        let timeout_ms = std::env::var("DA_BROWSER_LAUNCH_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .unwrap_or(60_000);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let port_file = profile.join("DevToolsActivePort");
+        loop {
+            if !child.is_alive() {
+                return Err(format!(
+                    "warm pool browser `{}` exited before opening its debug port; set `DA_CHROME` to a working Chrome or Chromium executable",
+                    exe.display()
+                ));
+            }
+            if let Ok(text) = fs::read_to_string(&port_file)
+                && let Some(port) = text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.trim().parse::<u16>().ok())
+                && port > 0
+                && probe_json_version(port)
+            {
+                return Ok(port);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "warm pool browser `{}` did not open its DevTools port within {timeout_ms} ms",
+                    exe.display()
+                ));
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn probe_json_version(port: u16) -> bool {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
+            return false;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let req = format!(
+            "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        );
+        if stream.write_all(req.as_bytes()).is_err() {
+            return false;
+        }
+        let mut buf = [0_u8; 256];
+        match stream.read(&mut buf) {
+            Ok(n) if n > 0 => String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"),
+            _ => false,
+        }
+    }
+
+    pub(super) fn should_add_linux_no_sandbox() -> bool {
+        if !cfg!(target_os = "linux") {
+            return false;
+        }
+        if let Ok(val) = std::env::var("DA_CHROME_NO_SANDBOX") {
+            let trimmed = val.trim().to_ascii_lowercase();
+            if matches!(trimmed.as_str(), "1" | "true" | "yes" | "on") {
+                return true;
+            }
+            if matches!(trimmed.as_str(), "0" | "false" | "no" | "off") {
+                return false;
+            }
+        }
+        let is_root = fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|text| {
+                text.lines()
+                    .find(|line| line.starts_with("Uid:"))
+                    .and_then(|line| line.split_whitespace().nth(2))
+                    .and_then(|uid| uid.parse::<u32>().ok())
+            })
+            .is_some_and(|euid| euid == 0);
+        is_root || Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists()
+    }
+
+    fn find_chrome_executable() -> Result<PathBuf, String> {
+        if let Some(value) = std::env::var_os("DA_CHROME") {
+            let path = PathBuf::from(value);
+            if path.is_file() {
+                return Ok(path);
+            }
+            return Err(format!(
+                "DA_CHROME points to a missing file: {}",
+                path.display()
+            ));
+        }
+        let mut candidates = Vec::new();
+        #[cfg(target_os = "windows")]
+        {
+            for variable in ["ProgramFiles", "ProgramFiles(x86)", "LocalAppData"] {
+                let Some(root) = std::env::var_os(variable) else {
+                    continue;
+                };
+                let root = PathBuf::from(root);
+                candidates.push(root.join("Google/Chrome/Application/chrome.exe"));
+                candidates.push(root.join("Chromium/Application/chrome.exe"));
+                candidates.push(root.join("Microsoft/Edge/Application/msedge.exe"));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            candidates.push(PathBuf::from(
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            ));
+            candidates.push(PathBuf::from(
+                "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            ));
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            for path in [
+                "/usr/bin/google-chrome",
+                "/usr/bin/google-chrome-stable",
+                "/usr/bin/chromium",
+                "/usr/bin/chromium-browser",
+                "/snap/bin/chromium",
+            ] {
+                candidates.push(PathBuf::from(path));
+            }
+        }
+        if let Some(path) = candidates.into_iter().find(|p| p.is_file()) {
+            return Ok(path);
+        }
+        for name in [
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+            "chrome",
+        ] {
+            if let Some(path) = find_program_on_path(name) {
+                return Ok(path);
+            }
+        }
+        Err("could not find Chrome, Chromium, or Edge; set DA_CHROME to its executable".to_string())
+    }
+
+    fn find_program_on_path(name: &str) -> Option<PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path).find_map(|directory| {
+            [directory.join(name), directory.join(format!("{name}.exe"))]
+                .into_iter()
+                .find(|candidate| candidate.is_file())
+        })
+    }
+}

@@ -118,7 +118,7 @@ fn optimize_cli_flag_validation_rejects_conflicting_and_missing_inputs() {
     let out_path = dir.path().join("out.yaml");
 
     // 1. Conflicting `--out` and `--in-place` -> exit 2 (`usage`).
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .args(["--output", "json", "optimize"])
         .arg(&case_path)
         .args(["--out"])
@@ -132,7 +132,7 @@ fn optimize_cli_flag_validation_rejects_conflicting_and_missing_inputs() {
     assert_eq!(payload["error"]["kind"], "usage");
 
     // 2. Conflicting `--dry-run` and `--out` -> exit 2 (`usage`).
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .args(["--output", "json", "optimize"])
         .arg(&case_path)
         .args(["--dry-run", "--out"])
@@ -145,7 +145,7 @@ fn optimize_cli_flag_validation_rejects_conflicting_and_missing_inputs() {
     assert_eq!(payload["error"]["kind"], "usage");
 
     // 3. Conflicting `--dry-run` and `--in-place` -> exit 2 (`usage`).
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .args(["--output", "json", "optimize"])
         .arg(&case_path)
         .args(["--dry-run", "--in-place", "--model-hook", "fake-hook"])
@@ -156,7 +156,7 @@ fn optimize_cli_flag_validation_rejects_conflicting_and_missing_inputs() {
     assert_eq!(payload["error"]["kind"], "usage");
 
     // 4. `--timeout-ms 0` -> exit 2 (`usage`).
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .args(["--output", "json", "optimize"])
         .arg(&case_path)
         .args(["--timeout-ms", "0", "--model-hook", "fake-hook"])
@@ -168,7 +168,7 @@ fn optimize_cli_flag_validation_rejects_conflicting_and_missing_inputs() {
 
     // 5. Missing `--trace` directory -> exit 2 (`usage`).
     let missing_trace = dir.path().join("no-such-trace-dir");
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .args(["--output", "json", "optimize"])
         .arg(&case_path)
         .args(["--trace"])
@@ -182,7 +182,7 @@ fn optimize_cli_flag_validation_rejects_conflicting_and_missing_inputs() {
 
     // 6. Missing `--network` file -> exit 2 (`usage`).
     let missing_network = dir.path().join("no-such-network.jsonl");
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .args(["--output", "json", "optimize"])
         .arg(&case_path)
         .args(["--network"])
@@ -195,7 +195,7 @@ fn optimize_cli_flag_validation_rejects_conflicting_and_missing_inputs() {
     assert_eq!(payload["error"]["kind"], "usage");
 
     // 7. Missing model backend (no `--model`, no `--model-hook`, no env) -> exit 2 (`usage`).
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .env_remove("DA_MODEL")
         .env_remove("DA_MODEL_HOOK")
         .args(["--output", "json", "optimize"])
@@ -434,7 +434,7 @@ fn optimize_tier1_ui_prunes_steps_redacts_trace_and_network_and_honors_write_mod
     let captured_req = dir.path().join("captured_req.json");
 
     // 1. Default dry-run (JSON): must NOT mutate `flow.yaml`, must redact all secrets sent to hook.
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .env("DA_OPT_TEST_PASSWORD", "ultra_secret_env_pw_777")
         .args(["--output", "json", "optimize"])
         .arg(&case_path)
@@ -526,7 +526,7 @@ fn optimize_tier1_ui_prunes_steps_redacts_trace_and_network_and_honors_write_mod
 
     // 2. `--out optimized.yaml` (text output): writes new file, leaves original untouched.
     let out_file = dir.path().join("optimized.yaml");
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .env("DA_OPT_TEST_PASSWORD", "ultra_secret_env_pw_777")
         .args(["optimize"])
         .arg(&case_path)
@@ -567,7 +567,7 @@ fn optimize_tier1_ui_prunes_steps_redacts_trace_and_network_and_honors_write_mod
     );
 
     // 3. `--in-place` (JSON): overwrites original case file.
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .env("DA_OPT_TEST_PASSWORD", "ultra_secret_env_pw_777")
         .args(["--output", "json", "optimize"])
         .arg(&case_path)
@@ -610,7 +610,7 @@ fn optimize_rejects_dropped_assertions_weakened_matchers_and_dropped_saved_vars(
             "api_shortcut_suggestions": []
         }),
     );
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .env("DA_OPT_TEST_PASSWORD", "pw-123")
         .args(["--output", "json", "optimize"])
         .arg(&case_path)
@@ -648,7 +648,7 @@ fn optimize_rejects_dropped_assertions_weakened_matchers_and_dropped_saved_vars(
             "api_shortcut_suggestions": []
         }),
     );
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .env("DA_OPT_TEST_PASSWORD", "pw-123")
         .args(["--output", "json", "optimize"])
         .arg(&case_path)
@@ -689,7 +689,7 @@ fn optimize_rejects_dropped_assertions_weakened_matchers_and_dropped_saved_vars(
             "api_shortcut_suggestions": []
         }),
     );
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .env("DA_OPT_TEST_PASSWORD", "pw-123")
         .args(["--output", "json", "optimize"])
         .arg(&case_path)
@@ -719,7 +719,7 @@ fn optimize_rejects_dropped_assertions_weakened_matchers_and_dropped_saved_vars(
             "api_shortcut_suggestions": []
         }),
     );
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .env("DA_OPT_TEST_PASSWORD", "pw-123")
         .args(["--output", "json", "optimize"])
         .arg(&case_path)
@@ -801,7 +801,7 @@ fn optimize_tier1_rejects_unrequested_http_steps_and_preserves_suggestions() {
         }),
     );
 
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .env("DA_OPT_TEST_PASSWORD", "pw-123")
         .args(["--output", "json", "optimize"])
         .arg(&case_path)
@@ -857,7 +857,7 @@ fn optimize_tier2_accepts_env_and_saved_auth_offline_and_rejects_literal_credent
         }),
     );
 
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .env("DA_OPT_TEST_PASSWORD", "pw-123")
         .env_remove("DA_OPT_UNSET_API_TOKEN")
         .args(["--output", "json", "optimize"])
@@ -916,7 +916,7 @@ fn optimize_tier2_accepts_env_and_saved_auth_offline_and_rejects_literal_credent
             "api_shortcut_suggestions": []
         }),
     );
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .env("DA_OPT_TEST_PASSWORD", "pw-123")
         .args(["--output", "json", "optimize"])
         .arg(&case_path)
@@ -948,7 +948,7 @@ fn optimize_tier2_accepts_env_and_saved_auth_offline_and_rejects_literal_credent
             "api_shortcut_suggestions": []
         }),
     );
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .env("DA_OPT_TEST_PASSWORD", "pw-123")
         .args(["--output", "json", "optimize"])
         .arg(&case_path)
@@ -982,7 +982,7 @@ fn optimize_tier2_accepts_env_and_saved_auth_offline_and_rejects_literal_credent
             "api_shortcut_suggestions": []
         }),
     );
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .env("DA_OPT_TEST_PASSWORD", "pw-123")
         .args(["--output", "json", "optimize"])
         .arg(&case_path)
@@ -1014,7 +1014,7 @@ fn optimize_tier2_accepts_env_and_saved_auth_offline_and_rejects_literal_credent
             "api_shortcut_suggestions": []
         }),
     );
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .env("DA_OPT_TEST_PASSWORD", "ultra_echoed_secret_pw_42")
         .args(["--output", "json", "optimize"])
         .arg(&case_path)
@@ -1049,7 +1049,7 @@ fn optimize_tier2_accepts_env_and_saved_auth_offline_and_rejects_literal_credent
             "api_shortcut_suggestions": []
         }),
     );
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .env("DA_OPT_TEST_PASSWORD", "pw-123")
         .env_remove("DA_OPT_UNSET_API_TOKEN")
         .args(["--output", "json", "optimize"])
@@ -1222,7 +1222,7 @@ steps:
     );
 
     // 1. Default offline run (NO `--verify`): MUST make ZERO live HTTP requests!
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .args(["--output", "json", "optimize"])
         .arg(&case_path)
         .args(["--model-hook"])
@@ -1249,7 +1249,7 @@ steps:
 
     // 2. Opt-in `--verify` passing (`200 OK`): runs live 0-token replay and writes `--out`.
     let verified_out = dir.path().join("verified.yaml");
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .args(["--output", "json", "optimize"])
         .arg(&case_path)
         .args(["--verify", "--out"])
@@ -1285,7 +1285,7 @@ steps:
     // 3. Opt-in `--verify` failing (`500`): blocks write and exits 1 with `verify_failed`.
     status_code.store(500, Ordering::SeqCst);
     let rejected_out = dir.path().join("rejected.yaml");
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .args(["--output", "json", "optimize"])
         .arg(&case_path)
         .args(["--verify", "--out"])
@@ -1387,7 +1387,7 @@ steps:
         }),
     );
 
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .env_remove("DA_OPT_UNSET_BASE_URL_TEST")
         .env("DA_OPT_TEST_PASSWORD", "secret_dom_pw_99")
         .args(["--output", "json", "optimize"])
@@ -1463,7 +1463,7 @@ steps:
             "api_shortcut_suggestions": []
         }),
     );
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .env_remove("DA_OPT_UNSET_BASE_URL_TEST")
         .env("DA_OPT_TEST_PASSWORD", "pw-123")
         .args(["--output", "json", "optimize"])
@@ -1512,7 +1512,7 @@ steps:
             "api_shortcut_suggestions": []
         }),
     );
-    let out = Command::new(da())
+    let out = crate::support::da_pooled_command(da())
         .env_remove("DA_OPT_UNSET_BASE_URL_TEST")
         .env("DA_OPT_TEST_PASSWORD", "pw-123")
         .args(["--output", "json", "optimize"])
@@ -1596,7 +1596,7 @@ steps:
                 "api_shortcut_suggestions": []
             }),
         );
-        let out = Command::new(da())
+        let out = crate::support::da_pooled_command(da())
             .env_remove("DA_OPT_UNSET_BASE_URL_TEST")
             .env("DA_OPT_TEST_PASSWORD", "pw-123")
             .args(["--output", "json", "optimize"])

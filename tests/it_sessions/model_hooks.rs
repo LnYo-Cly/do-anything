@@ -236,7 +236,7 @@ fn mock_hook_exe() -> &'static Path {
 }
 
 fn run_da_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
-    let mut cmd = Command::new(da());
+    let mut cmd = crate::support::da_pooled_command(da());
     cmd.current_dir(dir)
         .args(args)
         .env_remove("DA_MODEL")

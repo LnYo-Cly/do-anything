@@ -17,7 +17,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,18 +29,51 @@ fn da() -> &'static str {
     env!("CARGO_BIN_EXE_da")
 }
 
-/// Runs the binary with `dir` as its working directory.
+/// Runs the binary with `dir` as its working directory, reusing the shared warm
+/// headless Chrome pool when active.
 fn run_da_in(dir: &Path, args: &[&str]) -> Output {
-    Command::new(da())
+    support::da_pooled_command(da())
         .current_dir(dir)
         .args(args)
         .output()
         .expect("failed to run the da binary")
 }
 
-/// Runs the binary with extra environment variables.
+/// Runs the binary with `dir` as its working directory and forces a dedicated
+/// Chrome process (bypassing the shared warm pool).
+fn run_da_dedicated_in(dir: &Path, args: &[&str]) -> Output {
+    support::da_dedicated_command(da())
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("failed to run the da binary")
+}
+
+/// Runs the binary with extra environment variables and forces a dedicated
+/// Chrome process (bypassing the shared warm pool).
+fn run_da_dedicated_with_env(dir: &Path, args: &[&str], envs: &[(&str, String)]) -> Output {
+    let mut command = support::da_dedicated_command(da());
+    command.current_dir(dir).args(args);
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    command.output().expect("failed to run the da binary")
+}
+
+/// Runs the binary with extra environment variables, bypassing the shared warm
+/// Chrome pool whenever the caller tests Chrome launch/close overrides directly.
 fn run_da_with_env(dir: &Path, args: &[&str], envs: &[(&str, String)]) -> Output {
-    let mut command = Command::new(da());
+    let bypass_pool = envs.iter().any(|(name, _)| {
+        matches!(
+            *name,
+            "DA_CHROME" | "DA_TEST_BROWSER_CLOSE_LOG" | "DA_BROWSER_POOL_ENDPOINT"
+        )
+    });
+    let mut command = if bypass_pool {
+        support::da_dedicated_command(da())
+    } else {
+        support::da_pooled_command(da())
+    };
     command.current_dir(dir).args(args);
     for (name, value) in envs {
         command.env(name, value);
@@ -119,15 +152,15 @@ fn note(message: &str) {
     let _ = writeln!(stderr, "{message}");
 }
 
-/// Serializes the browser tests that launch Chrome: one browser test at a time
-/// keeps four `--jobs` cases from competing with other tests for memory and
-/// makes the profile-directory check meaningful.
-static CHROME_TESTS: Mutex<()> = Mutex::new(());
+/// Coordinates concurrent pooled browser tests (shared read lock) with
+/// exclusive dedicated-Chrome tests (profile/close-log, `--jobs 4`, clipboard).
+static CHROME_TESTS: RwLock<()> = RwLock::new(());
 
-/// Whether this machine can launch Chrome, probed once per test process.
-fn chrome_ready(server: &TestServer) -> bool {
+/// Whether this machine can launch Chrome, starting the shared warm pool once
+/// per test process.
+fn chrome_ready(_server: &TestServer) -> bool {
     static READY: OnceLock<Result<(), String>> = OnceLock::new();
-    let result = READY.get_or_init(|| probe_chrome(server));
+    let result = READY.get_or_init(|| support::ensure_browser_pool().map(|_| ()));
     match result {
         Ok(()) => true,
         Err(message) => {
@@ -142,45 +175,30 @@ fn chrome_ready(server: &TestServer) -> bool {
     }
 }
 
-/// Takes the Chrome-test lock, or returns `None` when Chrome is unavailable and
-/// the test must skip.
-fn chrome_test(server: &TestServer) -> Option<MutexGuard<'static, ()>> {
+/// Takes a shared read lock for pooled browser tests (running concurrently in
+/// isolated CDP `BrowserContext`s), or returns `None` when Chrome is absent.
+fn chrome_test(server: &TestServer) -> Option<RwLockReadGuard<'static, ()>> {
     if !chrome_ready(server) {
         return None;
     }
     Some(
         CHROME_TESTS
-            .lock()
+            .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner()),
     )
 }
 
-/// Opens one page, so a missing Chrome is reported before any test body runs.
-fn probe_chrome(server: &TestServer) -> Result<(), String> {
-    let dir = TempDir::new("browser-probe");
-    let case = dir.write(
-        "probe.yaml",
-        &format!(
-            "name: browser probe\nsteps:\n  - browser.open:\n      url: \"{}\"\n",
-            server.url("/browser/form?case=probe")
-        ),
-    );
-    let output = run_da_in(
-        dir.path(),
-        &["--output", "json", "run", path_str(&case), "--no-bundle"],
-    );
-    if exit_code(&output) == Some(0) {
-        return Ok(());
+/// Takes an exclusive write lock for tests that inspect real Chrome teardown,
+/// launch multiple `--jobs` workers, or touch headless clipboard state.
+fn chrome_test_exclusive(server: &TestServer) -> Option<RwLockWriteGuard<'static, ()>> {
+    if !chrome_ready(server) {
+        return None;
     }
-    let detail = serde_json::from_slice::<Value>(&output.stdout)
-        .ok()
-        .and_then(|value| {
-            value["cases"][0]["error"]["message"]
-                .as_str()
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| format!("{}{}", stdout(&output), stderr(&output)));
-    Err(format!("exit {:?}: {detail}", exit_code(&output)))
+    Some(
+        CHROME_TESTS
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
 }
 
 /// A case file that fails an assertion after opening the page.
@@ -228,7 +246,9 @@ impl UserBrowser {
             .arg("--headless=new")
             .arg("--disable-extensions")
             .arg("--no-first-run")
-            .arg("--no-default-browser-check")
+            .arg("--no-default-browser-check");
+        support::apply_linux_container_chrome_flags(&mut command);
+        command
             .arg("about:blank")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -817,7 +837,7 @@ steps:
 #[test]
 fn four_cases_run_their_own_browser_under_jobs_4() {
     let server = TestServer::start();
-    let Some(_guard) = chrome_test(&server) else {
+    let Some(_guard) = chrome_test_exclusive(&server) else {
         return;
     };
     let dir = TempDir::new("browser-jobs");
@@ -981,7 +1001,7 @@ fn browser_open_honours_its_navigation_timeout() {
 #[test]
 fn an_assertion_failure_closes_the_browser() {
     let server = TestServer::start();
-    let Some(_guard) = chrome_test(&server) else {
+    let Some(_guard) = chrome_test_exclusive(&server) else {
         return;
     };
     let dir = TempDir::new("browser-close");
@@ -9284,7 +9304,7 @@ steps:
 #[test]
 fn browser_clipboard_writes_reads_pastes_isolates_and_redacts_secrets() {
     let server = TestServer::start();
-    let Some(_guard) = chrome_test(&server) else {
+    let Some(_guard) = chrome_test_exclusive(&server) else {
         return;
     };
     let cu = CuServer::start(vec![(
@@ -9345,7 +9365,7 @@ steps:
             cu.url("/clip")
         ),
     );
-    let happy_out = run_da_in(
+    let happy_out = run_da_dedicated_in(
         dir.path(),
         &["--output", "json", "run", path_str(&happy), "--no-bundle"],
     );
@@ -9380,7 +9400,7 @@ steps:
             cu.url("/clip")
         ),
     );
-    let iso_out = run_da_in(
+    let iso_out = run_da_dedicated_in(
         dir.path(),
         &["--output", "json", "run", path_str(&iso), "--no-bundle"],
     );
@@ -9422,7 +9442,7 @@ steps:
         ),
     );
     let bundles = dir.path().join("clip-bundles");
-    let sec_out = run_da_with_env(
+    let sec_out = run_da_dedicated_with_env(
         dir.path(),
         &[
             "--output",
@@ -10662,7 +10682,7 @@ fn browser_clipboard_rejects_connected_and_headed_browsers_as_environment() {
 #[test]
 fn browser_clipboard_closed_tab_fails_fast_as_environment_error() {
     let server = TestServer::start();
-    let Some(_guard) = chrome_test(&server) else {
+    let Some(_guard) = chrome_test_exclusive(&server) else {
         return;
     };
     let cu = CuServer::start(vec![(
@@ -10682,7 +10702,7 @@ fn browser_clipboard_closed_tab_fails_fast_as_environment_error() {
         .expect("session_id")
         .to_string();
 
-    let open_out = run_da_in(
+    let open_out = run_da_dedicated_in(
         dir.path(),
         &[
             "--output",

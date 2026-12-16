@@ -12,8 +12,10 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+#[cfg(feature = "ai")]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -25,7 +27,15 @@ fn da() -> &'static str {
 }
 
 fn run_da_in(dir: &Path, args: &[&str]) -> Output {
-    Command::new(da())
+    support::da_pooled_command(da())
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("failed to run da")
+}
+
+fn run_da_dedicated_in(dir: &Path, args: &[&str]) -> Output {
+    support::da_dedicated_command(da())
         .current_dir(dir)
         .args(args)
         .output()
@@ -33,7 +43,7 @@ fn run_da_in(dir: &Path, args: &[&str]) -> Output {
 }
 
 fn run_da_stdin(dir: &Path, args: &[&str], stdin_text: &str) -> Output {
-    let mut child = Command::new(da())
+    let mut child = support::da_pooled_command(da())
         .current_dir(dir)
         .args(args)
         .stdin(Stdio::piped())
@@ -170,55 +180,42 @@ fn serve_once(stream: TcpStream, routes: &BTreeMap<String, String>, slow_hits: &
     let _ = stream.flush();
 }
 
-static CHROME_LOCK: Mutex<()> = Mutex::new(());
+static CHROME_LOCK: RwLock<()> = RwLock::new(());
 
-fn chrome_guard() -> Option<MutexGuard<'static, ()>> {
+fn chrome_ready() -> bool {
     static READY: OnceLock<Result<(), String>> = OnceLock::new();
-    let res = READY.get_or_init(|| {
-        let dir = TempDir::new("browser-session-probe");
-        let server = PageServer::start(BTreeMap::from([(
-            "/probe".to_string(),
-            "<!doctype html><html><title>Probe</title><body><p>ok</p></body></html>".to_string(),
-        )]));
-        let started = run_da_in(dir.path(), &["session", "start"]);
-        if started.status.code() != Some(0) {
-            return Err(format!("start failed: {:?}", started));
-        }
-        let id = json_stdout(&started)["session_id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
-        let open = run_da_in(
-            dir.path(),
-            &[
-                "session",
-                "step",
-                &id,
-                "browser.open",
-                "--arg",
-                &format!("url={}", server.url("/probe")),
-            ],
-        );
-        let _ = run_da_in(dir.path(), &["session", "stop", &id]);
-        if open.status.code() == Some(0) {
-            Ok(())
-        } else {
-            Err(String::from_utf8_lossy(&open.stdout).into_owned())
-        }
-    });
+    let res = READY.get_or_init(|| support::ensure_browser_pool().map(|_| ()));
     match res {
-        Ok(()) => Some(
-            CHROME_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        ),
+        Ok(()) => true,
         Err(msg) => {
             if std::env::var("DA_TEST_BROWSER").as_deref() == Ok("1") {
                 panic!("DA_TEST_BROWSER=1 requires working Chrome: {msg}");
             }
-            None
+            false
         }
     }
+}
+
+fn chrome_guard() -> Option<RwLockReadGuard<'static, ()>> {
+    if !chrome_ready() {
+        return None;
+    }
+    Some(
+        CHROME_LOCK
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
+}
+
+fn chrome_guard_exclusive() -> Option<RwLockWriteGuard<'static, ()>> {
+    if !chrome_ready() {
+        return None;
+    }
+    Some(
+        CHROME_LOCK
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
 }
 
 fn find_ref_by_role_and_name(tree: &[Value], role: &str, name: &str) -> Option<String> {
@@ -305,7 +302,7 @@ fn da_lint_and_da_run_reject_ref_in_case_files() {
 
 #[test]
 fn browser_session_end_to_end_export_replay_secrets_and_stop_cleanup() {
-    let Some(_guard) = chrome_guard() else {
+    let Some(_guard) = chrome_guard_exclusive() else {
         return;
     };
     let mut routes = BTreeMap::new();
@@ -342,7 +339,7 @@ fn browser_session_end_to_end_export_replay_secrets_and_stop_cleanup() {
     let session_dir = dir.path().join(started["dir"].as_str().unwrap());
 
     // 1. Open page -> browser launches & snapshot returned.
-    let open = run_da_in(
+    let open = run_da_dedicated_in(
         dir.path(),
         &[
             "session",
@@ -710,7 +707,7 @@ document.getElementById('target').addEventListener('click', function (event) {
 
 #[test]
 fn idle_reap_on_list_closes_browser_and_removes_temp_profile() {
-    let Some(_guard) = chrome_guard() else {
+    let Some(_guard) = chrome_guard_exclusive() else {
         return;
     };
     let server = PageServer::start(BTreeMap::from([(
@@ -723,7 +720,7 @@ fn idle_reap_on_list_closes_browser_and_removes_temp_profile() {
     let id = started["session_id"].as_str().unwrap().to_string();
     let session_dir = dir.path().join(started["dir"].as_str().unwrap());
 
-    let open = run_da_in(
+    let open = run_da_dedicated_in(
         dir.path(),
         &[
             "session",
@@ -1430,7 +1427,7 @@ fn session_step_dismisses_unhandled_dialog_and_stays_usable() {
 
 #[test]
 fn stop_kills_live_chrome_even_when_debug_port_handle_is_closed() {
-    let Some(_guard) = chrome_guard() else {
+    let Some(_guard) = chrome_guard_exclusive() else {
         return;
     };
     let server = PageServer::start(BTreeMap::from([(
@@ -1443,7 +1440,7 @@ fn stop_kills_live_chrome_even_when_debug_port_handle_is_closed() {
     let id = started["session_id"].as_str().unwrap().to_string();
     let session_dir = dir.path().join(started["dir"].as_str().unwrap());
 
-    let open = run_da_in(
+    let open = run_da_dedicated_in(
         dir.path(),
         &[
             "session",
@@ -1514,7 +1511,7 @@ fn stop_kills_live_chrome_even_when_debug_port_handle_is_closed() {
 
 #[test]
 fn stop_reports_error_when_browser_port_remains_listening_after_cleanup() {
-    let Some(_guard) = chrome_guard() else {
+    let Some(_guard) = chrome_guard_exclusive() else {
         return;
     };
     let server = PageServer::start(BTreeMap::from([(
@@ -1527,7 +1524,7 @@ fn stop_reports_error_when_browser_port_remains_listening_after_cleanup() {
     let id = started["session_id"].as_str().unwrap().to_string();
     let session_dir = dir.path().join(started["dir"].as_str().unwrap());
 
-    let open = run_da_in(
+    let open = run_da_dedicated_in(
         dir.path(),
         &[
             "session",
@@ -1639,7 +1636,7 @@ fn stop_reports_error_when_browser_port_remains_listening_after_cleanup() {
 
 #[test]
 fn stop_refuses_tampered_dead_pid_and_closed_port_when_profile_port_is_still_listening() {
-    let Some(_guard) = chrome_guard() else {
+    let Some(_guard) = chrome_guard_exclusive() else {
         return;
     };
     let server = PageServer::start(BTreeMap::from([(
@@ -1652,7 +1649,7 @@ fn stop_refuses_tampered_dead_pid_and_closed_port_when_profile_port_is_still_lis
     let id = started["session_id"].as_str().unwrap().to_string();
     let session_dir = dir.path().join(started["dir"].as_str().unwrap());
 
-    let open = run_da_in(
+    let open = run_da_dedicated_in(
         dir.path(),
         &[
             "session",
@@ -2512,7 +2509,7 @@ fn session_export_preserves_saved_var_in_set_cookies_and_refuses_inline_secrets(
 }
 
 fn run_da_env(dir: &Path, args: &[&str], envs: &[(&str, String)]) -> Output {
-    let mut cmd = Command::new(da());
+    let mut cmd = support::da_pooled_command(da());
     cmd.current_dir(dir).args(args);
     for (k, v) in envs {
         cmd.env(k, v);
@@ -2745,7 +2742,7 @@ fn session_computer_use_scroll_hover_drag_export_replay_and_optional_skip() {
 
 #[test]
 fn session_clipboard_redacts_env_secret_in_logs_state_and_export() {
-    let Some(_guard) = chrome_guard() else {
+    let Some(_guard) = chrome_guard_exclusive() else {
         return;
     };
     let server = PageServer::start(BTreeMap::from([(
@@ -2770,7 +2767,7 @@ fn session_clipboard_redacts_env_secret_in_logs_state_and_export() {
         .unwrap()
         .to_string();
 
-    let open = run_da_in(
+    let open = run_da_dedicated_in(
         dir.path(),
         &[
             "session",
@@ -2866,7 +2863,7 @@ fn session_clipboard_redacts_env_secret_in_logs_state_and_export() {
 
 #[test]
 fn session_connect_closed_tab_fails_fast_as_environment_and_preserves_user_tab() {
-    let Some(_guard) = chrome_guard() else {
+    let Some(_guard) = chrome_guard_exclusive() else {
         return;
     };
     let server = PageServer::start(BTreeMap::from([
@@ -2887,7 +2884,7 @@ fn session_connect_closed_tab_fails_fast_as_environment_and_preserves_user_tab()
     let s1 = run_da_in(dir.path(), &["session", "start"]);
     assert_eq!(s1.status.code(), Some(0));
     let id1 = json_stdout(&s1)["session_id"].as_str().unwrap().to_string();
-    let open1 = run_da_in(
+    let open1 = run_da_dedicated_in(
         dir.path(),
         &[
             "session",

@@ -8,7 +8,7 @@
 #![cfg(any(feature = "browser", feature = "android"))]
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
 use crate::support::TempDir;
 use do_anything::drivers::vision::{RgbaImage, encode_png};
@@ -19,7 +19,7 @@ fn da() -> &'static str {
 }
 
 fn run_da(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
-    let mut cmd = Command::new(da());
+    let mut cmd = crate::support::da_pooled_command(da());
     cmd.current_dir(dir).args(args);
     for (k, v) in env {
         cmd.env(k, v);

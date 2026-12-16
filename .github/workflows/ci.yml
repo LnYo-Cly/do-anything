@@ -81,10 +81,11 @@ jobs:
       # The browser tests launch the Chrome that the runner already has. A
       # missing browser must fail the job instead of skipping the tests.
       DA_TEST_BROWSER: "1"
-      # Several cases launch their own browser; with the default thread count a
-      # four-core runner runs four at once and their own 30-second navigation
-      # budgets start failing on code that passes locally.
-      RUST_TEST_THREADS: "2"
+      # Tests reuse one warm pooled headless Chrome via isolated CDP
+      # `BrowserContext`s (each in its own headless window). Three concurrent
+      # tests keep one vCPU free for Chrome's shared browser/compositor thread
+      # so tight 300-400 ms assertions stay deterministic on CI runners.
+      RUST_TEST_THREADS: "3"
       # A contended runner can spend longer than thirty seconds in
       # `Page.navigate` on a page that loads instantly elsewhere.
       DA_BROWSER_NAVIGATION_TIMEOUT_MS: "90000"
@@ -108,7 +109,7 @@ jobs:
     env:
       # `it_sessions` runs Chrome-launching suites (`browser_session`,
       # `shadow_dom`, `live_preview`, `repair`, etc.) and caps its own
-      # `RUST_TEST_THREADS=2` step while pure-memory `it_core`/`it_drivers` run
+      # `RUST_TEST_THREADS=3` step while pure-memory `it_core`/`it_drivers` run
       # at full CPU parallelism.
       DA_BROWSER_NAVIGATION_TIMEOUT_MS: "90000"
       DA_BROWSER_LAUNCH_TIMEOUT_MS: "90000"
@@ -122,9 +123,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Test (default core, drivers, schema, architecture — full parallelism)
         run: cargo test --lib --bins --test architecture --test schema --test it_core --test it_drivers
-      - name: Test (default sessions & Chrome-backed suites — bounded parallelism)
+      - name: Test (default sessions & Chrome-backed suites — pooled Chrome)
         env:
-          RUST_TEST_THREADS: "2"
+          RUST_TEST_THREADS: "3"
         run: cargo test --test it_sessions
       - name: Test (no default features)
         run: cargo test --no-default-features --lib --test architecture --test schema --test it_core --test it_sessions --test it_drivers
