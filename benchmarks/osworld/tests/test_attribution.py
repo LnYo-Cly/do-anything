@@ -166,6 +166,77 @@ class TestFailureClassification(unittest.TestCase):
 
         self.assertEqual(seen_buckets, set(CANONICAL_BUCKETS))
 
+    def test_classifies_jsonrpc_id_mismatch_as_environment_error(self) -> None:
+        bucket, confidence, evidence = classify_task_failure(
+            [
+                {
+                    "action": "model.act",
+                    "status": "error",
+                    "error": "JSON-RPC response id mismatch for `tools/call`: expected 24, got 22",
+                }
+            ],
+            trace={
+                "status": "error",
+                "error": "JSON-RPC response id mismatch for `tools/call`: expected 24, got 22",
+            },
+            score=0.0,
+        )
+        self.assertEqual(bucket, "environment_error")
+        self.assertGreaterEqual(confidence, 0.9)
+        self.assertTrue(any("json-rpc" in line.lower() for line in evidence))
+
+        # MCP request timeout remains `timeout_budget`, not `environment_error`.
+        t_bucket, _, _ = classify_task_failure(
+            [
+                {
+                    "action": "model.act",
+                    "status": "error",
+                    "error": "MCP request `tools/call` timed out after 360.00s",
+                }
+            ],
+            trace={
+                "status": "error",
+                "error": "MCP request `tools/call` timed out after 360.00s",
+            },
+            score=0.0,
+        )
+        self.assertEqual(t_bucket, "timeout_budget")
+
+    def test_recovered_bootstrap_timeout_on_done_task_classifies_as_grader_mismatch(self) -> None:
+        steps = [
+            {
+                "action": "desktop.attach",
+                "status": "error",
+                "error": "AT-SPI2 initial query timeout (non-fatal bootstrap)",
+            },
+            {
+                "action": "shell.exec",
+                "raw_args": {"command": "python3 -c \"open('/tmp/out.json','w').write('{}')\""},
+                "status": "passed",
+            },
+            {
+                "action": "shell.exec",
+                "raw_args": {"command": "cat /tmp/out.json"},
+                "status": "passed",
+            },
+            {
+                "action": "model.act",
+                "status": "passed",
+                "result": {"status": "done", "steps_taken": 2},
+            },
+        ]
+        bucket, _, _ = classify_task_failure(
+            steps,
+            trace={
+                "status": "done",
+                "error": None,
+                "has_post_mutation_verification": True,
+            },
+            score=0.0,
+            domain="os",
+        )
+        self.assertEqual(bucket, "grader_mismatch")
+
 
 class TestAttributionPipelineAndCli(unittest.TestCase):
     def test_analyze_directory_metrics_tool_mix_and_markdown_deep_links(self) -> None:

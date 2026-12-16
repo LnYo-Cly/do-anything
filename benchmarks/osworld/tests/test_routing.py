@@ -57,6 +57,39 @@ class TestHybridRoutingPolicy(unittest.TestCase):
         self.assertEqual(mail_dec.primary_route, RouteTier.DESKTOP_SEMANTIC)
         self.assertIn("thunderbird", mail_dec.matched_apps)
 
+    def test_routes_non_visual_libreoffice_writer_text_and_pdf_to_shell(self) -> None:
+        shell_writer = route_task(
+            "Update LibreOffice Writer document /tmp/t5/draft_memo.odt so Status: DRAFT becomes Status: APPROVED "
+            "and export a PDF copy to /tmp/t5/release_memo.pdf.",
+            task_config={"domain": "libreoffice_writer"},
+        )
+        self.assertEqual(shell_writer.primary_route, RouteTier.SHELL)
+        self.assertIn("libreoffice_writer", shell_writer.matched_apps)
+        self.assertFalse(shell_writer.recommended_flags["screenshot"])
+
+        # Visual styling Writer tasks remain on desktop_semantic with screenshot enabled.
+        visual_writer = route_task(
+            "In LibreOffice Writer, change the heading font size to 18pt and make it bold in report.docx.",
+            task_config={"domain": "libreoffice_writer"},
+        )
+        self.assertEqual(visual_writer.primary_route, RouteTier.DESKTOP_SEMANTIC)
+        self.assertTrue(visual_writer.recommended_flags["screenshot"])
+
+        # Pure multi-shell file tasks (CSV -> JSON) keep screenshot disabled, whereas
+        # cross-app browser + spreadsheet tasks keep screenshot enabled.
+        multi_shell = route_task(
+            "Read /tmp/sales.csv and write totals to /tmp/report.json.",
+            task_config={"domain": "os"},
+        )
+        self.assertEqual(multi_shell.primary_route, RouteTier.SHELL)
+        self.assertFalse(multi_shell.recommended_flags["screenshot"])
+
+        cross_app = route_task(
+            "Open http://127.0.0.1/metrics in Chrome and write /tmp/latency.xlsx.",
+            task_config={"domain": "multi_app"},
+        )
+        self.assertTrue(cross_app.recommended_flags["screenshot"])
+
     def test_routes_gimp_and_small_icons_to_desktop_visual_zoom(self) -> None:
         gimp_dec = route_task(
             "In GIMP, crop the canvas around the logo and export the image as PNG to /home/user/Desktop/logo.png.",

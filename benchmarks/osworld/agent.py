@@ -17,9 +17,12 @@ from typing import Any, Mapping, Sequence
 from .routing import RoutingDecision, route_task
 from .transport import (
     DaMcpClient,
+    DaProtocolError,
     DaSessionClient,
+    DaTimeoutError,
     DaTransportError,
     ToolCallResult,
+    _extract_error_message,
 )
 
 # Read-only verification steps recognized by Stream 2's `--verify-before-done` gate.
@@ -376,6 +379,7 @@ class DoAnythingHybridAgent:
         self._client = client
         self._owns_client = client is None
         self._mcp_initialized = False
+        self._client_needs_restart = False
 
         self.task_config: dict[str, Any] = {}
         self.runtime_logger: Any = None
@@ -398,13 +402,21 @@ class DoAnythingHybridAgent:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
+    def _recycle_owned_client(self) -> None:
+        """Close an owned MCP subprocess so the next task starts from a clean transport."""
+        if self._owns_client and isinstance(self._client, DaMcpClient):
+            try:
+                self._client.close()
+            except Exception:  # pragma: no cover - teardown safety guard
+                pass
+            self._client = None
+            self._mcp_initialized = False
+        self._client_needs_restart = False
+
     def close(self) -> None:
         """Stop any open `da` session and close an owned MCP transport."""
         self._stop_session_safely()
-        if self._owns_client and isinstance(self._client, DaMcpClient):
-            self._client.close()
-            self._client = None
-            self._mcp_initialized = False
+        self._recycle_owned_client()
 
     def reset(
         self,
@@ -418,6 +430,10 @@ class DoAnythingHybridAgent:
         `reset(task_config=...)` (or positional `reset(task_config_dict)`).
         """
         self._stop_session_safely()
+        if self._owns_client and (
+            self._client_needs_restart or bool(getattr(self._client, "is_desynced", False))
+        ):
+            self._recycle_owned_client()
         if isinstance(runtime_logger, Mapping) and task_config is None:
             self.task_config = dict(runtime_logger)
             self.runtime_logger = None
@@ -469,6 +485,10 @@ class DoAnythingHybridAgent:
         return self._client
 
     def _stop_session_safely(self) -> None:
+        if self._client_needs_restart and self._owns_client:
+            self._session_id = None
+            self._recycle_owned_client()
+            return
         if self._session_id is None or self.config.keep_session_open:
             return
         sid = self._session_id
@@ -483,6 +503,8 @@ class DoAnythingHybridAgent:
             )
         except Exception as exc:  # pragma: no cover - teardown safety guard
             self._warnings.append(f"session_stop warning: {exc}")
+            if self._owns_client and isinstance(self._client, DaMcpClient):
+                self._recycle_owned_client()
 
     def _bootstrap_session(
         self,
@@ -572,6 +594,10 @@ class DoAnythingHybridAgent:
                 }
             )
         except DaTransportError as exc:
+            if isinstance(exc, (DaTimeoutError, DaProtocolError)) or bool(
+                getattr(self._client, "is_desynced", False)
+            ):
+                self._client_needs_restart = True
             self._steps.append(
                 {
                     "index": len(self._steps) + 1,
@@ -775,6 +801,7 @@ class DoAnythingHybridAgent:
         )
 
         roi_zoom = bool(self.config.roi_zoom or routing.recommended_flags.get("roi_zoom", False))
+        screenshot = bool(self.config.screenshot and routing.recommended_flags.get("screenshot", True))
         goal = self._build_goal(instruction, routing)
         evidence = self._build_evidence(routing, obs)
 
@@ -795,19 +822,21 @@ class DoAnythingHybridAgent:
                 verify_before_done=self.config.verify_before_done,
                 allow_unmasked=self.config.allow_unmasked,
                 roi_zoom=roi_zoom,
-                screenshot=self.config.screenshot,
+                screenshot=screenshot,
                 som=self.config.som,
                 coord_mode=self.config.coord_mode,
                 evidence=evidence,
                 timeout_ms=self.config.act_timeout_ms,
                 timeout_s=self.config.step_timeout_s,
+                raise_on_tool_error=False,
             )
             act_status = self._ingest_act_result(act_res)
 
             # Client-side verify-before-done fallback when server returned `done` without
             # running any deterministic read-only verification step after mutating steps.
             if (
-                act_status == "done"
+                not act_res.is_error
+                and act_status == "done"
                 and self.config.verify_before_done
                 and self.config.client_verify_fallback
                 and not self._client_verification_enforced
@@ -832,16 +861,18 @@ class DoAnythingHybridAgent:
                     verify_before_done=False,
                     allow_unmasked=self.config.allow_unmasked,
                     roi_zoom=roi_zoom,
-                    screenshot=self.config.screenshot,
+                    screenshot=screenshot,
                     som=self.config.som,
                     coord_mode=self.config.coord_mode,
                     evidence=evidence,
                     timeout_ms=self.config.act_timeout_ms,
                     timeout_s=self.config.step_timeout_s,
+                    raise_on_tool_error=False,
                 )
+                act_res = verify_res
                 act_status = self._ingest_act_result(verify_res)
 
-            if act_status == "done":
+            if act_status == "done" and not act_res.is_error:
                 terminal_status = "done"
                 osworld_action = "DONE"
                 should_finish = True
@@ -858,12 +889,21 @@ class DoAnythingHybridAgent:
                     terminal_status = "max_steps_exceeded"
                     osworld_action = "DONE" if self.config.done_on_max_steps else "FAIL"
                     should_finish = True
+            elif act_res.is_error:
+                terminal_status = "error"
+                osworld_action = "FAIL"
+                error_text = _extract_error_message(act_res.payload, "MCP tool `act` failed")
+                should_finish = True
             else:
                 terminal_status = act_status
                 osworld_action = "FAIL"
                 error_text = f"unexpected act status `{act_status}`"
                 should_finish = True
         except DaTransportError as exc:
+            if isinstance(exc, (DaTimeoutError, DaProtocolError)) or bool(
+                getattr(self._client, "is_desynced", False)
+            ):
+                self._client_needs_restart = True
             terminal_status = "error"
             osworld_action = "FAIL"
             error_text = exc.message

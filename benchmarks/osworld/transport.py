@@ -231,6 +231,13 @@ class SubprocessMcpTransport:
         self._stderr_lock = threading.Lock()
         self._io_lock = threading.Lock()
         self._closed = False
+        self._desynced = False
+        self._timed_out_ids: set[Any] = set()
+
+    @property
+    def is_desynced(self) -> bool:
+        """Return True when a prior timeout or protocol/IO error left stdio state uncertain."""
+        return self._desynced
 
     def _ensure_started(self) -> subprocess.Popen[bytes]:
         if self._closed:
@@ -329,46 +336,79 @@ class SubprocessMcpTransport:
         deadline_s = self._default_timeout_s if timeout_s is None else timeout_s
         if deadline_s <= 0:
             raise ValueError("timeout_s must be positive")
+        req_id = message.get("id")
+        end_time = time.monotonic() + deadline_s
         with self._io_lock:
             self._write_message(message)
-            try:
-                kind, value = self._responses.get(timeout=deadline_s)
-            except queue.Empty as exc:
-                raise DaTimeoutError(
-                    f"MCP request `{message.get('method', '')}` timed out after {deadline_s:.2f}s",
-                    code="timeout",
-                    stderr=self.recent_stderr(),
-                ) from exc
+            while True:
+                remaining = end_time - time.monotonic()
+                if remaining <= 0:
+                    if req_id is not None:
+                        self._timed_out_ids.add(req_id)
+                    self._desynced = True
+                    raise DaTimeoutError(
+                        f"MCP request `{message.get('method', '')}` timed out after {deadline_s:.2f}s",
+                        code="timeout",
+                        stderr=self.recent_stderr(),
+                    )
+                try:
+                    kind, value = self._responses.get(timeout=remaining)
+                except queue.Empty as exc:
+                    if req_id is not None:
+                        self._timed_out_ids.add(req_id)
+                    self._desynced = True
+                    raise DaTimeoutError(
+                        f"MCP request `{message.get('method', '')}` timed out after {deadline_s:.2f}s",
+                        code="timeout",
+                        stderr=self.recent_stderr(),
+                    ) from exc
 
-        if kind == "eof":
-            rc = self._proc.poll() if self._proc is not None else None
-            raise DaProtocolError(
-                "MCP server closed stdout before replying",
-                code="eof",
-                stderr=self.recent_stderr(),
-                returncode=rc,
-            )
-        if kind == "protocol_error":
-            raise DaProtocolError(
-                f"malformed MCP response frame: {value}",
-                code="frame_error",
-                stderr=self.recent_stderr(),
-            )
-        if kind == "io_error":
-            raise DaTransportError(
-                f"I/O error reading MCP response: {value}",
-                code="io_error",
-                stderr=self.recent_stderr(),
-            )
-        try:
-            return json.loads(value)
-        except json.JSONDecodeError as exc:
-            raise DaProtocolError(
-                f"MCP server returned invalid JSON: {exc}",
-                code="parse_error",
-                payload=value,
-                stderr=self.recent_stderr(),
-            ) from exc
+                if kind == "eof":
+                    self._desynced = True
+                    rc = self._proc.poll() if self._proc is not None else None
+                    raise DaProtocolError(
+                        "MCP server closed stdout before replying",
+                        code="eof",
+                        stderr=self.recent_stderr(),
+                        returncode=rc,
+                    )
+                if kind == "protocol_error":
+                    self._desynced = True
+                    raise DaProtocolError(
+                        f"malformed MCP response frame: {value}",
+                        code="frame_error",
+                        stderr=self.recent_stderr(),
+                    )
+                if kind == "io_error":
+                    self._desynced = True
+                    raise DaTransportError(
+                        f"I/O error reading MCP response: {value}",
+                        code="io_error",
+                        stderr=self.recent_stderr(),
+                    )
+                try:
+                    parsed = json.loads(value)
+                except json.JSONDecodeError as exc:
+                    self._desynced = True
+                    raise DaProtocolError(
+                        f"MCP server returned invalid JSON: {exc}",
+                        code="parse_error",
+                        payload=value,
+                        stderr=self.recent_stderr(),
+                    ) from exc
+
+                if isinstance(parsed, dict):
+                    # Ignore server-initiated JSON-RPC notifications (no `id` field).
+                    if "id" not in parsed:
+                        continue
+                    # Drain stale late replies belonging to previously timed-out requests.
+                    resp_id = parsed.get("id")
+                    if req_id is not None and resp_id != req_id and resp_id in self._timed_out_ids:
+                        self._timed_out_ids.discard(resp_id)
+                        if not self._timed_out_ids:
+                            self._desynced = False
+                        continue
+                return parsed
 
     def close(self) -> None:
         self._closed = True
@@ -525,6 +565,11 @@ class DaMcpClient:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
+
+    @property
+    def is_desynced(self) -> bool:
+        """Return True if the underlying transport experienced a timeout or protocol error."""
+        return bool(getattr(self._transport, "is_desynced", False))
 
     def close(self) -> None:
         """Close the underlying transport."""
@@ -1312,7 +1357,11 @@ def _extract_error_message(payload: dict[str, Any], fallback: str) -> str:
         return err["message"].strip()
     if isinstance(err, str) and err.strip():
         return err.strip()
-    msg = payload.get("message")
-    if isinstance(msg, str) and msg.strip():
-        return msg.strip()
+    for key in ("message", "reason", "detail", "text"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    status = payload.get("status")
+    if isinstance(status, str) and status.strip():
+        return f"{fallback} (status={status.strip()})"
     return fallback

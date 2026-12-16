@@ -186,9 +186,12 @@ APP_PLAYBOOKS: dict[str, AppPlaybook] = {
         ),
         file_extensions=(".docx", ".odt", ".rtf"),
         guidance=(
+            "For pure text replacement or PDF export without visual layout/styling changes, prefer `shell.exec` "
+            "with Python (`zipfile` + `xml.etree.ElementTree` on `.odt` `content.xml` / `.docx` `word/document.xml`) "
+            "and `libreoffice --headless --convert-to pdf --outdir <dir> <path>`.",
             "Use `desktop.focus_window` + shortcuts (`Ctrl+A`, `Ctrl+H`, `Ctrl+S`, `Ctrl+Shift+S`) "
-            "for styling/formatting tasks, or `shell.exec` with Python/LibreOffice headless for pure text/PDF conversion.",
-            "Always press `Ctrl+S` (and dismiss format confirmation dialogs if `.docx`) before finishing.",
+            "for visual styling/formatting tasks (font size, headings, margins, spacing).",
+            "Always press `Ctrl+S` (and dismiss format confirmation dialogs if `.docx`) when editing via UI.",
         ),
         recommended_steps=(
             "desktop.focus_window",
@@ -429,12 +432,15 @@ APP_PLAYBOOKS: dict[str, AppPlaybook] = {
             "email",
             "e-mail",
             "inbox",
-            "draft",
+            "email draft",
+            "draft reply",
+            "draft message",
+            "save a draft",
             "drafts",
             "attachment",
             "mail filter",
             "signature",
-            "folder",
+            "mail folder",
             "mbox",
         ),
         file_extensions=(".eml", ".mbox"),
@@ -623,6 +629,30 @@ _DESKTOP_UI_STRONG_CUES = (
     "libreoffice impress",
     "theme",
     "wallpaper",
+)
+
+_WRITER_VISUAL_STYLE_CUES = (
+    "font size",
+    "font color",
+    "font family",
+    "bold",
+    "italic",
+    "underline",
+    "heading",
+    "line spacing",
+    "page break",
+    "margin",
+    "header",
+    "footer",
+    "highlight",
+    "indent",
+    "alignment",
+    "table of contents",
+    "columns",
+    "watermark",
+    "track changes",
+    "mail merge",
+    "style ",
 )
 
 _PATH_RE = re.compile(
@@ -827,6 +857,19 @@ def route_task(
         scores[RouteTier.DESKTOP_SEMANTIC] += 2 + min(len(desktop_ui_hits), 3)
         reasons.append(f"desktop UI cues detected: {', '.join(desktop_ui_hits[:3])}")
 
+    # Non-visual LibreOffice Writer edits (text replacement / headless PDF export
+    # without styling or layout cues) run faster and more reliably via shell.
+    if (
+        "libreoffice_writer" in matched_apps
+        and not any(cue in lowered for cue in _WRITER_VISUAL_STYLE_CUES)
+        and not visual_hits
+        and not any(app in matched_apps for app in ("gimp", "libreoffice_impress", "thunderbird", "chrome"))
+    ):
+        scores[RouteTier.SHELL] += 6
+        reasons.append(
+            "libreoffice_writer task has no visual styling cues; routing text/PDF workflow to deterministic shell"
+        )
+
     # Observation-driven signals (small icons < 20px, AT-SPI blindness, Chrome CDP readiness).
     small_target_px = obs.get("small_target_px") if obs else None
     if isinstance(small_target_px, (int, float)) and 0 < small_target_px < SMALL_TARGET_THRESHOLD_PX:
@@ -886,7 +929,15 @@ def route_task(
         "verify_before_done": True,
         "allow_unmasked": True,
         "roi_zoom": need_roi_zoom,
-        "screenshot": primary != RouteTier.SHELL or need_roi_zoom or len(matched_apps) > 1,
+        "screenshot": (
+            primary != RouteTier.SHELL
+            or need_roi_zoom
+            or any(
+                pb.primary_route != RouteTier.SHELL
+                for pb in playbooks
+                if pb.app_id != "libreoffice_writer"
+            )
+        ),
         "attach_desktop_screen": True,
         "attach_chrome_cdp": need_chrome_cdp,
         "chrome_cdp_connect": "auto",
