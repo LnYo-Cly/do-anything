@@ -581,7 +581,7 @@ mod tests {
         let mut img = RgbaImage {
             width: 320,
             height: 200,
-            rgba: vec![20, 20, 20, 255].repeat(320 * 200),
+            rgba: [20, 20, 20, 255].repeat(320 * 200),
         };
         let marks = vec![
             MaskedSomMark {
