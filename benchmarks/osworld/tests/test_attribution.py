@@ -237,6 +237,20 @@ class TestFailureClassification(unittest.TestCase):
         )
         self.assertEqual(bucket, "grader_mismatch")
 
+    def test_timeout_ms_schema_hint_does_not_false_positive_as_timeout_budget(self) -> None:
+        bucket, _, _ = classify_task_failure(
+            [
+                {
+                    "action": "desktop.launch",
+                    "status": "error",
+                    "error": "`desktop.launch` invalid arguments: unknown field `app`, expected one of `command`, `args`, `timeout_ms`",
+                }
+            ],
+            trace={"status": "error", "error": "verification failed"},
+            score=0.0,
+        )
+        self.assertNotEqual(bucket, "timeout_budget")
+
 
 class TestAttributionPipelineAndCli(unittest.TestCase):
     def test_analyze_directory_metrics_tool_mix_and_markdown_deep_links(self) -> None:

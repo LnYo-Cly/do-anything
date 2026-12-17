@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import statistics
 import sys
 from collections import Counter
@@ -96,6 +97,9 @@ _TIMEOUT_TOKENS = (
     "timeout",
     "deadline exceeded",
     "budget exhausted",
+)
+_TIMEOUT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (tok, re.compile(rf"\b{re.escape(tok)}\b")) for tok in _TIMEOUT_TOKENS
 )
 
 _GROUNDING_MISS_TOKENS = (
@@ -430,8 +434,9 @@ def classify_task_failure(
             ev.append(errors[0][:180])
         return ("atspi_blind", 0.90, ev)
 
-    # 4. Timeout / step-budget exhaustion.
-    timeout_hits = [tok for tok in _TIMEOUT_TOKENS if tok in combined_errors]
+    # 4. Timeout / step-budget exhaustion (word-boundary match so schema hints
+    # listing `timeout_ms` never false-positive as timeout errors).
+    timeout_hits = [tok for tok, pat in _TIMEOUT_PATTERNS if pat.search(combined_errors)]
     if trace_status == "max_steps_exceeded" or timeout_hits:
         ev = [f"budget/timeout status={trace_status or 'timeout'}"]
         if timeout_hits:
