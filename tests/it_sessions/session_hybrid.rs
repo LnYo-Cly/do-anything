@@ -159,6 +159,7 @@ struct FakeVisualSession {
     width: u32,
     height: u32,
     modal_open: Arc<AtomicBool>,
+    browser_url: Arc<Mutex<String>>,
 }
 
 impl Session for FakeVisualSession {
@@ -189,12 +190,23 @@ impl Session for FakeVisualSession {
                     { "ref": "e1", "role": "alertdialog", "name": "Confirm Delete" }
                 ]
             })))
+        } else if self.kind == "browser" {
+            let url = self.browser_url.lock().unwrap().clone();
+            Ok(Some(json!({
+                "url": url,
+                "title": "Chrome Test Tab",
+                "elements": [
+                    { "ref": "e1", "role": "button", "name": "Browser Submit" }
+                ]
+            })))
         } else {
             Ok(Some(json!({
-                "url": "http://127.0.0.1:8080/app",
+                "window_title": "Ubuntu Desktop App",
                 "hwnd": 1001,
+                "screen": true,
                 "elements": [
-                    { "ref": "e1", "role": "button", "name": "Save" }
+                    { "ref": "e1", "role": "Window", "name": "LibreOffice Writer" },
+                    { "ref": "e2", "role": "button", "name": "Save" }
                 ]
             })))
         }
@@ -218,8 +230,10 @@ struct FakeHarnessState {
     width: u32,
     height: u32,
     modal_open: Arc<AtomicBool>,
+    browser_url: Arc<Mutex<String>>,
     click_points: Arc<Mutex<Vec<(f64, f64)>>>,
     executed_log: Arc<Mutex<Vec<String>>>,
+    recorded_args: Arc<Mutex<Vec<(String, Value)>>>,
 }
 
 fn harness_store() -> &'static Mutex<HashMap<String, Arc<FakeHarnessState>>> {
@@ -251,6 +265,7 @@ fn reattach_fake_session(kind: &'static str, handle: &Value) -> Result<Box<dyn S
         width: state.width,
         height: state.height,
         modal_open: Arc::clone(&state.modal_open),
+        browser_url: Arc::clone(&state.browser_url),
     }))
 }
 
@@ -266,16 +281,20 @@ fn dispose_noop(_handle: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn run_browser_open(_args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+fn run_browser_open(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
     let dir_key = sessions
         .base_directory()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     if let Some(state) = state_for_sessions(sessions) {
+        if let Some(url) = args.get("url").and_then(Value::as_str) {
+            *state.browser_url.lock().unwrap() = url.to_string();
+        }
         let p = state.png.clone();
         let w = state.width;
         let h = state.height;
         let m = Arc::clone(&state.modal_open);
+        let u = Arc::clone(&state.browser_url);
         let k = dir_key.clone();
         let _ = sessions.get_or_create("browser", move || {
             Ok(FakeVisualSession {
@@ -285,6 +304,7 @@ fn run_browser_open(_args: &Value, sessions: &mut Sessions) -> Result<Value, Ste
                 width: w,
                 height: h,
                 modal_open: m,
+                browser_url: u,
             })
         });
         state
@@ -292,11 +312,16 @@ fn run_browser_open(_args: &Value, sessions: &mut Sessions) -> Result<Value, Ste
             .lock()
             .unwrap()
             .push("browser.open".to_string());
+        state
+            .recorded_args
+            .lock()
+            .unwrap()
+            .push(("browser.open".to_string(), args.clone()));
     }
     Ok(json!({ "opened": true }))
 }
 
-fn run_desktop_attach(_args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+fn run_desktop_attach(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
     let dir_key = sessions
         .base_directory()
         .map(|p| p.to_string_lossy().into_owned())
@@ -306,6 +331,7 @@ fn run_desktop_attach(_args: &Value, sessions: &mut Sessions) -> Result<Value, S
         let w = state.width;
         let h = state.height;
         let m = Arc::clone(&state.modal_open);
+        let u = Arc::clone(&state.browser_url);
         let k = dir_key.clone();
         let _ = sessions.get_or_create("desktop", move || {
             Ok(FakeVisualSession {
@@ -315,6 +341,7 @@ fn run_desktop_attach(_args: &Value, sessions: &mut Sessions) -> Result<Value, S
                 width: w,
                 height: h,
                 modal_open: m,
+                browser_url: u,
             })
         });
         state
@@ -322,19 +349,141 @@ fn run_desktop_attach(_args: &Value, sessions: &mut Sessions) -> Result<Value, S
             .lock()
             .unwrap()
             .push("desktop.attach".to_string());
+        state
+            .recorded_args
+            .lock()
+            .unwrap()
+            .push(("desktop.attach".to_string(), args.clone()));
     }
     Ok(json!({ "attached": true }))
 }
 
-fn run_browser_click(_args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+fn run_browser_click(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
     if let Some(state) = state_for_sessions(sessions) {
         state
             .executed_log
             .lock()
             .unwrap()
             .push("browser.click".to_string());
+        state
+            .recorded_args
+            .lock()
+            .unwrap()
+            .push(("browser.click".to_string(), args.clone()));
     }
     Ok(json!({ "clicked": true }))
+}
+
+fn run_browser_drag(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    if let Some(state) = state_for_sessions(sessions) {
+        state
+            .executed_log
+            .lock()
+            .unwrap()
+            .push("browser.drag".to_string());
+        state
+            .recorded_args
+            .lock()
+            .unwrap()
+            .push(("browser.drag".to_string(), args.clone()));
+    }
+    Ok(json!({ "dragged": true }))
+}
+
+fn run_browser_hover(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    if let Some(state) = state_for_sessions(sessions) {
+        state
+            .executed_log
+            .lock()
+            .unwrap()
+            .push("browser.hover".to_string());
+        state
+            .recorded_args
+            .lock()
+            .unwrap()
+            .push(("browser.hover".to_string(), args.clone()));
+    }
+    Ok(json!({ "hovered": true }))
+}
+
+fn run_browser_scroll(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    if let Some(state) = state_for_sessions(sessions) {
+        state
+            .executed_log
+            .lock()
+            .unwrap()
+            .push("browser.scroll".to_string());
+        state
+            .recorded_args
+            .lock()
+            .unwrap()
+            .push(("browser.scroll".to_string(), args.clone()));
+    }
+    Ok(json!({ "scrolled": true }))
+}
+
+fn run_desktop_focus_window(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    if let Some(state) = state_for_sessions(sessions) {
+        state
+            .executed_log
+            .lock()
+            .unwrap()
+            .push("desktop.focus_window".to_string());
+        state
+            .recorded_args
+            .lock()
+            .unwrap()
+            .push(("desktop.focus_window".to_string(), args.clone()));
+    }
+    Ok(json!({ "focused": true }))
+}
+
+fn run_desktop_drag(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    if let Some(state) = state_for_sessions(sessions) {
+        state
+            .executed_log
+            .lock()
+            .unwrap()
+            .push("desktop.drag".to_string());
+        state
+            .recorded_args
+            .lock()
+            .unwrap()
+            .push(("desktop.drag".to_string(), args.clone()));
+    }
+    Ok(json!({ "dragged": true }))
+}
+
+fn run_desktop_hover(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    if let Some(state) = state_for_sessions(sessions) {
+        state
+            .executed_log
+            .lock()
+            .unwrap()
+            .push("desktop.hover".to_string());
+        state
+            .recorded_args
+            .lock()
+            .unwrap()
+            .push(("desktop.hover".to_string(), args.clone()));
+    }
+    Ok(json!({ "hovered": true }))
+}
+
+fn run_desktop_scroll(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
+    if let Some(state) = state_for_sessions(sessions) {
+        state
+            .executed_log
+            .lock()
+            .unwrap()
+            .push("desktop.scroll".to_string());
+        state
+            .recorded_args
+            .lock()
+            .unwrap()
+            .push(("desktop.scroll".to_string(), args.clone()));
+    }
+    Ok(json!({ "scrolled": true }))
 }
 
 fn run_browser_read(_args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
@@ -366,6 +515,11 @@ fn run_desktop_click(args: &Value, sessions: &mut Sessions) -> Result<Value, Ste
             .lock()
             .unwrap()
             .push("desktop.click".to_string());
+        state
+            .recorded_args
+            .lock()
+            .unwrap()
+            .push(("desktop.click".to_string(), args.clone()));
     }
     Ok(json!({ "clicked": true }))
 }
@@ -432,8 +586,10 @@ fn build_hybrid_test_registry(
         width,
         height,
         modal_open: Arc::new(AtomicBool::new(false)),
+        browser_url: Arc::new(Mutex::new("about:blank".to_string())),
         click_points: Arc::new(Mutex::new(Vec::new())),
         executed_log: Arc::new(Mutex::new(Vec::new())),
+        recorded_args: Arc::new(Mutex::new(Vec::new())),
     });
     harness_store()
         .lock()
@@ -463,8 +619,15 @@ fn build_hybrid_test_registry(
         ),
         ("desktop.attach", run_desktop_attach),
         ("browser.click", run_browser_click),
+        ("browser.drag", run_browser_drag),
+        ("browser.hover", run_browser_hover),
+        ("browser.scroll", run_browser_scroll),
         ("browser.read", run_browser_read),
         ("desktop.click", run_desktop_click),
+        ("desktop.drag", run_desktop_drag),
+        ("desktop.hover", run_desktop_hover),
+        ("desktop.scroll", run_desktop_scroll),
+        ("desktop.focus_window", run_desktop_focus_window),
         ("desktop.type", run_desktop_type),
         ("desktop.read", run_desktop_read),
         ("shell.exec", run_shell_exec),
@@ -1565,4 +1728,313 @@ fn built_in_desktop_and_shell_drivers_interoperate_in_hybrid_act() {
         stdout.contains("hybrid-osworld-ok"),
         "expected shell.exec stdout to contain marker, got: {stdout:?}"
     );
+}
+
+#[test]
+fn hybrid_multi_surface_switches_active_surface_snapshots_and_visual_targets() {
+    let dir = TempDir::new("hybrid-multi-surface");
+    let sessions_dir = dir.path().join("sessions");
+    let (registry, harness) = build_hybrid_test_registry(dir.path(), vec![1, 2, 3], 1000, 800);
+
+    let hook = MockQueueHook::new(
+        dir.path(),
+        "multi-surface",
+        &[
+            // Turn 1: desktop active (browser is parked at about:blank) -> navigate browser.
+            json!({
+                "status": "continue",
+                "summary": "Open dashboard in Chrome",
+                "action": { "kind": "step", "use": "browser.open", "with": { "url": "http://127.0.0.1:9000/dashboard" } },
+                "model": "mock-multi"
+            }),
+            // Turn 2: active_surface switched to browser -> locate_click must route to browser.click!
+            json!({
+                "status": "continue",
+                "summary": "Double click item in browser",
+                "action": { "kind": "locate_click", "x": 500, "y": 400, "button": "double" },
+                "model": "mock-multi"
+            }),
+            // Turn 3: switch back to desktop via desktop.focus_window.
+            json!({
+                "status": "continue",
+                "summary": "Focus LibreOffice window",
+                "action": { "kind": "step", "use": "desktop.focus_window", "with": { "title_contains": "LibreOffice" } },
+                "model": "mock-multi"
+            }),
+            // Turn 4: active_surface switched back to desktop -> locate_drag must route to desktop.drag!
+            json!({
+                "status": "continue",
+                "summary": "Drag region on desktop canvas",
+                "action": {
+                    "kind": "locate_drag",
+                    "from": [100, 100],
+                    "to": [300, 200],
+                    "button": "left",
+                    "steps": 12
+                },
+                "model": "mock-multi"
+            }),
+            json!({
+                "status": "done",
+                "summary": "Completed cross-surface workflow",
+                "reason": "Both browser and desktop actions succeeded",
+                "model": "mock-multi"
+            }),
+        ],
+    );
+    let id = start_session_with_hook(&sessions_dir, &registry, &hook.spec);
+
+    // Bootstrap BOTH desktop and browser (matching DoAnythingHybridAgent).
+    let d_attach = session::handle(
+        SessionRequest::Step {
+            sessions_dir: sessions_dir.clone(),
+            id: id.clone(),
+            base_directory: dir.path().to_path_buf(),
+            step: StepInput::Text(r#"{"use":"desktop.attach","with":{"screen":true}}"#.to_string()),
+        },
+        &registry,
+    );
+    assert_eq!(d_attach.exit_code, ExitCode::Success);
+    let b_open = session::handle(
+        SessionRequest::Step {
+            sessions_dir: sessions_dir.clone(),
+            id: id.clone(),
+            base_directory: dir.path().to_path_buf(),
+            step: StepInput::Text(
+                r#"{"use":"browser.open","with":{"url":"about:blank"}}"#.to_string(),
+            ),
+        },
+        &registry,
+    );
+    assert_eq!(b_open.exit_code, ExitCode::Success);
+
+    let mut req = base_act_request(
+        &sessions_dir,
+        &id,
+        dir.path(),
+        "Cross-surface browser + desktop",
+    );
+    req.screenshot = true;
+    req.max_steps = 10;
+    let resp = session::handle(
+        req.with_options(ActOptions {
+            hybrid: true,
+            ..ActOptions::default()
+        }),
+        &registry,
+    );
+    assert_eq!(resp.exit_code, ExitCode::Success, "{}", resp.payload);
+    assert_eq!(resp.payload["status"], "done");
+
+    let reqs = hook.requests();
+    assert_eq!(reqs.len(), 5);
+    // Turn 1: Chrome is on about:blank -> active_surface starts on desktop with other_surfaces.browser visible.
+    assert_eq!(reqs[0]["params"]["snapshot"]["active_surface"], "desktop");
+    assert_eq!(
+        reqs[0]["params"]["snapshot"]["other_surfaces"]["browser"]["url"],
+        "about:blank"
+    );
+    // Turn 2: After browser.open -> active_surface switches to browser with other_surfaces.desktop visible!
+    assert_eq!(reqs[1]["params"]["snapshot"]["active_surface"], "browser");
+    assert_eq!(
+        reqs[1]["params"]["snapshot"]["url"],
+        "http://127.0.0.1:9000/dashboard"
+    );
+    assert_eq!(
+        reqs[1]["params"]["snapshot"]["other_surfaces"]["desktop"]["window_title"],
+        "Ubuntu Desktop App"
+    );
+    assert_eq!(
+        reqs[1]["params"]["snapshot"]["other_surfaces"]["desktop"]["windows"],
+        json!(["LibreOffice Writer"])
+    );
+    // Turn 4: After desktop.focus_window -> active_surface switches back to desktop!
+    assert_eq!(reqs[3]["params"]["snapshot"]["active_surface"], "desktop");
+    assert_eq!(
+        reqs[3]["params"]["snapshot"]["other_surfaces"]["browser"]["url"],
+        "http://127.0.0.1:9000/dashboard"
+    );
+
+    let recorded = harness.recorded_args.lock().unwrap().clone();
+    let b_click = recorded
+        .iter()
+        .find(|(name, _)| name == "browser.click")
+        .expect("locate_click on browser surface must dispatch browser.click");
+    assert_eq!(b_click.1["count"], 2);
+    let d_drag = recorded
+        .iter()
+        .find(|(name, _)| name == "desktop.drag")
+        .expect("locate_drag on desktop surface must dispatch desktop.drag");
+    assert_eq!(d_drag.1["from"]["at"]["x"], 100);
+    assert_eq!(d_drag.1["to"]["at"]["x"], 300);
+    assert_eq!(d_drag.1["steps"], 12);
+}
+
+#[test]
+fn verify_before_done_gate_rejects_mutating_shell_and_accepts_readonly_shell() {
+    let dir = TempDir::new("verify-mutating-shell");
+    let sessions_dir = dir.path().join("sessions");
+    let (registry, _) = build_hybrid_test_registry(dir.path(), vec![1, 2, 3], 1280, 720);
+
+    let hook = MockQueueHook::new(
+        dir.path(),
+        "mutating-shell-gate",
+        &[
+            json!({
+                "status": "continue",
+                "summary": "Write file via shell redirection",
+                "action": { "kind": "step", "use": "shell.exec", "with": { "command": "echo data > /tmp/out.txt" } },
+                "model": "mock-shell-gate"
+            }),
+            json!({
+                "status": "done",
+                "summary": "Premature done after mutating shell",
+                "reason": "Wrote out.txt",
+                "model": "mock-shell-gate"
+            }),
+            json!({
+                "status": "continue",
+                "summary": "Verify persisted content via read-only shell",
+                "action": { "kind": "step", "use": "shell.exec", "with": { "command": "cat /tmp/out.txt 2>/dev/null" } },
+                "model": "mock-shell-gate"
+            }),
+            json!({
+                "status": "done",
+                "summary": "Verified persisted output",
+                "reason": "cat confirmed content",
+                "model": "mock-shell-gate"
+            }),
+        ],
+    );
+    let id = start_session_with_hook(&sessions_dir, &registry, &hook.spec);
+
+    let resp = session::handle(
+        base_act_request(&sessions_dir, &id, dir.path(), "Write and verify via shell")
+            .with_options(ActOptions {
+                hybrid: true,
+                verify_before_done: true,
+                ..ActOptions::default()
+            }),
+        &registry,
+    );
+    assert_eq!(resp.exit_code, ExitCode::Success, "{}", resp.payload);
+    assert_eq!(resp.payload["status"], "done");
+    assert_eq!(resp.payload["verification_gate_triggered"], true);
+    assert_eq!(resp.payload["model_calls"], 4);
+    assert_eq!(resp.payload["steps_taken"], 2);
+}
+
+#[test]
+fn rich_visual_actions_and_loop_watchdog_work_end_to_end() {
+    let dir = TempDir::new("rich-visual-loop");
+    let sessions_dir = dir.path().join("sessions");
+    let (registry, harness) = build_hybrid_test_registry(dir.path(), vec![1, 2, 3], 1000, 500);
+
+    let hook = MockQueueHook::new(
+        dir.path(),
+        "rich-visual",
+        &[
+            json!({
+                "status": "continue",
+                "summary": "Ctrl+Right click icon",
+                "action": { "kind": "locate_click", "x": 500, "y": 500, "button": "right", "modifiers": ["ctrl"] },
+                "model": "mock-rich"
+            }),
+            json!({
+                "status": "continue",
+                "summary": "Hover submenu",
+                "action": { "kind": "locate_hover", "x": 200, "y": 400 },
+                "model": "mock-rich"
+            }),
+            json!({
+                "status": "continue",
+                "summary": "Scroll panel",
+                "action": { "kind": "locate_scroll", "x": 800, "y": 600, "delta_y": 240 },
+                "model": "mock-rich"
+            }),
+            // Repeat identical action 3 times to trigger cursor-immune loop watchdog.
+            json!({
+                "status": "continue",
+                "summary": "Click same button 1",
+                "action": { "kind": "step", "use": "desktop.click", "with": { "name": "Stuck" } },
+                "model": "mock-rich"
+            }),
+            json!({
+                "status": "continue",
+                "summary": "Click same button 2",
+                "action": { "kind": "step", "use": "desktop.click", "with": { "name": "Stuck" } },
+                "model": "mock-rich"
+            }),
+            json!({
+                "status": "continue",
+                "summary": "Click same button 3",
+                "action": { "kind": "step", "use": "desktop.click", "with": { "name": "Stuck" } },
+                "model": "mock-rich"
+            }),
+            json!({
+                "status": "done",
+                "summary": "Recovered after loop warning",
+                "reason": "All visual steps executed",
+                "model": "mock-rich"
+            }),
+        ],
+    );
+    let id = start_session_with_hook(&sessions_dir, &registry, &hook.spec);
+    let attach = session::handle(
+        SessionRequest::Step {
+            sessions_dir: sessions_dir.clone(),
+            id: id.clone(),
+            base_directory: dir.path().to_path_buf(),
+            step: StepInput::Text(r#"{"use":"desktop.attach","with":{"screen":true}}"#.to_string()),
+        },
+        &registry,
+    );
+    assert_eq!(attach.exit_code, ExitCode::Success);
+
+    let mut req = base_act_request(
+        &sessions_dir,
+        &id,
+        dir.path(),
+        "Exercise rich visual actions",
+    );
+    req.screenshot = true;
+    req.coord_mode = Some(do_anything::session::model_hook::CoordMode::Norm1000);
+    req.max_steps = 12;
+    let resp = session::handle(
+        req.with_options(ActOptions {
+            hybrid: true,
+            ..ActOptions::default()
+        }),
+        &registry,
+    );
+    assert_eq!(resp.exit_code, ExitCode::Success, "{}", resp.payload);
+    assert_eq!(resp.payload["loop_warnings"], 1);
+
+    let recorded = harness.recorded_args.lock().unwrap().clone();
+    let click = recorded
+        .iter()
+        .find(|(n, a)| n == "desktop.click" && a.get("button") == Some(&json!("right")))
+        .expect("right click dispatched");
+    assert_eq!(click.1["at"]["x"], 500);
+    assert_eq!(click.1["at"]["y"], 250);
+    assert_eq!(click.1["modifiers"], json!(["ctrl"]));
+
+    let hover = recorded
+        .iter()
+        .find(|(n, _)| n == "desktop.hover")
+        .expect("hover dispatched");
+    assert_eq!(hover.1["at"]["x"], 200);
+    assert_eq!(hover.1["at"]["y"], 200);
+
+    let scroll = recorded
+        .iter()
+        .find(|(n, _)| n == "desktop.scroll")
+        .expect("scroll dispatched");
+    assert_eq!(scroll.1["at"]["x"], 800);
+    assert_eq!(scroll.1["at"]["y"], 300);
+    assert_eq!(scroll.1["delta_y"], 240.0);
+
+    let reqs = hook.requests();
+    let last_hist = reqs[6]["params"]["history"].as_array().expect("history");
+    assert_eq!(last_hist.last().expect("entry")["loop_detected"], true);
 }

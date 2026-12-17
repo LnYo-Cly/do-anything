@@ -533,6 +533,14 @@ impl Sessions {
         out
     }
 
+    /// Returns the session `kind` names currently open, in insertion order.
+    pub fn open_kinds(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .map(|entry| entry.kind.clone())
+            .collect()
+    }
+
     /// Collects a snapshot from the first open session that produces one.
     pub fn collect_snapshot(
         &mut self,
@@ -548,12 +556,41 @@ impl Sessions {
         Ok(None)
     }
 
+    /// Collects a snapshot strictly from the open session matching `expected_kind`.
+    pub fn collect_snapshot_for(
+        &mut self,
+        expected_kind: &str,
+        scope_ref: Option<&str>,
+        max_depth: Option<usize>,
+        max_nodes: Option<usize>,
+    ) -> Result<Option<Value>, String> {
+        for entry in &mut self.entries {
+            if entry.kind == expected_kind {
+                return entry.session.snapshot(scope_ref, max_depth, max_nodes);
+            }
+        }
+        Ok(None)
+    }
+
     /// Collects a post-step snapshot from any session that participated in the
     /// step that just finished.
     pub fn collect_step_snapshot(&mut self) -> Result<Option<(String, Value)>, String> {
         for entry in &mut self.entries {
             if let Some(snapshot) = entry.session.snapshot_after_step()? {
                 return Ok(Some((entry.kind.to_string(), snapshot)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Collects a post-step snapshot strictly from the open session matching `expected_kind`.
+    pub fn collect_step_snapshot_for(
+        &mut self,
+        expected_kind: &str,
+    ) -> Result<Option<Value>, String> {
+        for entry in &mut self.entries {
+            if entry.kind == expected_kind {
+                return entry.session.snapshot_after_step();
             }
         }
         Ok(None)

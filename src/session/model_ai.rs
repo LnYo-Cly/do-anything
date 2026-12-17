@@ -712,7 +712,12 @@ fn build_act_step_system_prompt(
              - Single: {{\"status\":\"continue\",\"summary\":\"<short step note>\",\"action\":{{\"kind\":\"step\",\"use\":\"<action from available_actions>\",\"with\":{{...}}}},\"confidence\":<0..1 or null>}}\n\
              - Chunk:  {{\"status\":\"continue\",\"summary\":\"<short chunk note>\",\"actions\":[{{\"kind\":\"step\",\"use\":\"...\",\"with\":{{...}}}}, ...],\"confidence\":<0..1 or null>}}\n\
              - {visual_coord_hint}:\n\
-               {{\"kind\":\"locate_click\",\"x\":<number>,\"y\":<number>}} OR {{\"kind\":\"locate_type\",\"x\":<number>,\"y\":<number>,\"text\":\"<text>\"}} (may include `\"bbox\":[x1,y1,x2,y2]` or `\"zoom\":true` for small targets){som_hint}\n\
+               {{\"kind\":\"locate_click\",\"x\":<number>,\"y\":<number>}} (optional `\"button\":\"left\"|\"right\"|\"middle\"|\"double\"|\"triple\"`, `\"modifiers\":[\"ctrl\"|\"shift\"|\"alt\"|\"meta\"]`, `\"bbox\":[x1,y1,x2,y2]`, `\"zoom\":true`, `\"target\":\"<desc>\"`), OR\n\
+               {{\"kind\":\"locate_type\",\"x\":<number>,\"y\":<number>,\"text\":\"<text>\"}}, OR\n\
+               {{\"kind\":\"locate_drag\",\"from\":[x1,y1],\"to\":[x2,y2]}} (optional `\"button\"`, `\"steps\"`, `\"duration_ms\"`, `\"zoom\":true`), OR\n\
+               {{\"kind\":\"locate_hover\",\"x\":<number>,\"y\":<number>}}, OR\n\
+               {{\"kind\":\"locate_scroll\",\"x\":<number>,\"y\":<number>,\"delta_x\":<num>,\"delta_y\":<num>}}{som_hint}\n\
+             Multi-surface context: when both browser and desktop are open, `snapshot.active_surface` names the surface shown in `snapshot.elements` and the attached screenshot (so `locate_*` targets `active_surface`), while `snapshot.other_surfaces` summarizes background open surfaces; running a `browser.*` or `desktop.*` step automatically switches `active_surface`.\n\
              Hybrid routing preference (always pick the fastest, most deterministic layer in `available_actions`):\n\
              1. Shell/CLI (`shell.exec` with `{{\"command\":\"...\"}}`, `cli.run`, `db.query`, `http.request`): prefer for file edits, config changes, scripts, batch transforms, data inspection, and verifying persisted files/state.\n\
              2. Browser CDP (`browser.*`): prefer for web tasks using snapshot `ref` (`{{\"ref\":\"eN\"}}`), `browser.select`, `browser.wait`, and `browser.read`.\n\

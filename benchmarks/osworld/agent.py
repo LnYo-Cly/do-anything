@@ -189,9 +189,14 @@ def _looks_like_mutating_shell(action: str, step: Mapping[str, Any]) -> bool:
     args = step.get("raw_args") or step.get("args") or {}
     if not isinstance(args, Mapping):
         return False
-    cmd = str(args.get("command") or args.get("cmd") or "").lower()
-    if not cmd:
+    raw_cmd = str(args.get("command") or args.get("cmd") or "")
+    if not raw_cmd.strip():
         return False
+    # Strip harmless fd redirections (`2>/dev/null`, `1>/dev/null`, `>/dev/null`, `2>&1`, `1>&2`)
+    # before checking for shell file-output redirection.
+    cleaned = raw_cmd.lower()
+    for benign in ("2>/dev/null", "1>/dev/null", ">/dev/null", "2>&1", "1>&2"):
+        cleaned = cleaned.replace(benign, " ")
     mutating_tokens = (
         "mv ",
         "cp ",
@@ -210,13 +215,29 @@ def _looks_like_mutating_shell(action: str, step: Mapping[str, Any]) -> bool:
         "tar -c",
         "git commit",
         "code --install-extension",
+        "libreoffice --headless",
+        "soffice --headless",
+        "gsettings set ",
+        "dconf write ",
         ".save(",
+        ".write(",
+        ".write_text(",
+        ".write_bytes(",
+        "os.replace(",
         "open(",
     )
     # Read-only python checks opening files in read mode are verification, not mutation.
-    if "open(" in cmd and "'w'" not in cmd and '"w"' not in cmd and "'wb'" not in cmd and '"wb"' not in cmd:
+    if (
+        "open(" in cleaned
+        and not any(
+            m in cleaned
+            for m in ("'w'", '"w"', "'wb'", '"wb"', "'a'", '"a"', "'ab'", '"ab"', "'x'", '"x"', "'r+'", '"r+"')
+        )
+    ):
         mutating_tokens = tuple(t for t in mutating_tokens if t != "open(")
-    return any(tok in cmd for tok in mutating_tokens)
+    if "zipfile(" in cleaned and any(m in cleaned for m in ("'w'", '"w"', "'a'", '"a"')):
+        return True
+    return any(tok in cleaned for tok in mutating_tokens)
 
 
 def normalize_step_record(step: Mapping[str, Any], index: int) -> dict[str, Any]:
@@ -619,9 +640,15 @@ class DoAnythingHybridAgent:
         if routing.playbooks:
             snippets = [
                 pb.to_prompt_block(effective_route=routing.primary_route)
-                for pb in routing.playbooks[:2]
+                for pb in routing.playbooks[:3]
             ]
             parts.append("Hybrid Routing Hints:\n" + "\n\n".join(snippets))
+        if len(routing.playbooks) >= 2:
+            parts.append(
+                "Multi-app workflow: check `snapshot.active_surface` and `snapshot.other_surfaces` to coordinate "
+                "browser (`browser.*`) and desktop (`desktop.*`) seamlessly; use `locate_click` (with optional "
+                "`button`/`modifiers`) or `locate_drag` for visual controls."
+            )
         if self.config.action_chunk_limit > 1:
             parts.append(
                 f"Execution policy: prefer deterministic `shell.exec` / `browser.*` before pixel clicks; "

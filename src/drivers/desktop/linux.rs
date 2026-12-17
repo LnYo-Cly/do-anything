@@ -1809,12 +1809,14 @@ impl DesktopBackend {
         let mut truncated = false;
         let mut visited = HashSet::new();
 
-        // Pick focused window if set, otherwise query EWMH active window PID.
-        let active_pid = if self.pid > 0 && is_unix_pid_alive(self.pid) {
-            Some(self.pid)
-        } else {
-            self.x11.as_ref().and_then(x11_active_window_pid)
-        };
+        // Prefer live EWMH active window PID in full-screen mode so newly opened
+        // applications or dialogs automatically become the primary AT-SPI2 tree;
+        // fall back to the previously focused window when no EWMH WM is active.
+        let x11_active_pid = self
+            .x11
+            .as_ref()
+            .and_then(x11_active_window_pid)
+            .filter(|pid| *pid > 0 && is_unix_pid_alive(*pid));
 
         if self.conn.is_none() {
             self.conn = connect_atspi_bus().ok();
@@ -1822,15 +1824,41 @@ impl DesktopBackend {
 
         if let Some(conn) = self.conn.as_ref() {
             let mut primary_target: Option<(String, String)> = None;
-            if !self.win_bus.is_empty()
+            if let Some(pid) = x11_active_pid {
+                if pid == self.pid
+                    && !self.win_bus.is_empty()
+                    && !self.win_path.is_empty()
+                    && is_atspi_window_alive(conn, &self.win_bus, &self.win_path)
+                {
+                    primary_target = Some((self.win_bus.clone(), self.win_path.clone()));
+                } else if let Ok(Some(win)) =
+                    find_atspi_window(conn, self.x11.as_ref(), Some(pid), None, None)
+                {
+                    self.pid = pid;
+                    self.win_bus.clone_from(&win.win_bus);
+                    self.win_path.clone_from(&win.win_path);
+                    if win.hwnd != 0 {
+                        self.hwnd = win.hwnd;
+                    }
+                    self.title = win.title;
+                    primary_target = Some((win.win_bus, win.win_path));
+                }
+            } else if !self.win_bus.is_empty()
                 && !self.win_path.is_empty()
                 && is_atspi_window_alive(conn, &self.win_bus, &self.win_path)
             {
                 primary_target = Some((self.win_bus.clone(), self.win_path.clone()));
-            } else if let Some(pid) = active_pid
+            } else if self.pid > 0
+                && is_unix_pid_alive(self.pid)
                 && let Ok(Some(win)) =
-                    find_atspi_window(conn, self.x11.as_ref(), Some(pid), None, None)
+                    find_atspi_window(conn, self.x11.as_ref(), Some(self.pid), None, None)
             {
+                self.win_bus.clone_from(&win.win_bus);
+                self.win_path.clone_from(&win.win_path);
+                if win.hwnd != 0 {
+                    self.hwnd = win.hwnd;
+                }
+                self.title = win.title;
                 primary_target = Some((win.win_bus, win.win_path));
             }
 

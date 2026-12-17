@@ -651,8 +651,13 @@ fn execute_heal_action(
                 }),
             }
         }
-        ActStepAction::LocateClick { x, y } => {
-            let Some((step_name, args)) = build_coord_click_step(session_kind, capture, x, y)
+        ActStepAction::LocateClick {
+            x,
+            y,
+            button,
+            modifiers,
+        } => {
+            let Some((step_name, mut args)) = build_coord_click_step(session_kind, capture, x, y)
             else {
                 return json!({
                     "action": "locate_click",
@@ -660,6 +665,28 @@ fn execute_heal_action(
                     "error": format!("no coordinate click step available for session `{session_kind}`"),
                 });
             };
+            if let Some(obj) = args.as_object_mut() {
+                if let Some(btn) = button.as_deref() {
+                    if step_name == "desktop.click" {
+                        if btn != "middle" {
+                            obj.insert("button".to_string(), json!(btn));
+                        }
+                    } else if step_name == "browser.click" {
+                        match btn {
+                            "double" => {
+                                obj.insert("count".to_string(), json!(2));
+                            }
+                            "left" | "right" | "middle" => {
+                                obj.insert("button".to_string(), json!(btn));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !modifiers.is_empty() && step_name == "desktop.click" {
+                    obj.insert("modifiers".to_string(), json!(modifiers));
+                }
+            }
             execute_heal_action(
                 ActStepAction::Step {
                     use_action: step_name,
@@ -674,7 +701,12 @@ fn execute_heal_action(
         }
         ActStepAction::LocateType { x, y, text } => {
             let click_res = execute_heal_action(
-                ActStepAction::LocateClick { x, y },
+                ActStepAction::LocateClick {
+                    x,
+                    y,
+                    button: None,
+                    modifiers: Vec::new(),
+                },
                 session_kind,
                 capture,
                 registry,
@@ -689,6 +721,90 @@ fn execute_heal_action(
                     "action": "locate_type",
                     "ok": false,
                     "error": format!("no text input step available for session `{session_kind}`"),
+                });
+            };
+            execute_heal_action(
+                ActStepAction::Step {
+                    use_action: step_name,
+                    with: args,
+                },
+                session_kind,
+                capture,
+                registry,
+                sessions,
+                secrets,
+            )
+        }
+        ActStepAction::LocateDrag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            button,
+            steps,
+            duration_ms,
+        } => {
+            let Some((step_name, args)) = build_coord_drag_step(
+                session_kind,
+                capture,
+                (from_x, from_y),
+                (to_x, to_y),
+                button.as_deref(),
+                steps,
+                duration_ms,
+            ) else {
+                return json!({
+                    "action": "locate_drag",
+                    "ok": false,
+                    "error": format!("no coordinate drag step available for session `{session_kind}`"),
+                });
+            };
+            execute_heal_action(
+                ActStepAction::Step {
+                    use_action: step_name,
+                    with: args,
+                },
+                session_kind,
+                capture,
+                registry,
+                sessions,
+                secrets,
+            )
+        }
+        ActStepAction::LocateHover { x, y } => {
+            let Some((step_name, args)) = build_coord_hover_step(session_kind, capture, x, y)
+            else {
+                return json!({
+                    "action": "locate_hover",
+                    "ok": false,
+                    "error": format!("no coordinate hover step available for session `{session_kind}`"),
+                });
+            };
+            execute_heal_action(
+                ActStepAction::Step {
+                    use_action: step_name,
+                    with: args,
+                },
+                session_kind,
+                capture,
+                registry,
+                sessions,
+                secrets,
+            )
+        }
+        ActStepAction::LocateScroll {
+            x,
+            y,
+            delta_x,
+            delta_y,
+        } => {
+            let Some((step_name, args)) =
+                build_coord_scroll_step(session_kind, capture, x, y, delta_x, delta_y)
+            else {
+                return json!({
+                    "action": "locate_scroll",
+                    "ok": false,
+                    "error": format!("no coordinate scroll step available for session `{session_kind}`"),
                 });
             };
             execute_heal_action(
@@ -740,6 +856,139 @@ fn build_coord_click_step(
         "android" => Some(("android.tap".to_string(), json!({ "x": x, "y": y }))),
         "none" => None,
         other => Some((format!("{other}.tap"), json!({ "x": x, "y": y }))),
+    }
+}
+
+fn build_coord_drag_step(
+    session_kind: &str,
+    capture: Option<&MaskedViewportCapture>,
+    from: (f64, f64),
+    to: (f64, f64),
+    button: Option<&str>,
+    steps: Option<u32>,
+    duration_ms: Option<u64>,
+) -> Option<(String, Value)> {
+    let make_at = |x: f64, y: f64, key: &str| {
+        let mut at = if key == "window" {
+            json!({ "x": x.round() as i64, "y": y.round() as i64 })
+        } else {
+            json!({ "x": x, "y": y })
+        };
+        if let Some(cap) = capture
+            && let Some(obj) = at.as_object_mut()
+        {
+            obj.insert(
+                key.to_string(),
+                json!({ "width": cap.width, "height": cap.height }),
+            );
+        }
+        at
+    };
+    match session_kind {
+        "browser" => Some((
+            "browser.drag".to_string(),
+            json!({
+                "from": { "at": make_at(from.0, from.1, "viewport") },
+                "to": { "at": make_at(to.0, to.1, "viewport") },
+            }),
+        )),
+        "desktop" => {
+            let mut args = json!({
+                "from": { "at": make_at(from.0, from.1, "window") },
+                "to": { "at": make_at(to.0, to.1, "window") },
+            });
+            if let Some(obj) = args.as_object_mut() {
+                if let Some(btn) = button {
+                    obj.insert("button".to_string(), json!(btn));
+                }
+                if let Some(st) = steps {
+                    obj.insert("steps".to_string(), json!(st));
+                }
+                if let Some(ms) = duration_ms {
+                    obj.insert("duration_ms".to_string(), json!(ms));
+                }
+            }
+            Some(("desktop.drag".to_string(), args))
+        }
+        _ => None,
+    }
+}
+
+fn build_coord_hover_step(
+    session_kind: &str,
+    capture: Option<&MaskedViewportCapture>,
+    x: f64,
+    y: f64,
+) -> Option<(String, Value)> {
+    match session_kind {
+        "browser" => {
+            let mut at = json!({ "x": x, "y": y });
+            if let Some(cap) = capture
+                && let Some(obj) = at.as_object_mut()
+            {
+                obj.insert(
+                    "viewport".to_string(),
+                    json!({ "width": cap.width, "height": cap.height }),
+                );
+            }
+            Some(("browser.hover".to_string(), json!({ "at": at })))
+        }
+        "desktop" => {
+            let mut at = json!({ "x": x.round() as i64, "y": y.round() as i64 });
+            if let Some(cap) = capture
+                && let Some(obj) = at.as_object_mut()
+            {
+                obj.insert(
+                    "window".to_string(),
+                    json!({ "width": cap.width, "height": cap.height }),
+                );
+            }
+            Some(("desktop.hover".to_string(), json!({ "at": at })))
+        }
+        _ => None,
+    }
+}
+
+fn build_coord_scroll_step(
+    session_kind: &str,
+    capture: Option<&MaskedViewportCapture>,
+    x: f64,
+    y: f64,
+    delta_x: f64,
+    delta_y: f64,
+) -> Option<(String, Value)> {
+    match session_kind {
+        "browser" => {
+            let mut at = json!({ "x": x, "y": y });
+            if let Some(cap) = capture
+                && let Some(obj) = at.as_object_mut()
+            {
+                obj.insert(
+                    "viewport".to_string(),
+                    json!({ "width": cap.width, "height": cap.height }),
+                );
+            }
+            Some((
+                "browser.scroll".to_string(),
+                json!({ "at": at, "delta_x": delta_x, "delta_y": delta_y }),
+            ))
+        }
+        "desktop" => {
+            let mut at = json!({ "x": x.round() as i64, "y": y.round() as i64 });
+            if let Some(cap) = capture
+                && let Some(obj) = at.as_object_mut()
+            {
+                obj.insert(
+                    "window".to_string(),
+                    json!({ "width": cap.width, "height": cap.height }),
+                );
+            }
+            Some((
+                "desktop.scroll".to_string(),
+                json!({ "at": at, "delta_x": delta_x, "delta_y": delta_y }),
+            ))
+        }
+        _ => None,
     }
 }
 
