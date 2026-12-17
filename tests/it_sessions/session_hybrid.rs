@@ -15,7 +15,9 @@ use crate::support::TempDir;
 use do_anything::core::registry::{
     Registry, SessionDefinition, StepDefinition, StepError, disallow_retry, no_lint_warnings,
 };
-use do_anything::core::session::{MaskedViewportCapture, Session, Sessions};
+use do_anything::core::session::{
+    MaskedSomCapture, MaskedSomMark, MaskedViewportCapture, Session, Sessions,
+};
 use do_anything::exit::ExitCode;
 use do_anything::session::model_hook::ModelHookSpec;
 use do_anything::session::store;
@@ -221,6 +223,34 @@ impl Session for FakeVisualSession {
             png: self.png.clone(),
             width: self.width,
             height: self.height,
+        }))
+    }
+
+    fn masked_som_capture(&mut self) -> Result<Option<MaskedSomCapture>, String> {
+        Ok(Some(MaskedSomCapture {
+            capture: MaskedViewportCapture {
+                png: self.png.clone(),
+                width: self.width,
+                height: self.height,
+            },
+            marks: vec![MaskedSomMark {
+                id: 1,
+                ref_id: Some("e2".to_string()),
+                role: if self.kind == "desktop" {
+                    "Button".to_string()
+                } else {
+                    "button".to_string()
+                },
+                label: if self.kind == "desktop" {
+                    "Save".to_string()
+                } else {
+                    "Browser Submit".to_string()
+                },
+                x: 200.0,
+                y: 100.0,
+                width: 80.0,
+                height: 40.0,
+            }],
         }))
     }
 }
@@ -2037,4 +2067,149 @@ fn rich_visual_actions_and_loop_watchdog_work_end_to_end() {
     let reqs = hook.requests();
     let last_hist = reqs[6]["params"]["history"].as_array().expect("history");
     assert_eq!(last_hist.last().expect("entry")["loop_detected"], true);
+}
+
+#[test]
+fn desktop_som_and_skydive_shell_streak_fast_path_work_end_to_end() {
+    let dir = TempDir::new("som-and-fastpath");
+    let sessions_dir = dir.path().join("sessions");
+    let (registry, harness) = build_hybrid_test_registry(dir.path(), vec![1, 2, 3], 1000, 600);
+
+    // 1. Desktop `--som` captures marks on the active desktop surface and decodes `som_id: 1`
+    //    to the exact center `(240, 120)` of badge 1.
+    let som_hook = MockQueueHook::new(
+        dir.path(),
+        "desktop-som",
+        &[
+            json!({
+                "status": "continue",
+                "summary": "Click SoM badge 1 on desktop",
+                "action": { "kind": "locate_click", "som_id": 1 },
+                "model": "mock-som"
+            }),
+            json!({
+                "status": "done",
+                "summary": "Clicked SoM badge",
+                "reason": "badge 1 clicked",
+                "model": "mock-som"
+            }),
+        ],
+    );
+    let som_id = start_session_with_hook(&sessions_dir, &registry, &som_hook.spec);
+    let attach = session::handle(
+        SessionRequest::Step {
+            sessions_dir: sessions_dir.clone(),
+            id: som_id.clone(),
+            base_directory: dir.path().to_path_buf(),
+            step: StepInput::Text(r#"{"use":"desktop.attach","with":{"screen":true}}"#.to_string()),
+        },
+        &registry,
+    );
+    assert_eq!(attach.exit_code, ExitCode::Success);
+
+    let mut som_req = base_act_request(&sessions_dir, &som_id, dir.path(), "Click badge 1");
+    som_req.som = true;
+    let som_resp = session::handle(
+        som_req.with_options(ActOptions {
+            hybrid: true,
+            allow_unmasked: true,
+            ..ActOptions::default()
+        }),
+        &registry,
+    );
+    assert_eq!(
+        som_resp.exit_code,
+        ExitCode::Success,
+        "{}",
+        som_resp.payload
+    );
+    let som_reqs = som_hook.requests();
+    assert_eq!(som_reqs[0]["params"]["som_marks"][0]["id"], 1);
+    assert_eq!(som_reqs[0]["params"]["som_marks"][0]["label"], "Save");
+    assert_eq!(
+        harness.click_points.lock().unwrap().as_slice(),
+        &[(240.0, 120.0)]
+    );
+
+    // 2. Skydive adaptive visual fast-path:
+    //    Turn 1 (has screenshot) -> shell.exec #1
+    //    Turn 2 (still has screenshot after 1-step shell lookup) -> shell.exec #2
+    //    Turn 3 (2+ consecutive non-GUI shell turns -> screenshot deferred!) -> shell.exec #3 launching GUI `gimp`
+    //    Turn 4 (GUI launcher resets fast-path -> screenshot immediately re-attached!) -> done
+    let fp_hook = MockQueueHook::new(
+        dir.path(),
+        "skydive-fastpath",
+        &[
+            json!({
+                "status": "continue",
+                "summary": "Inspect files",
+                "action": { "kind": "step", "use": "shell.exec", "with": { "command": "ls /tmp" } },
+                "model": "mock-fp"
+            }),
+            json!({
+                "status": "continue",
+                "summary": "Transform CSV",
+                "action": { "kind": "step", "use": "shell.exec", "with": { "command": "python3 -c 'print(1)'" } },
+                "model": "mock-fp"
+            }),
+            json!({
+                "status": "continue",
+                "summary": "Open image in GIMP GUI",
+                "action": { "kind": "step", "use": "shell.exec", "with": { "command": "gimp /tmp/logo.png &" } },
+                "model": "mock-fp"
+            }),
+            json!({
+                "status": "done",
+                "summary": "Verified GUI screenshot refreshed",
+                "reason": "fast-path deferred turn 3 and refreshed turn 4",
+                "model": "mock-fp"
+            }),
+        ],
+    );
+    let fp_id = start_session_with_hook(&sessions_dir, &registry, &fp_hook.spec);
+    let attach2 = session::handle(
+        SessionRequest::Step {
+            sessions_dir: sessions_dir.clone(),
+            id: fp_id.clone(),
+            base_directory: dir.path().to_path_buf(),
+            step: StepInput::Text(r#"{"use":"desktop.attach","with":{"screen":true}}"#.to_string()),
+        },
+        &registry,
+    );
+    assert_eq!(attach2.exit_code, ExitCode::Success);
+
+    let mut fp_req = base_act_request(
+        &sessions_dir,
+        &fp_id,
+        dir.path(),
+        "Run shell streak then open GIMP",
+    );
+    fp_req.screenshot = true;
+    let fp_resp = session::handle(
+        fp_req.with_options(ActOptions {
+            hybrid: true,
+            ..ActOptions::default()
+        }),
+        &registry,
+    );
+    assert_eq!(fp_resp.exit_code, ExitCode::Success, "{}", fp_resp.payload);
+    assert_eq!(fp_resp.payload["visual_fast_path_skips"], 1);
+    let fp_reqs = fp_hook.requests();
+    assert_eq!(fp_reqs.len(), 4);
+    assert!(
+        fp_reqs[0]["params"].get("image_base64").is_some(),
+        "turn 1 must include screenshot"
+    );
+    assert!(
+        fp_reqs[1]["params"].get("image_base64").is_some(),
+        "turn 2 must preserve screenshot after 1-step shell"
+    );
+    assert!(
+        fp_reqs[2]["params"].get("image_base64").is_none(),
+        "turn 3 must defer screenshot on shell streak"
+    );
+    assert!(
+        fp_reqs[3]["params"].get("image_base64").is_some(),
+        "turn 4 must refresh screenshot after GUI launcher"
+    );
 }

@@ -30,7 +30,7 @@ use crate::core::registry::Registry;
 use crate::core::report::{ProblemKind, StepReport, StepStatus};
 use crate::core::runner;
 use crate::core::secrets::Secrets;
-use crate::core::session::Sessions;
+use crate::core::session::{MaskedSomCapture, Sessions};
 use crate::exit::ExitCode;
 
 use self::export::ExportOptions;
@@ -265,6 +265,51 @@ fn collect_act_viewport_capture_for(
                 return Ok(Some((kind.to_string(), cap)));
             }
             sessions.collect_masked_viewport_capture()
+        };
+    if policy.mask_inputs {
+        return capture_with_preference(sessions);
+    }
+    #[cfg(feature = "desktop")]
+    {
+        let mut restore_mask_inputs = None;
+        if let Ok(Some(desktop)) =
+            sessions.get::<crate::drivers::desktop::DesktopSession>("desktop")
+            && desktop.mask_inputs()
+        {
+            desktop.set_mask_inputs(false);
+            restore_mask_inputs = Some(true);
+        }
+        let result = capture_with_preference(sessions);
+        if let Some(prev) = restore_mask_inputs
+            && let Ok(Some(desktop)) =
+                sessions.get::<crate::drivers::desktop::DesktopSession>("desktop")
+        {
+            desktop.set_mask_inputs(prev);
+        }
+        result
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        capture_with_preference(sessions)
+    }
+}
+
+/// Captures a Set-of-Mark annotated frame for `act`, preferring `preferred_kind`
+/// in hybrid multi-surface sessions and honoring opt-in sandbox `--allow-unmasked`
+/// policy on attached desktop sessions.
+fn collect_act_som_capture_for(
+    sessions: &mut Sessions,
+    preferred_kind: Option<&str>,
+    policy: CaptureMaskPolicy,
+) -> Result<Option<(String, MaskedSomCapture)>, String> {
+    let capture_with_preference =
+        |sessions: &mut Sessions| -> Result<Option<(String, MaskedSomCapture)>, String> {
+            if let Some(kind) = preferred_kind
+                && let Some(som) = sessions.collect_masked_som_capture_for(kind)?
+            {
+                return Ok(Some((kind.to_string(), som)));
+            }
+            sessions.collect_masked_som_capture()
         };
     if policy.mask_inputs {
         return capture_with_preference(sessions);
@@ -5074,6 +5119,59 @@ fn preferred_visual_handle_kind(handles: &BTreeMap<String, Value>) -> Option<Str
         .cloned()
 }
 
+/// Returns `true` when a shell command likely spawns or manipulates a visible
+/// GUI window so the Skydive adaptive visual fast-path immediately refreshes
+/// screenshots on the next turn.
+pub(crate) fn is_gui_launching_shell_command(raw_command: &str) -> bool {
+    let lowered = raw_command.to_ascii_lowercase();
+    if lowered.contains("--headless") {
+        return false;
+    }
+    [
+        "libreoffice",
+        "soffice",
+        "gimp",
+        "google-chrome",
+        "chromium",
+        "firefox",
+        "vlc",
+        "thunderbird",
+        "nautilus",
+        "xdg-open",
+        "xdotool",
+        "wmctrl",
+        "zenity",
+        "gtk",
+        "display=",
+    ]
+    .iter()
+    .any(|tok| lowered.contains(tok))
+}
+
+/// Returns `true` when an executed step operates strictly on non-visual layers
+/// (non-GUI `shell.exec`, `cli.run`, `db.query`, `http.request`) so sustained
+/// shell streaks can skip redundant screenshot prefill.
+fn is_non_visual_fast_path_step(action: &str, args: Option<&Value>) -> bool {
+    match action.trim() {
+        "shell.exec" => {
+            let cmd = args
+                .and_then(|a| a.get("command"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            !is_gui_launching_shell_command(cmd)
+        }
+        "cli.run" => {
+            let cmd = args
+                .and_then(|a| a.get("cmd"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            !is_gui_launching_shell_command(cmd)
+        }
+        "db.query" | "http.request" => true,
+        _ => false,
+    }
+}
+
 /// Maps a step action name to the visual surface kind it interacts with, if any.
 fn step_visual_surface_kind(action: &str) -> Option<&'static str> {
     match action.split('.').next()? {
@@ -5696,6 +5794,10 @@ fn handle_act_with_options(
     let mut active_visual_surface: Option<String> = None;
     let mut recent_action_sigs: Vec<(String, u64)> = Vec::new();
     let mut loop_warnings: usize = 0;
+    let mut consecutive_non_visual_turns: usize = 0;
+    let mut consecutive_visual_skips: usize = 0;
+    let mut visual_fast_path_skips: usize = 0;
+    let mut force_capture_next_turn = false;
 
     let mut last_preview = PreviewOutcome::default();
     for step_num in 1..=req.max_steps {
@@ -5722,19 +5824,24 @@ fn handle_act_with_options(
         };
         let preferred_capture_kind = active_visual_surface.as_deref();
         let mut capture_kind: Option<String> = None;
+        let defer_visual_capture = effective_hybrid
+            && req.screenshot
+            && !req.som
+            && step_num > 1
+            && !force_capture_next_turn
+            && consecutive_non_visual_turns >= 2
+            && consecutive_visual_skips < 4;
+        force_capture_next_turn = false;
         let (masked_capture, som_marks): (
             Option<MaskedViewportCapture>,
             Option<Vec<MaskedSomMark>>,
         ) = if req.som {
-            let som_res = match preferred_capture_kind {
-                Some(kind) => match sessions.collect_masked_som_capture_for(kind) {
-                    Ok(Some(som)) => Ok(Some((kind.to_string(), som))),
-                    Ok(None) => sessions.collect_masked_som_capture(),
-                    Err(err) => Err(err),
-                },
-                None => sessions.collect_masked_som_capture(),
-            };
-            match som_res {
+            consecutive_visual_skips = 0;
+            match collect_act_som_capture_for(
+                &mut sessions,
+                preferred_capture_kind,
+                capture_mask_policy,
+            ) {
                 Ok(Some((cap_kind, som))) => {
                     capture_kind = Some(cap_kind.clone());
                     if turn_visual_kind == "session" {
@@ -5800,7 +5907,12 @@ fn handle_act_with_options(
                     );
                 }
             }
+        } else if defer_visual_capture {
+            consecutive_visual_skips += 1;
+            visual_fast_path_skips += 1;
+            (None, None)
         } else if req.screenshot {
+            consecutive_visual_skips = 0;
             match collect_act_viewport_capture_for(
                 &mut sessions,
                 preferred_capture_kind,
@@ -5928,6 +6040,9 @@ fn handle_act_with_options(
                     last_audit = Some(*audit);
                 }
                 consecutive_invalid_outputs += 1;
+                consecutive_non_visual_turns = 0;
+                consecutive_visual_skips = 0;
+                force_capture_next_turn = true;
                 let redacted_msg = secrets.redact(&message);
                 if step_num < req.max_steps
                     && consecutive_invalid_outputs <= MAX_CONSECUTIVE_INVALID_OUTPUTS
@@ -5969,6 +6084,9 @@ fn handle_act_with_options(
                 {
                     verification_gate_triggered = true;
                     verification_gate_interceptions += 1;
+                    consecutive_non_visual_turns = 0;
+                    consecutive_visual_skips = 0;
+                    force_capture_next_turn = true;
                     history.push(json!({
                         "iteration": step_num,
                         "action_kind": "verify_before_done_gate",
@@ -6097,6 +6215,7 @@ fn handle_act_with_options(
                 let mut chunk_action_names: Vec<String> = Vec::with_capacity(chunk_len);
                 let mut chunk_all_ok = true;
                 let mut chunk_any_mutated = false;
+                let mut chunk_all_non_visual = true;
                 let mut chunk_last_err: Option<String> = None;
                 let mut chunk_last_action_label = String::new();
                 let mut chunk_last_kind_label: &'static str = "step";
@@ -6753,6 +6872,9 @@ fn handle_act_with_options(
                     if step_ok && let Some(surface_kind) = step_visual_surface_kind(&step.action) {
                         active_visual_surface = Some(surface_kind.to_string());
                     }
+                    if !is_non_visual_fast_path_step(&step.action, Some(&step.args)) {
+                        chunk_all_non_visual = false;
+                    }
                     let redacted_step_raw_args = secrets.redact_json(&step_rec.raw_args);
                     recent_action_sigs.push((
                         step.action.clone(),
@@ -7002,6 +7124,7 @@ fn handle_act_with_options(
                         && let Some(obj) = history_entry.as_object_mut()
                     {
                         loop_warnings += 1;
+                        force_capture_next_turn = true;
                         obj.insert("loop_detected".to_string(), Value::Bool(true));
                         obj.insert("note".to_string(), Value::String(warning));
                     }
@@ -7047,11 +7170,20 @@ fn handle_act_with_options(
                         && let Some(obj) = history_entry.as_object_mut()
                     {
                         loop_warnings += 1;
+                        force_capture_next_turn = true;
                         obj.insert("loop_detected".to_string(), Value::Bool(true));
                         obj.entry("note".to_string())
                             .or_insert_with(|| Value::String(warning));
                     }
                     history.push(history_entry);
+                }
+
+                if chunk_all_ok && chunk_all_non_visual && !force_capture_next_turn {
+                    consecutive_non_visual_turns = consecutive_non_visual_turns.saturating_add(1);
+                } else {
+                    consecutive_non_visual_turns = 0;
+                    consecutive_visual_skips = 0;
+                    force_capture_next_turn = true;
                 }
 
                 if let Some(env_msg) = chunk_env_err {
@@ -7157,6 +7289,9 @@ fn handle_act_with_options(
     if loop_warnings > 0 {
         diag_result["loop_warnings"] = json!(loop_warnings);
     }
+    if visual_fast_path_skips > 0 {
+        diag_result["visual_fast_path_skips"] = json!(visual_fast_path_skips);
+    }
     let diag_record = build_model_diagnostic_record(
         ModelDiagnosticSpec {
             index: next_step_index,
@@ -7236,6 +7371,9 @@ fn handle_act_with_options(
     }
     if loop_warnings > 0 {
         payload["loop_warnings"] = json!(loop_warnings);
+    }
+    if visual_fast_path_skips > 0 {
+        payload["visual_fast_path_skips"] = json!(visual_fast_path_skips);
     }
     if req.screenshot {
         payload["screenshot"] = json!(true);
@@ -9660,5 +9798,18 @@ mod tests {
             "summary exceeded budget: {}",
             summary.chars().count()
         );
+    }
+
+    #[test]
+    fn gui_launching_shell_classifier_gates_skydive_visual_fast_path() {
+        assert!(!is_gui_launching_shell_command("ls -la /tmp"));
+        assert!(!is_gui_launching_shell_command(
+            "libreoffice --headless --convert-to pdf /tmp/a.odt"
+        ));
+        assert!(is_gui_launching_shell_command("gimp /tmp/logo.png &"));
+        assert!(is_gui_launching_shell_command(
+            "libreoffice --writer /tmp/a.odt &"
+        ));
+        assert!(is_gui_launching_shell_command("xdg-open /tmp/doc.pdf"));
     }
 }
