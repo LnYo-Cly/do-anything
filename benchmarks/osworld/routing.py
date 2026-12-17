@@ -62,11 +62,22 @@ class AppPlaybook:
     recommended_steps: tuple[str, ...]
     verification_recipes: tuple[VerificationRecipe, ...]
 
-    def to_prompt_block(self) -> str:
+    def _effective_route_and_steps(
+        self, effective_route: RouteTier | None = None
+    ) -> tuple[RouteTier, RouteTier, tuple[str, ...]]:
+        primary = effective_route or self.primary_route
+        fallback = self.fallback_route if primary == self.primary_route else self.primary_route
+        steps = self.recommended_steps
+        if primary == RouteTier.SHELL and "shell.exec" in steps and steps[0] != "shell.exec":
+            steps = ("shell.exec", *(s for s in steps if s != "shell.exec"))
+        return primary, fallback, steps
+
+    def to_prompt_block(self, effective_route: RouteTier | None = None) -> str:
         """Render a concise prompt snippet suitable for `da session act` context."""
+        primary, fallback, steps = self._effective_route_and_steps(effective_route)
         lines = [
-            f"[{self.display_name}] route={self.primary_route.value} fallback={self.fallback_route.value}",
-            "Steps: " + ", ".join(self.recommended_steps),
+            f"[{self.display_name}] route={primary.value} fallback={fallback.value}",
+            "Steps: " + ", ".join(steps),
         ]
         for rule in self.guidance:
             lines.append(f"- {rule}")
@@ -74,13 +85,14 @@ class AppPlaybook:
             lines.append(f"- Verify ({recipe.name} via {recipe.driver}): {recipe.description}")
         return "\n".join(lines)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, effective_route: RouteTier | None = None) -> dict[str, Any]:
+        primary, fallback, steps = self._effective_route_and_steps(effective_route)
         return {
             "app_id": self.app_id,
             "display_name": self.display_name,
-            "primary_route": self.primary_route.value,
-            "fallback_route": self.fallback_route.value,
-            "recommended_steps": list(self.recommended_steps),
+            "primary_route": primary.value,
+            "fallback_route": fallback.value,
+            "recommended_steps": list(steps),
             "guidance": list(self.guidance),
             "verification_recipes": [r.to_dict() for r in self.verification_recipes],
         }
@@ -108,7 +120,7 @@ class RoutingDecision:
                 "matched_apps": list(self.matched_apps),
                 "reasons": list(self.reasons),
             },
-            "playbooks": [pb.to_dict() for pb in self.playbooks],
+            "playbooks": [pb.to_dict(effective_route=self.primary_route) for pb in self.playbooks],
             "verification_recipes": [r.to_dict() for r in self.verification_recipes],
             "constraints": list(self.constraints),
         }
@@ -187,10 +199,13 @@ APP_PLAYBOOKS: dict[str, AppPlaybook] = {
         file_extensions=(".docx", ".odt", ".rtf"),
         guidance=(
             "For pure text replacement or PDF export without visual layout/styling changes, prefer `shell.exec` "
-            "with Python (`zipfile` + `xml.etree.ElementTree` on `.odt` `content.xml` / `.docx` `word/document.xml`) "
-            "and `libreoffice --headless --convert-to pdf --outdir <dir> <path>`.",
+            "directly (do NOT launch LibreOffice GUI): read all zip entries into memory first or write to a temp "
+            "file and `os.replace` (never open the same `.odt`/`.docx` for read and `'w'` simultaneously), keep "
+            "`.odt` `mimetype` first with `ZIP_STORED`, update `content.xml` / `word/document.xml`, then run "
+            "`libreoffice --headless --convert-to pdf --outdir <dir> <input.odt>`. Note LibreOffice writes "
+            "`<dir>/<input_stem>.pdf`, so rename/move it to the exact requested target PDF filename when they differ.",
             "Use `desktop.focus_window` + shortcuts (`Ctrl+A`, `Ctrl+H`, `Ctrl+S`, `Ctrl+Shift+S`) "
-            "for visual styling/formatting tasks (font size, headings, margins, spacing).",
+            "only for visual styling/formatting tasks (font size, headings, margins, spacing).",
             "Always press `Ctrl+S` (and dismiss format confirmation dialogs if `.docx`) when editing via UI.",
         ),
         recommended_steps=(
@@ -286,7 +301,8 @@ APP_PLAYBOOKS: dict[str, AppPlaybook] = {
         ),
         file_extensions=(".xcf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"),
         guidance=(
-            "Enable `--roi-zoom` because GIMP toolbox icons are <20px and GTK/Cairo canvases are AT-SPI-blind.",
+            "For AT-SPI-blind canvases and small <20px toolbar icons, use visual action `{\"kind\":\"locate_click\",\"bbox\":[x1,y1,x2,y2],\"zoom\":true,\"target\":\"<icon name>\"}` "
+            "(or `x`/`y` + `\"zoom\":true`) instead of guessing raw pixel coordinates in `desktop.click { at }`, so CoordMode normalization and two-stage `--roi-zoom` crop refinement engage automatically.",
             "Use `desktop.drag` for selections, crops, gradients, and brush strokes; prefer shortcuts "
             "(`Shift+C` crop, `Shift+R` rotate, `Ctrl+Shift+E` Export As).",
             "CRITICAL SAVE GUARD: `Ctrl+S` in GIMP saves `.xcf` project files ONLY. Whenever the task requests "
@@ -294,6 +310,7 @@ APP_PLAYBOOKS: dict[str, AppPlaybook] = {
             "for deterministic pixel operations.",
         ),
         recommended_steps=(
+            "locate_click",
             "desktop.focus_window",
             "desktop.drag",
             "desktop.click",
@@ -391,6 +408,9 @@ APP_PLAYBOOKS: dict[str, AppPlaybook] = {
             "instead of clicking Chrome pixels.",
             "Use `browser.*` DOM/a11y locators (`browser.click`, `browser.type`, `browser.read`, `browser.switch_tab`) "
             "for all page interactions, and `shell.exec` to inspect Chrome profile JSON/SQLite artifacts when verifying bookmarks/history/downloads.",
+            "Exact argument names: `browser.open` `{ url }` (omitting `connect` reuses the connected Chrome session), "
+            "`browser.type` `{ ref, text }` (auto-replaces input text; no `clear` field), "
+            "`browser.switch_tab` `{ url_contains | title_contains | index }`, `browser.wait` `{ text | css | url_contains }`.",
         ),
         recommended_steps=(
             "browser.open",
