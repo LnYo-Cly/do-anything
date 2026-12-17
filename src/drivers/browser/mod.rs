@@ -2805,7 +2805,7 @@ fn build_mask_inputs_script(mask_cross_origin_frames: bool, full_page: bool) -> 
   }};
   var err = collectDoc(document, 0, 0, 1, 1, null, false, null);
   if (err) return err;
-  return {{ ok: true, count: masks.length }};
+  return {{ ok: true, count: masks.length, hidden: document.visibilityState === 'hidden' }};
 }})()"#
     )
 }
@@ -5570,7 +5570,18 @@ impl BrowserSession {
             let _ = connection.poll_messages();
             self.tabs.absorb(connection);
         }
+        let scope = self.scope();
         let mut dialog = DialogContext::fail_fast();
+        if let Ok(connection) = self.connection_mut() {
+            let _ = page_call(
+                connection,
+                &scope,
+                "Page.bringToFront",
+                json!({}),
+                deadline.capped(TAB_QUERY_TIMEOUT),
+                &mut dialog,
+            );
+        }
         if self.connect.is_none() && !self.emulation.is_empty() {
             self.apply_emulation(deadline, &mut dialog)?;
         }
@@ -6905,6 +6916,34 @@ impl BrowserSession {
         self.capture_masked_png_with_options(deadline, false, Some(clip), true)
     }
 
+    /// Brings a backgrounded tab to the front before `Page.captureScreenshot`.
+    ///
+    /// In headed Chrome, clicking a `target="_blank"` link triggers `Page.windowOpen`,
+    /// which backgrounds the current tab and pauses its compositor so
+    /// `Page.captureScreenshot` otherwise stalls until its deadline. Best-effort:
+    /// errors are ignored so capture still runs on minimal/mock CDP endpoints.
+    fn bring_hidden_tab_to_front(
+        &mut self,
+        scope: &PageScope,
+        mask_result: &Value,
+        deadline: Deadline,
+        dialog: &mut DialogContext,
+    ) {
+        if mask_result.get("hidden").and_then(Value::as_bool) != Some(true) {
+            return;
+        }
+        if let Ok(connection) = self.connection_mut() {
+            let _ = page_call(
+                connection,
+                scope,
+                "Page.bringToFront",
+                json!({}),
+                deadline.capped(Duration::from_secs(2)),
+                dialog,
+            );
+        }
+    }
+
     fn capture_masked_png_with_options(
         &mut self,
         deadline: Deadline,
@@ -6955,6 +6994,7 @@ impl BrowserSession {
             }),
             None => json!({ "format": "png" }),
         };
+        self.bring_hidden_tab_to_front(&scope, &mask_result, deadline, &mut dialog);
         let captured = page_call(
             self.connection_mut()?,
             &scope,
@@ -7052,14 +7092,17 @@ impl BrowserSession {
             "captureBeyondViewport": false,
         });
         let captured = match &som_eval {
-            Ok(_) => Some(page_call(
-                self.connection_mut()?,
-                &scope,
-                "Page.captureScreenshot",
-                screenshot_params,
-                deadline,
-                &mut dialog,
-            )),
+            Ok(_) => {
+                self.bring_hidden_tab_to_front(&scope, &mask_result, deadline, &mut dialog);
+                Some(page_call(
+                    self.connection_mut()?,
+                    &scope,
+                    "Page.captureScreenshot",
+                    screenshot_params,
+                    deadline,
+                    &mut dialog,
+                ))
+            }
             Err(_) => None,
         };
         let cleaned = page_evaluate(
@@ -21050,6 +21093,81 @@ mod tests {
     }
 
     #[test]
+    fn capture_masked_png_brings_hidden_tab_to_front_before_screenshot() {
+        use std::sync::{Arc, Mutex};
+
+        let run_case = |hidden: bool| -> Vec<String> {
+            let methods: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&methods);
+            let png_b64 = crate::report::base64_encode(b"\x89PNG\r\n\x1a\nfake");
+            let (ws_url, handle) = spawn_mock_cdp(move |mut socket| {
+                loop {
+                    match socket.read() {
+                        Ok(tungstenite::Message::Text(frame)) => {
+                            let cmd: Value =
+                                serde_json::from_str(frame.as_str()).expect("valid json");
+                            let id = cmd["id"].clone();
+                            let method = cmd["method"].as_str().unwrap_or("").to_string();
+                            recorded.lock().expect("lock").push(method.clone());
+                            let reply = match method.as_str() {
+                                "Runtime.evaluate" => json!({
+                                    "id": id,
+                                    "result": {
+                                        "result": {
+                                            "value": { "ok": true, "count": 0, "hidden": hidden }
+                                        }
+                                    }
+                                }),
+                                "Page.bringToFront" => json!({ "id": id, "result": {} }),
+                                "Page.captureScreenshot" => {
+                                    json!({ "id": id, "result": { "data": png_b64 } })
+                                }
+                                other => panic!("unexpected mock CDP call: {other}"),
+                            };
+                            socket
+                                .send(tungstenite::Message::text(reply.to_string()))
+                                .expect("send reply");
+                        }
+                        Ok(tungstenite::Message::Close(_)) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            });
+
+            let conn =
+                Connection::connect(&ws_url, Deadline::after(Duration::from_secs(2))).expect("ws");
+            let mut session = mock_session(conn, "tab-bg", "sess-bg");
+            let bytes = session
+                .capture_masked_png(Deadline::after(Duration::from_secs(2)))
+                .expect("capture must succeed");
+            assert!(bytes.starts_with(b"\x89PNG"));
+            drop(session);
+            handle.join().expect("server thread");
+            methods.lock().expect("lock").clone()
+        };
+
+        let hidden_calls = run_case(true);
+        let front_idx = hidden_calls
+            .iter()
+            .position(|m| m == "Page.bringToFront")
+            .expect("hidden tab must invoke Page.bringToFront");
+        let shot_idx = hidden_calls
+            .iter()
+            .position(|m| m == "Page.captureScreenshot")
+            .expect("Page.captureScreenshot must run");
+        assert!(
+            front_idx < shot_idx,
+            "Page.bringToFront must precede Page.captureScreenshot: {hidden_calls:?}"
+        );
+
+        let visible_calls = run_case(false);
+        assert!(
+            !visible_calls.iter().any(|m| m == "Page.bringToFront"),
+            "visible tab must not pay extra Page.bringToFront round-trip: {visible_calls:?}"
+        );
+    }
+
+    #[test]
     fn browser_session_pool_reattach_validates_all_handles_before_connecting_and_preserves_live_contexts_on_partial_failure()
      {
         use std::sync::Arc;
@@ -21272,6 +21390,7 @@ mod navigation_timeout_tests {
         assert!(standard.contains(":modal, :popover-open, :fullscreen"));
         assert!(standard.contains("data-da-screenshot-mask-layer"));
         assert!(standard.contains("showPopover"));
+        assert!(standard.contains("document.visibilityState === 'hidden'"));
 
         let full_page = super::build_mask_inputs_script(false, true);
         assert!(full_page.contains("var maskCrossOriginFrames = false;"));

@@ -235,6 +235,40 @@ class TestDaMcpClient(unittest.TestCase):
         with DaMcpClient(slow_transport, default_timeout_s=0.15) as client:
             with self.assertRaises(DaTimeoutError):
                 client._rpc("slow", {}, timeout_s=0.15)
+            self.assertTrue(client.is_desynced)
+
+    def test_subprocess_mcp_transport_drains_late_timed_out_reply_and_skips_notifications(self) -> None:
+        server_script = (
+            "import json, sys, time\n"
+            "out = sys.stdout.buffer\n"
+            "for raw in sys.stdin.buffer:\n"
+            "    text = raw.decode('utf-8').strip()\n"
+            "    if not text:\n"
+            "        continue\n"
+            "    req = json.loads(text)\n"
+            "    if 'id' not in req:\n"
+            "        continue\n"
+            "    if req.get('method') == 'slow':\n"
+            "        time.sleep(0.35)\n"
+            "        # Emit a server notification before the late reply.\n"
+            "        out.write(json.dumps({'jsonrpc': '2.0', 'method': 'notifications/message', 'params': {'msg': 'hi'}}).encode() + b'\\n')\n"
+            "    resp = json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': {'echo': req['method']}}).encode()\n"
+            "    out.write(resp + b'\\n')\n"
+            "    out.flush()\n"
+        )
+        transport = SubprocessMcpTransport(
+            [sys.executable, "-u", "-c", server_script],
+            framing="lines",
+            default_timeout_s=5.0,
+        )
+        with DaMcpClient(transport, default_timeout_s=5.0) as client:
+            with self.assertRaises(DaTimeoutError):
+                client._rpc("slow", {}, timeout_s=0.10)
+            self.assertTrue(client.is_desynced)
+            # Subsequent request drains the late reply for `slow` + notification and matches its own id.
+            res = client.ping(timeout_s=3.0)
+            self.assertEqual(res["echo"], "ping")
+            self.assertFalse(client.is_desynced)
 
 
 class TestDaSessionClient(unittest.TestCase):

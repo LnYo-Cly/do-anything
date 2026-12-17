@@ -59,6 +59,11 @@ _ENV_ERROR_TOKENS = (
     "d-bus",
     "dbus error",
     "transport is closed",
+    "json-rpc response id mismatch",
+    "json-rpc",
+    "id_mismatch",
+    "malformed mcp response",
+    "mcp server",
 )
 
 _MISSING_PRIMITIVE_TOKENS = (
@@ -237,6 +242,39 @@ class AttributionReport:
         }
 
 
+def _step_error_texts(step: Mapping[str, Any]) -> list[str]:
+    found: list[str] = []
+    err = step.get("error")
+    if isinstance(err, Mapping):
+        msg = err.get("message")
+        if isinstance(msg, str) and msg.strip():
+            found.append(msg.strip())
+    elif isinstance(err, str) and err.strip():
+        found.append(err.strip())
+    res = step.get("result")
+    if isinstance(res, Mapping):
+        res_err = res.get("error")
+        if isinstance(res_err, str) and res_err.strip():
+            found.append(res_err.strip())
+    return found
+
+
+def _collect_top_level_errors(
+    trace: Mapping[str, Any] | None,
+    report: Mapping[str, Any] | None,
+) -> list[str]:
+    errors: list[str] = []
+    if trace and isinstance(trace.get("error"), str) and trace["error"].strip():
+        errors.append(trace["error"].strip())
+    if report:
+        rep_err = report.get("error")
+        if isinstance(rep_err, Mapping) and isinstance(rep_err.get("message"), str) and rep_err["message"].strip():
+            errors.append(rep_err["message"].strip())
+        elif isinstance(rep_err, str) and rep_err.strip():
+            errors.append(rep_err.strip())
+    return errors
+
+
 def _collect_error_texts(
     steps: Sequence[Mapping[str, Any]],
     trace: Mapping[str, Any] | None,
@@ -244,27 +282,38 @@ def _collect_error_texts(
 ) -> list[str]:
     errors: list[str] = []
     for step in steps:
-        err = step.get("error")
-        if isinstance(err, Mapping):
-            msg = err.get("message")
-            if isinstance(msg, str) and msg.strip():
-                errors.append(msg.strip())
-        elif isinstance(err, str) and err.strip():
-            errors.append(err.strip())
-        res = step.get("result")
-        if isinstance(res, Mapping):
-            res_err = res.get("error")
-            if isinstance(res_err, str) and res_err.strip():
-                errors.append(res_err.strip())
-    if trace and isinstance(trace.get("error"), str) and trace["error"].strip():
-        errors.append(trace["error"].strip())
-    if report:
-        rep_err = report.get("error")
-        if isinstance(rep_err, Mapping) and isinstance(rep_err.get("message"), str):
-            errors.append(rep_err["message"].strip())
-        elif isinstance(rep_err, str) and rep_err.strip():
-            errors.append(rep_err.strip())
+        errors.extend(_step_error_texts(step))
+    errors.extend(_collect_top_level_errors(trace, report))
     return errors
+
+
+def _collect_unrecovered_errors(
+    steps: Sequence[Mapping[str, Any]],
+    trace: Mapping[str, Any] | None,
+    report: Mapping[str, Any] | None,
+    trace_status: str,
+) -> list[str]:
+    """Return errors that were NOT recovered before a clean `done` completion.
+
+    Non-fatal bootstrap warnings or transient earlier step errors that were
+    followed by passing execution steps and a clean `status="done"` completion
+    must not hijack attribution into `timeout_budget` or `environment_error`.
+    """
+    top_level = _collect_top_level_errors(trace, report)
+    if top_level or trace_status not in ("done", "passed"):
+        return _collect_error_texts(steps, trace, report)
+
+    last_passed_idx = -1
+    for idx, step in enumerate(steps):
+        if str(step.get("status") or "passed").lower() == "passed":
+            last_passed_idx = idx
+    if last_passed_idx == -1:
+        return _collect_error_texts(steps, trace, report)
+
+    trailing: list[str] = []
+    for step in steps[last_passed_idx + 1 :]:
+        trailing.extend(_step_error_texts(step))
+    return trailing
 
 
 def _has_save_action(steps: Sequence[Mapping[str, Any]]) -> bool:
@@ -343,9 +392,9 @@ def classify_task_failure(
 
     Returns `(bucket, confidence, evidence_lines)`.
     """
-    errors = _collect_error_texts(steps, trace, report)
-    combined_errors = "\n".join(errors).lower()
     trace_status = str((trace or {}).get("status") or (report or {}).get("status") or "").lower()
+    errors = _collect_unrecovered_errors(steps, trace, report, trace_status)
+    combined_errors = "\n".join(errors).lower()
     verified = has_post_mutation_verification(steps)
 
     # 1. Environment / infrastructure errors.
