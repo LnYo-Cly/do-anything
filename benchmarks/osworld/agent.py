@@ -617,7 +617,10 @@ class DoAnythingHybridAgent:
     def _build_goal(self, instruction: str, routing: RoutingDecision) -> str:
         parts = [instruction.strip()]
         if routing.playbooks:
-            snippets = [pb.to_prompt_block() for pb in routing.playbooks[:2]]
+            snippets = [
+                pb.to_prompt_block(effective_route=routing.primary_route)
+                for pb in routing.playbooks[:2]
+            ]
             parts.append("Hybrid Routing Hints:\n" + "\n\n".join(snippets))
         if self.config.action_chunk_limit > 1:
             parts.append(

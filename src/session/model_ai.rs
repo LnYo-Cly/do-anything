@@ -682,7 +682,7 @@ fn append_act_extras_prompt(prompt: &mut String, extras: &ActStepExtras<'_>) {
     }
     if extras.roi_zoom {
         prompt.push_str(
-            "\nROI zoom: for small or dense visual controls, return a tight `bbox` (or set `\"zoom\": true` on `locate_click`/`locate_type`) so the runner can perform a two-stage high-resolution crop refinement.",
+            "\nROI zoom: for small, dense, or AT-SPI-blind visual controls, prefer `locate_click`/`locate_type` with a tight `bbox` (or `\"zoom\": true`) and a concise `\"target\": \"<short target description>\"` rather than guessing raw coordinates in `desktop.click`, so the runner performs two-stage high-resolution crop refinement.",
         );
     }
     if extras.allow_unmasked {

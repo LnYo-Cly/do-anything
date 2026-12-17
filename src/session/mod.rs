@@ -4254,8 +4254,9 @@ pub struct CroppedRoiPng {
 }
 
 /// Returns `true` when two-stage ROI zoom refinement should run for a Stage-1
-/// visual prediction (either an explicit `zoom: true` request or a small/fine
-/// bounding box below the refinement threshold, excluding exact SoM badge hits).
+/// visual prediction (explicit `zoom: true`, point-only visual prediction without
+/// known bounds, or a small/fine bounding box below the refinement threshold,
+/// excluding exact SoM badge hits).
 pub fn should_run_roi_zoom(
     vp_w: u32,
     vp_h: u32,
@@ -4270,7 +4271,7 @@ pub fn should_run_roi_zoom(
         return true;
     }
     let Some([x1, y1, x2, y2]) = bbox else {
-        return false;
+        return true;
     };
     let bw = (x2 - x1).abs();
     let bh = (y2 - y1).abs();
@@ -4304,8 +4305,8 @@ pub fn compute_roi_zoom_crop(
             )
         }
         None => (
-            (w * 0.30).clamp(240.0_f64.min(w), 480.0_f64.min(w)),
-            (h * 0.30).clamp(200.0_f64.min(h), 360.0_f64.min(h)),
+            (w * 0.25).clamp(200.0_f64.min(w), 360.0_f64.min(w)),
+            (h * 0.25).clamp(180.0_f64.min(h), 260.0_f64.min(h)),
         ),
     };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -5362,9 +5363,10 @@ fn handle_act_with_options(
                         ActStepAction::LocateClick { x, y } => {
                             let mut target_pt = (x, y);
                             let mut roi_meta = None;
+                            let default_hint = model_hook::ActVisualHint::default();
+                            let hint = action_hint.unwrap_or(&default_hint);
                             if options.roi_zoom
                                 && let Some(cap) = masked_capture.as_ref()
-                                && let Some(hint) = action_hint
                                 && should_run_roi_zoom(
                                     cap.width,
                                     cap.height,
@@ -5403,6 +5405,15 @@ fn handle_act_with_options(
                                             roi_zoom_refinements += 1;
                                         }
                                         roi_meta = Some(refined.meta);
+                                    }
+                                    Err(HookError::InvalidOutput {
+                                        message: reason, ..
+                                    }) => {
+                                        roi_meta = Some(json!({
+                                            "refined": false,
+                                            "reason": secrets.redact(&reason),
+                                            "stage1": { "x": x, "y": y },
+                                        }));
                                     }
                                     Err(err) => {
                                         let _ = detach_and_persist_handles(
@@ -5448,9 +5459,10 @@ fn handle_act_with_options(
                             secrets = store::secrets_from_env_names(&state.env_names);
                             let mut target_pt = (x, y);
                             let mut roi_meta = None;
+                            let default_hint = model_hook::ActVisualHint::default();
+                            let hint = action_hint.unwrap_or(&default_hint);
                             if options.roi_zoom
                                 && let Some(cap) = masked_capture.as_ref()
-                                && let Some(hint) = action_hint
                                 && should_run_roi_zoom(
                                     cap.width,
                                     cap.height,
@@ -5489,6 +5501,15 @@ fn handle_act_with_options(
                                             roi_zoom_refinements += 1;
                                         }
                                         roi_meta = Some(refined.meta);
+                                    }
+                                    Err(HookError::InvalidOutput {
+                                        message: reason, ..
+                                    }) => {
+                                        roi_meta = Some(json!({
+                                            "refined": false,
+                                            "reason": secrets.redact(&reason),
+                                            "stage1": { "x": x, "y": y },
+                                        }));
                                     }
                                     Err(err) => {
                                         let _ = detach_and_persist_handles(
@@ -8233,6 +8254,7 @@ mod tests {
             false
         ));
         assert!(should_run_roi_zoom(1920, 1080, None, None, true));
+        assert!(should_run_roi_zoom(1920, 1080, None, None, false));
         assert!(!should_run_roi_zoom(
             1920,
             1080,

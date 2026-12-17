@@ -66,6 +66,13 @@ class TestHybridRoutingPolicy(unittest.TestCase):
         self.assertEqual(shell_writer.primary_route, RouteTier.SHELL)
         self.assertIn("libreoffice_writer", shell_writer.matched_apps)
         self.assertFalse(shell_writer.recommended_flags["screenshot"])
+        # Effective route must propagate into both the prompt block and evidence payload.
+        prompt_block = shell_writer.playbooks[0].to_prompt_block(effective_route=shell_writer.primary_route)
+        self.assertIn("route=shell fallback=desktop_semantic", prompt_block)
+        self.assertIn("Steps: shell.exec,", prompt_block)
+        evidence_pb = shell_writer.to_evidence()["playbooks"][0]
+        self.assertEqual(evidence_pb["primary_route"], "shell")
+        self.assertEqual(evidence_pb["recommended_steps"][0], "shell.exec")
 
         # Visual styling Writer tasks remain on desktop_semantic with screenshot enabled.
         visual_writer = route_task(
