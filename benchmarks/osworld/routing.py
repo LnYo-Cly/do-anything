@@ -199,8 +199,9 @@ APP_PLAYBOOKS: dict[str, AppPlaybook] = {
         file_extensions=(".docx", ".odt", ".rtf"),
         guidance=(
             "For pure text replacement or PDF export without visual layout/styling changes, prefer `shell.exec` "
-            "directly (do NOT launch LibreOffice GUI): update `.odt` `content.xml` / `.docx` `word/document.xml` "
-            "via Python `zipfile` (keeping `.odt` `mimetype` first with `ZIP_STORED`), then run "
+            "directly (do NOT launch LibreOffice GUI): read all zip entries into memory first or write to a temp "
+            "file and `os.replace` (never open the same `.odt`/`.docx` for read and `'w'` simultaneously), keep "
+            "`.odt` `mimetype` first with `ZIP_STORED`, update `content.xml` / `word/document.xml`, then run "
             "`libreoffice --headless --convert-to pdf --outdir <dir> <input.odt>`. Note LibreOffice writes "
             "`<dir>/<input_stem>.pdf`, so rename/move it to the exact requested target PDF filename when they differ.",
             "Use `desktop.focus_window` + shortcuts (`Ctrl+A`, `Ctrl+H`, `Ctrl+S`, `Ctrl+Shift+S`) "
@@ -407,6 +408,9 @@ APP_PLAYBOOKS: dict[str, AppPlaybook] = {
             "instead of clicking Chrome pixels.",
             "Use `browser.*` DOM/a11y locators (`browser.click`, `browser.type`, `browser.read`, `browser.switch_tab`) "
             "for all page interactions, and `shell.exec` to inspect Chrome profile JSON/SQLite artifacts when verifying bookmarks/history/downloads.",
+            "Exact argument names: `browser.open` `{ url }` (omitting `connect` reuses the connected Chrome session), "
+            "`browser.type` `{ ref, text }` (auto-replaces input text; no `clear` field), "
+            "`browser.switch_tab` `{ url_contains | title_contains | index }`, `browser.wait` `{ text | css | url_contains }`.",
         ),
         recommended_steps=(
             "browser.open",

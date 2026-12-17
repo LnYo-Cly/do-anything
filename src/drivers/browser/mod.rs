@@ -4895,12 +4895,13 @@ impl BrowserSession {
         allowed_origins: Option<&[String]>,
     ) -> Result<(), StepError> {
         let mut changes = Vec::new();
-        let wanted_connect = connect.map(Endpoint::name);
-        if wanted_connect.as_deref() != self.connect.as_deref() {
+        if let Some(wanted) = connect.map(Endpoint::name)
+            && self.connect.as_deref() != Some(wanted.as_str())
+        {
             changes.push(format!(
                 "`connect` from `{}` to `{}`",
                 self.connect.as_deref().unwrap_or("none"),
-                wanted_connect.as_deref().unwrap_or("none")
+                wanted
             ));
         }
         if let Some(wanted_origins) = allowed_origins
@@ -8442,7 +8443,9 @@ fn wait_for_load(
             .map_err(|failure| load_error(failure, url, "read the URL of", deadline))?;
         let ready = page_evaluate(connection, scope, "document.readyState", deadline, dialog)
             .map_err(|failure| load_error(failure, url, "read the state of", deadline))?;
-        if current.as_str() != Some("about:blank") && ready.as_str() == Some("complete") {
+        if (url == "about:blank" || current.as_str() != Some("about:blank"))
+            && ready.as_str() == Some("complete")
+        {
             return Ok(());
         }
     }
@@ -21165,6 +21168,109 @@ mod tests {
             !visible_calls.iter().any(|m| m == "Page.bringToFront"),
             "visible tab must not pay extra Page.bringToFront round-trip: {visible_calls:?}"
         );
+    }
+
+    #[test]
+    fn wait_for_load_accepts_explicit_about_blank_navigation() {
+        let (ws_url, handle) = spawn_mock_cdp(|mut socket| {
+            // Immediately emit Page.loadEventFired for the requested `about:blank` navigation.
+            socket
+                .send(tungstenite::Message::text(
+                    json!({
+                        "method": "Page.loadEventFired",
+                        "params": { "timestamp": 1.0 },
+                        "sessionId": "sess-blank"
+                    })
+                    .to_string(),
+                ))
+                .expect("send loadEventFired");
+            loop {
+                match socket.read() {
+                    Ok(tungstenite::Message::Text(frame)) => {
+                        let cmd: Value = serde_json::from_str(frame.as_str()).expect("valid json");
+                        let id = cmd["id"].clone();
+                        let method = cmd["method"].as_str().unwrap_or("");
+                        let reply = match method {
+                            "Runtime.evaluate" => {
+                                let expr = cmd["params"]["expression"].as_str().unwrap_or("");
+                                let val = if expr == "location.href" {
+                                    "about:blank"
+                                } else {
+                                    "complete"
+                                };
+                                json!({ "id": id, "result": { "result": { "value": val } } })
+                            }
+                            other => panic!("unexpected mock CDP call: {other}"),
+                        };
+                        socket
+                            .send(tungstenite::Message::text(reply.to_string()))
+                            .expect("send reply");
+                    }
+                    Ok(tungstenite::Message::Close(_)) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let mut conn =
+            Connection::connect(&ws_url, Deadline::after(Duration::from_secs(2))).expect("ws");
+        let scope = PageScope {
+            target_id: "tab-blank".to_string(),
+            session_id: "sess-blank".to_string(),
+        };
+        let mut dialog = DialogContext::fail_fast();
+        wait_for_load(
+            &mut conn,
+            &scope,
+            "about:blank",
+            Deadline::after(Duration::from_secs(2)),
+            &mut dialog,
+        )
+        .expect("explicit about:blank navigation must complete without waiting 30s");
+        drop(conn);
+        handle.join().expect("server thread");
+    }
+
+    #[test]
+    fn ensure_same_options_allows_omitted_connect_on_connected_session_and_rejects_mismatch() {
+        let (ws_url, handle) = spawn_mock_cdp(|mut socket| {
+            while let Ok(msg) = socket.read() {
+                if matches!(msg, tungstenite::Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+        let conn =
+            Connection::connect(&ws_url, Deadline::after(Duration::from_secs(2))).expect("ws");
+        let mut session = mock_session(conn, "tab-c", "sess-c");
+        session.connect = Some("http://127.0.0.1:9222".to_string());
+
+        let follow_up: OpenArgs =
+            serde_json::from_value(json!({ "url": "http://127.0.0.1:5000/metrics" }))
+                .expect("parse OpenArgs");
+        session
+            .ensure_same_options(&follow_up, None, None)
+            .expect("omitting connect on an already-connected session must navigate cleanly");
+
+        let other = Endpoint::parse("http://127.0.0.1:9333").expect("endpoint");
+        let err = step_error_text(
+            session
+                .ensure_same_options(&follow_up, Some(&other), None)
+                .expect_err("explicitly changing connect endpoint must still fail"),
+        );
+        assert!(err.contains("connect"), "{err}");
+
+        session.connect = None;
+        let same_as_before = Endpoint::parse("http://127.0.0.1:9222").expect("endpoint");
+        let err2 = step_error_text(
+            session
+                .ensure_same_options(&follow_up, Some(&same_as_before), None)
+                .expect_err("adding connect to a launched session must still fail"),
+        );
+        assert!(err2.contains("connect"), "{err2}");
+
+        drop(session);
+        handle.join().expect("server thread");
     }
 
     #[test]
