@@ -53,9 +53,11 @@ jobs:
           - { os: windows-latest, shard: 3, total_shards: 5, start: 13, end: 18 }
           - { os: windows-latest, shard: 4, total_shards: 5, start: 19, end: 24 }
           - { os: windows-latest, shard: 5, total_shards: 5, start: 25, end: 30 }
-          - { os: macos-latest, shard: 1, total_shards: 3, start: 1, end: 10 }
-          - { os: macos-latest, shard: 2, total_shards: 3, start: 11, end: 20 }
-          - { os: macos-latest, shard: 3, total_shards: 3, start: 21, end: 30 }
+          - { os: macos-latest, shard: 1, total_shards: 5, start: 1, end: 6 }
+          - { os: macos-latest, shard: 2, total_shards: 5, start: 7, end: 12 }
+          - { os: macos-latest, shard: 3, total_shards: 5, start: 13, end: 18 }
+          - { os: macos-latest, shard: 4, total_shards: 5, start: 19, end: 24 }
+          - { os: macos-latest, shard: 5, total_shards: 5, start: 25, end: 30 }
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -92,6 +94,20 @@ jobs:
             start_ts=$(date +%s)
             status=0
             cargo test --test browser || status=$?
+            # Wait briefly for the async Unix pool watchdog (`sleep 1; kill -KILL`)
+            # to reap the previous iteration's Chrome processes before the next loop.
+            for _ in 1 2 3 4 5; do
+              case "$(uname -s)" in
+                MINGW* | MSYS* | CYGWIN*)
+                  rem=$(tasklist //FO CSV //NH 2>/dev/null | grep -c -i -E 'chrome|chromium' || true)
+                  ;;
+                *)
+                  rem=$(ps -A -o comm= 2>/dev/null | grep -c -i -E 'chrome|chromium' || true)
+                  ;;
+              esac
+              [ "${rem:-0}" -eq 0 ] && break
+              sleep 1
+            done
             end_ts=$(date +%s)
             duration=$((end_ts - start_ts))
             print_diag "$i" "$duration"

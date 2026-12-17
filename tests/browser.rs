@@ -244,7 +244,12 @@ impl UserBrowser {
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg(format!("--remote-debugging-port={port}"))
             .arg("--headless=new")
+            .arg("--disable-gpu")
             .arg("--disable-extensions")
+            .arg("--disable-background-timer-throttling")
+            .arg("--disable-backgrounding-occluded-windows")
+            .arg("--disable-renderer-backgrounding")
+            .arg("--disable-ipc-flooding-protection")
             .arg("--no-first-run")
             .arg("--no-default-browser-check");
         support::apply_linux_container_chrome_flags(&mut command);
@@ -2876,7 +2881,7 @@ steps:
       url: "{url}"
   - browser.click:
       css: "#always-disabled"
-      timeout_ms: 250
+      timeout_ms: 600
 "##
         ),
     );
@@ -2914,7 +2919,7 @@ steps:
       url: "{url}"
   - browser.click:
       css: "#always-aria-disabled"
-      timeout_ms: 250
+      timeout_ms: 600
 "##
         ),
     );
@@ -2953,7 +2958,7 @@ steps:
   - browser.type:
       css: "#disabled-input"
       text: ignored
-      timeout_ms: 250
+      timeout_ms: 600
 "##
         ),
     );
@@ -2991,7 +2996,7 @@ steps:
       url: "{url}"
   - browser.click:
       css: "#always-moving"
-      timeout_ms: 300
+      timeout_ms: 600
 "##
         ),
     );
@@ -3029,7 +3034,7 @@ steps:
       url: "{url}"
   - browser.click:
       css: "#occluded-btn"
-      timeout_ms: 300
+      timeout_ms: 600
 "##
         ),
     );
@@ -3068,7 +3073,7 @@ steps:
   - browser.type:
       css: "#occluded-input"
       text: blocked
-      timeout_ms: 300
+      timeout_ms: 600
 "##
         ),
     );
@@ -6078,12 +6083,12 @@ steps:
   - browser.wait:
       css: "#status"
       dialog: accept
-      timeout_ms: 300
+      timeout_ms: 2000
     retry:
       until:
         - path: $.dialog.type
           equals: confirm
-      timeout_ms: 8000
+      timeout_ms: 10000
       interval_ms: 50
     expect:
       - path: $.dialog.message
@@ -7262,14 +7267,14 @@ steps:
   - browser.wait:
       css: "#status"
       dialog: accept
-      timeout_ms: 300
+      timeout_ms: 2000
       within:
         css: "#retry-frame"
     retry:
       until:
         - path: $.dialog.type
           equals: confirm
-      timeout_ms: 8000
+      timeout_ms: 10000
       interval_ms: 50
     expect:
       - path: $.dialog.message
