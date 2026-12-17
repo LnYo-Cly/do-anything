@@ -302,8 +302,8 @@ APP_PLAYBOOKS: dict[str, AppPlaybook] = {
         file_extensions=(".xcf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"),
         guidance=(
             "For AT-SPI-blind canvases and small <20px toolbar icons, use visual action `{\"kind\":\"locate_click\",\"bbox\":[x1,y1,x2,y2],\"zoom\":true,\"target\":\"<icon name>\"}` "
-            "(or `x`/`y` + `\"zoom\":true`) instead of guessing raw pixel coordinates in `desktop.click { at }`, so CoordMode normalization and two-stage `--roi-zoom` crop refinement engage automatically.",
-            "Use `desktop.drag` for selections, crops, gradients, and brush strokes; prefer shortcuts "
+            "(or `x`/`y` + `\"zoom\":true`, plus optional `\"button\":\"right\"|\"double\"`) instead of guessing raw pixel coordinates in `desktop.click { at }`, so CoordMode normalization and two-stage `--roi-zoom` crop refinement engage automatically.",
+            "Use `{\"kind\":\"locate_drag\",\"from\":[x1,y1],\"to\":[x2,y2]}` (or `desktop.drag`) for selections, crops, gradients, and brush strokes; prefer shortcuts "
             "(`Shift+C` crop, `Shift+R` rotate, `Ctrl+Shift+E` Export As).",
             "CRITICAL SAVE GUARD: `Ctrl+S` in GIMP saves `.xcf` project files ONLY. Whenever the task requests "
             "`.png`/`.jpg`/`.webp`, you MUST export via `Ctrl+Shift+E` (Export As) or use `shell.exec` (PIL/ImageMagick) "
@@ -311,6 +311,7 @@ APP_PLAYBOOKS: dict[str, AppPlaybook] = {
         ),
         recommended_steps=(
             "locate_click",
+            "locate_drag",
             "desktop.focus_window",
             "desktop.drag",
             "desktop.click",
@@ -547,6 +548,50 @@ APP_PLAYBOOKS: dict[str, AppPlaybook] = {
             ),
         ),
     ),
+    "vlc": AppPlaybook(
+        app_id="vlc",
+        display_name="VLC Media Player",
+        primary_route=RouteTier.SHELL,
+        fallback_route=RouteTier.DESKTOP_VISUAL_ZOOM,
+        keywords=(
+            "vlc",
+            "vlcrc",
+            "media player",
+            "video player",
+            "playback",
+            "subtitle",
+            "audio track",
+            "playlist",
+        ),
+        file_extensions=(".mp4", ".mkv", ".avi", ".mp3", ".wav", ".m3u", ".xspf", ".srt"),
+        guidance=(
+            "Prefer `shell.exec` to edit `~/.config/vlc/vlcrc`, create/inspect playlists (`.m3u`/`.xspf`), "
+            "or perform deterministic media conversion/trimming (`ffmpeg`/`cvlc`).",
+            "When VLC is running and preferences must persist, update `~/.config/vlc/vlcrc` cleanly (or save via Tools -> Preferences -> Save) "
+            "and verify the persisted key/value in `~/.config/vlc/vlcrc`.",
+            "Use `locate_click` / `locate_drag` with `--roi-zoom` for small VLC timeline sliders or toolbar buttons.",
+        ),
+        recommended_steps=(
+            "shell.exec",
+            "locate_click",
+            "locate_drag",
+            "desktop.focus_window",
+            "desktop.press",
+        ),
+        verification_recipes=(
+            VerificationRecipe(
+                name="vlc_config_check",
+                description="Inspect ~/.config/vlc/vlcrc non-comment settings safely on disk.",
+                driver="shell.exec",
+                command_template=(
+                    "python3 -c \"import os; p=os.path.expanduser('~/.config/vlc/vlcrc'); "
+                    "lines=[ln.strip() for ln in open(p, encoding='utf-8', errors='replace') if ln.strip() and not ln.lstrip().startswith('#')] if os.path.isfile(p) else []; "
+                    "print({'vlcrc_exists': os.path.isfile(p), 'active_entries': len(lines), 'sample': lines[:10]})\""
+                ),
+                expected_signal="exit_code == 0 with expected active vlcrc settings present",
+            ),
+        ),
+    ),
 }
 
 _SHELL_STRONG_CUES = (
@@ -710,6 +755,7 @@ _SNAPSHOT_TO_APP: dict[str, str] = {
     "ubuntu": "ubuntu_files",
     "files": "ubuntu_files",
     "nautilus": "ubuntu_files",
+    "vlc": "vlc",
 }
 
 

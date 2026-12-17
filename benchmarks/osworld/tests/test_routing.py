@@ -141,6 +141,7 @@ class TestHybridRoutingPolicy(unittest.TestCase):
             "chrome",
             "thunderbird",
             "ubuntu_files",
+            "vlc",
         )
         for app_id in expected_apps:
             pb = get_playbook(app_id)
@@ -214,6 +215,26 @@ class TestHybridRoutingPolicy(unittest.TestCase):
             run_recipe("vscode")
             run_recipe("chrome")
             run_recipe("thunderbird")
+            run_recipe("vlc")
+
+    def test_routes_vlc_and_multi_app_playbooks(self) -> None:
+        vlc_dec = route_task(
+            "In VLC media player, disable hardware decoding in ~/.config/vlc/vlcrc and adjust playback slider.",
+            task_config={"snapshot": "vlc"},
+        )
+        self.assertIn("vlc", vlc_dec.matched_apps)
+        self.assertTrue(any(r.name == "vlc_config_check" for r in vlc_dec.verification_recipes))
+
+        multi = route_task(
+            "Download sales.csv from https://example.org in Chrome, convert it into /tmp/q4.xlsx, "
+            "and archive the result to /tmp/q4.zip.",
+            task_config={"domain": "multi_apps"},
+        )
+        self.assertIn("chrome", multi.matched_apps)
+        self.assertIn("libreoffice_calc", multi.matched_apps)
+        self.assertIn("ubuntu_files", multi.matched_apps)
+        self.assertTrue(multi.recommended_flags["attach_chrome_cdp"])
+        self.assertTrue(multi.recommended_flags["screenshot"])
 
 
 class TestConstraintExtractor(unittest.TestCase):

@@ -241,12 +241,33 @@ impl CaptureMaskPolicy {
 /// desktop session's input masking when opt-in `--allow-unmasked` is active, and
 /// restoring the prior masking state immediately afterward so persisted handles
 /// retain their default-masked policy.
+#[cfg(all(test, feature = "desktop"))]
 fn collect_act_viewport_capture(
     sessions: &mut Sessions,
     policy: CaptureMaskPolicy,
 ) -> Result<Option<(String, MaskedViewportCapture)>, String> {
+    collect_act_viewport_capture_for(sessions, None, policy)
+}
+
+/// Captures a viewport frame for `act`, preferring `preferred_kind` when present
+/// in hybrid multi-surface sessions and temporarily applying opt-in unmasked
+/// desktop capture when `policy.mask_inputs == false`.
+fn collect_act_viewport_capture_for(
+    sessions: &mut Sessions,
+    preferred_kind: Option<&str>,
+    policy: CaptureMaskPolicy,
+) -> Result<Option<(String, MaskedViewportCapture)>, String> {
+    let capture_with_preference =
+        |sessions: &mut Sessions| -> Result<Option<(String, MaskedViewportCapture)>, String> {
+            if let Some(kind) = preferred_kind
+                && let Some(cap) = sessions.collect_masked_viewport_capture_for(kind)?
+            {
+                return Ok(Some((kind.to_string(), cap)));
+            }
+            sessions.collect_masked_viewport_capture()
+        };
     if policy.mask_inputs {
-        return sessions.collect_masked_viewport_capture();
+        return capture_with_preference(sessions);
     }
     #[cfg(feature = "desktop")]
     {
@@ -258,7 +279,7 @@ fn collect_act_viewport_capture(
             desktop.set_mask_inputs(false);
             restore_mask_inputs = Some(true);
         }
-        let result = sessions.collect_masked_viewport_capture();
+        let result = capture_with_preference(sessions);
         if let Some(prev) = restore_mask_inputs
             && let Ok(Some(desktop)) =
                 sessions.get::<crate::drivers::desktop::DesktopSession>("desktop")
@@ -269,7 +290,7 @@ fn collect_act_viewport_capture(
     }
     #[cfg(not(feature = "desktop"))]
     {
-        sessions.collect_masked_viewport_capture()
+        capture_with_preference(sessions)
     }
 }
 
@@ -3295,7 +3316,21 @@ fn execute_synthesized_step(
         report.error.as_ref().map(|p| p.kind),
         Some(ProblemKind::Environment)
     ) {
-        match sessions.collect_step_snapshot() {
+        let step_driver_kind = step.action.split('.').next();
+        let targeted_snap = match step_driver_kind {
+            Some(driver_kind) if sessions.open_kinds().iter().any(|open| open == driver_kind) => {
+                sessions
+                    .collect_step_snapshot_for(driver_kind)
+                    .map(|opt| opt.map(|snap| (driver_kind.to_string(), snap)))
+            }
+            _ => Ok(None),
+        };
+        let resolved_snap = match targeted_snap {
+            Ok(Some(found)) => Ok(Some(found)),
+            Ok(None) => sessions.collect_step_snapshot(),
+            Err(err) => Err(err),
+        };
+        match resolved_snap {
             Ok(Some((k, s))) => (Some(k), Some(secrets.redact_json(&s))),
             Ok(None) => (None, None),
             Err(err) => {
@@ -4168,31 +4203,85 @@ pub fn compact_act_history<'a>(
     let bounded = if full_body.chars().count() <= MAX_COMPACTED_SUMMARY_CHARS {
         full_body
     } else {
+        const MAX_MILESTONE_CHARS: usize = 900;
+        const MAX_MILESTONE_LINES: usize = 8;
+
         let lead_count = COMPACTED_LEAD_ENTRIES.min(lines.len());
         let mut head = header;
         for line in &lines[..lead_count] {
             head.push('\n');
             head.push_str(line);
         }
-        let mut tail_rev: Vec<&str> = Vec::new();
-        let reserve_for_marker = 64usize;
-        let mut used = head.chars().count() + reserve_for_marker;
-        for line in lines[lead_count..].iter().rev() {
+        let mut tail_rev: Vec<usize> = Vec::new();
+        let reserve_for_marker_and_milestones = 64usize + MAX_MILESTONE_CHARS;
+        let mut used = head.chars().count() + reserve_for_marker_and_milestones;
+        for (offset, line) in lines[lead_count..].iter().enumerate().rev() {
             let cost = line.chars().count() + 1;
             if used + cost > MAX_COMPACTED_SUMMARY_CHARS {
                 break;
             }
             used += cost;
-            tail_rev.push(line.as_str());
+            tail_rev.push(lead_count + offset);
         }
         tail_rev.reverse();
-        let omitted = lines.len().saturating_sub(lead_count + tail_rev.len());
+        let tail_start = tail_rev.first().copied().unwrap_or(lines.len());
+        let omitted_slice = &older[lead_count..tail_start];
+        let omitted_lines = &lines[lead_count..tail_start];
+
+        let mut milestones: Vec<&str> = Vec::new();
+        let mut milestone_chars = 0usize;
+        let mut seen_milestone_keys: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for (entry, line) in omitted_slice.iter().zip(omitted_lines.iter()) {
+            if milestones.len() >= MAX_MILESTONE_LINES {
+                break;
+            }
+            let status = entry.get("status").and_then(Value::as_str).unwrap_or("");
+            let action_kind = entry
+                .get("action_kind")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let use_label = entry.get("use").and_then(Value::as_str).unwrap_or("");
+            let is_signal = status == "failed"
+                || status == "rejected"
+                || action_kind == "verify_before_done_gate"
+                || entry.get("loop_detected").and_then(Value::as_bool) == Some(true)
+                || matches!(
+                    use_label,
+                    "browser.open" | "desktop.focus_window" | "desktop.launch"
+                );
+            if !is_signal {
+                continue;
+            }
+            let dedup_key = format!(
+                "{use_label}|{status}|{}",
+                entry.get("error").and_then(Value::as_str).unwrap_or("")
+            );
+            if !seen_milestone_keys.insert(dedup_key) {
+                continue;
+            }
+            let cost = line.chars().count() + 1;
+            if milestone_chars + cost > MAX_MILESTONE_CHARS {
+                break;
+            }
+            milestone_chars += cost;
+            milestones.push(line.as_str());
+        }
+
+        let omitted = omitted_lines.len().saturating_sub(milestones.len());
+        if !milestones.is_empty() {
+            head.push_str("\nKey earlier milestones/lessons:");
+            for line in &milestones {
+                head.push('\n');
+                head.push_str(line);
+            }
+        }
         if omitted > 0 {
             head.push_str(&format!("\n- ... ({omitted} intermediate turn(s) omitted)"));
         }
-        for line in tail_rev {
+        for idx in tail_rev {
             head.push('\n');
-            head.push_str(line);
+            head.push_str(&lines[idx]);
         }
         head
     };
@@ -4541,6 +4630,279 @@ fn refine_act_visual_with_roi_zoom(
     }
 }
 
+/// Returns `true` if `cmd` contains an unquoted shell output redirection
+/// (`>` or `>>`) targeting a real file (ignoring harmless fd redirects such as
+/// `2>/dev/null`, `1>/dev/null`, `>/dev/null`, `2>&1`, and `1>&2`).
+fn has_unquoted_shell_output_redirect(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < len {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' if i + 1 < len => {
+                i += 2;
+                continue;
+            }
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'>' => {
+                let prev = if i > 0 { Some(bytes[i - 1]) } else { None };
+                if matches!(prev, Some(b'-' | b'=' | b'<')) {
+                    i += 1;
+                    continue;
+                }
+                let mut end = i + 1;
+                if end < len && bytes[end] == b'>' {
+                    end += 1;
+                }
+                if end < len && bytes[end] == b'=' {
+                    i = end + 1;
+                    continue;
+                }
+                let rest = cmd[end..].trim_start();
+                let is_benign = rest.starts_with("/dev/null")
+                    || rest.starts_with("&1")
+                    || rest.starts_with("&2");
+                if !is_benign {
+                    return true;
+                }
+                i = end;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns `true` when `token` appears as a standalone shell command word
+/// (bounded by start-of-string or shell command delimiters).
+fn contains_command_word(lowered: &str, token: &str) -> bool {
+    let bytes = lowered.as_bytes();
+    let tok_len = token.len();
+    let mut start = 0usize;
+    while let Some(rel) = lowered[start..].find(token) {
+        let pos = start + rel;
+        let end = pos + tok_len;
+        let left_ok = pos == 0
+            || matches!(
+                bytes[pos - 1],
+                b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(' | b'`'
+            );
+        let right_ok = end == bytes.len()
+            || matches!(bytes[end], b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b')');
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+/// Returns `true` when an inline Python `open(...)` or `ZipFile(...)` call
+/// opens a file in a mutating mode (`w`, `wb`, `a`, `ab`, `x`, `r+`, `w+`).
+fn has_mutating_python_open(lowered: &str) -> bool {
+    const WRITE_MODES: &[&str] = &[
+        "'w'", "\"w\"", "'wb'", "\"wb\"", "'wt'", "\"wt\"", "'w+'", "\"w+\"", "'wb+'", "\"wb+\"",
+        "'a'", "\"a\"", "'ab'", "\"ab\"", "'a+'", "\"a+\"", "'x'", "\"x\"", "'xb'", "\"xb\"",
+        "'r+'", "\"r+\"", "'rb+'", "\"rb+\"", "mode='w", "mode=\"w", "mode='a", "mode=\"a",
+        "mode='x", "mode=\"x",
+    ];
+    for needle in ["open(", "zipfile("] {
+        let mut start = 0usize;
+        while let Some(rel) = lowered[start..].find(needle) {
+            let call_start = start + rel + needle.len();
+            let window_end = lowered[call_start..]
+                .find(')')
+                .map_or((call_start + 120).min(lowered.len()), |off| {
+                    (call_start + off).min(lowered.len())
+                });
+            let slice = &lowered[call_start..window_end];
+            if WRITE_MODES.iter().any(|mode| slice.contains(mode)) {
+                return true;
+            }
+            start = call_start;
+        }
+    }
+    false
+}
+
+/// Classifies whether a `shell.exec` or `cli.run` command mutates disk,
+/// configuration, or package state so `--verify-before-done` only accepts
+/// genuinely read-only verification checks after a mutation.
+pub(crate) fn is_mutating_shell_command(raw_command: &str) -> bool {
+    let trimmed = raw_command.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if has_unquoted_shell_output_redirect(trimmed) {
+        return true;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+
+    for cmd in [
+        "mv",
+        "cp",
+        "rm",
+        "mkdir",
+        "rmdir",
+        "touch",
+        "ln",
+        "chmod",
+        "chown",
+        "dd",
+        "truncate",
+        "tee",
+        "unzip",
+        "crontab",
+        "convert",
+        "magick",
+        "ffmpeg",
+        "xdg-mime",
+        "xdg-settings",
+    ] {
+        if contains_command_word(&lowered, cmd) {
+            return true;
+        }
+    }
+
+    if contains_command_word(&lowered, "sed")
+        && (lowered.contains(" -i") || lowered.contains("--in-place"))
+    {
+        return true;
+    }
+    if contains_command_word(&lowered, "tar")
+        && (lowered.contains(" -x")
+            || lowered.contains(" -c")
+            || lowered.contains(" xf")
+            || lowered.contains(" cf")
+            || lowered.contains("--extract")
+            || lowered.contains("--create"))
+    {
+        return true;
+    }
+    if (contains_command_word(&lowered, "libreoffice")
+        || contains_command_word(&lowered, "soffice"))
+        && lowered.contains("--convert-to")
+    {
+        return true;
+    }
+    if contains_command_word(&lowered, "git")
+        && [
+            " commit",
+            " checkout",
+            " reset",
+            " apply",
+            " rm ",
+            " mv ",
+            " add ",
+            " clean",
+            " stash",
+            " merge",
+            " rebase",
+        ]
+        .iter()
+        .any(|sub| lowered.contains(sub))
+    {
+        return true;
+    }
+    if (contains_command_word(&lowered, "pip") || contains_command_word(&lowered, "pip3"))
+        && (lowered.contains(" install") || lowered.contains(" uninstall"))
+    {
+        return true;
+    }
+    if (contains_command_word(&lowered, "apt") || contains_command_word(&lowered, "apt-get"))
+        && [" install", " remove", " purge", " upgrade"]
+            .iter()
+            .any(|sub| lowered.contains(sub))
+    {
+        return true;
+    }
+    if contains_command_word(&lowered, "code")
+        && (lowered.contains("--install-extension") || lowered.contains("--uninstall-extension"))
+    {
+        return true;
+    }
+    if contains_command_word(&lowered, "gsettings")
+        && (lowered.contains(" set ") || lowered.contains(" reset"))
+    {
+        return true;
+    }
+    if contains_command_word(&lowered, "dconf")
+        && (lowered.contains(" write ") || lowered.contains(" reset") || lowered.contains(" load "))
+    {
+        return true;
+    }
+    if contains_command_word(&lowered, "sqlite3")
+        && [
+            "insert into",
+            "update ",
+            "delete from",
+            "create table",
+            "drop table",
+            "alter table",
+        ]
+        .iter()
+        .any(|sql| lowered.contains(sql))
+    {
+        return true;
+    }
+
+    if has_mutating_python_open(&lowered) {
+        return true;
+    }
+    if [
+        ".save(",
+        ".write(",
+        ".write_text(",
+        ".write_bytes(",
+        ".writelines(",
+        "os.replace(",
+        "os.rename(",
+        "os.remove(",
+        "os.unlink(",
+        "os.makedirs(",
+        "os.mkdir(",
+        "os.chmod(",
+        "fs.writefile",
+        "writefilesync",
+    ]
+    .iter()
+    .any(|tok| lowered.contains(tok))
+    {
+        return true;
+    }
+    let is_temp_readonly_copy = lowered.contains("tempfile.mkdtemp")
+        && lowered.contains("sqlite3.connect")
+        && lowered.contains("select ");
+    !is_temp_readonly_copy
+        && ["shutil.copy", "shutil.move", "shutil.rmtree"]
+            .iter()
+            .any(|tok| lowered.contains(tok))
+}
+
 /// Returns `true` when `action` (with optional step arguments) is a deterministic
 /// read-only verification step satisfying `--verify-before-done`.
 fn is_verification_act_step(action: &str, args: Option<&Value>) -> bool {
@@ -4549,9 +4911,31 @@ fn is_verification_act_step(action: &str, args: Option<&Value>) -> bool {
         return false;
     }
     match trimmed {
-        "cli.run"
-        | "shell.exec"
-        | "db.query"
+        "shell.exec" => {
+            let cmd = args.and_then(|a| a.get("command")).and_then(Value::as_str);
+            !cmd.is_some_and(is_mutating_shell_command)
+        }
+        "cli.run" => {
+            let Some(obj) = args.and_then(Value::as_object) else {
+                return true;
+            };
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(cmd) = obj.get("cmd").and_then(Value::as_str) {
+                parts.push(cmd.to_string());
+            }
+            if let Some(arg_list) = obj.get("args").and_then(Value::as_array) {
+                for item in arg_list {
+                    if let Some(s) = item.as_str() {
+                        parts.push(s.to_string());
+                    }
+                }
+            }
+            if parts.is_empty() {
+                return true;
+            }
+            !is_mutating_shell_command(&parts.join(" "))
+        }
+        "db.query"
         | "desktop.read"
         | "browser.read"
         | "desktop.read_clipboard"
@@ -4690,10 +5074,243 @@ fn preferred_visual_handle_kind(handles: &BTreeMap<String, Value>) -> Option<Str
         .cloned()
 }
 
+/// Maps a step action name to the visual surface kind it interacts with, if any.
+fn step_visual_surface_kind(action: &str) -> Option<&'static str> {
+    match action.split('.').next()? {
+        "browser" => Some("browser"),
+        "desktop" => Some("desktop"),
+        "android" => Some("android"),
+        "ios" => Some("ios"),
+        "harmony" => Some("harmony"),
+        _ => None,
+    }
+}
+
+/// Builds a compact bounded summary of a secondary open surface so hybrid
+/// agents remain aware of background Chrome tabs or desktop windows while
+/// interacting with the active surface.
+fn summarize_background_surface(kind: &str, snap: &Value) -> Value {
+    let mut summary = Map::new();
+    for key in [
+        "url",
+        "title",
+        "window_title",
+        "hwnd",
+        "pid",
+        "screen",
+        "modal",
+        "dialog",
+    ] {
+        if let Some(val) = snap.get(key)
+            && !val.is_null()
+        {
+            summary.insert(key.to_string(), val.clone());
+        }
+    }
+    if let Some(elements) = snap.get("elements").and_then(Value::as_array) {
+        summary.insert("element_count".to_string(), json!(elements.len()));
+        if kind == "desktop" {
+            let mut windows: Vec<String> = Vec::new();
+            for el in elements {
+                if windows.len() >= 8 {
+                    break;
+                }
+                let is_window = el
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| r.eq_ignore_ascii_case("window"));
+                if is_window
+                    && let Some(name) = el.get("name").and_then(Value::as_str)
+                    && !name.trim().is_empty()
+                    && name != "Desktop Screen"
+                {
+                    windows.push(truncate_chars(name.trim(), 80));
+                }
+            }
+            if !windows.is_empty() {
+                summary.insert("windows".to_string(), json!(windows));
+            }
+        }
+    }
+    Value::Object(summary)
+}
+
+/// Collects the turn snapshot for `act`. In hybrid multi-surface sessions with
+/// two or more open visual surfaces (e.g. Chrome CDP + Desktop screen), returns
+/// the active surface's full snapshot alongside compact `other_surfaces` metadata.
+fn collect_act_snapshots(
+    sessions: &mut Sessions,
+    effective_hybrid: bool,
+    active_visual_surface: &mut Option<String>,
+    fallback_kind: &str,
+    secrets: &Secrets,
+) -> Result<(String, Option<Value>), String> {
+    if !effective_hybrid {
+        return match sessions.collect_snapshot(None, None, None) {
+            Ok(Some((kind, snap))) => {
+                *active_visual_surface = Some(kind.clone());
+                Ok((kind, Some(secrets.redact_json(&snap))))
+            }
+            Ok(None) => Ok((fallback_kind.to_string(), None)),
+            Err(err) if is_allowed_origins_error(&err) => Err(err),
+            Err(_) => Ok((fallback_kind.to_string(), None)),
+        };
+    }
+
+    let open_kinds = sessions.open_kinds();
+    let mut collected: Vec<(String, Value)> = Vec::with_capacity(open_kinds.len());
+    for kind in open_kinds {
+        match sessions.collect_snapshot_for(&kind, None, None, None) {
+            Ok(Some(snap)) => collected.push((kind, secrets.redact_json(&snap))),
+            Ok(None) => {}
+            Err(err) if is_allowed_origins_error(&err) => return Err(err),
+            Err(_) => {}
+        }
+    }
+
+    if collected.is_empty() {
+        return Ok((fallback_kind.to_string(), None));
+    }
+    if collected.len() == 1 {
+        let (kind, snap) = collected.remove(0);
+        *active_visual_surface = Some(kind.clone());
+        return Ok((kind, Some(snap)));
+    }
+
+    let chosen_idx = if let Some(prev) = active_visual_surface.as_deref()
+        && let Some(idx) = collected.iter().position(|(k, _)| k == prev)
+    {
+        idx
+    } else {
+        // Turn-1 heuristic when both desktop and browser are attached: if Chrome
+        // is still parked on `about:blank` (bootstrap state), surface desktop first;
+        // if Chrome is already on a real page, surface browser first.
+        let browser_idx = collected.iter().position(|(k, _)| k == "browser");
+        let desktop_idx = collected.iter().position(|(k, _)| k == "desktop");
+        match (browser_idx, desktop_idx) {
+            (Some(b_idx), Some(d_idx)) => {
+                let url = collected[b_idx]
+                    .1
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if url.is_empty() || url.eq_ignore_ascii_case("about:blank") {
+                    d_idx
+                } else {
+                    b_idx
+                }
+            }
+            _ => 0,
+        }
+    };
+
+    let (chosen_kind, mut primary_snap) = collected.remove(chosen_idx);
+    *active_visual_surface = Some(chosen_kind.clone());
+    let mut other_surfaces = Map::new();
+    for (other_kind, other_snap) in collected {
+        other_surfaces.insert(
+            other_kind.clone(),
+            summarize_background_surface(&other_kind, &other_snap),
+        );
+    }
+    if let Some(obj) = primary_snap.as_object_mut() {
+        obj.insert("active_surface".to_string(), json!(chosen_kind));
+        obj.insert("other_surfaces".to_string(), Value::Object(other_surfaces));
+    }
+    Ok((chosen_kind, Some(primary_snap)))
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash of a step's redacted arguments
+/// for cursor/clock-immune action loop detection.
+fn action_signature_hash(raw_args: &Value) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    let mut hash = FNV_OFFSET;
+    if let Ok(bytes) = serde_json::to_vec(raw_args) {
+        for &b in &bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    }
+    hash
+}
+
+/// Detects repeated identical action runs or 2-step `A <-> B` oscillations
+/// independent of pixel hashes (which shift on blinking cursors / top-bar clocks).
+fn detect_act_loop_warning(recent_sigs: &[(String, u64)]) -> Option<String> {
+    let n = recent_sigs.len();
+    if n < 3 {
+        return None;
+    }
+    let last = &recent_sigs[n - 1];
+    let repeat_threshold = if matches!(
+        last.0.as_str(),
+        "desktop.scroll" | "browser.scroll" | "locate_scroll"
+    ) {
+        4
+    } else {
+        3
+    };
+    let mut consecutive = 1usize;
+    for item in recent_sigs[..n - 1].iter().rev() {
+        if item == last {
+            consecutive += 1;
+        } else {
+            break;
+        }
+    }
+    if consecutive >= repeat_threshold {
+        return Some(format!(
+            "Loop detected: repeated identical `{}` {consecutive} times in a row. Stop repeating the same action—inspect state with `shell.exec` or `desktop.list_windows`, switch execution tier, or return `failed` if blocked.",
+            last.0
+        ));
+    }
+    if n >= 6 {
+        let w = &recent_sigs[n - 6..n];
+        if w[0] != w[1] && w[0] == w[2] && w[2] == w[4] && w[1] == w[3] && w[3] == w[5] {
+            return Some(format!(
+                "Oscillation loop detected: alternating between `{}` and `{}` for 3 cycles without net progress. Break the cycle by inspecting current state (`shell.exec` / `desktop.list_windows`) or changing strategy.",
+                w[0].0, w[1].0
+            ));
+        }
+    }
+    None
+}
+
+fn resolve_visual_viewport(
+    kind: &str,
+    session_kind: &str,
+    cached_capture: Option<&MaskedViewportCapture>,
+    sessions: &mut Sessions,
+) -> Result<(u32, u32), HookError> {
+    if let Some(cap) = cached_capture {
+        return Ok((cap.width, cap.height));
+    }
+    if let Some(cap) = sessions
+        .collect_masked_viewport_capture_for(session_kind)
+        .map_err(HookError::Environment)?
+    {
+        return Ok((cap.width, cap.height));
+    }
+    let Some((_cap_kind, cap)) = sessions
+        .collect_masked_viewport_capture()
+        .map_err(HookError::Environment)?
+    else {
+        return Err(HookError::Environment(format!(
+            "active `{session_kind}` session has no visual viewport for `{kind}`"
+        )));
+    };
+    Ok((cap.width, cap.height))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn act_probe_visual_point_step(
     kind: &str,
     point: (f64, f64),
     text: Option<&str>,
+    button: Option<&str>,
+    modifiers: &[String],
     session_kind: &str,
     registry: &Registry,
     cached_capture: Option<&MaskedViewportCapture>,
@@ -4706,19 +5323,7 @@ fn act_probe_visual_point_step(
             "visual coordinate action `{kind}` requires an active browser, desktop, or mobile session"
         )));
     }
-    let (width, height) = if let Some(cap) = cached_capture {
-        (cap.width, cap.height)
-    } else {
-        let Some((_cap_kind, cap)) = sessions
-            .collect_masked_viewport_capture()
-            .map_err(HookError::Environment)?
-        else {
-            return Err(HookError::Environment(format!(
-                "active `{session_kind}` session has no visual viewport for `{kind}`"
-            )));
-        };
-        (cap.width, cap.height)
-    };
+    let (width, height) = resolve_visual_viewport(kind, session_kind, cached_capture, sessions)?;
     validate_point_in_viewport(x, y, width, height, model_hook::METHOD_ACT_STEP)?;
     let synth_target = sessions
         .synthesize_at_point(Some(session_kind), x, y)
@@ -4755,12 +5360,163 @@ fn act_probe_visual_point_step(
     step_args.insert("at".to_string(), at_value);
     if let Some(txt) = text {
         step_args.insert("text".to_string(), Value::String(txt.to_string()));
+    } else {
+        if let Some(btn) = button {
+            if session_kind == "desktop" {
+                match btn {
+                    "left" | "right" | "double" | "triple" => {
+                        step_args.insert("button".to_string(), json!(btn));
+                    }
+                    other => {
+                        return Err(HookError::invalid_output(format!(
+                            "`locate_click` button `{other}` is not supported on `desktop.click`; use `left`, `right`, `double`, or `triple`"
+                        )));
+                    }
+                }
+            } else {
+                match btn {
+                    "left" | "right" | "middle" => {
+                        step_args.insert("button".to_string(), json!(btn));
+                    }
+                    "double" => {
+                        step_args.insert("count".to_string(), json!(2));
+                    }
+                    other => {
+                        return Err(HookError::invalid_output(format!(
+                            "`locate_click` button `{other}` is not supported on `browser.click`; use `left`, `right`, `middle`, or `double`"
+                        )));
+                    }
+                }
+            }
+        }
+        if !modifiers.is_empty() {
+            if session_kind == "desktop" {
+                step_args.insert("modifiers".to_string(), json!(modifiers));
+            } else {
+                return Err(HookError::invalid_output(
+                    "`locate_click` `modifiers` is supported on `desktop` surfaces only; use `browser.press` or `desktop.click` instead".to_string(),
+                ));
+            }
+        }
     }
     let mut outer = Map::new();
     outer.insert(step_name.to_string(), Value::Object(step_args));
     let step = case::parse_single_step(&Value::Object(outer).to_string())
         .map_err(HookError::Environment)?;
     Ok((step, None, viewport, synth_target))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn act_probe_visual_drag_step(
+    from: (f64, f64),
+    to: (f64, f64),
+    button: Option<&str>,
+    steps: Option<u32>,
+    duration_ms: Option<u64>,
+    session_kind: &str,
+    cached_capture: Option<&MaskedViewportCapture>,
+    sessions: &mut Sessions,
+) -> Result<(Step, Value), HookError> {
+    if !matches!(session_kind, "browser" | "desktop") {
+        return Err(HookError::Environment(format!(
+            "visual coordinate action `locate_drag` requires an active browser or desktop session (got `{session_kind}`)"
+        )));
+    }
+    let (width, height) =
+        resolve_visual_viewport("locate_drag", session_kind, cached_capture, sessions)?;
+    validate_point_in_viewport(from.0, from.1, width, height, model_hook::METHOD_ACT_STEP)?;
+    validate_point_in_viewport(to.0, to.1, width, height, model_hook::METHOD_ACT_STEP)?;
+    let (viewport, from_at, _, _) = build_at_value(session_kind, from.0, from.1, width, height);
+    let (_, to_at, _, _) = build_at_value(session_kind, to.0, to.1, width, height);
+
+    let step_name = if session_kind == "desktop" {
+        "desktop.drag"
+    } else {
+        "browser.drag"
+    };
+    let mut step_args = Map::new();
+    step_args.insert("from".to_string(), json!({ "at": from_at }));
+    step_args.insert("to".to_string(), json!({ "at": to_at }));
+    if session_kind == "desktop" {
+        if let Some(btn) = button {
+            step_args.insert("button".to_string(), json!(btn));
+        }
+        if let Some(st) = steps {
+            step_args.insert("steps".to_string(), json!(st));
+        }
+        if let Some(ms) = duration_ms {
+            step_args.insert("duration_ms".to_string(), json!(ms));
+        }
+    }
+    let mut outer = Map::new();
+    outer.insert(step_name.to_string(), Value::Object(step_args));
+    let step = case::parse_single_step(&Value::Object(outer).to_string())
+        .map_err(HookError::Environment)?;
+    Ok((step, viewport))
+}
+
+fn act_probe_visual_hover_step(
+    point: (f64, f64),
+    session_kind: &str,
+    cached_capture: Option<&MaskedViewportCapture>,
+    sessions: &mut Sessions,
+) -> Result<(Step, Value), HookError> {
+    if !matches!(session_kind, "browser" | "desktop") {
+        return Err(HookError::Environment(format!(
+            "visual coordinate action `locate_hover` requires an active browser or desktop session (got `{session_kind}`)"
+        )));
+    }
+    let (width, height) =
+        resolve_visual_viewport("locate_hover", session_kind, cached_capture, sessions)?;
+    validate_point_in_viewport(point.0, point.1, width, height, model_hook::METHOD_ACT_STEP)?;
+    let (viewport, at_value, _, _) = build_at_value(session_kind, point.0, point.1, width, height);
+    let step_name = if session_kind == "desktop" {
+        "desktop.hover"
+    } else {
+        "browser.hover"
+    };
+    let mut outer = Map::new();
+    outer.insert(step_name.to_string(), json!({ "at": at_value }));
+    let step = case::parse_single_step(&Value::Object(outer).to_string())
+        .map_err(HookError::Environment)?;
+    Ok((step, viewport))
+}
+
+fn act_probe_visual_scroll_step(
+    point: (f64, f64),
+    delta_x: f64,
+    delta_y: f64,
+    session_kind: &str,
+    cached_capture: Option<&MaskedViewportCapture>,
+    sessions: &mut Sessions,
+) -> Result<(Step, Value), HookError> {
+    if !matches!(session_kind, "browser" | "desktop") {
+        return Err(HookError::Environment(format!(
+            "visual coordinate action `locate_scroll` requires an active browser or desktop session (got `{session_kind}`)"
+        )));
+    }
+    let (width, height) =
+        resolve_visual_viewport("locate_scroll", session_kind, cached_capture, sessions)?;
+    validate_point_in_viewport(point.0, point.1, width, height, model_hook::METHOD_ACT_STEP)?;
+    let (viewport, at_value, _, _) = build_at_value(session_kind, point.0, point.1, width, height);
+    let step_name = if session_kind == "desktop" {
+        "desktop.scroll"
+    } else {
+        "browser.scroll"
+    };
+    let mut step_args = Map::new();
+    step_args.insert("at".to_string(), at_value);
+    if delta_x != 0.0 {
+        step_args.insert("delta_x".to_string(), json!(delta_x));
+    }
+    if delta_y != 0.0 {
+        step_args.insert("delta_y".to_string(), json!(delta_y));
+    }
+    let mut outer = Map::new();
+    outer.insert(step_name.to_string(), Value::Object(step_args));
+    let step = case::parse_single_step(&Value::Object(outer).to_string())
+        .map_err(HookError::Environment)?;
+    Ok((step, viewport))
 }
 
 fn handle_act(req: ActRequest, registry: &Registry) -> SessionResponse {
@@ -4937,6 +5693,9 @@ fn handle_act_with_options(
     let mut verification_gate_triggered = false;
     let mut max_compacted_steps_count: usize = 0;
     let mut roi_zoom_refinements: usize = 0;
+    let mut active_visual_surface: Option<String> = None;
+    let mut recent_action_sigs: Vec<(String, u64)> = Vec::new();
+    let mut loop_warnings: usize = 0;
 
     let mut last_preview = PreviewOutcome::default();
     for step_num in 1..=req.max_steps {
@@ -4944,9 +5703,15 @@ fn handle_act_with_options(
             let _ = detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
             return paused_rejection_response(&state, &secrets);
         }
-        let (mut turn_visual_kind, snapshot) = match sessions.collect_snapshot(None, None, None) {
-            Ok(Some((kind, snap))) => (kind, Some(secrets.redact_json(&snap))),
-            Err(message) if is_allowed_origins_error(&message) => {
+        let (mut turn_visual_kind, snapshot) = match collect_act_snapshots(
+            &mut sessions,
+            effective_hybrid,
+            &mut active_visual_surface,
+            &visual_session_kind,
+            &secrets,
+        ) {
+            Ok(pair) => pair,
+            Err(message) => {
                 let _ = detach_and_persist_handles(&session_dir, &mut state, sessions, &secrets);
                 return error_response(
                     ExitCode::Environment,
@@ -4954,14 +5719,22 @@ fn handle_act_with_options(
                     secrets.redact(&message),
                 );
             }
-            Ok(None) | Err(_) => (visual_session_kind.clone(), None),
         };
+        let preferred_capture_kind = active_visual_surface.as_deref();
         let mut capture_kind: Option<String> = None;
         let (masked_capture, som_marks): (
             Option<MaskedViewportCapture>,
             Option<Vec<MaskedSomMark>>,
         ) = if req.som {
-            match sessions.collect_masked_som_capture() {
+            let som_res = match preferred_capture_kind {
+                Some(kind) => match sessions.collect_masked_som_capture_for(kind) {
+                    Ok(Some(som)) => Ok(Some((kind.to_string(), som))),
+                    Ok(None) => sessions.collect_masked_som_capture(),
+                    Err(err) => Err(err),
+                },
+                None => sessions.collect_masked_som_capture(),
+            };
+            match som_res {
                 Ok(Some((cap_kind, som))) => {
                     capture_kind = Some(cap_kind.clone());
                     if turn_visual_kind == "session" {
@@ -4974,7 +5747,11 @@ fn handle_act_with_options(
                     (Some(som.capture), Some(som.marks))
                 }
                 Ok(None) => {
-                    match collect_act_viewport_capture(&mut sessions, capture_mask_policy) {
+                    match collect_act_viewport_capture_for(
+                        &mut sessions,
+                        preferred_capture_kind,
+                        capture_mask_policy,
+                    ) {
                         Ok(Some((cap_kind, cap))) => {
                             capture_kind = Some(cap_kind.clone());
                             if turn_visual_kind == "session" {
@@ -5024,7 +5801,11 @@ fn handle_act_with_options(
                 }
             }
         } else if req.screenshot {
-            match collect_act_viewport_capture(&mut sessions, capture_mask_policy) {
+            match collect_act_viewport_capture_for(
+                &mut sessions,
+                preferred_capture_kind,
+                capture_mask_policy,
+            ) {
                 Ok(Some((cap_kind, cap))) => {
                     capture_kind = Some(cap_kind.clone());
                     if turn_visual_kind == "session" {
@@ -5271,7 +6052,11 @@ fn handle_act_with_options(
                                 }
                             }
                         }
-                        ActStepAction::LocateClick { .. } | ActStepAction::LocateType { .. } => {
+                        ActStepAction::LocateClick { .. }
+                        | ActStepAction::LocateType { .. }
+                        | ActStepAction::LocateDrag { .. }
+                        | ActStepAction::LocateHover { .. }
+                        | ActStepAction::LocateScroll { .. } => {
                             pre_parsed_steps.push(None);
                         }
                     }
@@ -5344,6 +6129,9 @@ fn handle_act_with_options(
                         ActStepAction::Step { use_action, .. } => Some(use_action.clone()),
                         ActStepAction::LocateClick { .. } => Some("locate_click".to_string()),
                         ActStepAction::LocateType { .. } => Some("locate_type".to_string()),
+                        ActStepAction::LocateDrag { .. } => Some("locate_drag".to_string()),
+                        ActStepAction::LocateHover { .. } => Some("locate_hover".to_string()),
+                        ActStepAction::LocateScroll { .. } => Some("locate_scroll".to_string()),
                     };
 
                     let step_setup: Result<ActStepSetup, HookError> = match act_action {
@@ -5360,7 +6148,12 @@ fn handle_act_with_options(
                                 "internal step setup missing parsed step".to_string(),
                             )),
                         },
-                        ActStepAction::LocateClick { x, y } => {
+                        ActStepAction::LocateClick {
+                            x,
+                            y,
+                            button,
+                            modifiers,
+                        } => {
                             let mut target_pt = (x, y);
                             let mut roi_meta = None;
                             let default_hint = model_hook::ActVisualHint::default();
@@ -5436,6 +6229,8 @@ fn handle_act_with_options(
                                 "locate_click",
                                 target_pt,
                                 None,
+                                button.as_deref(),
+                                &modifiers,
                                 active_visual_kind,
                                 effective_registry.as_ref(),
                                 cached_cap,
@@ -5532,6 +6327,8 @@ fn handle_act_with_options(
                                 "locate_type",
                                 target_pt,
                                 Some(&text),
+                                None,
+                                &[],
                                 active_visual_kind,
                                 effective_registry.as_ref(),
                                 cached_cap,
@@ -5546,6 +6343,292 @@ fn handle_act_with_options(
                                     kind_label: "locate_type",
                                     roi_meta,
                                 }
+                            })
+                        }
+                        ActStepAction::LocateDrag {
+                            from_x,
+                            from_y,
+                            to_x,
+                            to_y,
+                            button,
+                            steps,
+                            duration_ms,
+                        } => {
+                            let mut from_pt = (from_x, from_y);
+                            let mut to_pt = (to_x, to_y);
+                            let mut roi_meta = None;
+                            if options.roi_zoom
+                                && let Some(hint) = action_hint
+                                && let Some(cap) = masked_capture.as_ref()
+                            {
+                                let mut drag_roi = Map::new();
+                                if hint.zoom || hint.bbox.is_some() {
+                                    let from_query =
+                                        hint.target_description.as_deref().unwrap_or_else(|| {
+                                            if !outcome.summary.is_empty() {
+                                                &outcome.summary
+                                            } else {
+                                                &expanded_goal
+                                            }
+                                        });
+                                    match refine_act_visual_with_roi_zoom(
+                                        &backend,
+                                        req.timeout_ms,
+                                        &state.id,
+                                        active_visual_kind,
+                                        from_query,
+                                        cap,
+                                        req.coord_mode.unwrap_or_default(),
+                                        from_pt,
+                                        hint,
+                                        &mut secrets,
+                                        &mut model_calls,
+                                        &mut total_model_latency_ms,
+                                        &mut max_model_latency_ms,
+                                        &mut usage_totals,
+                                    ) {
+                                        Ok(refined) => {
+                                            from_pt = (refined.x, refined.y);
+                                            if refined.refined {
+                                                roi_zoom_refinements += 1;
+                                            }
+                                            drag_roi.insert("from".to_string(), refined.meta);
+                                        }
+                                        Err(HookError::InvalidOutput {
+                                            message: reason, ..
+                                        }) => {
+                                            drag_roi.insert(
+                                                "from".to_string(),
+                                                json!({
+                                                    "refined": false,
+                                                    "reason": secrets.redact(&reason),
+                                                    "stage1": { "x": from_x, "y": from_y },
+                                                }),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            let _ = detach_and_persist_handles(
+                                                &session_dir,
+                                                &mut state,
+                                                sessions,
+                                                &secrets,
+                                            );
+                                            let (code, kind, msg) = err.into_code_and_kind();
+                                            return error_response(
+                                                code,
+                                                kind,
+                                                secrets.redact(&msg),
+                                            );
+                                        }
+                                    }
+                                }
+                                if (hint.zoom && hint.to_target_description.is_some())
+                                    || hint.to_bbox.is_some()
+                                {
+                                    let to_hint = model_hook::ActVisualHint {
+                                        bbox: hint.to_bbox,
+                                        som_id: None,
+                                        zoom: hint.zoom,
+                                        target_description: hint.to_target_description.clone(),
+                                        to_bbox: None,
+                                        to_target_description: None,
+                                    };
+                                    let to_query = to_hint
+                                        .target_description
+                                        .as_deref()
+                                        .unwrap_or(&expanded_goal);
+                                    match refine_act_visual_with_roi_zoom(
+                                        &backend,
+                                        req.timeout_ms,
+                                        &state.id,
+                                        active_visual_kind,
+                                        to_query,
+                                        cap,
+                                        req.coord_mode.unwrap_or_default(),
+                                        to_pt,
+                                        &to_hint,
+                                        &mut secrets,
+                                        &mut model_calls,
+                                        &mut total_model_latency_ms,
+                                        &mut max_model_latency_ms,
+                                        &mut usage_totals,
+                                    ) {
+                                        Ok(refined) => {
+                                            to_pt = (refined.x, refined.y);
+                                            if refined.refined {
+                                                roi_zoom_refinements += 1;
+                                            }
+                                            drag_roi.insert("to".to_string(), refined.meta);
+                                        }
+                                        Err(HookError::InvalidOutput {
+                                            message: reason, ..
+                                        }) => {
+                                            drag_roi.insert(
+                                                "to".to_string(),
+                                                json!({
+                                                    "refined": false,
+                                                    "reason": secrets.redact(&reason),
+                                                    "stage1": { "x": to_x, "y": to_y },
+                                                }),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            let _ = detach_and_persist_handles(
+                                                &session_dir,
+                                                &mut state,
+                                                sessions,
+                                                &secrets,
+                                            );
+                                            let (code, kind, msg) = err.into_code_and_kind();
+                                            return error_response(
+                                                code,
+                                                kind,
+                                                secrets.redact(&msg),
+                                            );
+                                        }
+                                    }
+                                }
+                                if !drag_roi.is_empty() {
+                                    roi_meta = Some(Value::Object(drag_roi));
+                                }
+                            }
+                            let cached_cap = if chunk_idx == 0 {
+                                masked_capture.as_ref()
+                            } else {
+                                None
+                            };
+                            act_probe_visual_drag_step(
+                                from_pt,
+                                to_pt,
+                                button.as_deref(),
+                                steps,
+                                duration_ms,
+                                active_visual_kind,
+                                cached_cap,
+                                &mut sessions,
+                            )
+                            .map(|(step, vp)| ActStepSetup {
+                                step,
+                                followup_step: None,
+                                viewport: Some(vp),
+                                synth: None,
+                                kind_label: "locate_drag",
+                                roi_meta,
+                            })
+                        }
+                        ActStepAction::LocateHover { x, y } => {
+                            let mut target_pt = (x, y);
+                            let mut roi_meta = None;
+                            let default_hint = model_hook::ActVisualHint::default();
+                            let hint = action_hint.unwrap_or(&default_hint);
+                            if options.roi_zoom
+                                && let Some(cap) = masked_capture.as_ref()
+                                && should_run_roi_zoom(
+                                    cap.width,
+                                    cap.height,
+                                    hint.bbox,
+                                    hint.som_id,
+                                    hint.zoom,
+                                )
+                            {
+                                let refine_query =
+                                    hint.target_description.as_deref().unwrap_or_else(|| {
+                                        if !outcome.summary.is_empty() {
+                                            &outcome.summary
+                                        } else {
+                                            &expanded_goal
+                                        }
+                                    });
+                                match refine_act_visual_with_roi_zoom(
+                                    &backend,
+                                    req.timeout_ms,
+                                    &state.id,
+                                    active_visual_kind,
+                                    refine_query,
+                                    cap,
+                                    req.coord_mode.unwrap_or_default(),
+                                    (x, y),
+                                    hint,
+                                    &mut secrets,
+                                    &mut model_calls,
+                                    &mut total_model_latency_ms,
+                                    &mut max_model_latency_ms,
+                                    &mut usage_totals,
+                                ) {
+                                    Ok(refined) => {
+                                        target_pt = (refined.x, refined.y);
+                                        if refined.refined {
+                                            roi_zoom_refinements += 1;
+                                        }
+                                        roi_meta = Some(refined.meta);
+                                    }
+                                    Err(HookError::InvalidOutput {
+                                        message: reason, ..
+                                    }) => {
+                                        roi_meta = Some(json!({
+                                            "refined": false,
+                                            "reason": secrets.redact(&reason),
+                                            "stage1": { "x": x, "y": y },
+                                        }));
+                                    }
+                                    Err(err) => {
+                                        let _ = detach_and_persist_handles(
+                                            &session_dir,
+                                            &mut state,
+                                            sessions,
+                                            &secrets,
+                                        );
+                                        let (code, kind, msg) = err.into_code_and_kind();
+                                        return error_response(code, kind, secrets.redact(&msg));
+                                    }
+                                }
+                            }
+                            let cached_cap = if chunk_idx == 0 {
+                                masked_capture.as_ref()
+                            } else {
+                                None
+                            };
+                            act_probe_visual_hover_step(
+                                target_pt,
+                                active_visual_kind,
+                                cached_cap,
+                                &mut sessions,
+                            )
+                            .map(|(step, vp)| ActStepSetup {
+                                step,
+                                followup_step: None,
+                                viewport: Some(vp),
+                                synth: None,
+                                kind_label: "locate_hover",
+                                roi_meta,
+                            })
+                        }
+                        ActStepAction::LocateScroll {
+                            x,
+                            y,
+                            delta_x,
+                            delta_y,
+                        } => {
+                            let cached_cap = if chunk_idx == 0 {
+                                masked_capture.as_ref()
+                            } else {
+                                None
+                            };
+                            act_probe_visual_scroll_step(
+                                (x, y),
+                                delta_x,
+                                delta_y,
+                                active_visual_kind,
+                                cached_cap,
+                                &mut sessions,
+                            )
+                            .map(|(step, vp)| ActStepSetup {
+                                step,
+                                followup_step: None,
+                                viewport: Some(vp),
+                                synth: None,
+                                kind_label: "locate_scroll",
+                                roi_meta: None,
                             })
                         }
                     };
@@ -5667,12 +6750,25 @@ fn handle_act_with_options(
                         }
                     }
 
+                    if step_ok && let Some(surface_kind) = step_visual_surface_kind(&step.action) {
+                        active_visual_surface = Some(surface_kind.to_string());
+                    }
+                    let redacted_step_raw_args = secrets.redact_json(&step_rec.raw_args);
+                    recent_action_sigs.push((
+                        step.action.clone(),
+                        action_signature_hash(&redacted_step_raw_args),
+                    ));
+                    if recent_action_sigs.len() > 24 {
+                        let excess = recent_action_sigs.len() - 24;
+                        recent_action_sigs.drain(..excess);
+                    }
+
                     let mut exec_entry = json!({
                         "iteration": step_num,
                         "step_index": step_rec.index,
                         "action_kind": action_kind_label,
                         "use": step.action,
-                        "raw_args": secrets.redact_json(&step_rec.raw_args),
+                        "raw_args": redacted_step_raw_args,
                         "status": step_rec.status,
                         "duration_ms": step_rec.duration_ms,
                         "used_ref": step_rec.used_ref,
@@ -5902,6 +6998,13 @@ fn handle_act_with_options(
                             last_failed_sig = Some(sig);
                         }
                     }
+                    if let Some(warning) = detect_act_loop_warning(&recent_action_sigs)
+                        && let Some(obj) = history_entry.as_object_mut()
+                    {
+                        loop_warnings += 1;
+                        obj.insert("loop_detected".to_string(), Value::Bool(true));
+                        obj.insert("note".to_string(), Value::String(warning));
+                    }
                     history.push(history_entry);
                 } else {
                     let joined_actions = chunk_action_names.join(" + ");
@@ -5939,6 +7042,14 @@ fn handle_act_with_options(
                         prev_step_expects_change = chunk_any_mutated;
                     } else {
                         consecutive_unchanged = 0;
+                    }
+                    if let Some(warning) = detect_act_loop_warning(&recent_action_sigs)
+                        && let Some(obj) = history_entry.as_object_mut()
+                    {
+                        loop_warnings += 1;
+                        obj.insert("loop_detected".to_string(), Value::Bool(true));
+                        obj.entry("note".to_string())
+                            .or_insert_with(|| Value::String(warning));
                     }
                     history.push(history_entry);
                 }
@@ -6043,6 +7154,9 @@ fn handle_act_with_options(
     if options.roi_zoom {
         diag_result["roi_zoom_refinements"] = json!(roi_zoom_refinements);
     }
+    if loop_warnings > 0 {
+        diag_result["loop_warnings"] = json!(loop_warnings);
+    }
     let diag_record = build_model_diagnostic_record(
         ModelDiagnosticSpec {
             index: next_step_index,
@@ -6119,6 +7233,9 @@ fn handle_act_with_options(
     if options.roi_zoom {
         payload["roi_zoom"] = json!(true);
         payload["roi_zoom_refinements"] = json!(roi_zoom_refinements);
+    }
+    if loop_warnings > 0 {
+        payload["loop_warnings"] = json!(loop_warnings);
     }
     if req.screenshot {
         payload["screenshot"] = json!(true);
@@ -8391,5 +9508,157 @@ mod tests {
             assert!((mapped_x - 150.0).abs() < 1e-6);
             assert!((mapped_y - 90.0).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn is_mutating_shell_command_separates_mutations_from_readonly_verification() {
+        // Mutating shell commands must NOT satisfy verify-before-done.
+        for mutating in [
+            "echo hello > /tmp/out.txt",
+            "printf 'line\\n' >> /tmp/log.txt",
+            "mv /tmp/a.pdf /tmp/b.pdf",
+            "cp /tmp/a.txt /tmp/b.txt",
+            "rm -f /tmp/old.tmp",
+            "mkdir -p /tmp/newdir",
+            "chmod +x /tmp/run.sh",
+            "sed -i 's/foo/bar/g' /tmp/doc.txt",
+            "tar -xf archive.tar.gz -C /tmp/out",
+            "libreoffice --headless --convert-to pdf --outdir /tmp /tmp/doc.odt",
+            "python3 -c \"open('/tmp/doc.odt', 'wb').write(b'raw')\"",
+            "python3 -c \"import zipfile; z = zipfile.ZipFile('/tmp/doc.odt', 'w')\"",
+            "python3 -c \"from pathlib import Path; Path('/tmp/a').write_text('ok')\"",
+            "python3 -c \"import openpyxl; wb=openpyxl.load_workbook('a.xlsx'); wb.save('a.xlsx')\"",
+            "sqlite3 /tmp/app.db \"UPDATE items SET v = 1\"",
+            "gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark'",
+            "code --install-extension ms-python.python",
+        ] {
+            assert!(
+                is_mutating_shell_command(mutating),
+                "expected mutating classification for `{mutating}`"
+            );
+            assert!(
+                !is_verification_act_step("shell.exec", Some(&json!({ "command": mutating }))),
+                "`shell.exec` with `{mutating}` must not count as read-only verification"
+            );
+        }
+
+        // Read-only verification commands (including 2>/dev/null and quoted `>` comparisons) MUST satisfy verify-before-done.
+        for readonly in [
+            "test -f /tmp/out.txt",
+            "ls -la /tmp/out.pdf 2>/dev/null",
+            "cat /tmp/out.txt | grep -i ok 2>&1",
+            "stat /tmp/out.odt",
+            "python3 -c \"import os, zipfile; p='/tmp/a.xlsx'; assert os.path.isfile(p) and os.path.getsize(p)>0; z=zipfile.ZipFile(p); print(z.namelist())\"",
+            "python3 -c \"raw=open('/tmp/a.pdf','rb').read(5); print(raw==b'%PDF-')\"",
+            "python3 -c \"import json; d=json.load(open('/tmp/s.json', encoding='utf-8')); print(len(d)>0)\"",
+            "python3 -c \"import os, shutil, sqlite3, tempfile; tmp=tempfile.mkdtemp(); shutil.copy2('/tmp/H', tmp+'/H'); print(sqlite3.connect(tmp+'/H').execute('SELECT count(*) FROM urls').fetchone()); shutil.rmtree(tmp, ignore_errors=True)\"",
+            "sqlite3 /tmp/app.db \"SELECT count(*) FROM items\"",
+            "gsettings get org.gnome.desktop.interface color-scheme",
+            "code --list-extensions",
+            "git status --short",
+            "sed -n '1,10p' /tmp/out.txt",
+            "tar -tf archive.tar.gz",
+        ] {
+            assert!(
+                !is_mutating_shell_command(readonly),
+                "expected read-only classification for `{readonly}`"
+            );
+            assert!(
+                is_verification_act_step("shell.exec", Some(&json!({ "command": readonly }))),
+                "`shell.exec` with `{readonly}` must count as read-only verification"
+            );
+        }
+
+        // `cli.run` inspects `cmd` + `args` as well.
+        assert!(!is_verification_act_step(
+            "cli.run",
+            Some(&json!({ "cmd": "rm", "args": ["-f", "/tmp/a"] }))
+        ));
+        assert!(is_verification_act_step(
+            "cli.run",
+            Some(&json!({ "cmd": "ls", "args": ["-la", "/tmp/a"] }))
+        ));
+    }
+
+    #[test]
+    fn detect_act_loop_warning_catches_repeats_and_two_step_oscillations() {
+        assert!(detect_act_loop_warning(&[]).is_none());
+        assert!(
+            detect_act_loop_warning(&[
+                ("desktop.click".to_string(), 1),
+                ("desktop.click".to_string(), 1)
+            ])
+            .is_none()
+        );
+
+        let three_clicks = vec![
+            ("desktop.click".to_string(), 42),
+            ("desktop.click".to_string(), 42),
+            ("desktop.click".to_string(), 42),
+        ];
+        let repeat_msg = detect_act_loop_warning(&three_clicks).expect("3 identical clicks warn");
+        assert!(repeat_msg.contains("desktop.click"));
+
+        // Scroll actions tolerate 3 repeats and warn on the 4th.
+        let three_scrolls = vec![
+            ("desktop.scroll".to_string(), 7),
+            ("desktop.scroll".to_string(), 7),
+            ("desktop.scroll".to_string(), 7),
+        ];
+        assert!(detect_act_loop_warning(&three_scrolls).is_none());
+        let mut four_scrolls = three_scrolls;
+        four_scrolls.push(("desktop.scroll".to_string(), 7));
+        assert!(detect_act_loop_warning(&four_scrolls).is_some());
+
+        // 2-step oscillation A -> B -> A -> B -> A -> B.
+        let osc = vec![
+            ("desktop.click".to_string(), 1),
+            ("browser.click".to_string(), 2),
+            ("desktop.click".to_string(), 1),
+            ("browser.click".to_string(), 2),
+            ("desktop.click".to_string(), 1),
+            ("browser.click".to_string(), 2),
+        ];
+        let osc_msg = detect_act_loop_warning(&osc).expect("oscillation warn");
+        assert!(osc_msg.contains("Oscillation"));
+    }
+
+    #[test]
+    fn compact_act_history_preserves_earlier_failure_milestones_in_long_runs() {
+        let secrets = Secrets::new();
+        let mut history: Vec<Value> = (1..=120)
+            .map(|i| {
+                json!({
+                    "iteration": i,
+                    "use": "shell.exec",
+                    "status": "passed",
+                    "summary": format!("Routine step {i} scanning workspace directory contents"),
+                })
+            })
+            .collect();
+        history[29] = json!({
+            "iteration": 30,
+            "use": "desktop.focus_window",
+            "status": "passed",
+            "summary": "Switched focus to LibreOffice Writer",
+        });
+        history[44] = json!({
+            "iteration": 45,
+            "use": "desktop.click",
+            "status": "failed",
+            "summary": "Clicked missing Export button",
+            "error": "locator not found",
+        });
+
+        let view = compact_act_history(&history, &secrets);
+        let summary = view.compacted_summary.expect("compacted summary");
+        assert!(summary.contains("Key earlier milestones/lessons:"));
+        assert!(summary.contains("#30 desktop.focus_window"));
+        assert!(summary.contains("#45 desktop.click [failed]"));
+        assert!(
+            summary.chars().count() <= MAX_COMPACTED_SUMMARY_CHARS + 64,
+            "summary exceeded budget: {}",
+            summary.chars().count()
+        );
     }
 }

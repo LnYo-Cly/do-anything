@@ -420,13 +420,37 @@ impl ActStepStatus {
 pub enum ActStepAction {
     /// Invoke a registered non-diagnostic `da` action (`use` + `with`).
     Step { use_action: String, with: Value },
-    /// Click visual coordinates `(x, y)` and synthesize a deterministic locator.
-    LocateClick { x: f64, y: f64 },
+    /// Click visual coordinates `(x, y)` (with optional button/modifiers) and synthesize a deterministic locator.
+    LocateClick {
+        x: f64,
+        y: f64,
+        button: Option<String>,
+        modifiers: Vec<String>,
+    },
     /// Type text at visual coordinates `(x, y)` and synthesize a deterministic locator.
     LocateType { x: f64, y: f64, text: String },
+    /// Drag from visual coordinates `(from_x, from_y)` to `(to_x, to_y)` (CoordMode-aware).
+    LocateDrag {
+        from_x: f64,
+        from_y: f64,
+        to_x: f64,
+        to_y: f64,
+        button: Option<String>,
+        steps: Option<u32>,
+        duration_ms: Option<u64>,
+    },
+    /// Move pointer onto visual coordinates `(x, y)` (CoordMode-aware).
+    LocateHover { x: f64, y: f64 },
+    /// Scroll wheel at visual coordinates `(x, y)` by `(delta_x, delta_y)` (CoordMode-aware).
+    LocateScroll {
+        x: f64,
+        y: f64,
+        delta_x: f64,
+        delta_y: f64,
+    },
 }
 
-/// Optional visual grounding metadata parsed alongside a `locate_click` / `locate_type` action.
+/// Optional visual grounding metadata parsed alongside visual `locate_*` actions.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ActVisualHint {
     /// Logical viewport bounding box `[x1, y1, x2, y2]` when returned by the model or SoM legend.
@@ -435,8 +459,12 @@ pub struct ActVisualHint {
     pub som_id: Option<usize>,
     /// True when the model explicitly requested ROI zoom-in refinement (`"zoom": true`).
     pub zoom: bool,
-    /// Optional redacted target description (`target` / `query`) used for Stage-2 ROI refinement.
+    /// Optional redacted target description (`target` / `query` / `from_target`) used for Stage-2 ROI refinement.
     pub target_description: Option<String>,
+    /// Optional logical viewport bounding box for a `locate_drag` destination endpoint.
+    pub to_bbox: Option<[f64; 4]>,
+    /// Optional redacted target description for a `locate_drag` destination (`to_target`).
+    pub to_target_description: Option<String>,
 }
 
 /// Optional extended context attached to [`METHOD_ACT_STEP`] requests for hybrid,
@@ -1657,69 +1685,23 @@ fn parse_act_step_action_with_hint(
             };
             Ok((ActStepAction::Step { use_action, with }, None))
         }
-        "locate_click" | "locate_type" => {
-            let zoom = match action_obj.get("zoom") {
-                None | Some(Value::Null) => false,
-                Some(Value::Bool(flag)) => *flag,
-                Some(_) => {
-                    return Err(HookError::invalid_output(format!(
-                        "model `{METHOD_ACT_STEP}` `{}` field `zoom` must be a boolean",
-                        kind.trim()
-                    )));
-                }
-            };
-            let target_description = ["target", "query"]
-                .iter()
-                .find_map(|key| action_obj.get(*key).and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| secrets.redact(s));
-
-            let (x, y, bbox, som_id) = if let Some((w, h)) = viewport {
-                match decode_locate_response(
-                    action_obj,
-                    w,
-                    h,
-                    coord_mode,
-                    som_marks,
-                    METHOD_ACT_STEP,
-                    secrets,
-                )? {
-                    DecodedLocate::Found(pt) => (pt.x, pt.y, pt.bbox, pt.som_id),
-                    DecodedLocate::NotFound { reason } => {
-                        let detail = reason.unwrap_or_else(|| "target absent".to_string());
-                        return Err(HookError::invalid_output(format!(
-                            "model `{METHOD_ACT_STEP}` `{}` action cannot set `found: false` ({detail}); return `status: \"failed\"` or choose another step",
-                            kind.trim()
-                        )));
-                    }
-                }
-            } else {
-                if action_obj.get("som_id").is_some_and(|v| !v.is_null())
-                    || action_obj.get("bbox").is_some_and(|v| !v.is_null())
-                {
-                    return Err(HookError::invalid_output(format!(
-                        "model `{METHOD_ACT_STEP}` returned `bbox` or `som_id` without an active screenshot viewport; re-run with `--screenshot` or `--som`"
-                    )));
-                }
-                if matches!(
-                    coord_mode,
-                    CoordMode::Bbox1000 | CoordMode::Norm1000 | CoordMode::Norm1
-                ) {
-                    return Err(HookError::invalid_output(format!(
-                        "model `{METHOD_ACT_STEP}` coordinate mode `{}` requires an active screenshot viewport; re-run with `--screenshot`",
-                        coord_mode.as_str()
-                    )));
-                }
-                let x = required_finite_f64(action_obj, "x", METHOD_ACT_STEP)?;
-                let y = required_finite_f64(action_obj, "y", METHOD_ACT_STEP)?;
-                if x < 0.0 || y < 0.0 {
-                    return Err(HookError::invalid_output(format!(
-                        "model `{METHOD_ACT_STEP}` coordinates ({x}, {y}) must be non-negative"
-                    )));
-                }
-                (x, y, None, None)
-            };
+        "locate_click" | "locate_type" | "locate_hover" | "locate_scroll" => {
+            let trimmed_kind = kind.trim();
+            let zoom = parse_optional_zoom_flag(action_obj, trimmed_kind)?;
+            let target_description = parse_redacted_target_hint(action_obj, &["target", "query"], secrets);
+            let LocatedPoint {
+                x,
+                y,
+                bbox,
+                som_id,
+            } = decode_visual_point_obj(
+                action_obj,
+                viewport,
+                coord_mode,
+                som_marks,
+                trimmed_kind,
+                secrets,
+            )?;
             let hint = if bbox.is_some()
                 || som_id.is_some()
                 || zoom
@@ -1730,35 +1712,413 @@ fn parse_act_step_action_with_hint(
                     som_id,
                     zoom,
                     target_description,
+                    to_bbox: None,
+                    to_target_description: None,
                 })
             } else {
                 None
             };
-            if kind.trim() == "locate_click" {
-                Ok((ActStepAction::LocateClick { x, y }, hint))
-            } else {
-                let text = action_obj
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        HookError::invalid_output(format!(
-                            "model `{METHOD_ACT_STEP}` `locate_type` action must carry string `text`"
-                        ))
-                    })?;
-                Ok((
-                    ActStepAction::LocateType {
-                        x,
-                        y,
-                        text: secrets.redact(text),
-                    },
-                    hint,
-                ))
+            match trimmed_kind {
+                "locate_click" => {
+                    let button = parse_visual_click_button(action_obj)?;
+                    let modifiers = parse_visual_modifiers(action_obj)?;
+                    Ok((
+                        ActStepAction::LocateClick {
+                            x,
+                            y,
+                            button,
+                            modifiers,
+                        },
+                        hint,
+                    ))
+                }
+                "locate_type" => {
+                    let text = action_obj
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            HookError::invalid_output(format!(
+                                "model `{METHOD_ACT_STEP}` `locate_type` action must carry string `text`"
+                            ))
+                        })?;
+                    Ok((
+                        ActStepAction::LocateType {
+                            x,
+                            y,
+                            text: secrets.redact(text),
+                        },
+                        hint,
+                    ))
+                }
+                "locate_hover" => Ok((ActStepAction::LocateHover { x, y }, hint)),
+                _ => {
+                    let delta_x = parse_optional_finite_f64(action_obj, "delta_x", "locate_scroll")?;
+                    let delta_y = parse_optional_finite_f64(action_obj, "delta_y", "locate_scroll")?;
+                    if delta_x == 0.0 && delta_y == 0.0 {
+                        return Err(HookError::invalid_output(format!(
+                            "model `{METHOD_ACT_STEP}` `locate_scroll` action requires a non-zero `delta_x` or `delta_y`"
+                        )));
+                    }
+                    Ok((
+                        ActStepAction::LocateScroll {
+                            x,
+                            y,
+                            delta_x,
+                            delta_y,
+                        },
+                        hint,
+                    ))
+                }
             }
         }
+        "locate_drag" => {
+            let zoom = parse_optional_zoom_flag(action_obj, "locate_drag")?;
+            let from_target = parse_redacted_target_hint(
+                action_obj,
+                &["from_target", "target", "query"],
+                secrets,
+            );
+            let to_target = parse_redacted_target_hint(action_obj, &["to_target"], secrets);
+            let LocatedPoint {
+                x: from_x,
+                y: from_y,
+                bbox: from_bbox,
+                som_id: from_som_id,
+            } = decode_drag_endpoint(
+                action_obj,
+                "from",
+                "from_x",
+                "from_y",
+                viewport,
+                coord_mode,
+                som_marks,
+                secrets,
+            )?;
+            let LocatedPoint {
+                x: to_x,
+                y: to_y,
+                bbox: to_bbox,
+                som_id: _to_som_id,
+            } = decode_drag_endpoint(
+                action_obj,
+                "to",
+                "to_x",
+                "to_y",
+                viewport,
+                coord_mode,
+                som_marks,
+                secrets,
+            )?;
+            let button = parse_visual_drag_button(action_obj)?;
+            let steps = match action_obj.get("steps") {
+                None | Some(Value::Null) => None,
+                Some(val) => {
+                    let raw = val.as_u64().ok_or_else(|| {
+                        HookError::invalid_output(format!(
+                            "model `{METHOD_ACT_STEP}` `locate_drag` field `steps` must be an integer in 1..=200"
+                        ))
+                    })?;
+                    if !(1..=200).contains(&raw) {
+                        return Err(HookError::invalid_output(format!(
+                            "model `{METHOD_ACT_STEP}` `locate_drag` field `steps` ({raw}) must be in 1..=200"
+                        )));
+                    }
+                    #[allow(clippy::cast_possible_truncation)]
+                    // Checked strictly within 1..=200.
+                    Some(raw as u32)
+                }
+            };
+            let duration_ms = match action_obj.get("duration_ms") {
+                None | Some(Value::Null) => None,
+                Some(val) => {
+                    let raw = val.as_u64().ok_or_else(|| {
+                        HookError::invalid_output(format!(
+                            "model `{METHOD_ACT_STEP}` `locate_drag` field `duration_ms` must be an integer in 0..=30000"
+                        ))
+                    })?;
+                    if raw > 30_000 {
+                        return Err(HookError::invalid_output(format!(
+                            "model `{METHOD_ACT_STEP}` `locate_drag` field `duration_ms` ({raw}) must be <= 30000"
+                        )));
+                    }
+                    Some(raw)
+                }
+            };
+            let hint = if from_bbox.is_some()
+                || from_som_id.is_some()
+                || to_bbox.is_some()
+                || zoom
+                || from_target.is_some()
+                || to_target.is_some()
+            {
+                Some(ActVisualHint {
+                    bbox: from_bbox,
+                    som_id: from_som_id,
+                    zoom,
+                    target_description: from_target,
+                    to_bbox,
+                    to_target_description: to_target,
+                })
+            } else {
+                None
+            };
+            Ok((
+                ActStepAction::LocateDrag {
+                    from_x,
+                    from_y,
+                    to_x,
+                    to_y,
+                    button,
+                    steps,
+                    duration_ms,
+                },
+                hint,
+            ))
+        }
         other => Err(HookError::invalid_output(secrets.redact(&format!(
-            "model `{METHOD_ACT_STEP}` action kind `{other}` must be `step`, `locate_click`, or `locate_type` (to run a tool action, return `{{\"kind\":\"step\",\"use\":\"<action from available_actions>\",\"with\":{{...}}}}`, e.g. `{{\"kind\":\"step\",\"use\":\"browser.click\",\"with\":{{\"ref\":\"e1\"}}}}`)"
+            "model `{METHOD_ACT_STEP}` action kind `{other}` must be `step`, `locate_click`, `locate_type`, `locate_drag`, `locate_hover`, or `locate_scroll` (to run a tool action, return `{{\"kind\":\"step\",\"use\":\"<action from available_actions>\",\"with\":{{...}}}}`, e.g. `{{\"kind\":\"step\",\"use\":\"browser.click\",\"with\":{{\"ref\":\"e1\"}}}}`)"
         )))),
     }
+}
+
+fn parse_optional_zoom_flag(
+    action_obj: &Map<String, Value>,
+    kind: &str,
+) -> Result<bool, HookError> {
+    match action_obj.get("zoom") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(HookError::invalid_output(format!(
+            "model `{METHOD_ACT_STEP}` `{kind}` field `zoom` must be a boolean"
+        ))),
+    }
+}
+
+fn parse_redacted_target_hint(
+    action_obj: &Map<String, Value>,
+    keys: &[&str],
+    secrets: &Secrets,
+) -> Option<String> {
+    keys.iter()
+        .find_map(|key| action_obj.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| secrets.redact(s))
+}
+
+fn parse_optional_finite_f64(
+    action_obj: &Map<String, Value>,
+    key: &str,
+    kind: &str,
+) -> Result<f64, HookError> {
+    match action_obj.get(key) {
+        None | Some(Value::Null) => Ok(0.0),
+        Some(val) => val.as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
+            HookError::invalid_output(format!(
+                "model `{METHOD_ACT_STEP}` `{kind}` field `{key}` must be a finite number"
+            ))
+        }),
+    }
+}
+
+fn parse_visual_click_button(action_obj: &Map<String, Value>) -> Result<Option<String>, HookError> {
+    match action_obj.get("button") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let norm = raw.trim().to_ascii_lowercase();
+            match norm.as_str() {
+                "left" | "right" | "middle" | "double" | "triple" => Ok(Some(norm)),
+                _ => Err(HookError::invalid_output(format!(
+                    "model `{METHOD_ACT_STEP}` `locate_click` field `button` (`{raw}`) must be `left`, `right`, `middle`, `double`, or `triple`"
+                ))),
+            }
+        }
+        Some(_) => Err(HookError::invalid_output(format!(
+            "model `{METHOD_ACT_STEP}` `locate_click` field `button` must be a string"
+        ))),
+    }
+}
+
+fn parse_visual_drag_button(action_obj: &Map<String, Value>) -> Result<Option<String>, HookError> {
+    match action_obj.get("button") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let norm = raw.trim().to_ascii_lowercase();
+            match norm.as_str() {
+                "left" | "right" | "middle" => Ok(Some(norm)),
+                _ => Err(HookError::invalid_output(format!(
+                    "model `{METHOD_ACT_STEP}` `locate_drag` field `button` (`{raw}`) must be `left`, `right`, or `middle`"
+                ))),
+            }
+        }
+        Some(_) => Err(HookError::invalid_output(format!(
+            "model `{METHOD_ACT_STEP}` `locate_drag` field `button` must be a string"
+        ))),
+    }
+}
+
+fn parse_visual_modifiers(action_obj: &Map<String, Value>) -> Result<Vec<String>, HookError> {
+    let Some(raw_val) = action_obj.get("modifiers").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let arr = raw_val.as_array().ok_or_else(|| {
+        HookError::invalid_output(format!(
+            "model `{METHOD_ACT_STEP}` `locate_click` field `modifiers` must be an array of strings"
+        ))
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let token = item.as_str().ok_or_else(|| {
+            HookError::invalid_output(format!(
+                "model `{METHOD_ACT_STEP}` `locate_click` `modifiers` entries must be strings"
+            ))
+        })?;
+        let canonical = match token.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => "ctrl",
+            "shift" => "shift",
+            "alt" | "option" | "opt" => "alt",
+            "meta" | "win" | "windows" | "cmd" | "command" | "super" => "meta",
+            _ => {
+                return Err(HookError::invalid_output(format!(
+                    "model `{METHOD_ACT_STEP}` `locate_click` unknown modifier `{token}`; expected `ctrl`, `shift`, `alt`, or `meta`"
+                )));
+            }
+        };
+        if !out.iter().any(|existing| existing == canonical) {
+            out.push(canonical.to_string());
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_visual_point_obj(
+    point_obj: &Map<String, Value>,
+    viewport: Option<(u32, u32)>,
+    coord_mode: CoordMode,
+    som_marks: Option<&[MaskedSomMark]>,
+    kind: &str,
+    secrets: &Secrets,
+) -> Result<LocatedPoint, HookError> {
+    if let Some((w, h)) = viewport {
+        match decode_locate_response(
+            point_obj,
+            w,
+            h,
+            coord_mode,
+            som_marks,
+            METHOD_ACT_STEP,
+            secrets,
+        )? {
+            DecodedLocate::Found(pt) => Ok(pt),
+            DecodedLocate::NotFound { reason } => {
+                let detail = reason.unwrap_or_else(|| "target absent".to_string());
+                Err(HookError::invalid_output(format!(
+                    "model `{METHOD_ACT_STEP}` `{kind}` action cannot set `found: false` ({detail}); return `status: \"failed\"` or choose another step"
+                )))
+            }
+        }
+    } else {
+        if point_obj.get("som_id").is_some_and(|v| !v.is_null())
+            || point_obj.get("bbox").is_some_and(|v| !v.is_null())
+        {
+            return Err(HookError::invalid_output(format!(
+                "model `{METHOD_ACT_STEP}` returned `bbox` or `som_id` without an active screenshot viewport; re-run with `--screenshot` or `--som`"
+            )));
+        }
+        if matches!(
+            coord_mode,
+            CoordMode::Bbox1000 | CoordMode::Norm1000 | CoordMode::Norm1
+        ) {
+            return Err(HookError::invalid_output(format!(
+                "model `{METHOD_ACT_STEP}` coordinate mode `{}` requires an active screenshot viewport; re-run with `--screenshot`",
+                coord_mode.as_str()
+            )));
+        }
+        let x = required_finite_f64(point_obj, "x", METHOD_ACT_STEP)?;
+        let y = required_finite_f64(point_obj, "y", METHOD_ACT_STEP)?;
+        if x < 0.0 || y < 0.0 {
+            return Err(HookError::invalid_output(format!(
+                "model `{METHOD_ACT_STEP}` coordinates ({x}, {y}) must be non-negative"
+            )));
+        }
+        Ok(LocatedPoint {
+            x,
+            y,
+            bbox: None,
+            som_id: None,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_drag_endpoint(
+    action_obj: &Map<String, Value>,
+    nested_key: &str,
+    x_key: &str,
+    y_key: &str,
+    viewport: Option<(u32, u32)>,
+    coord_mode: CoordMode,
+    som_marks: Option<&[MaskedSomMark]>,
+    secrets: &Secrets,
+) -> Result<LocatedPoint, HookError> {
+    if let Some(val) = action_obj.get(nested_key).filter(|v| !v.is_null()) {
+        match val {
+            Value::Object(obj) => {
+                return decode_visual_point_obj(
+                    obj,
+                    viewport,
+                    coord_mode,
+                    som_marks,
+                    "locate_drag",
+                    secrets,
+                );
+            }
+            Value::Array(arr) => {
+                if arr.len() != 2 {
+                    return Err(HookError::invalid_output(format!(
+                        "model `{METHOD_ACT_STEP}` `locate_drag` field `{nested_key}` array must have 2 numbers `[x, y]`"
+                    )));
+                }
+                let mut synthetic = Map::new();
+                synthetic.insert("x".to_string(), arr[0].clone());
+                synthetic.insert("y".to_string(), arr[1].clone());
+                return decode_visual_point_obj(
+                    &synthetic,
+                    viewport,
+                    coord_mode,
+                    som_marks,
+                    "locate_drag",
+                    secrets,
+                );
+            }
+            _ => {
+                return Err(HookError::invalid_output(format!(
+                    "model `{METHOD_ACT_STEP}` `locate_drag` field `{nested_key}` must be an object `{{\"x\":...,\"y\":...}}` or `[x, y]` array"
+                )));
+            }
+        }
+    }
+    if action_obj.contains_key(x_key) || action_obj.contains_key(y_key) {
+        let mut synthetic = Map::new();
+        if let Some(vx) = action_obj.get(x_key) {
+            synthetic.insert("x".to_string(), vx.clone());
+        }
+        if let Some(vy) = action_obj.get(y_key) {
+            synthetic.insert("y".to_string(), vy.clone());
+        }
+        return decode_visual_point_obj(
+            &synthetic,
+            viewport,
+            coord_mode,
+            som_marks,
+            "locate_drag",
+            secrets,
+        );
+    }
+    Err(HookError::invalid_output(format!(
+        "model `{METHOD_ACT_STEP}` `locate_drag` requires `{nested_key}` (`[x, y]` or `{{\"x\":...,\"y\":...}}`) or `{x_key}`/`{y_key}`"
+    )))
 }
 
 pub(crate) fn extract_confidence(
@@ -2593,7 +2953,12 @@ mod tests {
         .expect("raw pixels without viewport");
         assert_eq!(
             action,
-            Some(ActStepAction::LocateClick { x: 120.0, y: 45.0 })
+            Some(ActStepAction::LocateClick {
+                x: 120.0,
+                y: 45.0,
+                button: None,
+                modifiers: Vec::new(),
+            })
         );
     }
 
@@ -2717,6 +3082,15 @@ mod tests {
         assert!(hint0.zoom);
         assert_eq!(hint0.bbox, Some([100.0, 100.0, 120.0, 110.0]));
         assert_eq!(hint0.target_description.as_deref(), Some("search box ***"));
+        assert_eq!(
+            validated.actions[0],
+            ActStepAction::LocateClick {
+                x: 110.0,
+                y: 105.0,
+                button: None,
+                modifiers: Vec::new(),
+            }
+        );
         assert_eq!(
             validated.actions[1],
             ActStepAction::Step {
@@ -2855,5 +3229,180 @@ mod tests {
             json!({ "mask_inputs": false, "allow_unmasked": true })
         );
         assert_eq!(rich["roi_zoom"], true);
+    }
+
+    #[test]
+    fn validate_act_step_with_mode_supports_rich_visual_actions() {
+        let mut secrets = Secrets::new();
+        secrets.record("secret-layer");
+
+        // 1. locate_click with button + canonicalized deduplicated modifiers.
+        let click = json!({
+            "status": "continue",
+            "summary": "Right click layer with Ctrl+Shift",
+            "action": {
+                "kind": "locate_click",
+                "x": 500,
+                "y": 250,
+                "button": "Right",
+                "modifiers": ["control", "shift", "ctrl"]
+            }
+        });
+        let validated = validate_act_step_with_mode(
+            click.as_object().expect("obj"),
+            Some((1000, 800)),
+            CoordMode::Norm1000,
+            None,
+            &secrets,
+        )
+        .expect("valid rich locate_click");
+        assert_eq!(
+            validated.actions,
+            vec![ActStepAction::LocateClick {
+                x: 500.0,
+                y: 200.0,
+                button: Some("right".to_string()),
+                modifiers: vec!["ctrl".to_string(), "shift".to_string()],
+            }]
+        );
+
+        // 2. locate_drag with [x, y] arrays under Norm1000 + zoom + target hints.
+        let drag = json!({
+            "status": "continue",
+            "summary": "Drag crop selection on canvas",
+            "action": {
+                "kind": "locate_drag",
+                "from": [100, 200],
+                "to": { "bbox": [400, 500, 600, 700] },
+                "button": "left",
+                "steps": 15,
+                "duration_ms": 300,
+                "zoom": true,
+                "from_target": "top-left corner of secret-layer",
+                "to_target": "bottom-right corner of secret-layer"
+            }
+        });
+        let drag_val = validate_act_step_with_mode(
+            drag.as_object().expect("obj"),
+            Some((1000, 500)),
+            CoordMode::Norm1000,
+            None,
+            &secrets,
+        )
+        .expect("valid locate_drag");
+        assert_eq!(
+            drag_val.actions,
+            vec![ActStepAction::LocateDrag {
+                from_x: 100.0,
+                from_y: 100.0,
+                to_x: 500.0,
+                to_y: 300.0,
+                button: Some("left".to_string()),
+                steps: Some(15),
+                duration_ms: Some(300),
+            }]
+        );
+        let drag_hint = drag_val.visual_hints[0].as_ref().expect("drag hint");
+        assert!(drag_hint.zoom);
+        assert_eq!(
+            drag_hint.target_description.as_deref(),
+            Some("top-left corner of ***")
+        );
+        assert_eq!(
+            drag_hint.to_target_description.as_deref(),
+            Some("bottom-right corner of ***")
+        );
+        assert_eq!(drag_hint.to_bbox, Some([400.0, 250.0, 600.0, 350.0]));
+
+        // 3. locate_drag with flat from_x/from_y/to_x/to_y.
+        let drag_flat = json!({
+            "status": "continue",
+            "summary": "Drag slider",
+            "action": {
+                "kind": "locate_drag",
+                "from_x": 50,
+                "from_y": 60,
+                "to_x": 150,
+                "to_y": 60
+            }
+        });
+        let drag_flat_val = validate_act_step_with_mode(
+            drag_flat.as_object().expect("obj"),
+            Some((1000, 500)),
+            CoordMode::Pixels,
+            None,
+            &secrets,
+        )
+        .expect("valid flat locate_drag");
+        assert_eq!(
+            drag_flat_val.actions,
+            vec![ActStepAction::LocateDrag {
+                from_x: 50.0,
+                from_y: 60.0,
+                to_x: 150.0,
+                to_y: 60.0,
+                button: None,
+                steps: None,
+                duration_ms: None,
+            }]
+        );
+
+        // 4. locate_hover and locate_scroll (and zero-delta rejection).
+        let hover = json!({
+            "status": "continue",
+            "summary": "Hover menu",
+            "action": { "kind": "locate_hover", "x": 250, "y": 500 }
+        });
+        let hover_val = validate_act_step_with_mode(
+            hover.as_object().expect("obj"),
+            Some((800, 600)),
+            CoordMode::Norm1000,
+            None,
+            &secrets,
+        )
+        .expect("valid locate_hover");
+        assert_eq!(
+            hover_val.actions,
+            vec![ActStepAction::LocateHover { x: 200.0, y: 300.0 }]
+        );
+
+        let scroll = json!({
+            "status": "continue",
+            "summary": "Scroll sidebar down",
+            "action": { "kind": "locate_scroll", "x": 100, "y": 500, "delta_y": 360 }
+        });
+        let scroll_val = validate_act_step_with_mode(
+            scroll.as_object().expect("obj"),
+            Some((1000, 800)),
+            CoordMode::Norm1000,
+            None,
+            &secrets,
+        )
+        .expect("valid locate_scroll");
+        assert_eq!(
+            scroll_val.actions,
+            vec![ActStepAction::LocateScroll {
+                x: 100.0,
+                y: 400.0,
+                delta_x: 0.0,
+                delta_y: 360.0,
+            }]
+        );
+
+        let zero_scroll = json!({
+            "status": "continue",
+            "summary": "Zero scroll",
+            "action": { "kind": "locate_scroll", "x": 100, "y": 100 }
+        });
+        assert!(matches!(
+            validate_act_step_with_mode(
+                zero_scroll.as_object().expect("obj"),
+                Some((1000, 800)),
+                CoordMode::Pixels,
+                None,
+                &secrets,
+            ),
+            Err(HookError::InvalidOutput { .. })
+        ));
     }
 }

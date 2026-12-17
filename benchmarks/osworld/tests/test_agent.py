@@ -377,11 +377,67 @@ class TestDoAnythingHybridAgent(unittest.TestCase):
         ]
         self.assertFalse(has_post_mutation_verification(only_mutating))
 
+        mutating_write = [
+            {
+                "action": "shell.exec",
+                "raw_args": {"command": "python3 -c \"from pathlib import Path; Path('/tmp/b').write_text('ok')\""},
+                "status": "passed",
+            },
+        ]
+        self.assertFalse(has_post_mutation_verification(mutating_write))
+
         verified = [
             {"action": "shell.exec", "raw_args": {"command": "mv /tmp/a /tmp/b"}, "status": "passed"},
-            {"action": "shell.exec", "raw_args": {"command": "ls -la /tmp/b"}, "status": "passed"},
+            {"action": "shell.exec", "raw_args": {"command": "ls -la /tmp/b 2>/dev/null"}, "status": "passed"},
         ]
         self.assertTrue(has_post_mutation_verification(verified))
+
+    def test_multi_app_goal_includes_three_playbooks_and_multi_surface_guidance(self) -> None:
+        captured_goals: list[str] = []
+
+        def handler(msg: dict[str, Any]) -> dict[str, Any]:
+            req_id = msg["id"]
+            if msg["method"] == "initialize":
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2025-06-18"}}
+            if msg["method"] == "tools/call":
+                name = msg["params"]["name"]
+                args = msg["params"]["arguments"]
+                if name == "session_start":
+                    return _mcp_ok(req_id, {"session_id": "sess_multi3"})
+                if name == "step":
+                    return _mcp_ok(req_id, {"status": "passed"})
+                if name == "act":
+                    captured_goals.append(args["goal"])
+                    return _mcp_ok(
+                        req_id,
+                        {
+                            "status": "done",
+                            "steps_taken": 1,
+                            "executed_steps": [
+                                {"action": "shell.exec", "raw_args": {"command": "ls /tmp/q4.zip"}, "status": "passed"}
+                            ],
+                        },
+                    )
+                if name == "session_stop":
+                    return _mcp_ok(req_id, {"stopped": True})
+            raise AssertionError(f"unexpected message: {msg}")
+
+        agent = DoAnythingHybridAgent(
+            HybridAgentConfig(verify_before_done=False),
+            client=DaMcpClient(InMemoryMcpTransport(handler)),
+        )
+        agent.reset({"id": "multi_01", "domain": "multi_apps"})
+        agent.predict(
+            "Open https://example.org in Chrome, write totals to /tmp/q4.xlsx, and zip to /tmp/q4.zip.",
+            {},
+        )
+        self.assertEqual(len(captured_goals), 1)
+        goal = captured_goals[0]
+        self.assertIn("Multi-app workflow:", goal)
+        self.assertIn("active_surface", goal)
+        self.assertIn("Google Chrome", goal)
+        self.assertIn("LibreOffice Calc", goal)
+        self.assertIn("Ubuntu Files", goal)
 
     def test_owned_subprocess_client_recycles_after_timeout_without_cascading_id_mismatch(self) -> None:
         fake_mcp_script = (
