@@ -2213,3 +2213,71 @@ fn desktop_som_and_skydive_shell_streak_fast_path_work_end_to_end() {
         "turn 4 must refresh screenshot after GUI launcher"
     );
 }
+
+#[test]
+fn cyclic_chunk_loop_watchdog_warns_after_three_repetitions() {
+    let dir = TempDir::new("cyclic-chunk-loop");
+    let sessions_dir = dir.path().join("sessions");
+    let (registry, _harness) = build_hybrid_test_registry(dir.path(), vec![1, 2, 3], 1000, 500);
+    let repeated_chunk = json!({
+        "status": "continue",
+        "summary": "Fill form and submit",
+        "actions": [
+            { "kind": "step", "use": "desktop.type", "with": { "name": "Username", "text": "analyst" } },
+            { "kind": "step", "use": "desktop.type", "with": { "name": "Password", "text": "demo" } },
+            { "kind": "step", "use": "desktop.click", "with": { "name": "Sign In" } }
+        ],
+        "model": "mock-cycle"
+    });
+    let hook = MockQueueHook::new(
+        dir.path(),
+        "cyclic-chunk",
+        &[
+            repeated_chunk.clone(),
+            repeated_chunk.clone(),
+            repeated_chunk,
+            json!({
+                "status": "done",
+                "summary": "Broke out of 3-step cycle after warning",
+                "reason": "Loop watchdog surfaced cyclic warning",
+                "model": "mock-cycle"
+            }),
+        ],
+    );
+    let id = start_session_with_hook(&sessions_dir, &registry, &hook.spec);
+    let attach = session::handle(
+        SessionRequest::Step {
+            sessions_dir: sessions_dir.clone(),
+            id: id.clone(),
+            base_directory: dir.path().to_path_buf(),
+            step: StepInput::Text(r#"{"use":"desktop.attach","with":{"screen":true}}"#.to_string()),
+        },
+        &registry,
+    );
+    assert_eq!(attach.exit_code, ExitCode::Success);
+
+    let mut req = base_act_request(&sessions_dir, &id, dir.path(), "Sign in to portal");
+    req.max_steps = 8;
+    let resp = session::handle(
+        req.with_options(ActOptions {
+            hybrid: true,
+            ..ActOptions::default()
+        }),
+        &registry,
+    );
+    assert_eq!(resp.exit_code, ExitCode::Success, "{}", resp.payload);
+    assert_eq!(resp.payload["loop_warnings"], 1);
+
+    let reqs = hook.requests();
+    assert_eq!(reqs.len(), 4);
+    let hist = reqs[3]["params"]["history"].as_array().expect("history");
+    let last_entry = hist.last().expect("third chunk entry");
+    assert_eq!(last_entry["loop_detected"], true);
+    let note = last_entry["note"].as_str().unwrap_or("");
+    assert!(
+        note.contains("Cyclic loop detected")
+            && note.contains("3-step")
+            && note.contains("desktop.type -> desktop.type -> desktop.click"),
+        "expected 3-step cycle note, got: {note}"
+    );
+}

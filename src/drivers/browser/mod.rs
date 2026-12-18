@@ -9103,7 +9103,7 @@ impl Session for BrowserSession {
         let deadline = Deadline::after(SCREENSHOT_TIMEOUT);
         let mut dialog = DialogContext::fail_fast();
         let connection = self.connection_mut().map_err(step_error_text)?;
-        let (snap, new_refs) = snapshot::capture_snapshot(
+        let (mut snap, new_refs) = snapshot::capture_snapshot(
             connection,
             &scope,
             &existing_refs,
@@ -9114,6 +9114,37 @@ impl Session for BrowserSession {
             &mut dialog,
         )?;
         self.refs = new_refs;
+        let snap_url = snap
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let snap_title = snap
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if let Some(connection) = self.connection.as_mut() {
+            let _ = connection.poll_messages();
+            self.tabs.absorb(connection);
+            let _ = self
+                .tabs
+                .refresh(connection, deadline.capped(TAB_QUERY_TIMEOUT));
+        }
+        let current_target = self.tabs.current().to_string();
+        self.tabs
+            .set_current(&current_target, &snap_url, &snap_title);
+        let allowed_origins = &self.allowed_origins;
+        let (tab_count, tabs_summary) = self.tabs.snapshot_tabs(|url| {
+            allowed_origins.is_empty()
+                || check_origin_against_allowlist(url, allowed_origins).is_ok()
+        });
+        if let Some(obj) = snap.as_object_mut() {
+            obj.insert("tab_count".to_string(), json!(tab_count));
+            if !tabs_summary.is_empty() {
+                obj.insert("tabs".to_string(), Value::Array(tabs_summary));
+            }
+        }
         Ok(Some(snap))
     }
 

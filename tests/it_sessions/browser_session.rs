@@ -8093,3 +8093,110 @@ steps:
     );
     assert_eq!(stopped.payload["ok"], true, "{}", stopped.payload);
 }
+
+#[test]
+fn snapshot_exposes_multi_tab_summary_after_target_blank_click_and_switch_tab() {
+    use do_anything::core::registry::Registry;
+    use do_anything::drivers;
+    use do_anything::session::{self, SessionRequest, StepInput};
+
+    let Some(_guard) = chrome_guard() else {
+        return;
+    };
+    let dir = TempDir::new("browser-session-multi-tab-snapshot");
+    let queue_html = "<!doctype html><html><head><title>Approval Queue</title></head><body>\
+        <a id=\"open-ticket\" href=\"/ticket/409\" target=\"_blank\">Open Ticket</a>\
+        </body></html>";
+    let ticket_html = "<!doctype html><html><head><title>Ticket 409</title></head><body>\
+        <p id=\"code\">APR-7319-OK</p></body></html>";
+    let page_server = PageServer::start(BTreeMap::from([
+        ("/queue".to_string(), queue_html.to_string()),
+        ("/ticket/409".to_string(), ticket_html.to_string()),
+    ]));
+
+    let mut registry = Registry::new();
+    drivers::register(&mut registry).expect("register all drivers");
+    let sessions_dir = dir.path().join("sessions");
+    let started = session::handle(
+        SessionRequest::Start {
+            sessions_dir: sessions_dir.clone(),
+            idle_timeout_ms: 60_000,
+            observe: Vec::new(),
+            model_hook: None,
+            model: None,
+            plugins: Vec::new(),
+            preview_frames: false,
+        },
+        &registry,
+    );
+    assert_eq!(started.payload["ok"], true, "{}", started.payload);
+    let sid = started.payload["session_id"].as_str().unwrap().to_string();
+
+    let step = |action: &str, args: Value| {
+        session::handle(
+            SessionRequest::Step {
+                sessions_dir: sessions_dir.clone(),
+                id: sid.clone(),
+                base_directory: dir.path().to_path_buf(),
+                step: StepInput::Text(json!({ "use": action, "with": args }).to_string()),
+            },
+            &registry,
+        )
+    };
+
+    // 1. Single-tab snapshot reports `tab_count: 1` and keeps `tabs` omitted.
+    let open = step("browser.open", json!({ "url": page_server.url("/queue") }));
+    assert_eq!(open.payload["ok"], true, "{}", open.payload);
+    assert_eq!(open.payload["snapshot"]["tab_count"], json!(1));
+    assert!(
+        open.payload["snapshot"].get("tabs").is_none(),
+        "single-tab snapshot must omit `tabs`: {}",
+        open.payload["snapshot"]
+    );
+
+    // 2. Clicking `<a target="_blank">` opens tab 1; switching to it and back
+    //    must expose both tabs with exact creation-order indices and active flags.
+    let click = step("browser.click", json!({ "css": "#open-ticket" }));
+    assert_eq!(click.payload["ok"], true, "{}", click.payload);
+
+    let to_ticket = step("browser.switch_tab", json!({ "index": 1 }));
+    assert_eq!(to_ticket.payload["ok"], true, "{}", to_ticket.payload);
+    let ticket_snap = &to_ticket.payload["snapshot"];
+    assert_eq!(ticket_snap["tab_count"], json!(2), "{ticket_snap}");
+    let ticket_tabs = ticket_snap["tabs"].as_array().expect("tabs array on tab 1");
+    assert_eq!(ticket_tabs.len(), 2, "{ticket_snap}");
+    assert_eq!(ticket_tabs[0]["index"], json!(0));
+    assert_eq!(ticket_tabs[0]["active"], json!(false));
+    assert_eq!(ticket_tabs[0]["title"], json!("Approval Queue"));
+    assert_eq!(ticket_tabs[1]["index"], json!(1));
+    assert_eq!(ticket_tabs[1]["active"], json!(true));
+    assert_eq!(ticket_tabs[1]["title"], json!("Ticket 409"));
+    assert!(
+        ticket_tabs[1]["url"]
+            .as_str()
+            .unwrap_or("")
+            .contains("/ticket/409")
+    );
+
+    let back_to_queue = step("browser.switch_tab", json!({ "index": 0 }));
+    assert_eq!(
+        back_to_queue.payload["ok"], true,
+        "{}",
+        back_to_queue.payload
+    );
+    let queue_snap = &back_to_queue.payload["snapshot"];
+    assert_eq!(queue_snap["tab_count"], json!(2), "{queue_snap}");
+    let queue_tabs = queue_snap["tabs"].as_array().expect("tabs array on tab 0");
+    assert_eq!(queue_tabs[0]["active"], json!(true));
+    assert_eq!(queue_tabs[1]["active"], json!(false));
+    assert_eq!(queue_tabs[1]["title"], json!("Ticket 409"));
+
+    let stopped = session::handle(
+        SessionRequest::Stop {
+            sessions_dir,
+            id: sid,
+        },
+        &registry,
+    );
+    assert_eq!(stopped.payload["ok"], true, "{}", stopped.payload);
+}
