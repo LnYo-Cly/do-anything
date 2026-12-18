@@ -5192,6 +5192,7 @@ fn summarize_background_surface(kind: &str, snap: &Value) -> Value {
     for key in [
         "url",
         "title",
+        "tab_count",
         "window_title",
         "hwnd",
         "pid",
@@ -5334,8 +5335,9 @@ fn action_signature_hash(raw_args: &Value) -> u64 {
     hash
 }
 
-/// Detects repeated identical action runs or 2-step `A <-> B` oscillations
-/// independent of pixel hashes (which shift on blinking cursors / top-bar clocks).
+/// Detects repeated identical action runs (period 1) or cyclic action sequences
+/// of period `2..=5` repeated 3 full cycles in a row, independent of pixel
+/// hashes (which shift on blinking cursors / top-bar clocks).
 fn detect_act_loop_warning(recent_sigs: &[(String, u64)]) -> Option<String> {
     let n = recent_sigs.len();
     if n < 3 {
@@ -5364,12 +5366,30 @@ fn detect_act_loop_warning(recent_sigs: &[(String, u64)]) -> Option<String> {
             last.0
         ));
     }
-    if n >= 6 {
-        let w = &recent_sigs[n - 6..n];
-        if w[0] != w[1] && w[0] == w[2] && w[2] == w[4] && w[1] == w[3] && w[3] == w[5] {
+    for period in 2..=5 {
+        let window_len = period * 3;
+        if n < window_len {
+            continue;
+        }
+        let w = &recent_sigs[n - window_len..n];
+        let cycle = &w[..period];
+        if cycle.iter().all(|item| item == &cycle[0]) {
+            continue;
+        }
+        if cycle == &w[period..period * 2] && cycle == &w[period * 2..window_len] {
+            if period == 2 {
+                return Some(format!(
+                    "Oscillation loop detected: alternating between `{}` and `{}` for 3 cycles without net progress. Break the cycle by inspecting current state (`shell.exec` / `desktop.list_windows`) or changing strategy.",
+                    cycle[0].0, cycle[1].0
+                ));
+            }
+            let seq = cycle
+                .iter()
+                .map(|(action, _)| action.as_str())
+                .collect::<Vec<_>>()
+                .join(" -> ");
             return Some(format!(
-                "Oscillation loop detected: alternating between `{}` and `{}` for 3 cycles without net progress. Break the cycle by inspecting current state (`shell.exec` / `desktop.list_windows`) or changing strategy.",
-                w[0].0, w[1].0
+                "Cyclic loop detected: repeated {period}-step sequence (`{seq}`) 3 times in a row without net progress. Break the cycle by inspecting current state (`snapshot.tabs`, `browser.read`, `shell.exec`, or `desktop.list_windows`) or changing strategy."
             ));
         }
     }
@@ -5978,7 +5998,9 @@ fn handle_act_with_options(
                     } else {
                         "Page state did not change after this action; verify you targeted an interactive control before repeating."
                     };
-                    last_obj.insert("note".to_string(), Value::String(note.to_string()));
+                    last_obj
+                        .entry("note".to_string())
+                        .or_insert_with(|| Value::String(note.to_string()));
                 }
             }
         }
@@ -9759,6 +9781,42 @@ mod tests {
         ];
         let osc_msg = detect_act_loop_warning(&osc).expect("oscillation warn");
         assert!(osc_msg.contains("Oscillation"));
+
+        // 3-step form-fill-submit chunk repeated 2 times is tolerated; 3rd repetition triggers warning.
+        let three_step = [
+            ("browser.type".to_string(), 10),
+            ("browser.type".to_string(), 20),
+            ("browser.click".to_string(), 30),
+        ];
+        let mut two_cycles = Vec::new();
+        two_cycles.extend(three_step.iter().cloned());
+        two_cycles.extend(three_step.iter().cloned());
+        assert!(detect_act_loop_warning(&two_cycles).is_none());
+
+        let mut three_cycles = two_cycles;
+        three_cycles.extend(three_step.iter().cloned());
+        let cycle_msg = detect_act_loop_warning(&three_cycles).expect("3-step cycle warn");
+        assert!(
+            cycle_msg.contains("Cyclic loop detected")
+                && cycle_msg.contains("3-step")
+                && cycle_msg.contains("browser.type -> browser.type -> browser.click"),
+            "unexpected cycle warning: {cycle_msg}"
+        );
+
+        // 5-step sequence repeated 3 times (15 entries) is also detected.
+        let five_step = [
+            ("browser.click".to_string(), 1),
+            ("browser.type".to_string(), 2),
+            ("browser.click".to_string(), 3),
+            ("browser.read".to_string(), 4),
+            ("shell.exec".to_string(), 5),
+        ];
+        let mut five_cycles = Vec::new();
+        for _ in 0..3 {
+            five_cycles.extend(five_step.iter().cloned());
+        }
+        let five_msg = detect_act_loop_warning(&five_cycles).expect("5-step cycle warn");
+        assert!(five_msg.contains("5-step"), "{five_msg}");
     }
 
     #[test]

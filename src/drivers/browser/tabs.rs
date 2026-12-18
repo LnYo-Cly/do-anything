@@ -28,6 +28,12 @@ const MAX_LISTED: usize = 5;
 /// Longest URL or title one candidate line shows.
 const MAX_LABEL_CHARS: usize = 80;
 
+/// Most live tabs reported inline in a browser snapshot when multiple tabs are open.
+const MAX_SNAPSHOT_TABS: usize = 12;
+
+/// Longest URL string included for a tab entry in a browser snapshot.
+const MAX_SNAPSHOT_URL_CHARS: usize = 160;
+
 /// One page target this case owns.
 pub(super) struct Tab {
     /// The CDP target id.
@@ -196,6 +202,77 @@ impl Tabs {
         self.tabs
             .get(index)
             .map(|tab| (tab.url.clone(), tab.title.clone()))
+    }
+
+    /// Returns `(live_tab_count, tabs_summary)` for embedding into a browser
+    /// snapshot.
+    ///
+    /// When only one live tab exists, `tabs_summary` is empty so single-tab
+    /// snapshots remain compact. When two or more live tabs exist, returns up
+    /// to [`MAX_SNAPSHOT_TABS`] entries (preserving creation-order `index`
+    /// values accepted by `browser.switch_tab`, always retaining the active
+    /// tab and the newest tabs). Any tab whose URL fails `is_url_allowed` has
+    /// its URL and title redacted so disallowed origins never leak via
+    /// background tab metadata.
+    pub(super) fn snapshot_tabs(
+        &self,
+        mut is_url_allowed: impl FnMut(&str) -> bool,
+    ) -> (usize, Vec<Value>) {
+        let live: Vec<(usize, &Tab)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.alive)
+            .collect();
+        let live_count = live.len();
+        if live_count <= 1 {
+            return (live_count, Vec::new());
+        }
+
+        let selected: Vec<(usize, &Tab)> = if live_count <= MAX_SNAPSHOT_TABS {
+            live
+        } else {
+            let mut chosen: Vec<(usize, &Tab)> = Vec::with_capacity(MAX_SNAPSHOT_TABS);
+            if let Some(active_entry) = live.iter().find(|(_, tab)| tab.target_id == self.current) {
+                chosen.push(*active_entry);
+            }
+            for entry in live.iter().rev() {
+                if chosen.len() >= MAX_SNAPSHOT_TABS {
+                    break;
+                }
+                if !chosen.iter().any(|(idx, _)| *idx == entry.0) {
+                    chosen.push(*entry);
+                }
+            }
+            chosen.sort_by_key(|(idx, _)| *idx);
+            chosen
+        };
+
+        let entries = selected
+            .into_iter()
+            .map(|(index, tab)| {
+                let active = tab.target_id == self.current;
+                let allowed =
+                    tab.url.is_empty() || tab.url == "about:blank" || is_url_allowed(&tab.url);
+                if allowed {
+                    json!({
+                        "index": index,
+                        "url": truncate_chars(&tab.url, MAX_SNAPSHOT_URL_CHARS),
+                        "title": truncate_chars(&tab.title, MAX_LABEL_CHARS),
+                        "active": active,
+                    })
+                } else {
+                    json!({
+                        "index": index,
+                        "url": "[disallowed origin]",
+                        "title": "",
+                        "active": active,
+                        "disallowed": true,
+                    })
+                }
+            })
+            .collect();
+        (live_count, entries)
     }
 
     /// Records that the session drives `target_id` now.
@@ -756,5 +833,56 @@ mod tests {
         let tabs = Tabs::restored("second", &["first".to_string(), "second".to_string()]);
         assert_eq!(tabs.ids(), vec!["first".to_string(), "second".to_string()]);
         assert_eq!(tabs.current(), "second");
+    }
+
+    #[test]
+    fn snapshot_tabs_omits_single_tab_lists_multi_tab_and_redacts_disallowed_origins() {
+        let single = Tabs::attached("initial");
+        let (count, entries) = single.snapshot_tabs(|_| true);
+        assert_eq!(count, 1);
+        assert!(entries.is_empty());
+
+        let mut tabs = two_tabs();
+        tabs.adopt(&json!({
+            "targetId": "secret-popup",
+            "type": "page",
+            "url": "https://evil.example/private?token=xyz",
+            "title": "Top Secret Title",
+            "openerId": "initial",
+        }));
+        tabs.destroyed("opened");
+        let (count, entries) = tabs.snapshot_tabs(|url| url.starts_with("http://127.0.0.1"));
+        assert_eq!(count, 2);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["index"], 0);
+        assert_eq!(entries[0]["active"], true);
+        assert_eq!(entries[0]["title"], "Parent");
+        // Destroyed tab 1 is skipped while surviving tab 2 keeps its creation-order index.
+        assert_eq!(entries[1]["index"], 2);
+        assert_eq!(entries[1]["active"], false);
+        assert_eq!(entries[1]["url"], "[disallowed origin]");
+        assert_eq!(entries[1]["title"], "");
+        assert_eq!(entries[1]["disallowed"], true);
+    }
+
+    #[test]
+    fn snapshot_tabs_bounds_large_tab_sets_while_retaining_active_and_newest() {
+        let mut tabs = Tabs::attached("t0");
+        tabs.set_current("t0", "http://127.0.0.1/0", "Tab 0");
+        for i in 1..=16 {
+            tabs.adopt(&json!({
+                "targetId": format!("t{i}"),
+                "type": "page",
+                "url": format!("http://127.0.0.1/{i}"),
+                "title": format!("Tab {i}"),
+                "openerId": "t0",
+            }));
+        }
+        let (count, entries) = tabs.snapshot_tabs(|_| true);
+        assert_eq!(count, 17);
+        assert_eq!(entries.len(), MAX_SNAPSHOT_TABS);
+        assert_eq!(entries[0]["index"], 0);
+        assert_eq!(entries[0]["active"], true);
+        assert_eq!(entries.last().unwrap()["index"], 16);
     }
 }
