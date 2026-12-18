@@ -43,7 +43,9 @@ use crate::core::registry::{
     Registry, SessionDefinition, StepDefinition, StepError, allow_retry, disallow_retry,
     no_lint_warnings,
 };
-use crate::core::session::{Evidence, MaskedViewportCapture, Session, Sessions, SynthesizedTarget};
+use crate::core::session::{
+    Evidence, MaskedSomCapture, MaskedViewportCapture, Session, Sessions, SynthesizedTarget,
+};
 
 /// Registered session kind for native desktop automation.
 pub const SESSION_KIND: &str = "desktop";
@@ -1214,6 +1216,38 @@ impl Session for DesktopSession {
                 .to_string()
         })?;
         inner.viewport_capture(mask_inputs)
+    }
+
+    fn masked_som_capture(&mut self) -> Result<Option<MaskedSomCapture>, String> {
+        let Some(capture) = self.masked_viewport_capture()? else {
+            return Ok(None);
+        };
+        let snapshot = self.snapshot(None, None, None).ok().flatten();
+        let marks = snapshot
+            .as_ref()
+            .map(|snap| {
+                vision::extract_desktop_som_marks(
+                    snap,
+                    capture.width,
+                    capture.height,
+                    vision::MAX_SOM_MARKS,
+                )
+            })
+            .unwrap_or_default();
+        if marks.is_empty() {
+            return Ok(Some(MaskedSomCapture { capture, marks }));
+        }
+        let mut rgba = vision::decode_png(&capture.png)?;
+        vision::render_som_overlays(&mut rgba, capture.width, capture.height, &marks);
+        let annotated_png = vision::encode_png_fast(&rgba)?;
+        Ok(Some(MaskedSomCapture {
+            capture: MaskedViewportCapture {
+                png: annotated_png,
+                width: capture.width,
+                height: capture.height,
+            },
+            marks,
+        }))
     }
 
     fn synthesize_ref(&mut self, ref_id: &str) -> Result<Option<SynthesizedTarget>, String> {
@@ -4728,6 +4762,7 @@ pub(super) mod shared {
             let mut encoder = png::Encoder::new(writer, width, height);
             encoder.set_color(png::ColorType::Rgba);
             encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::Fast);
             let mut png_writer = encoder
                 .write_header()
                 .map_err(|err| StepError::Execution(format!("PNG header error: {err}")))?;

@@ -865,6 +865,35 @@ pub(crate) fn call_act_step_with_extras(
         extras,
     );
 
+    #[cfg(any(feature = "browser", feature = "android", feature = "desktop"))]
+    let overview_capture_owned = params.masked_capture.and_then(|cap| {
+        let overview_max_edge = if extras.roi_zoom
+            && matches!(
+                effective_mode,
+                CoordMode::Norm1000 | CoordMode::Bbox1000 | CoordMode::Norm1
+            ) {
+            Some(1280)
+        } else {
+            None
+        };
+        crate::drivers::vision::prepare_vlm_overview_png(
+            &cap.png,
+            cap.width,
+            cap.height,
+            overview_max_edge,
+        )
+        .ok()
+        .flatten()
+        .map(|(scaled_png, _, _)| MaskedViewportCapture {
+            png: scaled_png,
+            width: cap.width,
+            height: cap.height,
+        })
+    });
+    #[cfg(not(any(feature = "browser", feature = "android", feature = "desktop")))]
+    let overview_capture_owned: Option<MaskedViewportCapture> = None;
+    let outgoing_image = overview_capture_owned.as_ref().or(params.masked_capture);
+
     let (obj, audit) = exec_structured_op(
         spec,
         timeout_ms,
@@ -873,7 +902,7 @@ pub(crate) fn call_act_step_with_extras(
             response_format: StructuredFormat::JsonMode,
             system_prompt: &system_prompt,
             user_text: payload.to_string(),
-            image: params.masked_capture,
+            image: outgoing_image,
         },
         secrets,
     )?;

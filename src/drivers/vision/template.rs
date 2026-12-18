@@ -157,8 +157,36 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbaImage, String> {
     })
 }
 
-/// Encodes an [`RgbaImage`] to PNG bytes.
+/// Reads `(width, height)` directly from a PNG's 24-byte `IHDR` header without
+/// decompressing any pixel data.
+pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || &bytes[0..8] != PNG_SIG || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
+
+/// Encodes an [`RgbaImage`] to PNG bytes using default balanced compression.
 pub fn encode_png(image: &RgbaImage) -> Result<Vec<u8>, String> {
+    encode_png_with_compression(image, png::Compression::Balanced)
+}
+
+/// Encodes an [`RgbaImage`] to PNG bytes using fast zlib compression suitable
+/// for real-time interactive frames and Set-of-Mark overlays.
+pub fn encode_png_fast(image: &RgbaImage) -> Result<Vec<u8>, String> {
+    encode_png_with_compression(image, png::Compression::Fast)
+}
+
+fn encode_png_with_compression(
+    image: &RgbaImage,
+    compression: png::Compression,
+) -> Result<Vec<u8>, String> {
     let expected = (image.width as usize)
         .checked_mul(image.height as usize)
         .and_then(|n| n.checked_mul(4))
@@ -172,6 +200,7 @@ pub fn encode_png(image: &RgbaImage) -> Result<Vec<u8>, String> {
         let mut encoder = png::Encoder::new(writer, image.width, image.height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(compression);
         let mut png_writer = encoder
             .write_header()
             .map_err(|err| format!("failed to write PNG header: {err}"))?;
@@ -180,6 +209,131 @@ pub fn encode_png(image: &RgbaImage) -> Result<Vec<u8>, String> {
             .map_err(|err| format!("failed to encode PNG pixels: {err}"))?;
     }
     Ok(out)
+}
+
+/// Resizes an [`RgbaImage`] to `(dst_width, dst_height)` using pure-Rust
+/// bilinear interpolation.
+pub fn resize_rgba_bilinear(
+    image: &RgbaImage,
+    dst_width: u32,
+    dst_height: u32,
+) -> Result<RgbaImage, String> {
+    if image.width == 0 || image.height == 0 || dst_width == 0 || dst_height == 0 {
+        return Err("cannot resize zero-sized RGBA image".to_string());
+    }
+    let src_expected = (image.width as usize)
+        .checked_mul(image.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "source RGBA image dimensions overflowed".to_string())?;
+    if image.rgba.len() < src_expected {
+        return Err("truncated source RGBA buffer".to_string());
+    }
+    if image.width == dst_width && image.height == dst_height {
+        return Ok(image.clone());
+    }
+    let dst_pixels = u64::from(dst_width).saturating_mul(u64::from(dst_height));
+    if dst_pixels > MAX_IMAGE_PIXELS {
+        return Err(format!(
+            "resized RGBA image ({dst_width}x{dst_height}) exceeds pixel safety limit"
+        ));
+    }
+    let mut out = vec![0u8; (dst_pixels as usize) * 4];
+    let scale_x = f64::from(image.width) / f64::from(dst_width);
+    let scale_y = f64::from(image.height) / f64::from(dst_height);
+    let max_sx = image.width.saturating_sub(1);
+    let max_sy = image.height.saturating_sub(1);
+    let src_w = image.width as usize;
+    let dst_w = dst_width as usize;
+
+    for dy in 0..dst_height {
+        let sy_f = ((f64::from(dy) + 0.5) * scale_y - 0.5).clamp(0.0, f64::from(max_sy));
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let y0 = sy_f.floor() as u32;
+        let y1 = (y0 + 1).min(max_sy);
+        let wy = sy_f - f64::from(y0);
+        let wy0 = 1.0 - wy;
+        let row0 = (y0 as usize) * src_w * 4;
+        let row1 = (y1 as usize) * src_w * 4;
+        let dst_row = (dy as usize) * dst_w * 4;
+
+        for dx in 0..dst_width {
+            let sx_f = ((f64::from(dx) + 0.5) * scale_x - 0.5).clamp(0.0, f64::from(max_sx));
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let x0 = sx_f.floor() as u32;
+            let x1 = (x0 + 1).min(max_sx);
+            let wx = sx_f - f64::from(x0);
+            let wx0 = 1.0 - wx;
+
+            let i00 = row0 + (x0 as usize) * 4;
+            let i10 = row0 + (x1 as usize) * 4;
+            let i01 = row1 + (x0 as usize) * 4;
+            let i11 = row1 + (x1 as usize) * 4;
+            let out_i = dst_row + (dx as usize) * 4;
+
+            for c in 0..4 {
+                let top =
+                    f64::from(image.rgba[i00 + c]) * wx0 + f64::from(image.rgba[i10 + c]) * wx;
+                let bot =
+                    f64::from(image.rgba[i01 + c]) * wx0 + f64::from(image.rgba[i11 + c]) * wx;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let px = (top * wy0 + bot * wy).round().clamp(0.0, 255.0) as u8;
+                out[out_i + c] = px;
+            }
+        }
+    }
+
+    Ok(RgbaImage {
+        width: dst_width,
+        height: dst_height,
+        rgba: out,
+    })
+}
+
+/// Downscales an oversized or HiDPI screenshot PNG into a compact Stage-1 VLM
+/// overview frame while leaving the full-resolution source PNG intact for
+/// Stage-2 `--roi-zoom` crops.
+///
+/// Inspects only the 24-byte PNG `IHDR` header first and returns `Ok(None)`
+/// immediately (zero pixel decode) whenever the frame is already within target
+/// bounds. When `max_long_edge` is `Some(cap)`, scales proportionally so
+/// `max(w, h) <= cap`; otherwise caps HiDPI rasters to `(logical_width, logical_height)`.
+pub fn prepare_vlm_overview_png(
+    png_bytes: &[u8],
+    logical_width: u32,
+    logical_height: u32,
+    max_long_edge: Option<u32>,
+) -> Result<Option<(Vec<u8>, u32, u32)>, String> {
+    let Some((raster_w, raster_h)) = png_dimensions(png_bytes) else {
+        return Ok(None);
+    };
+    let (target_w, target_h) = match max_long_edge {
+        Some(cap) if cap > 0 => {
+            let base_w = raster_w.min(logical_width.max(1));
+            let base_h = raster_h.min(logical_height.max(1));
+            let long_edge = base_w.max(base_h);
+            if long_edge > cap {
+                let ratio = f64::from(cap) / f64::from(long_edge);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let tw = (f64::from(base_w) * ratio).round().max(1.0) as u32;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let th = (f64::from(base_h) * ratio).round().max(1.0) as u32;
+                (tw, th)
+            } else {
+                (base_w, base_h)
+            }
+        }
+        _ => (
+            raster_w.min(logical_width.max(1)),
+            raster_h.min(logical_height.max(1)),
+        ),
+    };
+    if raster_w <= target_w && raster_h <= target_h {
+        return Ok(None);
+    }
+    let decoded = decode_png(png_bytes)?;
+    let resized = resize_rgba_bilinear(&decoded, target_w, target_h)?;
+    let encoded = encode_png_fast(&resized)?;
+    Ok(Some((encoded, target_w, target_h)))
 }
 
 /// Crops `image` to `region`, returning the cropped image and its `(origin_x, origin_y)`.
@@ -1098,5 +1252,44 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("outside"));
+    }
+
+    #[test]
+    fn png_dimensions_and_overview_downscaler_handle_hidpi_and_stage1_caps() {
+        // 1. Small 1x frame returns None immediately without re-encoding.
+        let small = make_rgba(640, 400, [40, 80, 120, 255]);
+        let small_png = encode_png_fast(&small).expect("encode small");
+        assert_eq!(png_dimensions(&small_png), Some((640, 400)));
+        assert_eq!(
+            prepare_vlm_overview_png(&small_png, 640, 400, Some(1280)).expect("skip small"),
+            None
+        );
+
+        // 2. High-res 1920x1080 patterned frame downscales proportionally to 1280x720 with smaller payload.
+        let mut hires = make_rgba(1920, 1080, [0, 0, 0, 255]);
+        for y in 0..1080u32 {
+            for x in 0..1920u32 {
+                let idx = ((y as usize) * 1920 + (x as usize)) * 4;
+                hires.rgba[idx] = ((x * 7 + y * 3) % 256) as u8;
+                hires.rgba[idx + 1] = ((x * 13 + y * 5) % 256) as u8;
+                hires.rgba[idx + 2] = ((x * 17 + y * 11) % 256) as u8;
+                hires.rgba[idx + 3] = 255;
+            }
+        }
+        let hires_png = encode_png(&hires).expect("encode hires");
+        assert_eq!(png_dimensions(&hires_png), Some((1920, 1080)));
+        let (overview_png, ow, oh) = prepare_vlm_overview_png(&hires_png, 1920, 1080, Some(1280))
+            .expect("downscale 1080p")
+            .expect("expected overview downscale");
+        assert_eq!((ow, oh), (1280, 720));
+        assert_eq!(png_dimensions(&overview_png), Some((1280, 720)));
+        assert!(u64::from(ow) * u64::from(oh) < 1920 * 1080);
+
+        // 3. 2x HiDPI Retina frame downscales to logical viewport even when max_long_edge is None.
+        let (logical_png, lw, lh) = prepare_vlm_overview_png(&hires_png, 960, 540, None)
+            .expect("downscale retina")
+            .expect("expected retina downscale");
+        assert_eq!((lw, lh), (960, 540));
+        assert_eq!(png_dimensions(&logical_png), Some((960, 540)));
     }
 }

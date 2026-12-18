@@ -6,6 +6,7 @@
 //! CLI) with zero model tokens, zero external network calls, and `#![forbid(unsafe_code)]`.
 
 pub mod ocr;
+pub mod som;
 pub mod template;
 
 use std::path::Path;
@@ -21,9 +22,10 @@ pub use self::ocr::{
     OcrBox, OcrDocument, OcrLine, OcrMatch, OcrWord, match_ocr_document, probe_local_ocr,
     recognize_rgba,
 };
+pub use self::som::{MAX_SOM_MARKS, extract_desktop_som_marks, render_som_overlays};
 pub use self::template::{
-    ImageMatch, RgbaImage, TemplateMatchResult, crop_rgba, decode_png, encode_png,
-    match_template_rgba,
+    ImageMatch, RgbaImage, TemplateMatchResult, crop_rgba, decode_png, encode_png, encode_png_fast,
+    match_template_rgba, png_dimensions, prepare_vlm_overview_png, resize_rgba_bilinear,
 };
 
 /// Default minimum ZNCC similarity score for `image:` template matching.
