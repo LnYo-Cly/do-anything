@@ -369,6 +369,83 @@ fn loopback_live_preview_bridge_enforces_auth_streams_frames_and_gates_human_tak
 }
 
 #[test]
+fn preview_bridge_announcement_and_status_expose_protocol_version_one() {
+    let dir = TempDir::new("live-preview-protocol");
+    let sessions_dir = dir.path().join(".da").join("sessions");
+    let session_dir = sessions_dir.join("s-proto1");
+    std::fs::create_dir_all(&session_dir).expect("create fake session dir");
+    let state = json!({
+        "schema_version": 1,
+        "id": "s-proto1",
+        "created_at_ms": 1_u64,
+        "last_active_ms": 1_u64,
+        "idle_timeout_ms": 1_800_000_u64,
+        "handles": {
+            "browser": {
+                "websocket_url": "ws://127.0.0.1:9222/devtools/browser/proto-test",
+                "target_id": "TARGET-1"
+            }
+        }
+    });
+    std::fs::write(
+        session_dir.join("state.json"),
+        serde_json::to_string_pretty(&state).unwrap(),
+    )
+    .expect("write fake session state");
+
+    let mut child = crate::support::da_pooled_command(da())
+        .current_dir(dir.path())
+        .args(["session", "preview-bridge", "s-proto1", "--port", "0"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn da preview-bridge");
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .expect("read preview-bridge announcement line");
+    let announcement: Value = serde_json::from_str(line.trim())
+        .unwrap_or_else(|error| panic!("invalid announcement JSON ({error}): {line:?}"));
+    assert_eq!(announcement["ok"], json!(true), "{announcement}");
+    assert_eq!(
+        announcement["protocol_version"],
+        json!(1),
+        "startup announcement must expose protocol_version 1: {announcement}"
+    );
+
+    let http_url = announcement["http_url"]
+        .as_str()
+        .expect("announcement http_url");
+    let addr = http_url
+        .strip_prefix("http://")
+        .expect("loopback http_url")
+        .parse()
+        .expect("socket address");
+    let token = announcement["token"].as_str().expect("announcement token");
+    let (status, body) = raw_http(
+        addr,
+        &format!(
+            "GET /status HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(status, 200, "{body}");
+    let status_json: Value = serde_json::from_str(&body).expect("valid /status JSON");
+    assert_eq!(
+        status_json["protocol_version"],
+        json!(1),
+        "/status must expose protocol_version 1: {status_json}"
+    );
+
+    drop(child.stdin.take());
+    let output = child.wait_with_output().expect("wait preview-bridge");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+#[test]
 fn preview_bridge_cli_validates_args_and_exits_cleanly_on_stdin_eof() {
     let dir = TempDir::new("live-preview-cli");
     // Invalid format -> usage error (exit 2).
