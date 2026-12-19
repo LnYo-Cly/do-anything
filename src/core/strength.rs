@@ -40,13 +40,17 @@ pub struct StrengthFinding {
 
 /// Lifecycle hook steps declared by a file or project scope, paired by owner.
 ///
-/// File-level hooks pair by the file's path relative to each input root;
-/// project-level hooks pair by project name. A scope is reported even when it
-/// declares no hooks, so dropping a baseline hook is visible.
+/// Project-level hooks pair by project name. File-level hooks pair by owning
+/// project (when the scope came from a workspace) and the file's path relative
+/// to each input root. A scope is reported even when it declares no hooks, so
+/// dropping a baseline hook is visible.
 #[derive(Debug, Clone, Default)]
 pub struct HookScope {
     /// Project name for project-level hooks; `None` for file-level hooks.
     pub project: Option<String>,
+    /// Project that owns a workspace file-level hook scope; `None` for direct
+    /// runs and for project-level scopes.
+    pub owner: Option<String>,
     /// File that declares the hooks: a case file, or the workspace config.
     pub file: PathBuf,
     /// Variables visible to the hook steps, used to resolve fragile-step warnings.
@@ -181,13 +185,13 @@ fn pair_cases<'a>(
         }];
     }
 
-    let base_keys: Vec<String> = baseline_cases
+    let base_keys: Vec<(Option<&str>, String)> = baseline_cases
         .iter()
-        .map(|loaded| relative_case_key(&loaded.path, baseline_inputs))
+        .map(|loaded| case_pair_key(loaded, baseline_inputs))
         .collect();
-    let cand_keys: Vec<String> = candidate_cases
+    let cand_keys: Vec<(Option<&str>, String)> = candidate_cases
         .iter()
-        .map(|loaded| relative_case_key(&loaded.path, candidate_inputs))
+        .map(|loaded| case_pair_key(loaded, candidate_inputs))
         .collect();
 
     let mut cand_used = vec![false; candidate_cases.len()];
@@ -231,6 +235,15 @@ fn pair_cases<'a>(
             None => CasePair::Deleted(baseline),
         })
         .collect()
+}
+
+/// Pairs cases by declared project (workspace loaders fill it in) and relative
+/// file path so same-named files from different projects cannot cross-match.
+fn case_pair_key<'a>(loaded: &'a LoadedCase, roots: &[PathBuf]) -> (Option<&'a str>, String) {
+    (
+        loaded.case.project.as_deref(),
+        relative_case_key(&loaded.path, roots),
+    )
 }
 
 fn relative_case_key(file: &Path, roots: &[PathBuf]) -> String {
@@ -562,11 +575,25 @@ fn compare_lifecycle_hooks(
     }
 }
 
-fn hook_scope_key(scope: &HookScope, roots: &[PathBuf], direct_single: bool) -> String {
+/// Identity that pairs a baseline hook scope with its candidate scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HookScopeKey {
+    Project(String),
+    DirectFile,
+    File {
+        owner: Option<String>,
+        relative: String,
+    },
+}
+
+fn hook_scope_key(scope: &HookScope, roots: &[PathBuf], direct_single: bool) -> HookScopeKey {
     match &scope.project {
-        Some(name) => format!("project:{name}"),
-        None if direct_single => "file:".to_string(),
-        None => format!("file:{}", relative_case_key(&scope.file, roots)),
+        Some(name) => HookScopeKey::Project(name.clone()),
+        None if direct_single => HookScopeKey::DirectFile,
+        None => HookScopeKey::File {
+            owner: scope.owner.clone(),
+            relative: relative_case_key(&scope.file, roots),
+        },
     }
 }
 
@@ -1316,6 +1343,7 @@ mod tests {
         let cand_case = base_case.clone();
         let base_hooks = [HookScope {
             project: None,
+            owner: None,
             file: PathBuf::from("cases/flow.yaml"),
             vars: BTreeMap::new(),
             hooks: LifecycleHooks {
@@ -1328,6 +1356,7 @@ mod tests {
         }];
         let cand_hooks = [HookScope {
             project: None,
+            owner: None,
             file: PathBuf::from("cases/flow.yaml"),
             vars: BTreeMap::new(),
             hooks: LifecycleHooks {
@@ -1360,6 +1389,54 @@ mod tests {
                 .any(|finding| finding.kind == "retry_timeout_widened"
                     && finding.message.contains("before_each")),
             "got: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn pairs_same_relative_cases_by_declared_project() {
+        let reg = registry();
+        let base_p1 = loaded(
+            "baseline/p1/flow.yaml",
+            "project: p1\nname: Alpha\nsteps:\n  - sample.read:\n      id: status\n    expect:\n      - path: $.text\n        equals: Saved\n",
+        );
+        let base_p2 = loaded(
+            "baseline/p2/flow.yaml",
+            "project: p2\nname: Beta\nsteps:\n  - sample.read:\n      id: status\n    expect:\n      - path: $.text\n        equals: Saved\n",
+        );
+        let cand_p1 = loaded(
+            "candidate/p1/flow.yaml",
+            "project: p1\nname: Beta\nsteps:\n  - sample.read:\n      id: status\n    expect:\n      - path: $.text\n        equals: Saved\n",
+        );
+        let cand_p2 = loaded(
+            "candidate/p2/flow.yaml",
+            "project: p2\nname: Alpha\nsteps:\n  - sample.read:\n      id: status\n    expect:\n      - path: $.text\n        exists: true\n",
+        );
+        let base_inputs = [PathBuf::from("baseline/p1"), PathBuf::from("baseline/p2")];
+        let cand_inputs = [PathBuf::from("candidate/p1"), PathBuf::from("candidate/p2")];
+        let mut secrets = Secrets::new();
+        let findings = compare_strength(
+            &StrengthCheck {
+                baseline_inputs: &base_inputs,
+                baseline_cases: &[base_p1, base_p2],
+                candidate_inputs: &cand_inputs,
+                candidate_cases: &[cand_p1, cand_p2],
+                baseline_hooks: &[],
+                candidate_hooks: &[],
+                registry: &reg,
+                filters: &Filters::default(),
+                acknowledged: false,
+            },
+            &mut secrets,
+        );
+        assert_eq!(findings.len(), 1, "got: {findings:?}");
+        let finding = &findings[0];
+        assert_eq!(finding.kind, "matcher_weakened");
+        let file = finding.file.to_string_lossy().replace('\\', "/");
+        let baseline_file = finding.baseline_file.to_string_lossy().replace('\\', "/");
+        assert!(file.ends_with("p2/flow.yaml"), "got: {finding:?}");
+        assert!(
+            baseline_file.ends_with("p2/flow.yaml"),
+            "must pair p2 with p2, got: {finding:?}"
         );
     }
 

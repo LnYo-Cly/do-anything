@@ -4134,9 +4134,11 @@ fn baseline_workspace_config_path(against: &Path) -> Option<PathBuf> {
 fn collect_hook_scopes(scopes: &[runner::ProjectScope]) -> Vec<strength::HookScope> {
     let mut collected = Vec::new();
     for project in scopes {
-        if !project.name.is_empty() {
+        let owner = (!project.name.is_empty()).then(|| project.name.clone());
+        if let Some(name) = &owner {
             collected.push(strength::HookScope {
-                project: Some(project.name.clone()),
+                project: Some(name.clone()),
+                owner: None,
                 file: project.source_file.clone(),
                 vars: project.vars.clone(),
                 hooks: project.hooks.clone(),
@@ -4145,6 +4147,7 @@ fn collect_hook_scopes(scopes: &[runner::ProjectScope]) -> Vec<strength::HookSco
         for file in &project.files {
             collected.push(strength::HookScope {
                 project: None,
+                owner: owner.clone(),
                 file: file.path.clone(),
                 vars: file.vars.clone(),
                 hooks: file.hooks.clone(),

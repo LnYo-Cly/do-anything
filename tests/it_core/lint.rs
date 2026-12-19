@@ -1308,6 +1308,94 @@ fn against_flags_weakened_workspace_project_before_each_hook() {
 
 #[cfg(feature = "cli")]
 #[test]
+fn against_flags_weakened_file_hook_in_multi_project_workspace() {
+    let dir = TempDir::new("lint-against-multi-project-file-hook");
+    let base_dir = dir.path().join("baseline");
+    let cand_dir = dir.path().join("candidate");
+    let control_dir = dir.path().join("control");
+    let workspace = "version: 1\nprojects:\n  p1:\n    paths: [p1]\n  p2:\n    paths: [p2]\n";
+    let strong_hook = "before_each:\n  - cli.run:\n      command: da\n    expect:\n      - path: $.exit_code\n        equals: 0\ncases:\n  - name: Hook check\n    steps:\n      - cli.run:\n          command: da\n";
+    let weak_hook = "before_each:\n  - cli.run:\n      command: da\n    expect:\n      - path: $.exit_code\n        exists: true\ncases:\n  - name: Hook check\n    steps:\n      - cli.run:\n          command: da\n";
+    for root in [&base_dir, &cand_dir, &control_dir] {
+        std::fs::create_dir_all(root.join("p1")).expect("p1 dir");
+        std::fs::create_dir_all(root.join("p2")).expect("p2 dir");
+        std::fs::write(root.join("da.yaml"), workspace).expect("da.yaml");
+        std::fs::write(root.join("p1/flow.yaml"), strong_hook).expect("p1 flow");
+    }
+    std::fs::write(base_dir.join("p2/flow.yaml"), strong_hook).expect("baseline p2 flow");
+    std::fs::write(cand_dir.join("p2/flow.yaml"), weak_hook).expect("candidate p2 flow");
+    std::fs::write(control_dir.join("p2/flow.yaml"), strong_hook).expect("control p2 flow");
+
+    // An unmodified workspace copy passes against the baseline.
+    let control = run_da_in(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "lint",
+            "--config",
+            path_str(&control_dir.join("da.yaml")),
+            "--against",
+            path_str(&base_dir.join("da.yaml")),
+        ],
+    );
+    assert_eq!(
+        exit_code(&control),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        stdout(&control),
+        stderr(&control)
+    );
+
+    // Weakening only `p2/flow.yaml` must be attributed to `p2/flow.yaml`, not
+    // matched to `p1/flow.yaml` because both share the same relative path.
+    let out = run_da_in(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "lint",
+            "--config",
+            path_str(&cand_dir.join("da.yaml")),
+            "--against",
+            path_str(&base_dir.join("da.yaml")),
+        ],
+    );
+    assert_eq!(
+        exit_code(&out),
+        Some(3),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let val = json_stdout(&out);
+    assert_eq!(val["ok"], false, "got: {val}");
+    let findings = val["strength_findings"]
+        .as_array()
+        .expect("strength_findings array");
+    assert!(
+        findings.iter().any(|f| f["kind"] == "matcher_weakened"
+            && f["file"]
+                .as_str()
+                .is_some_and(|file| file.ends_with("p2/flow.yaml"))
+            && f["baseline_file"]
+                .as_str()
+                .is_some_and(|file| file.ends_with("baseline/p2/flow.yaml"))
+            && f["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("before_each"))),
+        "got: {findings:?}"
+    );
+    assert!(
+        !findings.iter().any(|f| f["file"]
+            .as_str()
+            .is_some_and(|file| file.ends_with("p1/flow.yaml"))),
+        "the unchanged p1 hook must not be reported: {findings:?}"
+    );
+}
+
+#[cfg(feature = "cli")]
+#[test]
 fn against_flags_weakened_file_before_each_hook() {
     let dir = TempDir::new("lint-against-hook-weaken");
     let base = dir.write(
