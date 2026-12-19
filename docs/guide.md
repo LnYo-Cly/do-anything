@@ -1254,6 +1254,15 @@ model to spend extra tokens on `browser.screenshot` calls:
    *Security boundary:* secrets typed manually by a human during takeover do not
    originate from `${env:NAME}` and cannot be retroactively redacted by
    `Secrets`, matching the same trust boundary as `browser.open(connect)`.
+   While a human types credentials, enable the bridge's privacy mode with
+   `POST /pause {"reason":"...","suppress_recording":true}` or
+   `POST /privacy {"enabled":true}`: `da` then suppresses every write to
+   `steps.jsonl`, `preview.png` and `preview.json` for that session and refuses
+   agent steps (`error.kind = "privacy_mode"` when only privacy is active) until
+   `POST /resume` clears it or `POST /privacy {"enabled":false}` turns it off.
+   The startup announcement and `GET /status` both carry `protocol_version: 1`;
+   the frozen HTTP/WebSocket contract is in
+   [docs/preview-bridge-protocol.md](preview-bridge-protocol.md).
 
 ### External plugins
 
