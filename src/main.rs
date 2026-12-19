@@ -4267,29 +4267,38 @@ fn lint(registry: &Registry, options: LintOptions) -> ExitCode {
         Some(filters) => filters,
         None => vec![options.filters.clone(); scopes.len()],
     };
-    let mut cases = Vec::new();
-    for (scope, effective) in scopes.iter().zip(&filters_per_scope) {
-        for file in &scope.files {
-            for loaded in &file.cases {
-                if effective.matches(&loaded.case) {
-                    cases.push(loaded.clone());
+    // Classification filters never remove cases from `da lint`: they are the
+    // `--against` strength guard that reports `filter_excluded`. Only an
+    // explicit changed-file selection narrows which cases lint reports, and an
+    // active selection that matches nothing fails closed like `da run`.
+    let cases: Vec<LoadedCase> = if options.filters.has_changed_file_filter() {
+        let mut selected = Vec::new();
+        for (scope, effective) in scopes.iter().zip(&filters_per_scope) {
+            for file in &scope.files {
+                for loaded in &file.cases {
+                    if effective.matches(&loaded.case) {
+                        selected.push(loaded.clone());
+                    }
                 }
             }
         }
-    }
-    if errors.is_empty() && cases.is_empty() && !options.filters.is_empty() {
-        let effective = filters_per_scope.first().unwrap_or(&options.filters);
-        let uncovered_count = all_cases
-            .iter()
-            .filter(|loaded| filter::is_uncovered(&loaded.case))
-            .count();
-        let message = filter::no_match_message_with_uncovered(
-            effective,
-            &filter::Available::of(&all_cases),
-            uncovered_count,
-        );
-        return lint_usage_error(options.format, &message);
-    }
+        if errors.is_empty() && selected.is_empty() {
+            let effective = filters_per_scope.first().unwrap_or(&options.filters);
+            let uncovered_count = all_cases
+                .iter()
+                .filter(|loaded| filter::is_uncovered(&loaded.case))
+                .count();
+            let message = filter::no_match_message_with_uncovered(
+                effective,
+                &filter::Available::of(&all_cases),
+                uncovered_count,
+            );
+            return lint_usage_error(options.format, &message);
+        }
+        selected
+    } else {
+        all_cases.clone()
+    };
 
     let mut strength_findings = Vec::new();
     if let Some(against_path) = &options.against {
