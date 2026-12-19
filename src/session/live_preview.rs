@@ -38,6 +38,11 @@ const POLL_SLICE: Duration = Duration::from_millis(25);
 const CDP_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout for forwarding a single human input event to CDP.
 const CDP_INPUT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Version of the loopback `preview-bridge` HTTP and WebSocket protocol.
+///
+/// Frozen in `docs/preview-bridge-protocol.md` and announced in both the startup
+/// announcement and `GET /status` so IDE hosts can refuse an incompatible bridge.
+pub const PREVIEW_BRIDGE_PROTOCOL_VERSION: u32 = 1;
 
 /// Configuration for [`LivePreviewBridge::start`].
 #[derive(Debug, Clone)]
@@ -180,6 +185,7 @@ impl LivePreviewBridge {
     pub fn announcement_json(&self) -> Value {
         json!({
             "ok": true,
+            "protocol_version": PREVIEW_BRIDGE_PROTOCOL_VERSION,
             "session_id": self.shared.session_id,
             "bind": self.addr.to_string(),
             "http_url": self.http_url(),
@@ -551,6 +557,7 @@ fn handle_http_status(stream: &mut TcpStream, shared: &BridgeShared) {
         .or_else(|| state.and_then(|s| s.paused_reason));
     let mut body = json!({
         "ok": true,
+        "protocol_version": PREVIEW_BRIDGE_PROTOCOL_VERSION,
         "session_id": shared.session_id,
         "target_id": shared.target.target_id,
         "paused_for_human": paused_for_human,
@@ -1069,6 +1076,68 @@ fn handle_ws_input_message(
 mod tests {
     use super::*;
 
+    struct TempSessionDir(PathBuf);
+
+    impl TempSessionDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "da-live-preview-{label}-{}-{}",
+                std::process::id(),
+                store::now_ms()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempSessionDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_session_with_browser(sessions_dir: &Path, id: &str) {
+        let session_dir = sessions_dir.join(id);
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let now = store::now_ms();
+        let state = json!({
+            "schema_version": 1,
+            "id": id,
+            "created_at_ms": now,
+            "last_active_ms": now,
+            "idle_timeout_ms": 1_800_000,
+            "handles": {
+                "browser": {
+                    "websocket_url": "ws://127.0.0.1:9222/devtools/browser/test",
+                    "target_id": "target-1"
+                }
+            }
+        });
+        std::fs::write(
+            session_dir.join(store::STATE_FILE),
+            serde_json::to_string_pretty(&state).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn http_get_status(addr: SocketAddr, token: &str) -> Value {
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let request = format!(
+            "GET /status HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (_, body) = response
+            .split_once("\r\n\r\n")
+            .expect("HTTP response must contain a body");
+        serde_json::from_str(body).unwrap()
+    }
+
     #[test]
     fn bearer_token_is_url_safe_and_unique() {
         let a = generate_bearer_token();
@@ -1116,5 +1185,27 @@ mod tests {
         assert!(constant_time_eq(b"secret-token", b"secret-token"));
         assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
         assert!(!constant_time_eq(b"secret-token", b"secret"));
+    }
+
+    #[test]
+    fn announcement_and_status_expose_protocol_version_one() {
+        let root = TempSessionDir::new("protocol-version");
+        let sessions_dir = root.0.join("sessions");
+        write_session_with_browser(&sessions_dir, "s-proto");
+        let mut bridge = LivePreviewBridge::start(BridgeConfig {
+            sessions_dir,
+            session_id: "s-proto".to_string(),
+            port: 0,
+            format: "jpeg".to_string(),
+            quality: 75,
+            max_width: None,
+            max_height: None,
+        })
+        .expect("bridge must start");
+        let announcement = bridge.announcement_json();
+        assert_eq!(announcement["protocol_version"], json!(1), "{announcement}");
+        let status = http_get_status(bridge.addr(), bridge.token());
+        assert_eq!(status["protocol_version"], json!(1), "{status}");
+        bridge.shutdown();
     }
 }
