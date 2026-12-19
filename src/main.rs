@@ -45,7 +45,7 @@ use do_anything::session::{
     ReplayRequest, SelectRefAction, SelectRefRequest, SessionRequest, StepInput, WaitForRequest,
 };
 use do_anything::update::{self, UpdateOptions};
-use do_anything::workspace::{CliRunOverrides, VarLayer, WorkspaceConfig};
+use do_anything::workspace::{CliRunOverrides, DEFAULT_CONFIG_FILE, VarLayer, WorkspaceConfig};
 
 /// An agent-friendly, cross-layer testing tool.
 #[derive(Debug, Parser)]
@@ -3996,12 +3996,56 @@ fn lint(registry: &Registry, options: LintOptions) -> ExitCode {
 
     let mut strength_findings = Vec::new();
     if let Some(against_path) = &options.against {
-        let baseline_inputs = std::slice::from_ref(against_path);
-        let LoadedCases {
-            scopes: mut baseline_scopes,
-            errors: baseline_errors,
-            ..
-        } = load_cases(baseline_inputs, &baseline_sources, batch_ref, &mut secrets);
+        // A workspace candidate may guard against a baseline workspace copy
+        // whose `da.yaml` carries project-level lifecycle hooks. Any other
+        // `--against` path stays a case file or a directory of case files.
+        let baseline_workspace = match &options.source {
+            CaseSource::Workspace {
+                selected_projects,
+                cli_vars_files,
+                cli_inline_vars,
+                ..
+            } => baseline_workspace_config_path(against_path).and_then(|path| {
+                WorkspaceConfig::load(&path).ok().map(|config| {
+                    (
+                        config,
+                        selected_projects.clone(),
+                        cli_vars_files.clone(),
+                        cli_inline_vars.clone(),
+                    )
+                })
+            }),
+            CaseSource::Direct { .. } => None,
+        };
+        let baseline_inputs: Vec<PathBuf>;
+        let mut baseline_scopes: Vec<runner::ProjectScope>;
+        let baseline_errors: Vec<CaseError>;
+        if let Some((config, selected, cli_files, cli_inline)) = baseline_workspace {
+            baseline_inputs = selected
+                .iter()
+                .filter_map(|name| config.projects.get(name))
+                .flat_map(|project| project.paths.iter().cloned())
+                .collect();
+            let LoadedWorkspaceCases {
+                projects, errors, ..
+            } = load_workspace_cases(
+                &config,
+                &selected,
+                &cli_files,
+                &cli_inline,
+                &options.filters,
+                batch_ref,
+                &mut secrets,
+            );
+            baseline_errors = errors;
+            baseline_scopes = projects.into_iter().map(|entry| entry.scope).collect();
+        } else {
+            baseline_inputs = vec![against_path.clone()];
+            let LoadedCases { scopes, errors, .. } =
+                load_cases(&baseline_inputs, &baseline_sources, batch_ref, &mut secrets);
+            baseline_scopes = scopes;
+            baseline_errors = errors;
+        }
         errors.extend(baseline_errors);
         errors.extend(runner::preflight_scopes(
             &baseline_scopes,
@@ -4016,12 +4060,16 @@ fn lint(registry: &Registry, options: LintOptions) -> ExitCode {
             .collect();
 
         if errors.is_empty() {
+            let candidate_hooks = collect_hook_scopes(&scopes);
+            let baseline_hooks = collect_hook_scopes(&baseline_scopes);
             strength_findings = strength::compare_strength(
                 &StrengthCheck {
-                    baseline_inputs,
+                    baseline_inputs: &baseline_inputs,
                     baseline_cases: &baseline_cases,
                     candidate_inputs: &candidate_inputs,
                     candidate_cases: &cases,
+                    baseline_hooks: &baseline_hooks,
+                    candidate_hooks: &candidate_hooks,
                     registry,
                     filters: &options.filters,
                     acknowledged: options.allow_weaken.is_some(),
@@ -4065,6 +4113,45 @@ struct LoadedCases {
     files: Vec<PathBuf>,
     scopes: Vec<runner::ProjectScope>,
     errors: Vec<CaseError>,
+}
+
+/// Returns the workspace config path a `--against` argument points to, when it
+/// is a `da.yaml` file or a directory that contains one.
+fn baseline_workspace_config_path(against: &Path) -> Option<PathBuf> {
+    if against.is_dir() {
+        let candidate = against.join(DEFAULT_CONFIG_FILE);
+        return candidate.is_file().then_some(candidate);
+    }
+    against
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == DEFAULT_CONFIG_FILE)
+        .then(|| against.to_path_buf())
+}
+
+/// Collects the project-level and file-level lifecycle hooks declared around
+/// loaded scopes so `da lint --against` can compare them like case steps.
+fn collect_hook_scopes(scopes: &[runner::ProjectScope]) -> Vec<strength::HookScope> {
+    let mut collected = Vec::new();
+    for project in scopes {
+        if !project.name.is_empty() {
+            collected.push(strength::HookScope {
+                project: Some(project.name.clone()),
+                file: project.source_file.clone(),
+                vars: project.vars.clone(),
+                hooks: project.hooks.clone(),
+            });
+        }
+        for file in &project.files {
+            collected.push(strength::HookScope {
+                project: None,
+                file: file.path.clone(),
+                vars: file.vars.clone(),
+                hooks: file.hooks.clone(),
+            });
+        }
+    }
+    collected
 }
 
 /// Discovers, loads and parses every case or multi-case suite file without

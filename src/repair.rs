@@ -457,6 +457,8 @@ pub fn run_repair(req: RepairRequest, registry: &Registry, secrets: &mut Secrets
             baseline_cases: std::slice::from_ref(&baseline_loaded),
             candidate_inputs: single_input,
             candidate_cases: std::slice::from_ref(&candidate_loaded),
+            baseline_hooks: &[],
+            candidate_hooks: &[],
             registry,
             filters: &Filters::default(),
             acknowledged: false,

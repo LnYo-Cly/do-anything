@@ -4554,11 +4554,29 @@ A finding means the candidate checks less than the baseline:
 | `case_deleted` | A baseline case is missing from the candidate set. |
 | `step_deleted` | A baseline step, including a `finally` step, is gone. |
 | `assertion_deleted` | An `expect` or `retry.until` assertion is gone. |
-| `matcher_weakened` | For example `equals` became `contains` or `exists`, `contains` became `exists`, a `contains` substring got shorter, or `exists: true` became `exists: false`. |
+| `matcher_weakened` | For example `equals` became `contains` or `exists`, `contains` became `exists`, a `contains` substring got shorter, `length` was lowered or replaced by a range matcher, `matches` became `contains`, or `exists: true` became `exists: false`. |
+| `expect_value_changed` | An `equals` expected value changed (for example `200` to `204`). Reported separately from `matcher_weakened` so reviewers see a specification value change; it still fails the guard unless acknowledged. |
 | `optional_added` | A required step gained `optional: true`. |
 | `retry_timeout_widened` | A step's `retry.timeout_ms` grew. |
+| `retry_added` | A step that had no `retry` gained a polling budget. |
+| `observer_deleted` | A baseline `observe:` entry is gone. |
+| `observer_changed` | An observation changed its observer or its observer arguments. |
+| `case_var_changed` | A case `vars:` default was changed or removed. |
+| `overlay_added` | A new `on_overlay` rule was added. |
+| `overlay_triggers_widened` | An `on_overlay` rule's `max_triggers` grew. |
+| `overlay_changed` | An `on_overlay` rule's `when` probe action changed. |
 | `fragile_warning_added` | A step gained a lint warning, such as replacing a `testid`/`role` locator with explicit `at` coordinates. |
 | `filter_excluded` | With active `--project`, `--suite`, `--layer`, `--tag` or `--skip-tag` flags, a case that the baseline selected no longer matches. This catches a newly added skip-prone tag. |
+
+File-level and project-level lifecycle hooks (`before_all`, `before_each`,
+`after_each`, `after_all`) are compared with the same step logic when the
+candidate and baseline are multi-case suites or workspaces. A weakened hook
+reports the usual step finding kinds with `case_name` naming the hook owner
+(for example `file 'suites/orders.yaml' hooks` or `project 'web' hooks`) and a
+message prefix such as `before_each step 1`. When `da lint --config da.yaml`
+guards a workspace project, `--against` may point to a baseline directory or
+`da.yaml` copy of the same workspace, and its project-level hooks are compared
+the same way.
 
 Pass the same filter flags you run with, so the guard knows which cases matter:
 
@@ -4583,7 +4601,11 @@ warnings on standard error, `ok` is `true`, and the process exits 0 unless a
 syntax or schema error exists. Those errors are never acknowledged.
 
 With `--output json` and `--against`, the object gains `against`, a
-`strength_findings` array, and, when acknowledged, `acknowledged_reason`:
+`strength_findings` array, and `acknowledged_reason`, which is a string when
+`--allow-weaken` was supplied and `null` otherwise. The `strength_findings`
+array is always present with `--against`, whether or not `--allow-weaken` is
+set; every entry carries `file`, `baseline_file`, `case_name`, `kind`,
+`message` and `acknowledged`:
 
 ```json
 {
@@ -4592,6 +4614,7 @@ With `--output json` and `--against`, the object gains `against`, a
   "errors": [],
   "cases": [],
   "against": "baseline-cases/",
+  "acknowledged_reason": null,
   "strength_findings": [
     {
       "file": "cases/login.yaml",

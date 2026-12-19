@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::core::case::{self, Case, Expectation, LoadedCase, Matcher, Step};
+use crate::core::case::{self, Case, Expectation, LifecycleHooks, LoadedCase, Matcher, Step};
 use crate::core::filter::Filters;
 use crate::core::paths;
 use crate::core::registry::Registry;
@@ -38,6 +38,23 @@ pub struct StrengthFinding {
     pub acknowledged: bool,
 }
 
+/// Lifecycle hook steps declared by a file or project scope, paired by owner.
+///
+/// File-level hooks pair by the file's path relative to each input root;
+/// project-level hooks pair by project name. A scope is reported even when it
+/// declares no hooks, so dropping a baseline hook is visible.
+#[derive(Debug, Clone, Default)]
+pub struct HookScope {
+    /// Project name for project-level hooks; `None` for file-level hooks.
+    pub project: Option<String>,
+    /// File that declares the hooks: a case file, or the workspace config.
+    pub file: PathBuf,
+    /// Variables visible to the hook steps, used to resolve fragile-step warnings.
+    pub vars: BTreeMap<String, String>,
+    /// Hook steps by lifecycle phase.
+    pub hooks: LifecycleHooks,
+}
+
 /// Parameters for comparing candidate cases against a baseline set.
 pub struct StrengthCheck<'a> {
     /// Baseline paths passed to `--against`.
@@ -48,6 +65,10 @@ pub struct StrengthCheck<'a> {
     pub candidate_inputs: &'a [PathBuf],
     /// Parsed candidate cases.
     pub candidate_cases: &'a [LoadedCase],
+    /// File-level and project-level lifecycle hooks declared around the baseline cases.
+    pub baseline_hooks: &'a [HookScope],
+    /// File-level and project-level lifecycle hooks declared around the candidate cases.
+    pub candidate_hooks: &'a [HookScope],
     /// Step registry used to evaluate step lint warnings.
     pub registry: &'a Registry,
     /// Active CLI filters (`--tag`, `--skip-tag`, `--project`, `--suite`, `--layer`).
@@ -87,12 +108,18 @@ pub fn compare_strength(check: &StrengthCheck<'_>, secrets: &mut Secrets) -> Vec
                 baseline,
                 candidate,
             } => {
+                let site = FindingSite {
+                    baseline_file: &baseline.path,
+                    candidate_file: &candidate.path,
+                    case_name: &candidate.case.name,
+                    acknowledged: check.acknowledged,
+                };
                 compare_paired_case(
                     baseline,
                     candidate,
+                    &site,
                     check.registry,
                     check.filters,
-                    check.acknowledged,
                     secrets,
                     &mut findings,
                 );
@@ -100,7 +127,29 @@ pub fn compare_strength(check: &StrengthCheck<'_>, secrets: &mut Secrets) -> Vec
         }
     }
 
+    compare_lifecycle_hooks(check, secrets, &mut findings);
     findings
+}
+
+/// Where a finding is reported: the paired files and the case or hook it belongs to.
+struct FindingSite<'a> {
+    baseline_file: &'a Path,
+    candidate_file: &'a Path,
+    case_name: &'a str,
+    acknowledged: bool,
+}
+
+impl FindingSite<'_> {
+    fn push(&self, findings: &mut Vec<StrengthFinding>, kind: &'static str, message: String) {
+        findings.push(StrengthFinding {
+            file: self.candidate_file.to_path_buf(),
+            baseline_file: self.baseline_file.to_path_buf(),
+            case_name: self.case_name.to_string(),
+            kind,
+            message,
+            acknowledged: self.acknowledged,
+        });
+    }
 }
 
 enum CasePair<'a> {
@@ -214,13 +263,16 @@ fn normalize_key(raw: &str) -> String {
 fn compare_paired_case(
     baseline: &LoadedCase,
     candidate: &LoadedCase,
+    site: &FindingSite<'_>,
     registry: &Registry,
     filters: &Filters,
-    acknowledged: bool,
     secrets: &mut Secrets,
     findings: &mut Vec<StrengthFinding>,
 ) {
-    check_filters(baseline, candidate, filters, acknowledged, findings);
+    check_filters(baseline, candidate, site, filters, findings);
+    compare_observations(baseline, candidate, site, findings);
+    compare_vars(baseline, candidate, site, secrets, findings);
+    compare_overlays(baseline, candidate, site, registry, secrets, findings);
 
     let (base_step_warnings, base_finally_warnings) =
         collect_case_step_warnings(&baseline.case, registry, secrets);
@@ -228,25 +280,21 @@ fn compare_paired_case(
         collect_case_step_warnings(&candidate.case, registry, secrets);
 
     compare_step_sequence(
-        baseline,
-        candidate,
+        site,
         "step",
         &baseline.case.steps,
         &candidate.case.steps,
         &base_step_warnings,
         &cand_step_warnings,
-        acknowledged,
         findings,
     );
     compare_step_sequence(
-        baseline,
-        candidate,
+        site,
         "finally step",
         &baseline.case.finally,
         &candidate.case.finally,
         &base_finally_warnings,
         &cand_finally_warnings,
-        acknowledged,
         findings,
     );
 }
@@ -254,8 +302,8 @@ fn compare_paired_case(
 fn check_filters(
     baseline: &LoadedCase,
     candidate: &LoadedCase,
+    site: &FindingSite<'_>,
     filters: &Filters,
-    acknowledged: bool,
     findings: &mut Vec<StrengthFinding>,
 ) {
     let base_tags: BTreeSet<&str> = baseline.case.tags.iter().map(String::as_str).collect();
@@ -264,34 +312,268 @@ fn check_filters(
     // Any newly added tag that matches an active `--skip-tag` excludes the case.
     for skip in &filters.skip_tag {
         if !base_tags.contains(skip.as_str()) && cand_tags.contains(skip.as_str()) {
-            findings.push(StrengthFinding {
-                file: candidate.path.clone(),
-                baseline_file: baseline.path.clone(),
-                case_name: candidate.case.name.clone(),
-                kind: "filter_excluded",
-                message: format!(
+            site.push(
+                findings,
+                "filter_excluded",
+                format!(
                     "case `{}` added tag `{skip}` matching `--skip-tag` exclusion",
                     candidate.case.name
                 ),
-                acknowledged,
-            });
+            );
             return;
         }
     }
 
     if !filters.is_empty() && filters.matches(&baseline.case) && !filters.matches(&candidate.case) {
-        findings.push(StrengthFinding {
-            file: candidate.path.clone(),
-            baseline_file: baseline.path.clone(),
-            case_name: candidate.case.name.clone(),
-            kind: "filter_excluded",
-            message: format!(
+        site.push(
+            findings,
+            "filter_excluded",
+            format!(
                 "case `{}` matched baseline filters ({}) but candidate classification/tags exclude it",
                 candidate.case.name,
                 filters.describe()
             ),
-            acknowledged,
-        });
+        );
+    }
+}
+
+fn compare_observations(
+    baseline: &LoadedCase,
+    candidate: &LoadedCase,
+    site: &FindingSite<'_>,
+    findings: &mut Vec<StrengthFinding>,
+) {
+    for base_obs in &baseline.case.observe {
+        match candidate
+            .case
+            .observe
+            .iter()
+            .find(|observation| observation.name == base_obs.name)
+        {
+            None => site.push(
+                findings,
+                "observer_deleted",
+                format!(
+                    "observation `{}` (`{}`) was deleted",
+                    base_obs.name, base_obs.kind
+                ),
+            ),
+            Some(cand_obs) if cand_obs.kind != base_obs.kind => site.push(
+                findings,
+                "observer_changed",
+                format!(
+                    "observation `{}`: observer changed from `{}` to `{}`",
+                    base_obs.name, base_obs.kind, cand_obs.kind
+                ),
+            ),
+            Some(cand_obs) if cand_obs.args != base_obs.args => site.push(
+                findings,
+                "observer_changed",
+                format!(
+                    "observation `{}` (`{}`): observer arguments changed",
+                    base_obs.name, base_obs.kind
+                ),
+            ),
+            Some(_) => {}
+        }
+    }
+}
+
+fn compare_vars(
+    baseline: &LoadedCase,
+    candidate: &LoadedCase,
+    site: &FindingSite<'_>,
+    secrets: &Secrets,
+    findings: &mut Vec<StrengthFinding>,
+) {
+    for (name, base_value) in &baseline.case.vars {
+        // A value supplied by `--var`, `--vars-file` or workspace config is not
+        // a case-file default, so an override difference is not a weakening.
+        if baseline.overridden_vars.contains(name) || candidate.overridden_vars.contains(name) {
+            continue;
+        }
+        match candidate.case.vars.get(name) {
+            Some(cand_value) if cand_value == base_value => {}
+            Some(cand_value) => {
+                let message = secrets.redact(&format!(
+                    "case variable `{name}` default changed from `{base_value}` to `{cand_value}`"
+                ));
+                site.push(findings, "case_var_changed", message);
+            }
+            None => {
+                let message = secrets.redact(&format!(
+                    "case variable `{name}` default was removed (baseline `{base_value}`)"
+                ));
+                site.push(findings, "case_var_changed", message);
+            }
+        }
+    }
+}
+
+fn compare_overlays(
+    baseline: &LoadedCase,
+    candidate: &LoadedCase,
+    site: &FindingSite<'_>,
+    registry: &Registry,
+    secrets: &mut Secrets,
+    findings: &mut Vec<StrengthFinding>,
+) {
+    for base_rule in &baseline.case.on_overlay {
+        let Some(cand_rule) = candidate
+            .case
+            .on_overlay
+            .iter()
+            .find(|rule| rule.name == base_rule.name)
+        else {
+            continue;
+        };
+        if cand_rule.max_triggers > base_rule.max_triggers {
+            site.push(
+                findings,
+                "overlay_triggers_widened",
+                format!(
+                    "on_overlay rule `{}`: `max_triggers` raised from {} to {}",
+                    cand_rule.name, base_rule.max_triggers, cand_rule.max_triggers
+                ),
+            );
+        }
+        if cand_rule.when.action != base_rule.when.action {
+            site.push(
+                findings,
+                "overlay_changed",
+                format!(
+                    "on_overlay rule `{}`: trigger probe action changed from `{}` to `{}`",
+                    cand_rule.name, base_rule.when.action, cand_rule.when.action
+                ),
+            );
+        } else {
+            compare_expectations(
+                site,
+                &format!("on_overlay rule `{}` `when`", cand_rule.name),
+                "`when.expect`",
+                &base_rule.when.expect,
+                &cand_rule.when.expect,
+                findings,
+            );
+        }
+        let mut base_vars = baseline.case.vars.clone();
+        let mut cand_vars = candidate.case.vars.clone();
+        let base_warnings =
+            collect_list_warnings(&base_rule.do_steps, &mut base_vars, registry, secrets);
+        let cand_warnings =
+            collect_list_warnings(&cand_rule.do_steps, &mut cand_vars, registry, secrets);
+        compare_step_sequence(
+            site,
+            &format!("on_overlay `{}` do step", cand_rule.name),
+            &base_rule.do_steps,
+            &cand_rule.do_steps,
+            &base_warnings,
+            &cand_warnings,
+            findings,
+        );
+    }
+    for cand_rule in &candidate.case.on_overlay {
+        if !baseline
+            .case
+            .on_overlay
+            .iter()
+            .any(|rule| rule.name == cand_rule.name)
+        {
+            site.push(
+                findings,
+                "overlay_added",
+                format!(
+                    "added on_overlay rule `{}` (max_triggers: {})",
+                    cand_rule.name, cand_rule.max_triggers
+                ),
+            );
+        }
+    }
+}
+
+fn compare_lifecycle_hooks(
+    check: &StrengthCheck<'_>,
+    secrets: &mut Secrets,
+    findings: &mut Vec<StrengthFinding>,
+) {
+    let empty_hooks = LifecycleHooks::default();
+    let empty_vars = BTreeMap::new();
+    let direct_single = check.baseline_inputs.len() == 1
+        && check.candidate_inputs.len() == 1
+        && !check.baseline_inputs[0].is_dir()
+        && !check.candidate_inputs[0].is_dir();
+    for base_scope in check.baseline_hooks {
+        let key = hook_scope_key(base_scope, check.baseline_inputs, direct_single);
+        let cand_scope = check
+            .candidate_hooks
+            .iter()
+            .find(|scope| hook_scope_key(scope, check.candidate_inputs, direct_single) == key);
+        let owner = hook_owner_label(base_scope);
+        let case_name = format!("{owner} hooks");
+        let site = FindingSite {
+            baseline_file: &base_scope.file,
+            candidate_file: cand_scope.map_or(&base_scope.file, |scope| &scope.file),
+            case_name: &case_name,
+            acknowledged: check.acknowledged,
+        };
+        let cand_hooks = cand_scope.map_or(&empty_hooks, |scope| &scope.hooks);
+        let cand_vars = cand_scope.map_or(&empty_vars, |scope| &scope.vars);
+        for (phase, base_steps, cand_steps) in [
+            (
+                "before_all",
+                &base_scope.hooks.before_all,
+                &cand_hooks.before_all,
+            ),
+            (
+                "before_each",
+                &base_scope.hooks.before_each,
+                &cand_hooks.before_each,
+            ),
+            (
+                "after_each",
+                &base_scope.hooks.after_each,
+                &cand_hooks.after_each,
+            ),
+            (
+                "after_all",
+                &base_scope.hooks.after_all,
+                &cand_hooks.after_all,
+            ),
+        ] {
+            if base_steps.is_empty() && cand_steps.is_empty() {
+                continue;
+            }
+            let mut base_vars = base_scope.vars.clone();
+            let base_warnings =
+                collect_list_warnings(base_steps, &mut base_vars, check.registry, secrets);
+            let mut cand_vars = cand_vars.clone();
+            let cand_warnings =
+                collect_list_warnings(cand_steps, &mut cand_vars, check.registry, secrets);
+            compare_step_sequence(
+                &site,
+                &format!("{owner} {phase} step"),
+                base_steps,
+                cand_steps,
+                &base_warnings,
+                &cand_warnings,
+                findings,
+            );
+        }
+    }
+}
+
+fn hook_scope_key(scope: &HookScope, roots: &[PathBuf], direct_single: bool) -> String {
+    match &scope.project {
+        Some(name) => format!("project:{name}"),
+        None if direct_single => "file:".to_string(),
+        None => format!("file:{}", relative_case_key(&scope.file, roots)),
+    }
+}
+
+fn hook_owner_label(scope: &HookScope) -> String {
+    match &scope.project {
+        Some(name) => format!("project `{name}`"),
+        None => format!("file `{}`", paths::display(&scope.file)),
     }
 }
 
@@ -331,14 +613,12 @@ fn collect_list_warnings(
 
 #[allow(clippy::too_many_arguments)] // Step-sequence comparison needs both step slices and their warning slices.
 fn compare_step_sequence(
-    baseline: &LoadedCase,
-    candidate: &LoadedCase,
+    site: &FindingSite<'_>,
     phase_label: &str,
     base_steps: &[Step],
     cand_steps: &[Step],
     base_warnings: &[Vec<String>],
     cand_warnings: &[Vec<String>],
-    acknowledged: bool,
     findings: &mut Vec<StrengthFinding>,
 ) {
     let anchors = lcs_step_anchors(base_steps, cand_steps);
@@ -365,16 +645,13 @@ fn compare_step_sequence(
             let b_idx = prev_b + offset;
             let c_idx = prev_c + offset;
             compare_paired_step(
-                baseline,
-                candidate,
+                site,
                 phase_label,
-                b_idx,
                 c_idx,
                 &base_steps[b_idx],
                 &cand_steps[c_idx],
                 &base_warnings[b_idx],
                 &cand_warnings[c_idx],
-                acknowledged,
                 findings,
             );
         }
@@ -385,49 +662,40 @@ fn compare_step_sequence(
             .take(anchor_b)
             .skip(prev_b + paired)
         {
-            findings.push(StrengthFinding {
-                file: candidate.path.clone(),
-                baseline_file: baseline.path.clone(),
-                case_name: candidate.case.name.clone(),
-                kind: "step_deleted",
-                message: format!(
+            site.push(
+                findings,
+                "step_deleted",
+                format!(
                     "baseline {phase_label} {} (`{}`) was deleted",
                     b_idx + 1,
                     step.action
                 ),
-                acknowledged,
-            });
+            );
         }
 
         for c_idx in (prev_c + paired)..anchor_c {
             for warning in &cand_warnings[c_idx] {
-                findings.push(StrengthFinding {
-                    file: candidate.path.clone(),
-                    baseline_file: baseline.path.clone(),
-                    case_name: candidate.case.name.clone(),
-                    kind: "fragile_warning_added",
-                    message: format!(
+                site.push(
+                    findings,
+                    "fragile_warning_added",
+                    format!(
                         "{phase_label} {} (`{}`): newly introduced fragile step argument: {warning}",
                         c_idx + 1,
                         cand_steps[c_idx].action
                     ),
-                    acknowledged,
-                });
+                );
             }
         }
 
         if anchor_b < base_steps.len() && anchor_c < cand_steps.len() {
             compare_paired_step(
-                baseline,
-                candidate,
+                site,
                 phase_label,
-                anchor_b,
                 anchor_c,
                 &base_steps[anchor_b],
                 &cand_steps[anchor_c],
                 &base_warnings[anchor_b],
                 &cand_warnings[anchor_c],
-                acknowledged,
                 findings,
             );
         }
@@ -498,139 +766,124 @@ fn expect_path_overlap(base: &[Expectation], candidate: &[Expectation]) -> u64 {
 
 #[allow(clippy::too_many_arguments)] // Paired step comparison checks optionality, retry, expectations, and warnings together.
 fn compare_paired_step(
-    baseline: &LoadedCase,
-    candidate: &LoadedCase,
+    site: &FindingSite<'_>,
     phase_label: &str,
-    _base_index: usize,
     cand_index: usize,
     base_step: &Step,
     cand_step: &Step,
     base_warnings: &[String],
     cand_warnings: &[String],
-    acknowledged: bool,
     findings: &mut Vec<StrengthFinding>,
 ) {
     let step_desc = format!("{phase_label} {} (`{}`)", cand_index + 1, cand_step.action);
 
     if !base_step.optional && cand_step.optional {
-        findings.push(StrengthFinding {
-            file: candidate.path.clone(),
-            baseline_file: baseline.path.clone(),
-            case_name: candidate.case.name.clone(),
-            kind: "optional_added",
-            message: format!("{step_desc}: added `optional: true` to a required step"),
-            acknowledged,
-        });
+        site.push(
+            findings,
+            "optional_added",
+            format!("{step_desc}: added `optional: true` to a required step"),
+        );
     }
 
     compare_expectations(
-        baseline,
-        candidate,
+        site,
         &step_desc,
         "`expect`",
         &base_step.expect,
         &cand_step.expect,
-        acknowledged,
         findings,
     );
 
-    if let Some(base_retry) = &base_step.retry {
-        match &cand_step.retry {
-            Some(cand_retry) => {
-                if cand_retry.timeout_ms > base_retry.timeout_ms {
-                    findings.push(StrengthFinding {
-                        file: candidate.path.clone(),
-                        baseline_file: baseline.path.clone(),
-                        case_name: candidate.case.name.clone(),
-                        kind: "retry_timeout_widened",
-                        message: format!(
-                            "{step_desc}: `retry.timeout_ms` widened from {} ms to {} ms",
-                            base_retry.timeout_ms, cand_retry.timeout_ms
-                        ),
-                        acknowledged,
-                    });
-                }
-                compare_expectations(
-                    baseline,
-                    candidate,
-                    &step_desc,
-                    "`retry.until`",
-                    &base_retry.until,
-                    &cand_retry.until,
-                    acknowledged,
+    match (&base_step.retry, &cand_step.retry) {
+        (Some(base_retry), Some(cand_retry)) => {
+            if cand_retry.timeout_ms > base_retry.timeout_ms {
+                site.push(
                     findings,
+                    "retry_timeout_widened",
+                    format!(
+                        "{step_desc}: `retry.timeout_ms` widened from {} ms to {} ms",
+                        base_retry.timeout_ms, cand_retry.timeout_ms
+                    ),
                 );
             }
-            None => {
-                // Removing `retry` is safe only if every `retry.until` assertion
-                // moved into immediate `expect` without weakening.
-                compare_expectations(
-                    baseline,
-                    candidate,
-                    &step_desc,
-                    "`retry.until`",
-                    &base_retry.until,
-                    &cand_step.expect,
-                    acknowledged,
-                    findings,
-                );
-            }
+            compare_expectations(
+                site,
+                &step_desc,
+                "`retry.until`",
+                &base_retry.until,
+                &cand_retry.until,
+                findings,
+            );
         }
+        (Some(base_retry), None) => {
+            // Removing `retry` is safe only if every `retry.until` assertion
+            // moved into immediate `expect` without weakening.
+            compare_expectations(
+                site,
+                &step_desc,
+                "`retry.until`",
+                &base_retry.until,
+                &cand_step.expect,
+                findings,
+            );
+        }
+        (None, Some(cand_retry)) => {
+            // A new polling budget on a baseline step that had none can hide
+            // latency regressions or race conditions behind a longer wait.
+            site.push(
+                findings,
+                "retry_added",
+                format!(
+                    "{step_desc}: added `retry` (timeout_ms: {}) to a step that had no retry",
+                    cand_retry.timeout_ms
+                ),
+            );
+        }
+        (None, None) => {}
     }
 
     if cand_warnings.len() > base_warnings.len() {
         for warning in cand_warnings {
             if !base_warnings.contains(warning) {
-                findings.push(StrengthFinding {
-                    file: candidate.path.clone(),
-                    baseline_file: baseline.path.clone(),
-                    case_name: candidate.case.name.clone(),
-                    kind: "fragile_warning_added",
-                    message: format!("{step_desc}: introduced fragile step argument: {warning}"),
-                    acknowledged,
-                });
+                site.push(
+                    findings,
+                    "fragile_warning_added",
+                    format!("{step_desc}: introduced fragile step argument: {warning}"),
+                );
             }
         }
         // Fallback when duplicate warning text increased count.
         if cand_warnings.iter().all(|w| base_warnings.contains(w)) {
-            findings.push(StrengthFinding {
-                file: candidate.path.clone(),
-                baseline_file: baseline.path.clone(),
-                case_name: candidate.case.name.clone(),
-                kind: "fragile_warning_added",
-                message: format!(
+            site.push(
+                findings,
+                "fragile_warning_added",
+                format!(
                     "{step_desc}: fragile lint warnings increased from {} to {}",
                     base_warnings.len(),
                     cand_warnings.len()
                 ),
-                acknowledged,
-            });
+            );
         }
     } else {
         for warning in cand_warnings {
             if !base_warnings.contains(warning) {
-                findings.push(StrengthFinding {
-                    file: candidate.path.clone(),
-                    baseline_file: baseline.path.clone(),
-                    case_name: candidate.case.name.clone(),
-                    kind: "fragile_warning_added",
-                    message: format!("{step_desc}: introduced fragile step argument: {warning}"),
-                    acknowledged,
-                });
+                site.push(
+                    findings,
+                    "fragile_warning_added",
+                    format!("{step_desc}: introduced fragile step argument: {warning}"),
+                );
             }
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)] // Shares expectation diffing between `expect` and `retry.until`.
+/// Shares expectation diffing between `expect` and `retry.until`.
 fn compare_expectations(
-    baseline: &LoadedCase,
-    candidate: &LoadedCase,
+    site: &FindingSite<'_>,
     step_desc: &str,
     list_name: &str,
     base_exps: &[Expectation],
     cand_exps: &[Expectation],
-    acknowledged: bool,
     findings: &mut Vec<StrengthFinding>,
 ) {
     let mut base_done = vec![false; base_exps.len()];
@@ -661,17 +914,25 @@ fn compare_expectations(
             base_done[b_idx] = true;
             cand_used[c_idx] = true;
             if let Some(detail) = matcher_weakened(&base_exp.matcher, &cand_exps[c_idx].matcher) {
-                findings.push(StrengthFinding {
-                    file: candidate.path.clone(),
-                    baseline_file: baseline.path.clone(),
-                    case_name: candidate.case.name.clone(),
-                    kind: "matcher_weakened",
-                    message: format!(
+                site.push(
+                    findings,
+                    "matcher_weakened",
+                    format!(
                         "{step_desc}: {list_name} assertion on `{}` weakened ({detail})",
                         base_exp.path
                     ),
-                    acknowledged,
-                });
+                );
+            } else if let Some(detail) =
+                matcher_value_changed(&base_exp.matcher, &cand_exps[c_idx].matcher)
+            {
+                site.push(
+                    findings,
+                    "expect_value_changed",
+                    format!(
+                        "{step_desc}: {list_name} assertion on `{}` expected value changed ({detail})",
+                        base_exp.path
+                    ),
+                );
             }
         }
     }
@@ -681,18 +942,15 @@ fn compare_expectations(
         if base_done[b_idx] {
             continue;
         }
-        findings.push(StrengthFinding {
-            file: candidate.path.clone(),
-            baseline_file: baseline.path.clone(),
-            case_name: candidate.case.name.clone(),
-            kind: "assertion_deleted",
-            message: format!(
+        site.push(
+            findings,
+            "assertion_deleted",
+            format!(
                 "{step_desc}: deleted {list_name} assertion on `{}` (`{}`)",
                 base_exp.path,
                 base_exp.matcher.comparison()
             ),
-            acknowledged,
-        });
+        );
     }
 }
 
@@ -785,6 +1043,34 @@ fn matcher_weakened(base: &Matcher, cand: &Matcher) -> Option<String> {
         (Matcher::Exists(true), Matcher::Exists(false)) => {
             Some("`exists: true` -> `exists: false`".to_string())
         }
+        (Matcher::Length(b), Matcher::Length(c)) if c < b => {
+            Some(format!("`length` lowered from {b} to {c}"))
+        }
+        (
+            Matcher::Length(b),
+            Matcher::GreaterThanOrEqual(c)
+            | Matcher::GreaterThan(c)
+            | Matcher::LessThan(c)
+            | Matcher::LessThanOrEqual(c),
+        ) => Some(format!("`length: {b}` -> `{}: {c}`", cand.comparison())),
+        (Matcher::Matches(_), Matcher::Contains(_)) => {
+            Some(format!("`matches` -> `{}`", cand.comparison()))
+        }
+        _ => None,
+    }
+}
+
+/// Reports an expectation whose expected value changed without a matcher
+/// weakening, such as `equals: 200` -> `equals: 204`.
+///
+/// A deliberate specification change may be legitimate, but it must be visible
+/// to reviewers instead of passing silently. The finding is advisory in kind
+/// (`expect_value_changed`) so callers can tell it apart from `matcher_weakened`.
+fn matcher_value_changed(base: &Matcher, cand: &Matcher) -> Option<String> {
+    match (base, cand) {
+        (Matcher::Equals(a), Matcher::Equals(b)) if a != b => {
+            Some(format!("`equals` value changed from {a} to {b}"))
+        }
         _ => None,
     }
 }
@@ -871,6 +1157,8 @@ mod tests {
                 baseline_cases: &[base],
                 candidate_inputs: &inputs,
                 candidate_cases: &[cand],
+                baseline_hooks: &[],
+                candidate_hooks: &[],
                 registry: &reg,
                 filters: &Filters::default(),
                 acknowledged: false,
@@ -899,6 +1187,8 @@ mod tests {
                 baseline_cases: &[base],
                 candidate_inputs: &inputs,
                 candidate_cases: &[cand],
+                baseline_hooks: &[],
+                candidate_hooks: &[],
                 registry: &reg,
                 filters: &Filters::default(),
                 acknowledged: false,
@@ -938,6 +1228,8 @@ mod tests {
                 baseline_cases: &[base],
                 candidate_inputs: &inputs,
                 candidate_cases: &[cand],
+                baseline_hooks: &[],
+                candidate_hooks: &[],
                 registry: &reg,
                 filters: &Filters::default(),
                 acknowledged: false,
@@ -949,6 +1241,145 @@ mod tests {
                 .iter()
                 .any(|finding| finding.kind == "step_deleted"),
             "replacing an action must not hide the deleted step: {findings:?}"
+        );
+    }
+
+    fn compare_one(reg: &Registry, base_yaml: &str, cand_yaml: &str) -> Vec<StrengthFinding> {
+        let base = loaded("cases/flow.yaml", base_yaml);
+        let cand = loaded("cases/flow.yaml", cand_yaml);
+        let inputs = [PathBuf::from("cases/flow.yaml")];
+        let mut secrets = Secrets::new();
+        compare_strength(
+            &StrengthCheck {
+                baseline_inputs: &inputs,
+                baseline_cases: &[base],
+                candidate_inputs: &inputs,
+                candidate_cases: &[cand],
+                baseline_hooks: &[],
+                candidate_hooks: &[],
+                registry: reg,
+                filters: &Filters::default(),
+                acknowledged: false,
+            },
+            &mut secrets,
+        )
+    }
+
+    #[test]
+    fn detects_observer_vars_overlay_and_retry_additions() {
+        let reg = registry();
+        let base_yaml = "name: Flow\nvars:\n  port: '8080'\nobserve:\n  app_log:\n    sample.log:\n      path: app.log\non_overlay:\n  - name: promo\n    max_triggers: 1\n    when:\n      sample.read:\n        id: overlay\n    do:\n      - sample.wait:\n          id: dismiss\nsteps:\n  - sample.read:\n      id: status\n    expect:\n      - path: $.text\n        equals: Saved\n";
+        let cand_yaml = "name: Flow\nvars:\n  port: '9090'\non_overlay:\n  - name: promo\n    max_triggers: 5\n    when:\n      sample.read:\n        id: overlay\n    do:\n      - sample.wait:\n          id: dismiss\n  - name: cookie\n    when:\n      sample.read:\n        id: cookie\n    do:\n      - sample.wait:\n          id: accept\nsteps:\n  - sample.read:\n      id: status\n    retry:\n      timeout_ms: 60000\n      until:\n        - path: $.text\n          equals: Saved\n    expect:\n      - path: $.text\n        equals: Saved\n";
+        let findings = compare_one(&reg, base_yaml, cand_yaml);
+        let kinds: Vec<&str> = findings.iter().map(|f| f.kind).collect();
+        for expected in [
+            "observer_deleted",
+            "case_var_changed",
+            "overlay_triggers_widened",
+            "overlay_added",
+            "retry_added",
+        ] {
+            assert!(
+                kinds.contains(&expected),
+                "missing `{expected}` in {findings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reports_changed_equals_value_as_expect_value_changed() {
+        let reg = registry();
+        let base_yaml = "name: Flow\nsteps:\n  - sample.read:\n      id: status\n    expect:\n      - path: $.code\n        equals: 200\n";
+        let cand_yaml = "name: Flow\nsteps:\n  - sample.read:\n      id: status\n    expect:\n      - path: $.code\n        equals: 204\n";
+        let findings = compare_one(&reg, base_yaml, cand_yaml);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.kind == "expect_value_changed"),
+            "got: {findings:?}"
+        );
+        assert!(
+            !findings
+                .iter()
+                .any(|finding| finding.kind == "matcher_weakened"),
+            "a value change is distinct from matcher weakening: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn detects_weakened_lifecycle_hook_steps() {
+        let reg = registry();
+        let base_case = loaded(
+            "cases/flow.yaml",
+            "name: Flow\nsteps:\n  - sample.read:\n      id: status\n",
+        );
+        let cand_case = base_case.clone();
+        let base_hooks = [HookScope {
+            project: None,
+            file: PathBuf::from("cases/flow.yaml"),
+            vars: BTreeMap::new(),
+            hooks: LifecycleHooks {
+                before_each: vec![case::parse_single_step(
+                    "sample.read:\n  id: setup\nretry:\n  timeout_ms: 1000\n  until:\n    - path: $.ready\n      equals: true\n",
+                )
+                .expect("baseline hook step")],
+                ..LifecycleHooks::default()
+            },
+        }];
+        let cand_hooks = [HookScope {
+            project: None,
+            file: PathBuf::from("cases/flow.yaml"),
+            vars: BTreeMap::new(),
+            hooks: LifecycleHooks {
+                before_each: vec![case::parse_single_step(
+                    "sample.read:\n  id: setup\nretry:\n  timeout_ms: 5000\n  until:\n    - path: $.ready\n      equals: true\n",
+                )
+                .expect("candidate hook step")],
+                ..LifecycleHooks::default()
+            },
+        }];
+        let inputs = [PathBuf::from("cases/flow.yaml")];
+        let mut secrets = Secrets::new();
+        let findings = compare_strength(
+            &StrengthCheck {
+                baseline_inputs: &inputs,
+                baseline_cases: &[base_case],
+                candidate_inputs: &inputs,
+                candidate_cases: &[cand_case],
+                baseline_hooks: &base_hooks,
+                candidate_hooks: &cand_hooks,
+                registry: &reg,
+                filters: &Filters::default(),
+                acknowledged: false,
+            },
+            &mut secrets,
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.kind == "retry_timeout_widened"
+                    && finding.message.contains("before_each")),
+            "got: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn detects_length_and_matches_to_contains_weakenings() {
+        assert!(
+            matcher_weakened(&Matcher::Length(5), &Matcher::Length(0)).is_some(),
+            "a smaller `length` bound must be reported"
+        );
+        assert!(
+            matcher_weakened(&Matcher::Length(5), &Matcher::GreaterThanOrEqual(json!(0))).is_some(),
+            "`length` -> `gte` must be reported"
+        );
+        assert!(
+            matcher_weakened(
+                &Matcher::Matches(json!({"ok": true})),
+                &Matcher::Contains(json!("ok"))
+            )
+            .is_some(),
+            "`matches` -> `contains` must be reported"
         );
     }
 
