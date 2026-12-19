@@ -3,7 +3,7 @@
 //! End-to-end tests for the opt-in `--features live-preview` loopback (`127.0.0.1`)
 //! bearer-authenticated CDP screencast & human-takeover bridge.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Output;
