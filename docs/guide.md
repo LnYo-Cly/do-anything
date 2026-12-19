@@ -1613,9 +1613,9 @@ changed path and glob, `{"kind":"always_run"}` for fallback cases, or
 `{"kind":"uncovered"}` when `--include-uncovered` selected the case. It is
 empty when no changed-file filter is active. When `selected_count` is zero,
 `da list` exits 2 with `ok: false` and an `error` object, unless
-`--allow-empty` is passed (useful for a docs-only diff). `da run` and `da lint`
-also exit 2 when their filters select no case, and their message names any
-uncovered cases.
+`--allow-empty` is passed (useful for a docs-only diff). `da run` exits 2 when
+its filters select no case, and its message names any uncovered cases. `da lint`
+exits 2 only when an active changed-file selection matches no case.
 
 `covers` and `always_run` are part of the case JSON Schema (`da schema`) and are
 validated when a case file or `da.yaml` is parsed, so `da lint` reports blank
@@ -1629,11 +1629,14 @@ every case with the same preflight that `da run` uses, but it does not execute a
 step, write a failure bundle or emit run events. A case that lint accepts is a
 case that `da run` accepts before it starts; problems that only appear while a
 step runs, such as an unreachable target, are outside lint's scope. The
-classification and changed-file filters (`--project`, `--suite`, `--layer`,
-`--tag`, `--skip-tag`, `--changed-file`, `--changed-files-from`,
+changed-file filters (`--changed-file`, `--changed-files-from`,
 `--include-uncovered`) select which cases lint reports in `cases`; every
-discovered file is still parsed and preflighted, and filters that select no
-case exit 2.
+discovered file is still parsed and preflighted, and an active changed-file
+selection that matches no case exits 2. Classification filters (`--project`,
+`--suite`, `--layer`, `--tag`, `--skip-tag`) do not remove cases from the lint
+report: with `--against` they are the strength guard that reports a candidate
+case excluded by the active filter (`filter_excluded`), so a case that adds a
+skipped tag is still paired with its baseline.
 
 Unlike a run, lint reports every problem in every file instead of stopping at
 the first one. Text output writes `file: message` for each problem and ends with

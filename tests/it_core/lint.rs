@@ -1022,6 +1022,89 @@ fn against_pairs_single_files_directly_and_accepts_strengthened_cases() {
     assert_eq!(fail_val["strength_findings"][0]["kind"], "matcher_weakened");
 }
 
+/// Classification filters never remove cases from `da lint`: `--skip-tag` is
+/// the strength guard that detects a candidate case excluded by the active
+/// filter, so filtering the candidate away must not turn the lint run into a
+/// usage error or hide the paired case from `--against`.
+#[cfg(feature = "cli")]
+#[test]
+fn classification_filters_keep_lint_cases_for_the_against_strength_guard() {
+    let dir = TempDir::new("lint-skip-tag-guard");
+    let base_dir = dir.path().join("baseline");
+    let cand_dir = dir.path().join("candidate");
+    std::fs::create_dir_all(&base_dir).expect("base dir");
+    std::fs::create_dir_all(&cand_dir).expect("cand dir");
+    std::fs::write(
+        base_dir.join("api.yaml"),
+        "name: API\ntags: [smoke]\nsteps:\n  - cli.run:\n      command: da\n",
+    )
+    .expect("base api");
+    std::fs::write(
+        cand_dir.join("api.yaml"),
+        "name: API\ntags: [smoke, quarantined]\nsteps:\n  - cli.run:\n      command: da\n",
+    )
+    .expect("cand api");
+
+    // Without `--against`, `--skip-tag` leaves the discovered case in the report.
+    let plain = run_da_in(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "lint",
+            path_str(&cand_dir),
+            "--skip-tag",
+            "quarantined",
+        ],
+    );
+    assert_eq!(
+        exit_code(&plain),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        stdout(&plain),
+        stderr(&plain)
+    );
+    let plain_val = json_stdout(&plain);
+    let names: Vec<&str> = plain_val["cases"]
+        .as_array()
+        .expect("cases array")
+        .iter()
+        .map(|case| case["name"].as_str().expect("case name"))
+        .collect();
+    assert_eq!(names, vec!["API"], "got: {plain_val}");
+
+    // With `--against`, the case is paired and the filter exclusion is reported
+    // as a strength reduction (exit 3), not as a usage error (exit 2).
+    let against = run_da_in(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "lint",
+            path_str(&cand_dir),
+            "--against",
+            path_str(&base_dir),
+            "--skip-tag",
+            "quarantined",
+        ],
+    );
+    assert_eq!(
+        exit_code(&against),
+        Some(3),
+        "stdout: {}\nstderr: {}",
+        stdout(&against),
+        stderr(&against)
+    );
+    let against_val = json_stdout(&against);
+    let kinds: Vec<&str> = against_val["strength_findings"]
+        .as_array()
+        .expect("strength_findings array")
+        .iter()
+        .map(|finding| finding["kind"].as_str().expect("kind"))
+        .collect();
+    assert_eq!(kinds, vec!["filter_excluded"], "got: {against_val}");
+}
+
 #[cfg(feature = "browser")]
 #[test]
 fn against_catches_replacing_deterministic_locator_with_explicit_coordinates() {
