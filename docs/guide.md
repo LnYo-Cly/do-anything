@@ -20,6 +20,7 @@ The complete reference for `da`: installation options, building from source, the
   - [Model Context Protocol (`da mcp`)](#model-context-protocol-da-mcp)
   - [External plugins](#external-plugins)
   - [Classification and filtering](#classification-and-filtering)
+  - [Changed-file selection and `da list`](#changed-file-selection-and-da-list)
   - [Linting](#linting)
   - [Secrets](#secrets)
   - [Schema](#schema)
@@ -226,6 +227,8 @@ da lint cases/
 da lint cases/ --var token=abc
 da lint cases/ --vars-file envs/ci.yaml
 da --output json lint cases/
+da list cases/
+da --output json list cases/ --changed-files-from changed.txt
 da schema
 da --output json schema > da-case.schema.json
 ```
@@ -1494,6 +1497,8 @@ steps:
 | `suite` | string | Suite the case belongs to, for example a smoke or regression suite. |
 | `layer` | string | Layer the case exercises. Free-form: this project suggests `unit`, `api`, `cli`, `ui`, `integration`, `e2e` and `db`, and a game, chip or systems project uses its own values. |
 | `tags` | list of strings | Cross-cutting labels. Duplicates are a case error. |
+| `covers` | list of strings | Repo-relative path globs (`/` separators; `*`, `?`, `**`, `[...]`) this case covers. Duplicates, blank entries and invalid globs are case errors. |
+| `always_run` | boolean | Keeps the case selected whenever a changed-file filter is active, even when no `covers` glob matches. |
 
 All four fields are optional and are never interpolated: write the value you
 mean, and a `${name}` inside one stays literal. An empty value is a case error
@@ -1531,6 +1536,91 @@ A run without filters is not affected by this rule.
 Filtered-out cases do not appear in the result; the summary counts them as
 `filtered` (text) or `summary.filtered` (JSON).
 
+### Changed-file selection and `da list`
+
+`covers:` declares which repository source paths a case (or a `da.yaml`
+workspace project) covers. A case inherits its project's `covers` and may add
+more globs; a multi-case suite file may declare file-level `covers` and
+`always_run` defaults that every case inherits. Patterns use `/` separators and
+`*`, `?`, `**`, `[...]`; `*` and `?` stay inside one path segment and `**`
+crosses directories. Backslashes in patterns or changed paths are normalized
+to `/`, so matching is identical on Windows, Linux and macOS:
+
+```yaml
+name: Place order
+project: shop
+covers:
+  - "src/orders/**"
+  - "api/schema/*.json"
+steps:
+  - http.request: { method: POST, url: "${base}/orders" }
+```
+
+Three flags select cases by changed paths. They work on `da list`, `da run` and
+`da lint` through the same filter pipeline and may be combined with
+`--project`, `--suite`, `--layer`, `--tag` and `--skip-tag`:
+
+- `--changed-file <PATH>` passes one repo-relative changed path; repeat it for
+  more than one.
+- `--changed-files-from <FILE|->` reads newline-delimited changed paths from a
+  file, or from standard input when the argument is `-`. Blank lines and CRLF
+  endings are ignored. An explicit empty source (blank stdin or a file with no
+  paths) is a zero-line diff: changed-file selection stays active and only
+  `always_run: true` cases participate.
+- A case is selected when at least one of its `covers` globs matches at least
+  one changed path, or when it declares `always_run: true`. `--skip-tag` still
+  wins over every other option.
+
+```sh
+git diff --name-only origin/main...HEAD | da --output json list --config da.yaml --changed-files-from -
+da run --config da.yaml --changed-files-from changed.txt
+da lint --changed-file src/orders/create.rs cases/
+```
+
+A case with no `covers` globs and `always_run: false` is **uncovered**. It is
+not selected by a changed-file filter unless `--include-uncovered` is passed,
+and the count is always reported as `uncovered_count` so a missing mapping is
+never silent. `da list --output json` never runs or preflights a step (a case
+with an unknown step still lists) and emits one object:
+
+```json
+{
+  "ok": true,
+  "total_discovered": 2,
+  "selected_count": 1,
+  "filtered_count": 1,
+  "uncovered_count": 1,
+  "cases": [
+    {
+      "file": "cases/orders.yaml",
+      "name": "Place order",
+      "project": "shop",
+      "suite": "smoke",
+      "layer": "api",
+      "tags": ["smoke"],
+      "covers": ["src/orders/**"],
+      "matched_by": [
+        {"kind": "changed_path", "path": "src/orders/create.rs", "glob": "src/orders/**"}
+      ]
+    }
+  ],
+  "available": {"projects": ["shop"], "suites": ["smoke"], "layers": ["api"], "tags": ["smoke"]}
+}
+```
+
+`matched_by` explains the selection: one `changed_path` entry per matching
+changed path and glob, `{"kind":"always_run"}` for fallback cases, or
+`{"kind":"uncovered"}` when `--include-uncovered` selected the case. It is
+empty when no changed-file filter is active. When `selected_count` is zero,
+`da list` exits 2 with `ok: false` and an `error` object, unless
+`--allow-empty` is passed (useful for a docs-only diff). `da run` and `da lint`
+also exit 2 when their filters select no case, and their message names any
+uncovered cases.
+
+`covers` and `always_run` are part of the case JSON Schema (`da schema`) and are
+validated when a case file or `da.yaml` is parsed, so `da lint` reports blank
+entries, duplicates and invalid globs before anything runs.
+
 ### Linting
 
 `da lint` takes the same files and directories as `da run`, and the same
@@ -1538,7 +1628,12 @@ Filtered-out cases do not appear in the result; the summary counts them as
 every case with the same preflight that `da run` uses, but it does not execute a
 step, write a failure bundle or emit run events. A case that lint accepts is a
 case that `da run` accepts before it starts; problems that only appear while a
-step runs, such as an unreachable target, are outside lint's scope.
+step runs, such as an unreachable target, are outside lint's scope. The
+classification and changed-file filters (`--project`, `--suite`, `--layer`,
+`--tag`, `--skip-tag`, `--changed-file`, `--changed-files-from`,
+`--include-uncovered`) select which cases lint reports in `cases`; every
+discovered file is still parsed and preflighted, and filters that select no
+case exit 2.
 
 Unlike a run, lint reports every problem in every file instead of stopping at
 the first one. Text output writes `file: message` for each problem and ends with
@@ -5006,6 +5101,8 @@ projects:
     paths:
       - cases/api
     layer: api
+    covers:
+      - "src/api/**"
     vars:
       ENV: api-ci
   web:
@@ -5042,6 +5139,11 @@ projects:
   from the workspace project key, and adds per-project totals (`projects` in
   JSON, `Projects:` in text output, and `### Projects` in `--summary-md`) when
   two or more projects run together.
+- **Project coverage**: `projects.<name>.covers` lists path globs every case in
+  that project inherits (cases may add their own `covers`), and
+  `projects.<name>.always_run: true` keeps all its cases selected under a
+  changed-file filter. `da list --config da.yaml` reports the effective
+  `covers` of each case.
 
 ## Multi-case suite files & 3-tier lifecycle hooks
 

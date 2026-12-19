@@ -93,35 +93,90 @@ struct CaseVarArgs {
     vars_files: Vec<PathBuf>,
 }
 
-/// Shared case selection filters for `run` and `lint`.
+/// Shared case selection filters for `run`, `lint` and `list`.
 #[derive(Debug, Args)]
 struct CaseFilterArgs {
-    /// Only runs or checks cases in one of these projects. Repeat for more than one.
+    /// Only selects cases in one of these projects. Repeat for more than one.
     #[arg(long = "project", value_name = "NAME")]
     projects: Vec<String>,
-    /// Only runs or checks cases in one of these suites. Repeat for more than one.
+    /// Only selects cases in one of these suites. Repeat for more than one.
     #[arg(long = "suite", value_name = "NAME")]
     suites: Vec<String>,
-    /// Only runs or checks cases in one of these layers. Repeat for more than one.
+    /// Only selects cases in one of these layers. Repeat for more than one.
     #[arg(long = "layer", value_name = "NAME")]
     layers: Vec<String>,
-    /// Only runs or checks cases that have one of these tags. Repeat for more than one.
+    /// Only selects cases that have one of these tags. Repeat for more than one.
     #[arg(long = "tag", value_name = "TAG")]
     tags: Vec<String>,
     /// Skips cases that have any of these tags. Repeat for more than one.
     #[arg(long = "skip-tag", value_name = "TAG")]
     skip_tags: Vec<String>,
+    /// Selects cases whose `covers` globs match this repo-relative changed path. Repeat for more than one.
+    #[arg(long = "changed-file", value_name = "PATH")]
+    changed_files: Vec<String>,
+    /// Reads changed repo-relative paths from FILE (one per line; `-` reads standard input). Repeat for more than one.
+    #[arg(long = "changed-files-from", value_name = "FILE")]
+    changed_files_from: Vec<PathBuf>,
+    /// Also selects cases that declare no `covers` globs when a changed-file filter is active.
+    #[arg(long)]
+    include_uncovered: bool,
 }
 
-impl From<CaseFilterArgs> for Filters {
-    fn from(args: CaseFilterArgs) -> Self {
-        Self {
-            project: args.projects,
-            suite: args.suites,
-            layer: args.layers,
-            tag: args.tags,
-            skip_tag: args.skip_tags,
+impl CaseFilterArgs {
+    /// Resolves changed-file sources and builds the shared [`Filters`].
+    fn into_filters(self) -> Result<Filters, String> {
+        let changed_selection =
+            !self.changed_files.is_empty() || !self.changed_files_from.is_empty();
+        let mut changed_files = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut push = |raw: &str| {
+            let path = filter::normalize_path(raw);
+            if path.is_empty() {
+                return Err(
+                    "`--changed-file` and `--changed-files-from` must contain a non-empty path"
+                        .to_string(),
+                );
+            }
+            if seen.insert(path.clone()) {
+                changed_files.push(path);
+            }
+            Ok(())
+        };
+        for raw in &self.changed_files {
+            push(raw)?;
         }
+        for source in &self.changed_files_from {
+            let text = if source == Path::new("-") {
+                let mut buffer = String::new();
+                io::stdin().read_to_string(&mut buffer).map_err(|error| {
+                    format!("could not read changed paths from standard input: {error}")
+                })?;
+                buffer
+            } else {
+                std::fs::read_to_string(source).map_err(|error| {
+                    format!(
+                        "could not read changed paths from `{}`: {error}; pass an existing newline-delimited file or `-` for stdin",
+                        core_paths::display(source)
+                    )
+                })?
+            };
+            for line in text.lines() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                push(line)?;
+            }
+        }
+        Ok(Filters {
+            project: self.projects,
+            suite: self.suites,
+            layer: self.layers,
+            tag: self.tags,
+            skip_tag: self.skip_tags,
+            changed_files,
+            changed_selection,
+            include_uncovered: self.include_uncovered,
+        })
     }
 }
 
@@ -350,6 +405,20 @@ struct LintArgs {
     allow_weaken: Option<String>,
     #[command(flatten)]
     filters: CaseFilterArgs,
+}
+
+#[derive(Debug, Args)]
+struct ListArgs {
+    /// Case files or directories to list (omit when using `--config` or `--project` with `./da.yaml`).
+    paths: Vec<PathBuf>,
+    /// Load multi-project workspace configuration from `FILE` (typically `da.yaml`).
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
+    #[command(flatten)]
+    filters: CaseFilterArgs,
+    /// Exit 0 with an empty selection instead of failing when no case matches.
+    #[arg(long)]
+    allow_empty: bool,
 }
 
 #[derive(Debug, Args)]
@@ -585,6 +654,8 @@ enum Command {
     Report(Box<ReportArgs>),
     /// Validate case files without running them.
     Lint(Box<LintArgs>),
+    /// List the cases the filters select without running or linting them.
+    List(Box<ListArgs>),
     /// Repair broken UI locators in a case file and verify with `da lint --against` and zero-token replay.
     Repair(Box<RepairArgs>),
     /// Analyze and rewrite a YAML workflow offline with tiered AI optimization and safety gates.
@@ -1096,6 +1167,7 @@ fn run_main() -> ExitCode {
             args.report_link,
         ),
         Command::Lint(args) => dispatch_lint(default_output, &mut registry, &plugin_paths, *args),
+        Command::List(args) => dispatch_list(default_output, *args),
         Command::Repair(args) => dispatch_repair(default_output, &registry, *args),
         Command::Optimize(args) => dispatch_optimize(default_output, &registry, *args),
         Command::Record(args) => dispatch_record(default_output, &registry, *args),
@@ -1448,7 +1520,10 @@ fn dispatch_run(
         Ok(batch) => batch,
         Err(message) => return usage_error(&message),
     };
-    let filters: Filters = args.filters.into();
+    let filters = match args.filters.into_filters() {
+        Ok(filters) => filters,
+        Err(message) => return usage_error(&message),
+    };
     let on_failure = match RunOnFailure::parse(&args.on_failure) {
         Ok(mode) => mode,
         Err(message) => return usage_error(&message),
@@ -1687,7 +1762,10 @@ fn dispatch_lint(
         Ok(input) => input,
         Err(message) => return lint_usage_error(default_output, &message),
     };
-    let filters: Filters = args.filters.into();
+    let filters = match args.filters.into_filters() {
+        Ok(filters) => filters,
+        Err(message) => return lint_usage_error(default_output, &message),
+    };
     let case_source = if let Some(cfg_path) = config_path {
         let ws = match WorkspaceConfig::load(&cfg_path) {
             Ok(ws) => ws,
@@ -1743,6 +1821,176 @@ fn dispatch_lint(
     )
 }
 
+fn dispatch_list(default_output: OutputFormat, args: ListArgs) -> ExitCode {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let config_path = match WorkspaceConfig::discover(
+        args.config.as_deref(),
+        !args.paths.is_empty(),
+        !args.filters.projects.is_empty(),
+        &cwd,
+    ) {
+        Ok(path) => path,
+        Err(message) => return lint_usage_error(default_output, &message),
+    };
+    let filters = match args.filters.into_filters() {
+        Ok(filters) => filters,
+        Err(message) => return lint_usage_error(default_output, &message),
+    };
+
+    let mut errors = Vec::new();
+    let mut files = Vec::new();
+    let mut discovered: Vec<(LoadedCase, Filters)> = Vec::new();
+    if let Some(cfg_path) = config_path {
+        let ws = match WorkspaceConfig::load(&cfg_path) {
+            Ok(ws) => ws,
+            Err(message) => return lint_usage_error(default_output, &message),
+        };
+        let selected_projects = match ws.select_projects(&filters.project) {
+            Ok(projects) => projects,
+            Err(message) => return lint_usage_error(default_output, &message),
+        };
+        for project_name in &selected_projects {
+            let Some(project) = ws.projects.get(project_name) else {
+                continue;
+            };
+            let effective = ws.filters_for(project_name, &filters);
+            let cases = list_load_cases(
+                &project.paths,
+                Some((project_name, &project.covers, project.always_run)),
+                Some(&ws.path),
+                &mut files,
+                &mut errors,
+            );
+            for case in cases {
+                discovered.push((case, effective.clone()));
+            }
+        }
+    } else {
+        let cases = list_load_cases(&args.paths, None, None, &mut files, &mut errors);
+        for case in cases {
+            discovered.push((case, filters.clone()));
+        }
+    }
+
+    let all_cases: Vec<LoadedCase> = discovered.iter().map(|(case, _)| case.clone()).collect();
+    let available = filter::Available::of(&all_cases);
+    let total_discovered = all_cases.len();
+    let uncovered_count = all_cases
+        .iter()
+        .filter(|loaded| filter::is_uncovered(&loaded.case))
+        .count();
+    let mut cases = Vec::new();
+    for (loaded, effective) in &discovered {
+        if let Some(matched_by) = effective.selection_reasons(&loaded.case) {
+            cases.push(output::ListCase {
+                file: loaded.path.clone(),
+                name: loaded.case.name.clone(),
+                project: loaded.case.project.clone(),
+                suite: loaded.case.suite.clone(),
+                layer: loaded.case.layer.clone(),
+                tags: loaded.case.tags.clone(),
+                covers: loaded.case.covers.clone(),
+                matched_by,
+            });
+        }
+    }
+    let selected_count = cases.len();
+    let filtered_count = total_discovered.saturating_sub(selected_count);
+    let no_match = if errors.is_empty() && selected_count == 0 && !args.allow_empty {
+        Some(filter::no_match_message_with_uncovered(
+            &filters,
+            &available,
+            uncovered_count,
+        ))
+    } else {
+        None
+    };
+    let secrets = Secrets::new();
+    let report = output::ListReport {
+        files: files.len(),
+        total_discovered,
+        selected_count,
+        filtered_count,
+        uncovered_count,
+        cases,
+        available,
+        errors,
+        no_match,
+    };
+    let rendered = output::render_list(&report, default_output.into(), &secrets);
+    let _ = write_stdout(&rendered.stdout);
+    let _ = write_stderr(&rendered.stderr);
+    if !report.errors.is_empty() {
+        rejected_exit_code(&report.errors).into()
+    } else if report.no_match.is_some() {
+        DaExitCode::Usage.into()
+    } else {
+        DaExitCode::Success.into()
+    }
+}
+
+/// Loads cases for `da list` without expanding variables, preflighting or
+/// executing anything; only file discovery, parsing and workspace metadata
+/// inheritance matter for selection.
+fn list_load_cases(
+    paths: &[PathBuf],
+    project: Option<(&str, &[String], bool)>,
+    config_path: Option<&Path>,
+    files: &mut Vec<PathBuf>,
+    errors: &mut Vec<CaseError>,
+) -> Vec<LoadedCase> {
+    let discovered = match case::discover(paths) {
+        Ok(discovered) => discovered,
+        Err(error) => {
+            errors.push(error);
+            return Vec::new();
+        }
+    };
+    if discovered.is_empty() {
+        let message = match project {
+            Some((name, _, _)) => format!(
+                "project `{name}`: no `.yaml` or `.yml` case files found; check `projects.{name}.paths` in `{}`",
+                core_paths::display(config_path.unwrap_or_else(|| Path::new("da.yaml")))
+            ),
+            None => "no `.yaml` or `.yml` case files found; pass a case file or a directory that contains one".to_string(),
+        };
+        errors.push(CaseError::invalid(
+            paths.first().cloned().unwrap_or_default(),
+            message,
+        ));
+        return Vec::new();
+    }
+    let mut cases = Vec::new();
+    for file in discovered {
+        files.push(file.clone());
+        match case::load_file_suite(&file) {
+            Ok(loaded) => {
+                for mut loaded_case in loaded.cases {
+                    if let Some((name, covers, always_run)) = project {
+                        if loaded_case.case.project.is_none() {
+                            loaded_case.case.project = Some(name.to_string());
+                        }
+                        if !covers.is_empty() {
+                            let mut merged = covers.to_vec();
+                            for cover in &loaded_case.case.covers {
+                                if !merged.contains(cover) {
+                                    merged.push(cover.clone());
+                                }
+                            }
+                            loaded_case.case.covers = merged;
+                        }
+                        if always_run {
+                            loaded_case.case.always_run = true;
+                        }
+                    }
+                    cases.push(loaded_case);
+                }
+            }
+            Err(error) => errors.push(error),
+        }
+    }
+    cases
+}
 fn dispatch_repair(
     default_output: OutputFormat,
     registry: &Registry,
@@ -3483,9 +3731,14 @@ fn prepare_run_cases(
                     .flat_map(|project| project.files.iter())
                     .flat_map(|file| file.cases.iter().cloned())
                     .collect();
-                return PrepareOutcome::NoMatch(filter::no_match_message(
+                let uncovered_count = all_cases
+                    .iter()
+                    .filter(|loaded| filter::is_uncovered(&loaded.case))
+                    .count();
+                return PrepareOutcome::NoMatch(filter::no_match_message_with_uncovered(
                     &options.filters,
                     &filter::Available::of(&all_cases),
+                    uncovered_count,
                 ));
             }
             let filtered = total_cases.saturating_sub(selected_count);
@@ -3551,9 +3804,14 @@ fn prepare_run_cases(
                     .first()
                     .map(|e| &e.filters)
                     .unwrap_or(&options.filters);
-                return PrepareOutcome::NoMatch(filter::no_match_message(
+                let uncovered_count = all_cases
+                    .iter()
+                    .filter(|loaded| filter::is_uncovered(&loaded.case))
+                    .count();
+                return PrepareOutcome::NoMatch(filter::no_match_message_with_uncovered(
                     effective,
                     &filter::Available::of(&all_cases),
+                    uncovered_count,
                 ));
             }
             let filtered = total_cases.saturating_sub(selected_count);
@@ -3934,65 +4192,104 @@ fn lint(registry: &Registry, options: LintOptions) -> ExitCode {
             identities,
         });
 
-    let (files, mut scopes, mut errors, candidate_inputs, baseline_sources) = match &options.source
-    {
-        CaseSource::Direct { paths, sources } => {
-            let LoadedCases {
-                files,
-                scopes,
-                errors,
-                ..
-            } = load_cases(paths, sources, batch_ref, &mut secrets);
-            (
-                files,
-                scopes,
-                errors,
-                paths.clone(),
-                VarSources {
-                    files: sources.files.clone(),
-                    inline: sources.inline.clone(),
-                },
-            )
-        }
-        CaseSource::Workspace {
-            config,
-            selected_projects,
-            cli_vars_files,
-            cli_inline_vars,
-        } => {
-            let LoadedWorkspaceCases {
-                files,
-                projects,
-                errors,
-            } = load_workspace_cases(
+    let (files, mut scopes, mut errors, candidate_inputs, baseline_sources, scope_filters) =
+        match &options.source {
+            CaseSource::Direct { paths, sources } => {
+                let LoadedCases {
+                    files,
+                    scopes,
+                    errors,
+                    ..
+                } = load_cases(paths, sources, batch_ref, &mut secrets);
+                (
+                    files,
+                    scopes,
+                    errors,
+                    paths.clone(),
+                    VarSources {
+                        files: sources.files.clone(),
+                        inline: sources.inline.clone(),
+                    },
+                    None,
+                )
+            }
+            CaseSource::Workspace {
                 config,
                 selected_projects,
                 cli_vars_files,
                 cli_inline_vars,
-                &options.filters,
-                batch_ref,
-                &mut secrets,
-            );
-            let scopes: Vec<runner::ProjectScope> =
-                projects.into_iter().map(|entry| entry.scope).collect();
-            let candidate_inputs: Vec<PathBuf> = selected_projects
-                .iter()
-                .filter_map(|name| config.projects.get(name))
-                .flat_map(|p| p.paths.iter().cloned())
-                .collect();
-            let baseline_sources =
-                VarSources::load(cli_vars_files, cli_inline_vars).unwrap_or_default();
-            (files, scopes, errors, candidate_inputs, baseline_sources)
-        }
-    };
+            } => {
+                let LoadedWorkspaceCases {
+                    files,
+                    projects,
+                    errors,
+                } = load_workspace_cases(
+                    config,
+                    selected_projects,
+                    cli_vars_files,
+                    cli_inline_vars,
+                    &options.filters,
+                    batch_ref,
+                    &mut secrets,
+                );
+                let mut scopes = Vec::with_capacity(projects.len());
+                let mut scope_filters = Vec::with_capacity(projects.len());
+                for entry in projects {
+                    scopes.push(entry.scope);
+                    scope_filters.push(entry.filters);
+                }
+                let candidate_inputs: Vec<PathBuf> = selected_projects
+                    .iter()
+                    .filter_map(|name| config.projects.get(name))
+                    .flat_map(|p| p.paths.iter().cloned())
+                    .collect();
+                let baseline_sources =
+                    VarSources::load(cli_vars_files, cli_inline_vars).unwrap_or_default();
+                (
+                    files,
+                    scopes,
+                    errors,
+                    candidate_inputs,
+                    baseline_sources,
+                    Some(scope_filters),
+                )
+            }
+        };
     errors.extend(runner::preflight_scopes(&scopes, registry, &mut secrets));
     let warnings = runner::preflight_warnings_scopes(&scopes, registry, &mut secrets);
     data::sanitize_row_identities_for_secrets(&mut scopes, &secrets);
-    let cases: Vec<LoadedCase> = scopes
+    let all_cases: Vec<LoadedCase> = scopes
         .iter()
         .flat_map(|project| project.files.iter())
         .flat_map(|file| file.cases.iter().cloned())
         .collect();
+    let filters_per_scope: Vec<Filters> = match scope_filters {
+        Some(filters) => filters,
+        None => vec![options.filters.clone(); scopes.len()],
+    };
+    let mut cases = Vec::new();
+    for (scope, effective) in scopes.iter().zip(&filters_per_scope) {
+        for file in &scope.files {
+            for loaded in &file.cases {
+                if effective.matches(&loaded.case) {
+                    cases.push(loaded.clone());
+                }
+            }
+        }
+    }
+    if errors.is_empty() && cases.is_empty() && !options.filters.is_empty() {
+        let effective = filters_per_scope.first().unwrap_or(&options.filters);
+        let uncovered_count = all_cases
+            .iter()
+            .filter(|loaded| filter::is_uncovered(&loaded.case))
+            .count();
+        let message = filter::no_match_message_with_uncovered(
+            effective,
+            &filter::Available::of(&all_cases),
+            uncovered_count,
+        );
+        return lint_usage_error(options.format, &message);
+    }
 
     let mut strength_findings = Vec::new();
     if let Some(against_path) = &options.against {
@@ -4021,7 +4318,7 @@ fn lint(registry: &Registry, options: LintOptions) -> ExitCode {
                     baseline_inputs,
                     baseline_cases: &baseline_cases,
                     candidate_inputs: &candidate_inputs,
-                    candidate_cases: &cases,
+                    candidate_cases: &all_cases,
                     registry,
                     filters: &options.filters,
                     acknowledged: options.allow_weaken.is_some(),
@@ -4355,6 +4652,8 @@ fn load_workspace_cases(
         }
         let project_filters = config.filters_for(project_name, cli_filters);
         let project_hooks = config.hooks_for(project_name);
+        let project_covers = project.covers.clone();
+        let project_always_run = project.always_run;
         let mut project_file_scopes = Vec::with_capacity(files.len());
 
         for file in files {
@@ -4383,6 +4682,18 @@ fn load_workspace_cases(
                         }
                         if loaded_case.case.project.is_none() {
                             loaded_case.case.project = Some(project_name.clone());
+                        }
+                        if !project_covers.is_empty() {
+                            let mut merged = project_covers.clone();
+                            for cover in &loaded_case.case.covers {
+                                if !merged.contains(cover) {
+                                    merged.push(cover.clone());
+                                }
+                            }
+                            loaded_case.case.covers = merged;
+                        }
+                        if project_always_run {
+                            loaded_case.case.always_run = true;
                         }
                         if let Some(batch) = batch {
                             valid_cases.extend(data::expand_case_with_dataset(

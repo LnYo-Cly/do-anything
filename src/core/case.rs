@@ -27,6 +27,11 @@ pub struct Case {
     pub layer: Option<String>,
     /// Tags of the case, in declaration order. Empty when it has none.
     pub tags: Vec<String>,
+    /// Source path globs this case covers for changed-file selection, normalized
+    /// to `/` separators. Empty when it declares none.
+    pub covers: Vec<String>,
+    /// Whether changed-file selection always keeps this case.
+    pub always_run: bool,
     /// Observations collected around every step, in declaration order.
     pub observe: Vec<Observation>,
     /// Reactive overlay-dismissal rules checked only when a main step fails
@@ -408,6 +413,10 @@ struct RawCase {
     #[serde(default)]
     tags: Vec<String>,
     #[serde(default)]
+    covers: Vec<String>,
+    #[serde(default)]
+    always_run: bool,
+    #[serde(default)]
     observe: RawObservations,
     #[serde(default)]
     on_overlay: RawOnOverlay,
@@ -427,6 +436,10 @@ struct RawDocument {
     layer: Option<String>,
     #[serde(default)]
     tags: Vec<String>,
+    #[serde(default)]
+    covers: Vec<String>,
+    #[serde(default)]
+    always_run: bool,
     #[serde(default)]
     observe: RawObservations,
     #[serde(default)]
@@ -1891,6 +1904,8 @@ fn build_file(raw: Spanned<RawDocument>) -> Result<ParsedFile, Problem> {
         suite,
         layer,
         tags,
+        covers,
+        always_run,
         observe,
         on_overlay: raw_on_overlay,
         steps: raw_steps,
@@ -1941,6 +1956,8 @@ fn build_file(raw: Spanned<RawDocument>) -> Result<ParsedFile, Problem> {
                 suite,
                 layer,
                 tags,
+                covers,
+                always_run,
                 observe,
                 on_overlay: raw_on_overlay,
                 steps,
@@ -1995,6 +2012,7 @@ fn build_file(raw: Spanned<RawDocument>) -> Result<ParsedFile, Problem> {
     let file_suite = classification(suite, "suite", document)?;
     let file_layer = classification(layer, "layer", document)?;
     let file_tags = classification_tags(tags, document)?;
+    let file_covers = classification_covers(covers, document)?;
     let file_observe = parse_observations(observe)?;
     let file_on_overlay = parse_on_overlay(raw_on_overlay)?;
     let hooks = LifecycleHooks {
@@ -2032,6 +2050,19 @@ fn build_file(raw: Spanned<RawDocument>) -> Result<ParsedFile, Problem> {
                 }
             }
             built.tags = merged_tags;
+        }
+
+        if !file_covers.is_empty() {
+            let mut merged_covers = file_covers.clone();
+            for cover in built.covers {
+                if !merged_covers.contains(&cover) {
+                    merged_covers.push(cover);
+                }
+            }
+            built.covers = merged_covers;
+        }
+        if always_run {
+            built.always_run = true;
         }
 
         if !file_observe.is_empty() {
@@ -2181,6 +2212,8 @@ fn build_case(raw: Spanned<RawCase>) -> Result<Case, Problem> {
         suite,
         layer,
         tags,
+        covers,
+        always_run,
         observe,
         on_overlay: raw_on_overlay,
         steps: raw_steps,
@@ -2216,6 +2249,8 @@ fn build_case(raw: Spanned<RawCase>) -> Result<Case, Problem> {
         suite: classification(suite, "suite", document)?,
         layer: classification(layer, "layer", document)?,
         tags: classification_tags(tags, document)?,
+        covers: classification_covers(covers, document)?,
+        always_run,
         observe: parse_observations(observe)?,
         on_overlay,
         steps,
@@ -2549,6 +2584,39 @@ fn classification_tags(tags: Vec<String>, location: Location) -> Result<Vec<Stri
         }
     }
     Ok(tags)
+}
+
+/// Checks the `covers` glob list: every pattern needs a value, compiles as a
+/// glob and may appear only once; patterns are normalized to `/` separators.
+fn classification_covers(covers: Vec<String>, location: Location) -> Result<Vec<String>, Problem> {
+    let mut out = Vec::with_capacity(covers.len());
+    let mut seen = BTreeSet::new();
+    for cover in covers {
+        let normalized = crate::core::filter::normalize_path(&cover);
+        if normalized.is_empty() {
+            return Err(Problem {
+                location,
+                message: "`covers` contains an empty glob; give it a value or remove it"
+                    .to_string(),
+            });
+        }
+        if !seen.insert(normalized.clone()) {
+            return Err(Problem {
+                location,
+                message: format!("`covers` contains `{normalized}` twice; keep each glob once"),
+            });
+        }
+        if let Err(error) = crate::core::filter::validate_glob(&normalized) {
+            return Err(Problem {
+                location,
+                message: format!(
+                    "`covers` contains invalid glob `{cover}`: {error}; use `/` separators and `*`, `?`, `**` or `[...]`"
+                ),
+            });
+        }
+        out.push(normalized);
+    }
+    Ok(out)
 }
 
 fn parse_step(step_label: &str, step: Spanned<RawStep>) -> Result<Step, Problem> {
@@ -4494,6 +4562,50 @@ steps:
             assert!(
                 err.contains(fragment),
                 "expected {fragment:?} in error for:\n{yaml}\ngot: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn covers_and_always_run_parse_normalize_and_merge_from_suite_defaults() {
+        let case = parse(
+            "name: C\ncovers:\n  - 'src\\orders\\**'\n  - api/schema/*.json\nalways_run: true\nsteps:\n  - sample.call: {}\n",
+        )
+        .expect("covers and always_run must parse");
+        assert_eq!(case.covers, vec!["src/orders/**", "api/schema/*.json"]);
+        assert!(case.always_run);
+
+        let suite = parse_file(
+            "name: S\ncovers: [\"src/shared/**\"]\ncases:\n  - name: inherits\n    steps: [{ sample.call: {} }]\n  - name: extends\n    covers: [\"src/extra/**\"]\n    always_run: true\n    steps: [{ sample.call: {} }]\n",
+        )
+        .expect("suite defaults must parse");
+        assert_eq!(suite.cases[0].covers, vec!["src/shared/**"]);
+        assert!(!suite.cases[0].always_run);
+        assert_eq!(suite.cases[1].covers, vec!["src/shared/**", "src/extra/**"]);
+        assert!(suite.cases[1].always_run);
+    }
+
+    #[test]
+    fn invalid_covers_reports_empty_duplicate_and_bad_glob() {
+        let cases = [
+            (
+                "name: C\ncovers: [\"  \"]\nsteps:\n  - sample.call: {}\n",
+                "`covers` contains an empty glob",
+            ),
+            (
+                "name: C\ncovers: [\"src/**\", \"src/**\"]\nsteps:\n  - sample.call: {}\n",
+                "`covers` contains `src/**` twice",
+            ),
+            (
+                "name: C\ncovers: [\"src/[unclosed\"]\nsteps:\n  - sample.call: {}\n",
+                "`covers` contains invalid glob `src/[unclosed`",
+            ),
+        ];
+        for (yaml, fragment) in cases {
+            let err = parse(yaml).expect_err(&format!("must reject: {yaml}"));
+            assert!(
+                err.contains(fragment),
+                "expected {fragment:?}, got: {err:?}"
             );
         }
     }
