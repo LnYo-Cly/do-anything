@@ -109,6 +109,10 @@ pub struct ProjectConfig {
     pub tags: Vec<String>,
     /// Project-level exclusion tags (unioned with defaults and CLI).
     pub skip_tags: Vec<String>,
+    /// Path globs every case in this project covers for changed-file selection.
+    pub covers: Vec<String>,
+    /// Whether changed-file selection always keeps every case in this project.
+    pub always_run: bool,
     /// Project-level external plugins (resolved relative to config dir).
     pub plugins: Vec<PathBuf>,
     /// Project-level lifecycle hooks (run inside `defaults.hooks` and outside file hooks).
@@ -239,6 +243,10 @@ struct RawProjectConfig {
     tags: Vec<String>,
     #[serde(default)]
     skip_tags: Vec<String>,
+    #[serde(default)]
+    covers: Vec<String>,
+    #[serde(default)]
+    always_run: bool,
     #[serde(default)]
     plugins: Vec<PathBuf>,
     #[serde(default)]
@@ -478,6 +486,9 @@ impl WorkspaceConfig {
             layer,
             tag,
             skip_tag,
+            changed_files: cli.changed_files.clone(),
+            changed_selection: cli.has_changed_file_filter(),
+            include_uncovered: cli.include_uncovered,
         }
     }
 
@@ -666,6 +677,7 @@ fn validate_project(
         &format!("projects.{name}.skip_tags"),
         display,
     )?;
+    let covers = validate_covers(raw.covers, &format!("projects.{name}.covers"), display)?;
     let vars_files = collect_vars_files(
         raw.vars_file,
         raw.vars_files,
@@ -696,6 +708,8 @@ fn validate_project(
         layer,
         tags,
         skip_tags,
+        covers,
+        always_run: raw.always_run,
         plugins,
         hooks: LifecycleHooks {
             before_all: raw.before_all.map(|h| h.0).unwrap_or_default(),
@@ -704,6 +718,29 @@ fn validate_project(
             after_each: raw.after_each.map(|h| h.0).unwrap_or_default(),
         },
     })
+}
+
+/// Validates and normalizes `covers` globs: non-empty, unique and compilable.
+fn validate_covers(values: Vec<String>, field: &str, display: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(values.len());
+    let mut seen = BTreeSet::new();
+    for value in values {
+        let normalized = crate::core::filter::normalize_path(&value);
+        if normalized.is_empty() {
+            return Err(format!(
+                "workspace config `{display}`: `{field}` entries must not be empty"
+            ));
+        }
+        if let Err(error) = crate::core::filter::validate_glob(&normalized) {
+            return Err(format!(
+                "workspace config `{display}`: `{field}` contains invalid glob `{value}`: {error}; use `/` separators and `*`, `?`, `**` or `[...]`"
+            ));
+        }
+        if seen.insert(normalized.clone()) {
+            out.push(normalized);
+        }
+    }
+    Ok(out)
 }
 
 fn resolve_path(base_dir: &Path, path: &Path) -> PathBuf {
@@ -966,5 +1003,42 @@ projects:
             .expect_err("unknown project must fail");
         assert!(err.contains("ios") && err.contains("web"), "err={err}");
         let _ = std::fs::remove_dir_all(&dir4);
+    }
+
+    #[test]
+    fn project_covers_validate_and_filters_propagate_changed_files() {
+        let (dir, file) = write_temp(
+            "covers",
+            "version: 1\nprojects:\n  api:\n    paths: [cases/api]\n    covers: [\"src\\\\api\\\\**\", \"src/api/**\"]\n    always_run: true\n",
+        );
+        let cfg = WorkspaceConfig::load(&file).expect("covers must load");
+        let project = cfg.projects.get("api").expect("api project");
+        assert_eq!(project.covers, vec!["src/api/**"]);
+        assert!(project.always_run);
+        let cli = Filters {
+            changed_files: vec!["src/api/handler.rs".to_string()],
+            include_uncovered: true,
+            ..Filters::default()
+        };
+        let effective = cfg.filters_for("api", &cli);
+        assert_eq!(effective.changed_files, vec!["src/api/handler.rs"]);
+        assert!(effective.include_uncovered);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for (label, yaml) in [
+            (
+                "blank",
+                "version: 1\nprojects:\n  api:\n    paths: [cases]\n    covers: [\"  \"]\n",
+            ),
+            (
+                "invalid",
+                "version: 1\nprojects:\n  api:\n    paths: [cases]\n    covers: [\"src/[bad\"]\n",
+            ),
+        ] {
+            let (dir, file) = write_temp(&format!("covers-{label}"), yaml);
+            let err = WorkspaceConfig::load(&file).expect_err("invalid covers must fail");
+            assert!(err.contains("covers"), "{label}: err={err}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

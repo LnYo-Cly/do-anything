@@ -449,6 +449,8 @@ fn case(name: &str, steps: Vec<Step>) -> Case {
         suite: None,
         layer: None,
         tags: Vec::new(),
+        covers: Vec::new(),
+        always_run: false,
         observe: Vec::new(),
         on_overlay: Vec::new(),
         steps,

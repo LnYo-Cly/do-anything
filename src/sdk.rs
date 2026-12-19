@@ -1039,6 +1039,8 @@ impl CaseBuilder {
             suite: self.suite,
             layer: self.layer,
             tags: self.tags,
+            covers: Vec::new(),
+            always_run: false,
             observe,
             on_overlay: Vec::new(),
             steps,
