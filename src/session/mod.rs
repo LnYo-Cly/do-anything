@@ -657,6 +657,7 @@ fn handle_start(
         paused_for_human: false,
         paused_reason: None,
         paused_at_ms: None,
+        privacy_mode: false,
         context_frozen: false,
     };
     if let Err(message) = store::save_state(&session_dir, &state, &secrets) {
@@ -1111,6 +1112,18 @@ pub fn pause_session_dir(
     id: &str,
     reason: Option<&str>,
 ) -> Result<Value, (ExitCode, &'static str, String)> {
+    pause_session_dir_with_privacy(session_dir, id, reason, false)
+}
+
+/// Persists `paused_for_human = true` and optionally enters privacy mode
+/// (`suppress_recording = true`), which suppresses all writes to
+/// `steps.jsonl`, `preview.png` and `preview.json` until resumed.
+pub fn pause_session_dir_with_privacy(
+    session_dir: &Path,
+    id: &str,
+    reason: Option<&str>,
+    suppress_recording: bool,
+) -> Result<Value, (ExitCode, &'static str, String)> {
     if !session_dir.is_dir() || !session_dir.join(store::STATE_FILE).is_file() {
         return Err((
             ExitCode::Environment,
@@ -1128,8 +1141,11 @@ pub fn pause_session_dir(
     }
     let secrets = store::secrets_from_env_names(&env_names);
     let now = store::now_ms();
-    let flag = store::write_pause_flag(session_dir, reason, now, &secrets)
-        .map_err(|msg| (ExitCode::Environment, "environment", secrets.redact(&msg)))?;
+    // Pausing while privacy mode is already active must not silently disable it.
+    let privacy_mode = suppress_recording || store::privacy_active(session_dir);
+    let flag =
+        store::write_pause_flag_with_privacy(session_dir, reason, now, privacy_mode, &secrets)
+            .map_err(|msg| (ExitCode::Environment, "environment", secrets.redact(&msg)))?;
 
     if let Ok(_lock) = SessionLock::try_acquire(session_dir, id)
         && let Ok(mut locked_state) = store::load_state(session_dir)
@@ -1137,8 +1153,12 @@ pub fn pause_session_dir(
         locked_state.paused_for_human = true;
         locked_state.paused_reason = flag.reason.clone();
         locked_state.paused_at_ms = Some(flag.paused_at_ms);
+        locked_state.privacy_mode = flag.privacy_mode;
         locked_state.last_active_ms = now;
         let _ = store::save_state(session_dir, &locked_state, &secrets);
+        // `update_preview_paused` itself refuses to touch `preview.json` while
+        // privacy mode is active, so `suppress_recording: true` performs zero
+        // preview writes during the pause call.
         let _ =
             store::update_preview_paused(session_dir, true, flag.reason.as_deref(), now, &secrets);
     }
@@ -1147,13 +1167,14 @@ pub fn pause_session_dir(
         "ok": true,
         "session_id": id,
         "paused_for_human": true,
+        "privacy_mode": flag.privacy_mode,
         "paused_at_ms": flag.paused_at_ms,
     });
     if let Some(reason_text) = &flag.reason {
         payload["paused_reason"] = Value::String(reason_text.clone());
     }
     let meta_path = session_dir.join(store::PREVIEW_META_FILE);
-    if meta_path.is_file() {
+    if meta_path.is_file() && !flag.privacy_mode {
         payload["preview_path"] =
             Value::String(paths::display(&session_dir.join(store::PREVIEW_IMAGE_FILE)));
         payload["preview_meta_path"] = Value::String(paths::display(&meta_path));
@@ -1161,11 +1182,63 @@ pub fn pause_session_dir(
     Ok(secrets.redact_json(&payload))
 }
 
+/// Toggles privacy mode for an existing session without changing the human
+/// pause state. While privacy mode is active, `steps.jsonl`, `preview.png` and
+/// `preview.json` are never written.
+pub fn set_privacy_session_dir(
+    session_dir: &Path,
+    id: &str,
+    enabled: bool,
+) -> Result<Value, (ExitCode, &'static str, String)> {
+    if !session_dir.is_dir() || !session_dir.join(store::STATE_FILE).is_file() {
+        return Err((
+            ExitCode::Environment,
+            "not_found",
+            format!("session `{id}` does not exist; run `da session start` first"),
+        ));
+    }
+    let state = store::load_state(session_dir)
+        .map_err(|msg| (ExitCode::Environment, "environment", msg))?;
+    let secrets = store::secrets_from_env_names(&state.env_names);
+    let flag = store::set_privacy_flag(session_dir, enabled)
+        .map_err(|msg| (ExitCode::Environment, "environment", secrets.redact(&msg)))?;
+    let paused_for_human = flag.paused_for_human || state.paused_for_human;
+    if let Ok(_lock) = SessionLock::try_acquire(session_dir, id)
+        && let Ok(mut locked_state) = store::load_state(session_dir)
+    {
+        locked_state.privacy_mode = enabled;
+        locked_state.last_active_ms = store::now_ms();
+        let _ = store::save_state(session_dir, &locked_state, &secrets);
+    }
+    let mut payload = json!({
+        "ok": true,
+        "session_id": id,
+        "privacy_mode": flag.privacy_mode,
+        "paused_for_human": paused_for_human,
+    });
+    if let Some(reason_text) = &flag.reason
+        && flag.paused_for_human
+    {
+        payload["paused_reason"] = Value::String(reason_text.clone());
+    }
+    Ok(secrets.redact_json(&payload))
+}
+
 /// Clears `paused_for_human` for an existing session directory so agent steps
-/// can proceed again.
+/// can proceed again. Privacy mode automatically clears on resume.
 pub fn resume_session_dir(
     session_dir: &Path,
     id: &str,
+) -> Result<Value, (ExitCode, &'static str, String)> {
+    resume_session_dir_with_privacy(session_dir, id, false)
+}
+
+/// Clears `paused_for_human` and either clears privacy mode (the default) or
+/// keeps it active when `keep_privacy` is true.
+pub fn resume_session_dir_with_privacy(
+    session_dir: &Path,
+    id: &str,
+    keep_privacy: bool,
 ) -> Result<Value, (ExitCode, &'static str, String)> {
     if !session_dir.is_dir() || !session_dir.join(store::STATE_FILE).is_file() {
         return Err((
@@ -1181,25 +1254,34 @@ pub fn resume_session_dir(
     let mut state = store::load_state(session_dir)
         .map_err(|msg| (ExitCode::Environment, "environment", msg))?;
     let secrets = store::secrets_from_env_names(&state.env_names);
-    store::clear_pause_flag(session_dir)
-        .map_err(|msg| (ExitCode::Environment, "environment", secrets.redact(&msg)))?;
     let now = store::now_ms();
     state.paused_for_human = false;
     state.paused_reason = None;
     state.paused_at_ms = None;
+    state.privacy_mode = keep_privacy;
     state.last_active_ms = now;
     invalidate_frozen_context(session_dir, &mut state);
+    // Persist `state.json` before clearing `paused.json` so the fail-closed
+    // `privacy_active` check never sees a half-transitioned session.
     store::save_state(session_dir, &state, &secrets)
         .map_err(|msg| (ExitCode::Environment, "environment", secrets.redact(&msg)))?;
-    let _ = store::update_preview_paused(session_dir, false, None, now, &secrets);
+    if keep_privacy {
+        let _ = store::write_pause_state_flag(session_dir, false, None, now, true)
+            .map_err(|msg| (ExitCode::Environment, "environment", secrets.redact(&msg)))?;
+    } else {
+        store::clear_pause_flag(session_dir)
+            .map_err(|msg| (ExitCode::Environment, "environment", secrets.redact(&msg)))?;
+        let _ = store::update_preview_paused(session_dir, false, None, now, &secrets);
+    }
 
     let mut payload = json!({
         "ok": true,
         "session_id": state.id,
         "paused_for_human": false,
+        "privacy_mode": state.privacy_mode,
     });
     let meta_path = session_dir.join(store::PREVIEW_META_FILE);
-    if meta_path.is_file() {
+    if meta_path.is_file() && !state.privacy_mode {
         payload["preview_path"] =
             Value::String(paths::display(&session_dir.join(store::PREVIEW_IMAGE_FILE)));
         payload["preview_meta_path"] = Value::String(paths::display(&meta_path));
@@ -1257,10 +1339,44 @@ fn sync_pause_from_disk(session_dir: &Path, state: &mut SessionState, secrets: &
         }
         return true;
     }
-    state.paused_for_human
+    if state.paused_for_human {
+        return true;
+    }
+    // Privacy mode can be toggled independently of the human pause. Any agent
+    // operation that reaches here is refused while privacy mode is active so
+    // no input or frame is written during human credential entry.
+    if store::privacy_active(session_dir) {
+        if !state.privacy_mode {
+            state.privacy_mode = true;
+            let _ = store::save_state(session_dir, state, secrets);
+        }
+        return true;
+    }
+    false
 }
 
 fn paused_rejection_response(state: &SessionState, secrets: &Secrets) -> SessionResponse {
+    if !state.paused_for_human && state.privacy_mode {
+        let message = format!(
+            "session `{}` is in privacy mode; disable it with `da session resume {}` or `POST /privacy` {{\"enabled\": false}} to continue",
+            state.id, state.id
+        );
+        return SessionResponse {
+            exit_code: ExitCode::TestFailure,
+            payload: secrets.redact_json(&json!({
+                "ok": false,
+                "session_id": state.id,
+                "paused_for_human": false,
+                "privacy_mode": true,
+                "error": {
+                    "kind": "privacy_mode",
+                    "message": message,
+                }
+            })),
+            raw_yaml: None,
+            raw_text: None,
+        };
+    }
     let message = match &state.paused_reason {
         Some(reason) if !reason.is_empty() => format!(
             "session `{}` is paused for human takeover ({reason}); call `da session resume {}` or MCP `resume` to continue",
@@ -1275,6 +1391,7 @@ fn paused_rejection_response(state: &SessionState, secrets: &Secrets) -> Session
         "ok": false,
         "session_id": state.id,
         "paused_for_human": true,
+        "privacy_mode": state.privacy_mode,
         "error": {
             "kind": "paused_for_human",
             "message": message,
@@ -1354,7 +1471,7 @@ fn maybe_write_preview_frame(
     sessions: &mut Sessions,
     secrets: &Secrets,
 ) -> PreviewOutcome {
-    if !state.preview_frames {
+    if !state.preview_frames || state.privacy_mode || store::privacy_active(session_dir) {
         return PreviewOutcome::default();
     }
     let Some(driver_kind) = preview_driver_kind(&record.action) else {
@@ -8961,6 +9078,7 @@ mod tests {
             paused_for_human: false,
             paused_reason: None,
             paused_at_ms: None,
+            privacy_mode: false,
             context_frozen: false,
         };
         let secrets = Secrets::new();

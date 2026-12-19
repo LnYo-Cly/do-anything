@@ -539,7 +539,8 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<BridgeShared>) {
     match (head.method.as_str(), path) {
         ("GET", "/status") => handle_http_status(&mut stream, &shared),
         ("POST", "/pause") => handle_http_pause(&mut stream, &head, &shared),
-        ("POST", "/resume") => handle_http_resume(&mut stream, &shared),
+        ("POST", "/resume") => handle_http_resume(&mut stream, &head, &shared),
+        ("POST", "/privacy") => handle_http_privacy(&mut stream, &head, &shared),
         _ => write_http_json(
             &mut stream,
             "404 Not Found",
@@ -550,17 +551,21 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<BridgeShared>) {
 
 fn handle_http_status(stream: &mut TcpStream, shared: &BridgeShared) {
     let state = store::load_state(&shared.session_dir).ok();
-    let flag = store::read_pause_flag(&shared.session_dir);
-    let paused_for_human = flag.is_some() || state.as_ref().is_some_and(|s| s.paused_for_human);
+    let flag = store::read_pause_record(&shared.session_dir);
+    let paused_for_human = flag.as_ref().is_some_and(|f| f.paused_for_human)
+        || state.as_ref().is_some_and(|s| s.paused_for_human);
     let paused_reason = flag
-        .and_then(|f| f.reason)
+        .as_ref()
+        .and_then(|f| f.reason.clone())
         .or_else(|| state.and_then(|s| s.paused_reason));
+    let privacy_mode = store::privacy_active(&shared.session_dir);
     let mut body = json!({
         "ok": true,
         "protocol_version": PREVIEW_BRIDGE_PROTOCOL_VERSION,
         "session_id": shared.session_id,
         "target_id": shared.target.target_id,
         "paused_for_human": paused_for_human,
+        "privacy_mode": privacy_mode,
         "screencast_active": shared.active_clients.load(Ordering::Relaxed) > 0,
         "frames_sent": shared.frames_sent.load(Ordering::Relaxed),
     });
@@ -622,7 +627,24 @@ fn handle_http_pause(stream: &mut TcpStream, head: &HttpHead, shared: &BridgeSha
         .as_ref()
         .and_then(|v| v.get("reason"))
         .and_then(Value::as_str);
-    match session::pause_session_dir(&shared.session_dir, &shared.session_id, reason) {
+    let suppress_recording = match body.as_ref().and_then(|v| v.get("suppress_recording")) {
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": "`suppress_recording` must be a boolean" }),
+            );
+            return;
+        }
+        None => false,
+    };
+    match session::pause_session_dir_with_privacy(
+        &shared.session_dir,
+        &shared.session_id,
+        reason,
+        suppress_recording,
+    ) {
         Ok(payload) => write_http_json(stream, "200 OK", &payload),
         Err((_code, kind, msg)) => {
             let status = match kind {
@@ -635,8 +657,82 @@ fn handle_http_pause(stream: &mut TcpStream, head: &HttpHead, shared: &BridgeSha
     }
 }
 
-fn handle_http_resume(stream: &mut TcpStream, shared: &BridgeShared) {
-    match session::resume_session_dir(&shared.session_dir, &shared.session_id) {
+fn handle_http_resume(stream: &mut TcpStream, head: &HttpHead, shared: &BridgeShared) {
+    let body = match read_optional_json_body(stream, head) {
+        Ok(val) => val,
+        Err(msg) => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": msg }),
+            );
+            return;
+        }
+    };
+    let keep_privacy = match body.as_ref().and_then(|v| v.get("keep_privacy")) {
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": "`keep_privacy` must be a boolean" }),
+            );
+            return;
+        }
+        None => false,
+    };
+    match session::resume_session_dir_with_privacy(
+        &shared.session_dir,
+        &shared.session_id,
+        keep_privacy,
+    ) {
+        Ok(payload) => write_http_json(stream, "200 OK", &payload),
+        Err((_code, kind, msg)) => {
+            let status = match kind {
+                "not_found" => "404 Not Found",
+                "busy" => "409 Conflict",
+                _ => "500 Internal Server Error",
+            };
+            write_http_json(stream, status, &json!({ "ok": false, "error": msg }));
+        }
+    }
+}
+
+fn handle_http_privacy(stream: &mut TcpStream, head: &HttpHead, shared: &BridgeShared) {
+    let body = match read_optional_json_body(stream, head) {
+        Ok(val) => val,
+        Err(msg) => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": msg }),
+            );
+            return;
+        }
+    };
+    let enabled = match body
+        .as_ref()
+        .and_then(|v| v.get("enabled").or_else(|| v.get("privacy_mode")))
+    {
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": "`enabled` must be a boolean" }),
+            );
+            return;
+        }
+        None => {
+            write_http_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": "missing boolean `enabled`" }),
+            );
+            return;
+        }
+    };
+    match session::set_privacy_session_dir(&shared.session_dir, &shared.session_id, enabled) {
         Ok(payload) => write_http_json(stream, "200 OK", &payload),
         Err((_code, kind, msg)) => {
             let status = match kind {
@@ -1048,7 +1144,16 @@ fn handle_ws_input_message(
         }
         "pause" => {
             let reason = msg.get("reason").and_then(Value::as_str);
-            match session::pause_session_dir(session_dir, session_id, reason) {
+            let suppress_recording = msg
+                .get("suppress_recording")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match session::pause_session_dir_with_privacy(
+                session_dir,
+                session_id,
+                reason,
+                suppress_recording,
+            ) {
                 Ok(mut payload) => {
                     payload["type"] = json!("state");
                     Some(payload)
@@ -1056,17 +1161,38 @@ fn handle_ws_input_message(
                 Err((_code, _kind, err)) => Some(json!({ "type": "error", "message": err })),
             }
         }
-        "resume" => match session::resume_session_dir(session_dir, session_id) {
-            Ok(mut payload) => {
-                payload["type"] = json!("state");
-                Some(payload)
+        "resume" => {
+            let keep_privacy = msg
+                .get("keep_privacy")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match session::resume_session_dir_with_privacy(session_dir, session_id, keep_privacy) {
+                Ok(mut payload) => {
+                    payload["type"] = json!("state");
+                    Some(payload)
+                }
+                Err((_code, _kind, err)) => Some(json!({ "type": "error", "message": err })),
             }
-            Err((_code, _kind, err)) => Some(json!({ "type": "error", "message": err })),
+        }
+        "privacy" => match msg.get("enabled").and_then(Value::as_bool) {
+            Some(enabled) => {
+                match session::set_privacy_session_dir(session_dir, session_id, enabled) {
+                    Ok(mut payload) => {
+                        payload["type"] = json!("state");
+                        Some(payload)
+                    }
+                    Err((_code, _kind, err)) => Some(json!({ "type": "error", "message": err })),
+                }
+            }
+            None => Some(json!({
+                "type": "error",
+                "message": "privacy message requires boolean `enabled`",
+            })),
         },
         other => Some(json!({
             "type": "error",
             "message": format!(
-                "unsupported message type `{other}`; allowed: mouse, key, insert_text, pause, resume"
+                "unsupported message type `{other}`; allowed: mouse, key, insert_text, pause, resume, privacy"
             ),
         })),
     }

@@ -446,6 +446,269 @@ fn preview_bridge_announcement_and_status_expose_protocol_version_one() {
 }
 
 #[test]
+fn preview_bridge_privacy_toggle_suppresses_preview_frame_and_step_writes_during_human_takeover() {
+    let dir = TempDir::new("live-preview-privacy");
+    let sessions_dir = dir.path().join(".da").join("sessions");
+    let session_dir = sessions_dir.join("s-privacy");
+    std::fs::create_dir_all(&session_dir).expect("create fake session dir");
+    let state = json!({
+        "schema_version": 1,
+        "id": "s-privacy",
+        "created_at_ms": 1_u64,
+        "last_active_ms": 1_u64,
+        "idle_timeout_ms": 1_800_000_u64,
+        "preview_frames": true,
+        "handles": {
+            "browser": {
+                "websocket_url": "ws://127.0.0.1:9222/devtools/browser/privacy-test",
+                "target_id": "TARGET-PRIVACY"
+            }
+        }
+    });
+    std::fs::write(
+        session_dir.join("state.json"),
+        serde_json::to_string_pretty(&state).unwrap(),
+    )
+    .expect("write fake session state");
+    // Seed an already-recorded step log so we can assert nothing is appended while privacy is active.
+    let steps_path = session_dir.join("steps.jsonl");
+    std::fs::write(&steps_path, "{}\n").expect("seed steps.jsonl");
+    let protected_sentinel = "PUBLIC_BEFORE_PRIVACY";
+    std::fs::write(
+        session_dir.join("preview.png"),
+        b"PUBLIC_PNG_BEFORE_PRIVACY",
+    )
+    .expect("seed preview.png");
+    std::fs::write(
+        session_dir.join("preview.json"),
+        format!("{{\"sentinel\":\"{protected_sentinel}\"}}\n"),
+    )
+    .expect("seed preview.json");
+
+    let mut child = crate::support::da_pooled_command(da())
+        .current_dir(dir.path())
+        .args(["session", "preview-bridge", "s-privacy", "--port", "0"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn da preview-bridge");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .expect("read preview-bridge announcement line");
+    let announcement: Value =
+        serde_json::from_str(line.trim()).expect("valid preview-bridge announcement");
+    let http_url = announcement["http_url"]
+        .as_str()
+        .expect("announcement http_url");
+    let addr = http_url
+        .strip_prefix("http://")
+        .expect("loopback http_url")
+        .parse()
+        .expect("socket address");
+    let token = announcement["token"]
+        .as_str()
+        .expect("announcement token")
+        .to_string();
+
+    let request = |method: &str, path: &str, body: &str| -> (u16, Value) {
+        let (status, raw) = raw_http(
+            addr,
+            &format!(
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        let parsed = serde_json::from_str(&raw).unwrap_or_else(|error| {
+            panic!("invalid JSON in {method} {path} response ({error}): {raw}")
+        });
+        (status, parsed)
+    };
+
+    // 1. `POST /pause` with `suppress_recording: true` activates privacy mode too.
+    let (pause_status, pause_body) = request(
+        "POST",
+        "/pause",
+        r#"{"reason":"typing password","suppress_recording":true}"#,
+    );
+    assert_eq!(pause_status, 200, "{pause_body}");
+    assert_eq!(pause_body["paused_for_human"], json!(true), "{pause_body}");
+    assert_eq!(pause_body["privacy_mode"], json!(true), "{pause_body}");
+
+    let (status_code, status_body) = request("GET", "/status", "");
+    assert_eq!(status_code, 200, "{status_body}");
+    assert_eq!(status_body["privacy_mode"], json!(true), "{status_body}");
+    assert_eq!(
+        status_body["paused_for_human"],
+        json!(true),
+        "{status_body}"
+    );
+
+    // 2. While privacy is active, no agent step or WS input may append to steps.jsonl or
+    //    overwrite preview.png / preview.json.
+    let steps_before = std::fs::read_to_string(&steps_path).expect("read steps.jsonl");
+    let png_before = std::fs::read(session_dir.join("preview.png")).expect("read preview.png");
+    let meta_before = std::fs::read_to_string(session_dir.join("preview.json")).expect("read meta");
+    let blocked = run_da_in(
+        dir.path(),
+        &[
+            "session",
+            "step",
+            "s-privacy",
+            "browser.read",
+            "--arg",
+            "css=#status",
+        ],
+    );
+    assert_ne!(
+        blocked.status.code(),
+        Some(0),
+        "agent step must be rejected"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&steps_path).expect("read steps.jsonl"),
+        steps_before,
+        "privacy mode must not append raw input to steps.jsonl"
+    );
+    assert_eq!(
+        std::fs::read(session_dir.join("preview.png")).expect("read preview.png"),
+        png_before,
+        "privacy mode must not overwrite preview.png"
+    );
+    assert_eq!(
+        std::fs::read_to_string(session_dir.join("preview.json")).expect("read meta"),
+        meta_before,
+        "privacy mode must not overwrite preview.json"
+    );
+
+    // 3. Explicit `POST /privacy` toggles privacy mode on and reports it in /status.
+    let (priv_off_status, priv_off_body) = request("POST", "/privacy", r#"{"enabled":false}"#);
+    assert_eq!(priv_off_status, 200, "{priv_off_body}");
+    assert_eq!(
+        priv_off_body["privacy_mode"],
+        json!(false),
+        "{priv_off_body}"
+    );
+    let (priv_on_status, priv_on_body) = request("POST", "/privacy", r#"{"enabled":true}"#);
+    assert_eq!(priv_on_status, 200, "{priv_on_body}");
+    assert_eq!(priv_on_body["privacy_mode"], json!(true), "{priv_on_body}");
+    let (_, status_on) = request("GET", "/status", "");
+    assert_eq!(status_on["privacy_mode"], json!(true), "{status_on}");
+
+    // 4. `resume` clears privacy mode automatically unless `keep_privacy: true`.
+    let (resume_status, resume_body) = request("POST", "/resume", "{}");
+    assert_eq!(resume_status, 200, "{resume_body}");
+    assert_eq!(
+        resume_body["paused_for_human"],
+        json!(false),
+        "{resume_body}"
+    );
+    assert_eq!(resume_body["privacy_mode"], json!(false), "{resume_body}");
+    let (_, status_after_resume) = request("GET", "/status", "");
+    assert_eq!(status_after_resume["privacy_mode"], json!(false));
+    // The protected files were never rewritten across the whole privacy window.
+    assert_eq!(
+        std::fs::read_to_string(&steps_path).expect("read steps.jsonl"),
+        steps_before
+    );
+    assert_eq!(
+        std::fs::read(session_dir.join("preview.png")).expect("read preview.png"),
+        png_before
+    );
+
+    // 5. `keep_privacy: true` keeps privacy active after resume until explicitly disabled.
+    let (_, _) = request("POST", "/privacy", r#"{"enabled":true}"#);
+    let (keep_status, keep_body) = request("POST", "/resume", r#"{"keep_privacy":true}"#);
+    assert_eq!(keep_status, 200, "{keep_body}");
+    assert_eq!(keep_body["paused_for_human"], json!(false), "{keep_body}");
+    assert_eq!(keep_body["privacy_mode"], json!(true), "{keep_body}");
+    let (_, status_kept) = request("GET", "/status", "");
+    assert_eq!(status_kept["privacy_mode"], json!(true), "{status_kept}");
+    let (_, clear_body) = request("POST", "/privacy", r#"{"enabled":false}"#);
+    assert_eq!(clear_body["privacy_mode"], json!(false), "{clear_body}");
+
+    drop(child.stdin.take());
+    let output = child.wait_with_output().expect("wait preview-bridge");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+#[test]
+fn preview_bridge_privacy_endpoints_require_auth_and_loopback_origin() {
+    let dir = TempDir::new("live-preview-privacy-auth");
+    let sessions_dir = dir.path().join(".da").join("sessions");
+    let session_dir = sessions_dir.join("s-auth");
+    std::fs::create_dir_all(&session_dir).expect("create fake session dir");
+    let state = json!({
+        "schema_version": 1,
+        "id": "s-auth",
+        "created_at_ms": 1_u64,
+        "last_active_ms": 1_u64,
+        "idle_timeout_ms": 1_800_000_u64,
+        "handles": {
+            "browser": {
+                "websocket_url": "ws://127.0.0.1:9222/devtools/browser/auth-test",
+                "target_id": "TARGET-AUTH"
+            }
+        }
+    });
+    std::fs::write(
+        session_dir.join("state.json"),
+        serde_json::to_string_pretty(&state).unwrap(),
+    )
+    .expect("write fake session state");
+
+    let mut child = crate::support::da_pooled_command(da())
+        .current_dir(dir.path())
+        .args(["session", "preview-bridge", "s-auth", "--port", "0"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn da preview-bridge");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .expect("read preview-bridge announcement line");
+    let announcement: Value =
+        serde_json::from_str(line.trim()).expect("valid preview-bridge announcement");
+    let addr = announcement["http_url"]
+        .as_str()
+        .expect("announcement http_url")
+        .strip_prefix("http://")
+        .expect("loopback http_url")
+        .parse::<std::net::SocketAddr>()
+        .expect("socket address");
+
+    // Missing bearer token -> 401.
+    let (no_auth, _) = raw_http(
+        addr,
+        &format!(
+            "POST /privacy HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{{\"enabled\":true}}  "
+        ),
+    );
+    assert_eq!(no_auth, 401);
+
+    // Non-loopback Origin -> 403.
+    let (bad_origin, _) = raw_http(
+        addr,
+        &format!(
+            "POST /privacy HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {}\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{{\"enabled\":true}}",
+            announcement["token"].as_str().unwrap()
+        ),
+    );
+    assert_eq!(bad_origin, 403);
+
+    drop(child.stdin.take());
+    let output = child.wait_with_output().expect("wait preview-bridge");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+#[test]
 fn preview_bridge_cli_validates_args_and_exits_cleanly_on_stdin_eof() {
     let dir = TempDir::new("live-preview-cli");
     // Invalid format -> usage error (exit 2).
