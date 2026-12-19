@@ -24,6 +24,7 @@ mod report;
 mod retry;
 mod run_controls;
 mod sdk;
+mod selection;
 mod self_suite;
 mod traceability;
 mod update;
