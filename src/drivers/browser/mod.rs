@@ -18686,6 +18686,8 @@ mod tests {
             suite: None,
             layer: None,
             tags: Vec::new(),
+            covers: Vec::new(),
+            always_run: false,
             observe,
             on_overlay: Vec::new(),
             steps: vec![

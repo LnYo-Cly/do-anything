@@ -93,6 +93,20 @@ pub fn case_schema(registry: &Registry) -> Value {
                 "pattern": "\\S"
             }
         },
+        "covers": {
+            "type": "array",
+            "description": "Repository path globs (`/` separators, `*`, `?`, `**`, `[...]`) this case covers for changed-file selection with `--changed-file` or `--changed-files-from`. Duplicates are a case error.",
+            "uniqueItems": true,
+            "items": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+            }
+        },
+        "always_run": {
+            "type": "boolean",
+            "description": "Keep this case selected whenever a changed-file filter is active, even when no `covers` glob matches."
+        },
         "vars": {
             "type": "object",
             "description": "Variables available to every step as ${name}. Values are converted to text.",
