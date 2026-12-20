@@ -192,7 +192,7 @@ print_stdout = "deny"
 print_stderr = "deny"
 
 [dev-dependencies]
-jsonschema = { version = "0.63", default-features = false }
+jsonschema = { version = "0.66", default-features = false }
 
 # Keep file:line backtraces while cutting DWARF debuginfo size and linker I/O
 # significantly during local and CI test builds (especially on Windows GNU).
