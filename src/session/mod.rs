@@ -1031,6 +1031,9 @@ fn handle_snapshot(
     };
 
     let secrets = store::secrets_from_env_names(&state.env_names);
+    if sync_pause_from_disk(&session_dir, &mut state, &secrets) {
+        return paused_rejection_response(&state, &secrets);
+    }
     if state.context_frozen
         && scope_ref.is_none()
         && max_depth.is_none()
@@ -1143,6 +1146,9 @@ pub fn pause_session_dir_with_privacy(
     reason: Option<&str>,
     suppress_recording: bool,
 ) -> Result<Value, (ExitCode, &'static str, String)> {
+    if let Err(message) = store::validate_session_id(id) {
+        return Err((ExitCode::Usage, "usage", message));
+    }
     if !session_dir.is_dir() || !session_dir.join(store::STATE_FILE).is_file() {
         return Err((
             ExitCode::Environment,
@@ -1209,6 +1215,9 @@ pub fn set_privacy_session_dir(
     id: &str,
     enabled: bool,
 ) -> Result<Value, (ExitCode, &'static str, String)> {
+    if let Err(message) = store::validate_session_id(id) {
+        return Err((ExitCode::Usage, "usage", message));
+    }
     if !session_dir.is_dir() || !session_dir.join(store::STATE_FILE).is_file() {
         return Err((
             ExitCode::Environment,
@@ -1259,6 +1268,9 @@ pub fn resume_session_dir_with_privacy(
     id: &str,
     keep_privacy: bool,
 ) -> Result<Value, (ExitCode, &'static str, String)> {
+    if let Err(message) = store::validate_session_id(id) {
+        return Err((ExitCode::Usage, "usage", message));
+    }
     if !session_dir.is_dir() || !session_dir.join(store::STATE_FILE).is_file() {
         return Err((
             ExitCode::Environment,

@@ -860,6 +860,9 @@ fn handle_pause(stream: &mut TcpStream, head: &HttpHead, shared: &DaemonShared) 
         Ok(id) => id,
         Err(message) => return bad_request(stream, &message),
     };
+    if let Err(message) = store::validate_session_id(&id) {
+        return bad_request(stream, &message);
+    }
     let reason = match optional_string(&body, "reason") {
         Ok(value) => value,
         Err(message) => return bad_request(stream, &message),
@@ -888,6 +891,9 @@ fn handle_resume(stream: &mut TcpStream, head: &HttpHead, shared: &DaemonShared)
         Ok(id) => id,
         Err(message) => return bad_request(stream, &message),
     };
+    if let Err(message) = store::validate_session_id(&id) {
+        return bad_request(stream, &message);
+    }
     let keep_privacy = match optional_bool(&body, "keep_privacy", false) {
         Ok(value) => value,
         Err(message) => return bad_request(stream, &message),
@@ -911,6 +917,9 @@ fn handle_privacy(stream: &mut TcpStream, head: &HttpHead, shared: &DaemonShared
         Ok(id) => id,
         Err(message) => return bad_request(stream, &message),
     };
+    if let Err(message) = store::validate_session_id(&id) {
+        return bad_request(stream, &message);
+    }
     let enabled = match body.get("enabled") {
         Some(Value::Bool(value)) => *value,
         _ => return bad_request(stream, "missing boolean `enabled`"),

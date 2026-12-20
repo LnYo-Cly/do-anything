@@ -3092,7 +3092,16 @@ fn send_request_to_daemon(
                 "id": id,
                 "case_name": options.case_name,
                 "include_reads": options.include_reads,
-                "out": out_path.map(|path| path.to_string_lossy().into_owned()),
+                "out": out_path.map(|path| {
+                    let absolute = if path.is_absolute() {
+                        path
+                    } else {
+                        std::env::current_dir()
+                            .map(|cwd| cwd.join(&path))
+                            .unwrap_or(path)
+                    };
+                    absolute.to_string_lossy().into_owned()
+                }),
             }),
         ),
         SessionRequest::Stop { id, .. } => ("POST", "/stop", json!({ "id": id })),

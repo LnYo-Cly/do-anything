@@ -561,3 +561,323 @@ mod http_tests {
         );
     }
 }
+
+fn tree_snapshot(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn walk(base: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("read_dir")
+            .map(|entry| entry.expect("dir entry"))
+            .collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(base)
+                .expect("strip prefix")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if path.is_dir() {
+                walk(base, &path, out);
+            } else {
+                out.insert(rel, std::fs::read(&path).expect("read file"));
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    if root.exists() {
+        walk(root, root, &mut out);
+    }
+    out
+}
+
+fn write_fake_session(session_dir: &Path, id: &str, privacy_mode: bool, context_frozen: bool) {
+    std::fs::create_dir_all(session_dir).expect("create session dir");
+    std::fs::write(session_dir.join("lock"), b"").expect("seed lock");
+    let state = json!({
+        "schema_version": 1,
+        "id": id,
+        "created_at_ms": 1_u64,
+        "last_active_ms": 1_u64,
+        "idle_timeout_ms": 600_000_u64,
+        "privacy_mode": privacy_mode,
+        "context_frozen": context_frozen,
+    });
+    std::fs::write(
+        session_dir.join("state.json"),
+        serde_json::to_string_pretty(&state).unwrap(),
+    )
+    .expect("write state.json");
+    if context_frozen {
+        let frozen = json!({
+            "session_kind": "browser",
+            "frozen_at_ms": 1_u64,
+            "snapshot": {
+                "url": "https://secret.example/account",
+                "tree": [{ "role": "textbox", "name": "OTP", "value": "654321" }]
+            }
+        });
+        std::fs::write(
+            session_dir.join("frozen_context.json"),
+            serde_json::to_string_pretty(&frozen).unwrap(),
+        )
+        .expect("write frozen_context.json");
+    }
+}
+
+#[test]
+fn daemon_pause_resume_privacy_reject_unsafe_session_ids_and_leave_siblings_untouched() {
+    let dir = TempDir::new("daemon-unsafe-ids");
+    let sessions_dir = dir.path().join(".da").join("sessions");
+    std::fs::create_dir_all(&sessions_dir).expect("create sessions dir");
+    let traversal_sibling = dir.path().join(".da").join("other");
+    let abs_sibling = dir.path().join("abs-other");
+    write_fake_session(&traversal_sibling, "other", false, false);
+    write_fake_session(&abs_sibling, "abs-other", false, false);
+    std::fs::write(traversal_sibling.join("sentinel.txt"), b"UNTOUCHED").unwrap();
+    std::fs::write(abs_sibling.join("sentinel.txt"), b"UNTOUCHED").unwrap();
+    let before_traversal = tree_snapshot(&traversal_sibling);
+    let before_abs = tree_snapshot(&abs_sibling);
+
+    let daemon = Daemon::start(dir.path());
+    let abs_id = abs_sibling.to_string_lossy().into_owned();
+    for id in ["../other", abs_id.as_str()] {
+        for (path, body) in [
+            (
+                "/pause",
+                json!({ "id": id, "reason": "human", "suppress_recording": true }),
+            ),
+            ("/resume", json!({ "id": id })),
+            ("/privacy", json!({ "id": id, "enabled": true })),
+        ] {
+            let (status, payload) = daemon.request("POST", path, &body.to_string());
+            assert_eq!(
+                status, 400,
+                "{path} with id `{id}` must be refused: {payload}"
+            );
+            assert_eq!(payload["ok"], json!(false), "{payload}");
+            assert!(
+                payload["error"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("invalid session id")),
+                "{path} with id `{id}`: {payload}"
+            );
+        }
+    }
+
+    // The CLI bridge must surface the refusal as a non-zero exit, too.
+    let cli = run_da_in(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "session",
+            "--daemon",
+            &daemon.url(),
+            "pause",
+            "../other",
+        ],
+        &[],
+    );
+    assert!(
+        !cli.status.success(),
+        "CLI pause ../other must fail: {cli:?}"
+    );
+    assert_eq!(
+        tree_snapshot(&traversal_sibling),
+        before_traversal,
+        "traversal id must not mutate ../other"
+    );
+    assert_eq!(
+        tree_snapshot(&abs_sibling),
+        before_abs,
+        "absolute id must not mutate the absolute sibling"
+    );
+
+    let status = daemon.shutdown();
+    assert!(
+        status.success(),
+        "daemon must exit 0 after shutdown: {status:?}"
+    );
+}
+
+#[test]
+fn snapshot_refuses_under_privacy_and_human_pause_without_writes_and_recovers() {
+    let dir = TempDir::new("snapshot-pause-privacy");
+    let sessions_dir = dir.path().join(".da").join("sessions");
+    let session_dir = sessions_dir.join("s-snap");
+    write_fake_session(&session_dir, "s-snap", false, true);
+    let daemon = Daemon::start(dir.path());
+
+    // 1. Privacy mode only (no human pause): snapshot must be refused and write nothing.
+    let (status, privacy) = daemon.request(
+        "POST",
+        "/privacy",
+        &json!({ "id": "s-snap", "enabled": true }).to_string(),
+    );
+    assert_eq!(status, 200, "{privacy}");
+    let before = tree_snapshot(&session_dir);
+    let (status, snapshot) = daemon.request("POST", "/snapshot", r#"{"id":"s-snap"}"#);
+    assert_eq!(status, 409, "privacy_mode snapshot must fail: {snapshot}");
+    assert_eq!(
+        snapshot["error"]["kind"],
+        json!("privacy_mode"),
+        "{snapshot}"
+    );
+    assert!(
+        !snapshot.to_string().contains("654321"),
+        "privacy_mode snapshot must not leak typed text: {snapshot}"
+    );
+    assert_eq!(
+        tree_snapshot(&session_dir),
+        before,
+        "privacy_mode snapshot refusal must write nothing"
+    );
+
+    // 2. Disabling privacy recovers the frozen-context snapshot path.
+    let (status, privacy) = daemon.request(
+        "POST",
+        "/privacy",
+        &json!({ "id": "s-snap", "enabled": false }).to_string(),
+    );
+    assert_eq!(status, 200, "{privacy}");
+    let (status, snapshot) = daemon.request("POST", "/snapshot", r#"{"id":"s-snap"}"#);
+    assert_eq!(status, 200, "snapshot after privacy off: {snapshot}");
+    assert_eq!(snapshot["from_frozen_context"], json!(true), "{snapshot}");
+
+    // 3. Human pause alone: snapshot must be refused and write nothing.
+    let (status, paused) = daemon.request(
+        "POST",
+        "/pause",
+        &json!({ "id": "s-snap", "reason": "human login" }).to_string(),
+    );
+    assert_eq!(status, 200, "{paused}");
+    let before = tree_snapshot(&session_dir);
+    let (status, snapshot) = daemon.request("POST", "/snapshot", r#"{"id":"s-snap"}"#);
+    assert_eq!(status, 409, "paused snapshot must fail: {snapshot}");
+    assert_eq!(
+        snapshot["error"]["kind"],
+        json!("paused_for_human"),
+        "{snapshot}"
+    );
+    assert!(
+        !snapshot.to_string().contains("654321"),
+        "paused snapshot must not leak typed text: {snapshot}"
+    );
+    assert_eq!(
+        tree_snapshot(&session_dir),
+        before,
+        "paused snapshot refusal must write nothing"
+    );
+
+    // 4. Resume clears the pause; re-seeding the frozen context proves the
+    // snapshot path is reachable again instead of being refused.
+    let (status, resumed) = daemon.request("POST", "/resume", r#"{"id":"s-snap"}"#);
+    assert_eq!(status, 200, "{resumed}");
+    write_fake_session(&session_dir, "s-snap", false, true);
+    let (status, snapshot) = daemon.request("POST", "/snapshot", r#"{"id":"s-snap"}"#);
+    assert_eq!(status, 200, "snapshot after resume: {snapshot}");
+    assert_eq!(snapshot["from_frozen_context"], json!(true), "{snapshot}");
+
+    let status = daemon.shutdown();
+    assert!(
+        status.success(),
+        "daemon must exit 0 after shutdown: {status:?}"
+    );
+
+    // 5. Standalone CLI obeys the same gates on the same session directory.
+    // Daemon shutdown tears down every session it owns, so re-seed the fixture.
+    write_fake_session(&session_dir, "s-snap", false, true);
+    let paused_cli = run_da_in(
+        dir.path(),
+        &[
+            "--output", "json", "session", "pause", "s-snap", "--reason", "2FA",
+        ],
+        &[],
+    );
+    assert_eq!(paused_cli.status.code(), Some(0), "{paused_cli:?}");
+    let before_cli = tree_snapshot(&session_dir);
+    let snapshot_cli = run_da_in(
+        dir.path(),
+        &["--output", "json", "session", "snapshot", "s-snap"],
+        &[],
+    );
+    assert_eq!(snapshot_cli.status.code(), Some(1), "{snapshot_cli:?}");
+    let snapshot_json = json_stdout(&snapshot_cli);
+    assert_eq!(
+        snapshot_json["error"]["kind"],
+        json!("paused_for_human"),
+        "{snapshot_json}"
+    );
+    assert!(
+        !snapshot_json.to_string().contains("654321"),
+        "standalone paused snapshot must not leak typed text: {snapshot_json}"
+    );
+    assert_eq!(
+        tree_snapshot(&session_dir),
+        before_cli,
+        "standalone paused snapshot refusal must write nothing"
+    );
+    let resumed_cli = run_da_in(
+        dir.path(),
+        &["--output", "json", "session", "resume", "s-snap"],
+        &[],
+    );
+    assert_eq!(resumed_cli.status.code(), Some(0), "{resumed_cli:?}");
+    write_fake_session(&session_dir, "s-snap", false, true);
+    let ok_cli = run_da_in(
+        dir.path(),
+        &["--output", "json", "session", "snapshot", "s-snap"],
+        &[],
+    );
+    assert_eq!(ok_cli.status.code(), Some(0), "{ok_cli:?}");
+    assert_eq!(json_stdout(&ok_cli)["from_frozen_context"], json!(true));
+
+    // Privacy-only flag (as written by `POST /privacy` on preview-bridge) is gated too.
+    // Seed matching state so the fail-closed sync does not need to rewrite state.json.
+    write_fake_session(&session_dir, "s-snap", true, true);
+    std::fs::write(
+        session_dir.join("paused.json"),
+        serde_json::to_string_pretty(&json!({
+            "paused_for_human": false,
+            "paused_at_ms": 2_u64,
+            "privacy_mode": true
+        }))
+        .unwrap(),
+    )
+    .expect("write privacy-only paused.json");
+    let before_priv = tree_snapshot(&session_dir);
+    let privacy_cli = run_da_in(
+        dir.path(),
+        &["--output", "json", "session", "snapshot", "s-snap"],
+        &[],
+    );
+    assert_eq!(privacy_cli.status.code(), Some(1), "{privacy_cli:?}");
+    let privacy_json = json_stdout(&privacy_cli);
+    assert_eq!(
+        privacy_json["error"]["kind"],
+        json!("privacy_mode"),
+        "{privacy_json}"
+    );
+    assert!(
+        !privacy_json.to_string().contains("654321"),
+        "standalone privacy snapshot must not leak typed text: {privacy_json}"
+    );
+    assert_eq!(
+        tree_snapshot(&session_dir),
+        before_priv,
+        "standalone privacy snapshot refusal must write nothing"
+    );
+    // Clearing the privacy-only flag restores snapshot access again.
+    std::fs::remove_file(session_dir.join("paused.json")).expect("remove privacy flag");
+    write_fake_session(&session_dir, "s-snap", false, true);
+    let recovered_cli = run_da_in(
+        dir.path(),
+        &["--output", "json", "session", "snapshot", "s-snap"],
+        &[],
+    );
+    assert_eq!(recovered_cli.status.code(), Some(0), "{recovered_cli:?}");
+    assert_eq!(
+        json_stdout(&recovered_cli)["from_frozen_context"],
+        json!(true)
+    );
+}
