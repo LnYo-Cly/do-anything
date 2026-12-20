@@ -79,6 +79,24 @@ impl Filters {
         self.changed_selection || !self.changed_files.is_empty()
     }
 
+    /// A copy with only the changed-file selection criteria.
+    ///
+    /// `da lint` uses this so classification filters (`--project`, `--suite`,
+    /// `--layer`, `--tag`, `--skip-tag`) stay the `--against` strength guard
+    /// instead of removing cases from the lint report.
+    pub fn changed_file_only(&self) -> Self {
+        Self {
+            project: Vec::new(),
+            suite: Vec::new(),
+            layer: Vec::new(),
+            tag: Vec::new(),
+            skip_tag: Vec::new(),
+            changed_files: self.changed_files.clone(),
+            changed_selection: self.changed_selection,
+            include_uncovered: self.include_uncovered,
+        }
+    }
+
     /// Whether the filters select `case`.
     pub fn matches(&self, case: &Case) -> bool {
         self.selection_reasons(case).is_some()
@@ -660,6 +678,42 @@ mod tests {
         assert_eq!(
             with_uncovered.selection_reasons(&case_with_covers(&[], false)),
             Some(vec![MatchReason::Uncovered])
+        );
+    }
+
+    #[test]
+    fn changed_file_only_drops_classification_and_keeps_changed_selection() {
+        let filters = Filters {
+            project: vec!["shop".to_string()],
+            suite: vec!["smoke".to_string()],
+            layer: vec!["api".to_string()],
+            tag: vec!["fast".to_string()],
+            skip_tag: vec!["slow".to_string()],
+            changed_files: vec!["src/orders/create.rs".to_string()],
+            changed_selection: true,
+            include_uncovered: true,
+        };
+        let changed = filters.changed_file_only();
+
+        assert_eq!(
+            changed,
+            Filters {
+                changed_files: vec!["src/orders/create.rs".to_string()],
+                changed_selection: true,
+                include_uncovered: true,
+                ..Filters::default()
+            }
+        );
+        let mut skipped_covered = case_with(None, None, None, &["slow"]);
+        skipped_covered.covers = vec!["src/orders/**".to_string()];
+        assert!(changed.matches(&skipped_covered));
+        assert!(!filters.matches(&skipped_covered));
+        assert_eq!(
+            changed.selection_reasons(&case_with_covers(&["src/orders/**"], false)),
+            Some(vec![MatchReason::ChangedPath {
+                path: "src/orders/create.rs".to_string(),
+                glob: "src/orders/**".to_string(),
+            }])
         );
     }
 }

@@ -1632,11 +1632,12 @@ step runs, such as an unreachable target, are outside lint's scope. The
 changed-file filters (`--changed-file`, `--changed-files-from`,
 `--include-uncovered`) select which cases lint reports in `cases`; every
 discovered file is still parsed and preflighted, and an active changed-file
-selection that matches no case exits 2. Classification filters (`--project`,
-`--suite`, `--layer`, `--tag`, `--skip-tag`) do not remove cases from the lint
-report: with `--against` they are the strength guard that reports a candidate
-case excluded by the active filter (`filter_excluded`), so a case that adds a
-skipped tag is still paired with its baseline.
+selection that matches no case exits 2 and names only the changed-file filter.
+Classification filters (`--project`, `--suite`, `--layer`, `--tag`,
+`--skip-tag`) do not remove cases from the lint report, even when a changed-file
+filter is also active: with `--against` they are the strength guard that reports
+a candidate case excluded by the active filter (`filter_excluded`), so a case
+that adds a skipped tag is still paired with its baseline.
 
 Unlike a run, lint reports every problem in every file instead of stopping at
 the first one. Text output writes `file: message` for each problem and ends with

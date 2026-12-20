@@ -1105,6 +1105,134 @@ fn classification_filters_keep_lint_cases_for_the_against_strength_guard() {
     assert_eq!(kinds, vec!["filter_excluded"], "got: {against_val}");
 }
 
+/// A changed-file selection narrows the lint report by `covers` only:
+/// classification filters stay the `--against` strength guard even when both
+/// are combined, and an unmatched changed-file selection fails closed on the
+/// changed-file filter.
+#[cfg(feature = "cli")]
+#[test]
+fn changed_file_lint_keeps_classification_guarded_cases_for_against() {
+    let dir = TempDir::new("lint-changed-file-guard");
+    let base_dir = dir.path().join("baseline");
+    let cand_dir = dir.path().join("candidate");
+    std::fs::create_dir_all(&base_dir).expect("base dir");
+    std::fs::create_dir_all(&cand_dir).expect("cand dir");
+    std::fs::write(
+        base_dir.join("api.yaml"),
+        "name: API\ntags: [smoke]\ncovers: [\"src/api/**\"]\nsteps:\n  - cli.run:\n      command: da\n",
+    )
+    .expect("base api");
+    std::fs::write(
+        cand_dir.join("api.yaml"),
+        "name: API\ntags: [smoke, quarantined]\ncovers: [\"src/api/**\"]\nsteps:\n  - cli.run:\n      command: da\n",
+    )
+    .expect("cand api");
+    std::fs::write(
+        cand_dir.join("billing.yaml"),
+        "name: Billing\ntags: [smoke]\ncovers: [\"src/billing/**\"]\nsteps:\n  - cli.run:\n      command: da\n",
+    )
+    .expect("cand billing");
+
+    // `--changed-file` excludes the uncovered billing case by `covers`, while
+    // `--skip-tag` leaves the covered skipped case in the report.
+    let narrowed = run_da_in(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "lint",
+            path_str(&cand_dir),
+            "--skip-tag",
+            "quarantined",
+            "--changed-file",
+            "src/api/handler.rs",
+        ],
+    );
+    assert_eq!(
+        exit_code(&narrowed),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        stdout(&narrowed),
+        stderr(&narrowed)
+    );
+    let narrowed_val = json_stdout(&narrowed);
+    let names: Vec<&str> = narrowed_val["cases"]
+        .as_array()
+        .expect("cases array")
+        .iter()
+        .map(|case| case["name"].as_str().expect("case name"))
+        .collect();
+    assert_eq!(names, vec!["API"], "got: {narrowed_val}");
+
+    // With `--against`, the paired case still reports `filter_excluded` (exit
+    // 3) instead of failing closed with exit 2 before the strength comparison.
+    let against = run_da_in(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "lint",
+            path_str(&cand_dir),
+            "--against",
+            path_str(&base_dir),
+            "--skip-tag",
+            "quarantined",
+            "--changed-file",
+            "src/api/handler.rs",
+        ],
+    );
+    assert_eq!(
+        exit_code(&against),
+        Some(3),
+        "stdout: {}\nstderr: {}",
+        stdout(&against),
+        stderr(&against)
+    );
+    let against_val = json_stdout(&against);
+    let kinds: Vec<&str> = against_val["strength_findings"]
+        .as_array()
+        .expect("strength_findings array")
+        .iter()
+        .map(|finding| finding["kind"].as_str().expect("kind"))
+        .collect();
+    assert_eq!(kinds, vec!["filter_excluded"], "got: {against_val}");
+
+    // A changed-file selection that matches no `covers` glob fails closed and
+    // names the changed-file filter, not the classification filter.
+    let unmatched = run_da_in(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "lint",
+            path_str(&cand_dir),
+            "--skip-tag",
+            "quarantined",
+            "--changed-file",
+            "src/other/readme.md",
+        ],
+    );
+    assert_eq!(
+        exit_code(&unmatched),
+        Some(2),
+        "stdout: {}\nstderr: {}",
+        stdout(&unmatched),
+        stderr(&unmatched)
+    );
+    let unmatched_val = json_stdout(&unmatched);
+    let message = unmatched_val["error"]["message"]
+        .as_str()
+        .expect("error message");
+    assert!(
+        message.contains("--changed-file \"src/other/readme.md\""),
+        "got: {message}"
+    );
+    assert!(
+        !message.contains("--skip-tag"),
+        "classification filters are not lint selectors: {message}"
+    );
+}
+
 #[cfg(feature = "browser")]
 #[test]
 fn against_catches_replacing_deterministic_locator_with_explicit_coordinates() {

@@ -4268,28 +4268,36 @@ fn lint(registry: &Registry, options: LintOptions) -> ExitCode {
         None => vec![options.filters.clone(); scopes.len()],
     };
     // Classification filters never remove cases from `da lint`: they are the
-    // `--against` strength guard that reports `filter_excluded`. Only an
-    // explicit changed-file selection narrows which cases lint reports, and an
-    // active selection that matches nothing fails closed like `da run`.
+    // `--against` strength guard that reports `filter_excluded`. Only the
+    // changed-file part of an explicit selection narrows which cases lint
+    // reports, and an active selection that matches nothing fails closed like
+    // `da run`.
     let cases: Vec<LoadedCase> = if options.filters.has_changed_file_filter() {
+        let changed_filters: Vec<Filters> = filters_per_scope
+            .iter()
+            .map(Filters::changed_file_only)
+            .collect();
         let mut selected = Vec::new();
-        for (scope, effective) in scopes.iter().zip(&filters_per_scope) {
+        for (scope, changed) in scopes.iter().zip(&changed_filters) {
             for file in &scope.files {
                 for loaded in &file.cases {
-                    if effective.matches(&loaded.case) {
+                    if changed.matches(&loaded.case) {
                         selected.push(loaded.clone());
                     }
                 }
             }
         }
         if errors.is_empty() && selected.is_empty() {
-            let effective = filters_per_scope.first().unwrap_or(&options.filters);
+            let changed = changed_filters
+                .first()
+                .cloned()
+                .unwrap_or_else(|| options.filters.changed_file_only());
             let uncovered_count = all_cases
                 .iter()
                 .filter(|loaded| filter::is_uncovered(&loaded.case))
                 .count();
             let message = filter::no_match_message_with_uncovered(
-                effective,
+                &changed,
                 &filter::Available::of(&all_cases),
                 uncovered_count,
             );
