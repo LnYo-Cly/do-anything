@@ -51,6 +51,11 @@ pub struct PauseFlag {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     pub paused_at_ms: u64,
+    /// When true, the host is in privacy mode: no step records, preview frames
+    /// or export-time step log rewrites may be written to disk until the host
+    /// leaves privacy mode and resumes the session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub privacy_mode: bool,
 }
 
 /// Persistent metadata of one interactive session stored in `state.json`.
@@ -99,6 +104,10 @@ pub struct SessionState {
     pub paused_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_at_ms: Option<u64>,
+    /// When true, `steps.jsonl` and `preview.png` / `preview.json` writes are
+    /// suppressed so human-typed credentials never reach disk.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub privacy_mode: bool,
     /// When true, `frozen_context.json` (and optional `frozen_context.png`) holds a
     /// cached redacted page state reused by consecutive read-only exploration queries.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -464,6 +473,9 @@ pub fn write_preview_frame(
     meta: &Value,
     secrets: &Secrets,
 ) -> Result<(PathBuf, PathBuf), String> {
+    if privacy_active(session_dir) {
+        return Err("privacy mode is active; preview frame writes are suppressed".to_string());
+    }
     let image_path = session_dir.join(PREVIEW_IMAGE_FILE);
     let meta_path = session_dir.join(PREVIEW_META_FILE);
     atomic_write_bytes(&image_path, png_bytes).map_err(|error| {
@@ -493,6 +505,9 @@ pub fn update_preview_paused(
     updated_at_ms: u64,
     secrets: &Secrets,
 ) -> Result<(), String> {
+    if privacy_active(session_dir) {
+        return Ok(());
+    }
     let meta_path = session_dir.join(PREVIEW_META_FILE);
     if !meta_path.exists() {
         return Ok(());
@@ -546,6 +561,18 @@ pub fn write_pause_flag(
     paused_at_ms: u64,
     secrets: &Secrets,
 ) -> Result<PauseFlag, String> {
+    write_pause_flag_with_privacy(session_dir, reason, paused_at_ms, false, secrets)
+}
+
+/// Atomically writes `paused.json`, optionally entering privacy mode at the
+/// same time so no step or preview writes can land on disk during takeover.
+pub fn write_pause_flag_with_privacy(
+    session_dir: &Path,
+    reason: Option<&str>,
+    paused_at_ms: u64,
+    privacy_mode: bool,
+    secrets: &Secrets,
+) -> Result<PauseFlag, String> {
     let flag = PauseFlag {
         paused_for_human: true,
         reason: reason
@@ -553,9 +580,14 @@ pub fn write_pause_flag(
             .filter(|s| !s.is_empty())
             .map(|s| secrets.redact(s)),
         paused_at_ms,
+        privacy_mode,
     };
+    write_pause_flag_record(session_dir, &flag)
+}
+
+fn write_pause_flag_record(session_dir: &Path, flag: &PauseFlag) -> Result<PauseFlag, String> {
     let path = session_dir.join(PAUSE_FILE);
-    let json_text = serde_json::to_string_pretty(&flag)
+    let json_text = serde_json::to_string_pretty(flag)
         .map_err(|error| format!("could not serialize pause flag: {error}"))?;
     atomic_write_bytes(&path, format!("{json_text}\n").as_bytes()).map_err(|error| {
         format!(
@@ -563,7 +595,56 @@ pub fn write_pause_flag(
             paths::display(&path)
         )
     })?;
-    Ok(flag)
+    Ok(flag.clone())
+}
+
+/// Updates the lock-free `paused.json` flag to toggle `privacy_mode` while
+/// keeping the existing pause state, reason and timestamp intact.
+pub fn set_privacy_flag(session_dir: &Path, privacy_mode: bool) -> Result<PauseFlag, String> {
+    let existing = read_pause_record(session_dir);
+    write_pause_state_flag(
+        session_dir,
+        existing.as_ref().is_some_and(|f| f.paused_for_human),
+        existing.as_ref().and_then(|f| f.reason.as_deref()),
+        existing.as_ref().map_or_else(now_ms, |f| f.paused_at_ms),
+        privacy_mode,
+    )
+}
+
+/// Writes the lock-free `paused.json` record with explicit pause and privacy
+/// fields. When both flags are false the file is removed instead of left behind.
+pub fn write_pause_state_flag(
+    session_dir: &Path,
+    paused_for_human: bool,
+    reason: Option<&str>,
+    paused_at_ms: u64,
+    privacy_mode: bool,
+) -> Result<PauseFlag, String> {
+    let flag = PauseFlag {
+        paused_for_human,
+        reason: reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        paused_at_ms,
+        privacy_mode,
+    };
+    if !flag.paused_for_human && !flag.privacy_mode {
+        clear_pause_flag(session_dir)?;
+        return Ok(flag);
+    }
+    write_pause_flag_record(session_dir, &flag)
+}
+
+/// Returns whether privacy mode is currently active for `session_dir`.
+///
+/// Privacy is fail-closed: it is active while the lock-free `paused.json` flag
+/// says so, or while `state.json` says so and no flag contradicts it.
+pub fn privacy_active(session_dir: &Path) -> bool {
+    if let Some(flag) = read_pause_record(session_dir) {
+        return flag.privacy_mode;
+    }
+    load_state(session_dir).is_ok_and(|state| state.privacy_mode)
 }
 
 /// Removes `paused.json` if present.
@@ -581,10 +662,21 @@ pub fn clear_pause_flag(session_dir: &Path) -> Result<(), String> {
 
 /// Reads `paused.json` if present.
 pub fn read_pause_flag(session_dir: &Path) -> Option<PauseFlag> {
+    let flag = read_pause_record(session_dir)?;
+    flag.paused_for_human.then_some(flag)
+}
+
+/// Reads the raw `paused.json` record regardless of `paused_for_human`, so a
+/// privacy-only flag survives an explicit resume that keeps privacy mode.
+pub fn read_pause_record(session_dir: &Path) -> Option<PauseFlag> {
     let path = session_dir.join(PAUSE_FILE);
     let text = fs::read_to_string(&path).ok()?;
     let flag: PauseFlag = serde_json::from_str(&text).ok()?;
-    flag.paused_for_human.then_some(flag)
+    if flag.paused_for_human || flag.privacy_mode {
+        Some(flag)
+    } else {
+        None
+    }
 }
 
 /// Reads all recorded steps from `steps.jsonl`.
@@ -623,6 +715,9 @@ pub fn append_step(
     record: &StepRecord,
     secrets: &Secrets,
 ) -> Result<(), String> {
+    if privacy_active(session_dir) {
+        return Ok(());
+    }
     let mut sanitized = record.clone();
     sanitized.error = sanitized.error.as_deref().map(|err| secrets.redact(err));
     sanitized.synthesized_locator = sanitized
@@ -671,6 +766,9 @@ pub fn tag_steps_origin_from(
     origin: &str,
     secrets: &Secrets,
 ) -> Result<usize, String> {
+    if privacy_active(session_dir) {
+        return Ok(0);
+    }
     let mut records = load_steps(session_dir)?;
     let mut tagged = 0usize;
     for record in records.iter_mut().skip(start_count) {
@@ -1086,6 +1184,152 @@ mod tests {
     }
 
     #[test]
+    fn privacy_mode_suppresses_every_step_and_preview_writer_on_disk() {
+        let dir = temp_session_dir("privacy-writers");
+        let secrets = Secrets::new();
+        let state = SessionState {
+            schema_version: 1,
+            id: "s-privacy-writers".to_string(),
+            created_at_ms: 1,
+            last_active_ms: 1,
+            idle_timeout_ms: 60_000,
+            handles: BTreeMap::new(),
+            vars: BTreeMap::new(),
+            env_names: BTreeSet::new(),
+            observe: Vec::new(),
+            plugins: Vec::new(),
+            model_hook: None,
+            model: None,
+            preview_frames: true,
+            paused_for_human: false,
+            paused_reason: None,
+            paused_at_ms: None,
+            privacy_mode: false,
+            context_frozen: false,
+        };
+        save_state(&dir, &state, &secrets).unwrap();
+
+        let sample = |index: usize, action: &str| StepRecord {
+            index,
+            action: action.to_string(),
+            raw_args: serde_json::json!({ "text": "human-typed-otp" }),
+            redacted_args: false,
+            expect: Vec::new(),
+            save: BTreeMap::new(),
+            optional: false,
+            status: "passed".to_string(),
+            error: None,
+            used_ref: None,
+            synthesized_locator: None,
+            fragile: false,
+            observed_viewport: None,
+            started_at_ms: 1,
+            duration_ms: 2,
+            result: None,
+            target_bounds: None,
+            model: None,
+            latency_ms: None,
+            usage: None,
+            trace_id: None,
+            confidence: None,
+            origin: None,
+        };
+        let record = sample(1, "browser.type");
+        let steps_sentinel = format!(
+            "{}\n",
+            serde_json::to_string(&sample(0, "browser.open")).unwrap()
+        )
+        .into_bytes();
+        let png_sentinel = b"PNG-BEFORE-PRIVACY".to_vec();
+        let meta_sentinel = b"{\"sentinel\":\"before\"}\n".to_vec();
+        fs::write(dir.join(STEPS_FILE), &steps_sentinel).unwrap();
+        fs::write(dir.join(PREVIEW_IMAGE_FILE), &png_sentinel).unwrap();
+        fs::write(dir.join(PREVIEW_META_FILE), &meta_sentinel).unwrap();
+
+        // Privacy-only flag (no human pause) blocks every step/preview writer.
+        set_privacy_flag(&dir, true).unwrap();
+        assert!(privacy_active(&dir));
+        append_step(&dir, &record, &secrets).expect("append_step is a no-op in privacy mode");
+        assert_eq!(
+            tag_steps_origin_from(&dir, 0, "healed", &secrets).unwrap(),
+            0
+        );
+        assert!(
+            write_preview_frame(
+                &dir,
+                b"PNG-DURING-PRIVACY",
+                &serde_json::json!({ "step_seq": 9 }),
+                &secrets,
+            )
+            .is_err()
+        );
+        update_preview_paused(&dir, true, Some("typing otp"), 99, &secrets).unwrap();
+        assert_eq!(fs::read(dir.join(STEPS_FILE)).unwrap(), steps_sentinel);
+        assert_eq!(
+            fs::read(dir.join(PREVIEW_IMAGE_FILE)).unwrap(),
+            png_sentinel
+        );
+        assert_eq!(
+            fs::read(dir.join(PREVIEW_META_FILE)).unwrap(),
+            meta_sentinel
+        );
+
+        // `state.json` privacy is fail-closed when no lock-free flag contradicts it.
+        set_privacy_flag(&dir, false).unwrap();
+        assert!(!privacy_active(&dir));
+        let mut state_only = load_state(&dir).unwrap();
+        state_only.privacy_mode = true;
+        save_state(&dir, &state_only, &secrets).unwrap();
+        assert!(privacy_active(&dir));
+        append_step(&dir, &record, &secrets).unwrap();
+        assert!(
+            write_preview_frame(&dir, b"PNG-STATE-PRIVACY", &serde_json::json!({}), &secrets)
+                .is_err()
+        );
+        assert_eq!(fs::read(dir.join(STEPS_FILE)).unwrap(), steps_sentinel);
+        assert_eq!(
+            fs::read(dir.join(PREVIEW_IMAGE_FILE)).unwrap(),
+            png_sentinel
+        );
+
+        // Clearing privacy restores every writer on real disk files.
+        state_only.privacy_mode = false;
+        save_state(&dir, &state_only, &secrets).unwrap();
+        assert!(!privacy_active(&dir));
+        append_step(&dir, &record, &secrets).unwrap();
+        let steps_after = fs::read_to_string(dir.join(STEPS_FILE)).unwrap();
+        assert!(
+            steps_after.starts_with(std::str::from_utf8(&steps_sentinel).unwrap()),
+            "{steps_after}"
+        );
+        assert!(steps_after.contains("human-typed-otp"), "{steps_after}");
+        write_preview_frame(
+            &dir,
+            b"PNG-AFTER-PRIVACY",
+            &serde_json::json!({ "step_seq": 2 }),
+            &secrets,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(dir.join(PREVIEW_IMAGE_FILE)).unwrap(),
+            b"PNG-AFTER-PRIVACY"
+        );
+        let meta_after: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join(PREVIEW_META_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(meta_after["step_seq"], serde_json::json!(2));
+        assert_eq!(
+            tag_steps_origin_from(&dir, 1, "healed", &secrets).unwrap(),
+            1
+        );
+        let loaded = load_steps(&dir).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[1].origin.as_deref(), Some("healed"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn close_and_remove_session_retains_only_unclosed_handles_and_redacts_errors() {
         use crate::core::registry::SessionDefinition;
         use crate::core::session::Session;
@@ -1147,6 +1391,7 @@ mod tests {
             paused_for_human: false,
             paused_reason: None,
             paused_at_ms: None,
+            privacy_mode: false,
             context_frozen: false,
         };
         let mut secrets = Secrets::new();

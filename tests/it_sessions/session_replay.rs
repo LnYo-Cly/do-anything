@@ -4,13 +4,20 @@
 //! skeleton replay, slice resume, human pause gating, `retry:` support, bounded
 //! `--on-failure ai-heal` recovery + YAML re-export, and MCP `replay`).
 
+#[cfg(feature = "ai")]
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(feature = "ai")]
+use std::io::Read;
+use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+#[cfg(feature = "mcp")]
+use std::process::Stdio;
+use std::process::{Command, Output};
+use std::sync::Arc;
+#[cfg(feature = "ai")]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 

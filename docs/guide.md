@@ -839,6 +839,31 @@ $ da session stop s-1794974416388-44376-0
   and idle reaping close detached Chrome instances and delete both
   `.da/sessions/<id>/` and Chrome's temporary profile directory.
 
+#### Persistent session daemon (`da session daemon`)
+
+`da session daemon [--port 0]` starts a detached long-lived process that owns
+interactive sessions and their browsers directly inside its own lifecycle, so a
+browser opened by one command survives later commands even on Windows hosts that
+reap short-lived child shells. It binds strictly to `127.0.0.1` with a per-process
+256-bit bearer token, requires a loopback `Host`/`Origin`, prints one JSON
+announcement line (`bind`, `http_url`, `token`, `sessions_dir`), and exits `0`
+after stopping every owned session on `POST /shutdown`, `Ctrl+C`, or stdin EOF.
+
+Loopback HTTP routes (all require `Authorization: Bearer <token>`):
+`GET /status`, `GET /list`, `POST /start`, `POST /step`, `POST /snapshot`,
+`POST /pause` (`suppress_recording: true` enters privacy mode), `POST /resume`
+(`keep_privacy: true` keeps privacy mode), `POST /privacy` (`{"id": ..., "enabled": bool}`),
+`POST /export`, `POST /stop`, `POST /shutdown`, `POST /preview-bridge`, and
+`POST /preview-bridge/stop`.
+
+Existing subcommands (`start`, `step`, `snapshot`, `pause`, `resume`, `export`,
+`stop`, `list`) can target a running daemon with the global `--daemon <url>` flag
+(`http://127.0.0.1:<port>#token=<token>`) or the `DA_SESSION_DAEMON` environment
+variable; omit both to keep the standalone file-backed mode unchanged. While
+privacy mode is active, `step`, `replay`, and other agent operations are refused
+with `error.kind = "privacy_mode"` and no `steps.jsonl`, `preview.png`, or
+`preview.json` writes occur.
+
 #### Built-in model access (`ai`)
 
 With default features (`ai` enabled), `da session` and `da mcp` can call
@@ -1254,6 +1279,15 @@ model to spend extra tokens on `browser.screenshot` calls:
    *Security boundary:* secrets typed manually by a human during takeover do not
    originate from `${env:NAME}` and cannot be retroactively redacted by
    `Secrets`, matching the same trust boundary as `browser.open(connect)`.
+   While a human types credentials, enable the bridge's privacy mode with
+   `POST /pause {"reason":"...","suppress_recording":true}` or
+   `POST /privacy {"enabled":true}`: `da` then suppresses every write to
+   `steps.jsonl`, `preview.png` and `preview.json` for that session and refuses
+   agent steps (`error.kind = "privacy_mode"` when only privacy is active) until
+   `POST /resume` clears it or `POST /privacy {"enabled":false}` turns it off.
+   The startup announcement and `GET /status` both carry `protocol_version: 1`;
+   the frozen HTTP/WebSocket contract is in
+   [docs/preview-bridge-protocol.md](preview-bridge-protocol.md).
 
 ### External plugins
 

@@ -237,6 +237,9 @@ pub(super) fn handle_replay(req: ReplayRequest, registry: &Registry) -> SessionR
             state.handles = detached.handles;
             state.last_active_ms = store::now_ms();
             let _ = store::save_state(&session_dir, &state, &secrets);
+            if !state.paused_for_human && state.privacy_mode {
+                return paused_rejection_response(&state, &secrets);
+            }
             return build_paused_replay_response(
                 &state,
                 &loaded.case.name,
@@ -815,6 +818,7 @@ fn build_paused_replay_response(
         "resumable_from_step": resumable_from_step,
         "session_alive": true,
         "paused_for_human": true,
+        "privacy_mode": state.privacy_mode,
         "paused_reason": state.paused_reason,
         "steps": step_entries,
         "heals": heals,

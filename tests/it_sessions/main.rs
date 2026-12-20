@@ -6,6 +6,7 @@ mod support;
 
 mod allow_ai;
 mod browser_session;
+mod daemon;
 mod live_preview;
 mod mcp;
 mod model_hooks;

@@ -34,6 +34,8 @@ use do_anything::report as html_report;
 use do_anything::run_ai::{
     self, DEFAULT_AI_MAX_CALLS, DEFAULT_RUN_HEAL_MAX_STEPS, RunAiConfig, RunAiRuntime, RunOnFailure,
 };
+#[cfg(feature = "live-preview")]
+use do_anything::session::daemon;
 use do_anything::session::export::ExportOptions;
 use do_anything::session::model_hook::{
     BuiltinModelSpec, CoordMode, DEFAULT_HOOK_TIMEOUT_MS, ModelHookSpec, validate_reasoning_effort,
@@ -688,6 +690,9 @@ enum Command {
         /// Idle timeout in milliseconds before sessions are reaped. Defaults to 1800000.
         #[arg(long, global = true, value_name = "MS")]
         idle_timeout_ms: Option<u64>,
+        /// Target a running `da session daemon` (`http://127.0.0.1:<port>#token=<token>`) instead of standalone files.
+        #[arg(long, global = true, value_name = "URL")]
+        daemon: Option<String>,
         #[command(subcommand)]
         action: Box<SessionCommand>,
     },
@@ -975,6 +980,14 @@ struct SessionExportArgs {
 
 #[cfg(feature = "live-preview")]
 #[derive(Debug, Args)]
+struct SessionDaemonArgs {
+    /// Loopback TCP port on `127.0.0.1` (`0` selects an ephemeral port).
+    #[arg(long, default_value_t = 0)]
+    port: u16,
+}
+
+#[cfg(feature = "live-preview")]
+#[derive(Debug, Args)]
 struct SessionPreviewBridgeArgs {
     /// Session identifier returned by `da session start`.
     id: String,
@@ -1019,6 +1032,9 @@ enum SessionCommand {
     /// Run the opt-in `127.0.0.1` loopback bearer-authenticated CDP screencast & takeover bridge.
     #[cfg(feature = "live-preview")]
     PreviewBridge(Box<SessionPreviewBridgeArgs>),
+    /// Run the loopback bearer-authenticated multi-session daemon that owns session browsers across independent calls.
+    #[cfg(feature = "live-preview")]
+    Daemon(SessionDaemonArgs),
     /// Choose a candidate `ref` from the active snapshot using the built-in model or an external `model/select_ref` hook.
     SelectRef(Box<SessionSelectRefArgs>),
     /// Capture an input-masked screenshot, invoke `model/locate`, and reverse-synthesize a deterministic locator.
@@ -1146,7 +1162,7 @@ fn run_main() -> ExitCode {
     };
     let session_plugins = if matches!(
         &cli.command,
-        Command::Session { action, .. } if matches!(&**action, SessionCommand::Start(..))
+        Command::Session { action, .. } if consumes_session_plugins(action)
     ) {
         activated_plugins.clone()
     } else {
@@ -1187,12 +1203,14 @@ fn run_main() -> ExitCode {
         Command::Session {
             sessions_dir,
             idle_timeout_ms,
+            daemon,
             action,
         } => run_session(
             cli.output.unwrap_or(OutputFormat::Json),
             &registry,
             sessions_dir,
             idle_timeout_ms,
+            daemon.as_deref(),
             &session_plugins,
             *action,
         ),
@@ -2610,18 +2628,49 @@ fn parse_optional_session_json(
     }
 }
 
+/// Whether a `da session` subcommand records the CLI `--plugin` paths in new
+/// sessions. `da session daemon` starts sessions on behalf of later HTTP
+/// callers, so it needs the same activated plugin list as `da session start`.
+fn consumes_session_plugins(action: &SessionCommand) -> bool {
+    match action {
+        SessionCommand::Start(..) => true,
+        #[cfg(feature = "live-preview")]
+        SessionCommand::Daemon(..) => true,
+        _ => false,
+    }
+}
+
 fn run_session(
     format: OutputFormat,
     registry: &Registry,
     sessions_dir: Option<PathBuf>,
     idle_timeout_ms: Option<u64>,
+    daemon: Option<&str>,
     session_plugins: &[String],
     action: SessionCommand,
 ) -> ExitCode {
     let sessions_dir = sessions_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_SESSIONS_DIR));
     let mut print_raw_yaml = false;
 
+    #[allow(unused_variables)]
+    let daemon_target = daemon.map(str::to_string).or_else(|| {
+        std::env::var("DA_SESSION_DAEMON")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    });
+
     let request = match action {
+        #[cfg(feature = "live-preview")]
+        SessionCommand::Daemon(args) => {
+            return run_session_daemon(
+                format,
+                registry,
+                sessions_dir,
+                idle_timeout_ms.unwrap_or(DEFAULT_IDLE_TIMEOUT_MS),
+                args.port,
+                session_plugins,
+            );
+        }
         SessionCommand::Start(args) => {
             let args = *args;
             let parsed_observe = match session::parse_observe_specs(&args.observe, registry) {
@@ -2932,7 +2981,17 @@ fn run_session(
         },
     };
 
-    let response = session::handle(request, registry);
+    let response = match daemon_endpoint(&daemon_target) {
+        #[cfg(feature = "live-preview")]
+        Some(Ok(endpoint)) => match send_request_to_daemon(&endpoint, request, registry) {
+            Ok(response) => response,
+            Err(message) => return session_usage_error(format, &message),
+        },
+        Some(Err(message)) => return session_usage_error(format, &message),
+        // Without `live-preview` the daemon endpoint always reports an error above,
+        // so this arm is only reached for the standalone (no `--daemon`) path.
+        _ => session::handle(request, registry),
+    };
     if print_raw_yaml
         && response.exit_code == DaExitCode::Success
         && let Some(yaml) = &response.raw_yaml
@@ -2950,6 +3009,207 @@ fn run_session(
         let _ = write_stdout(&format!("{rendered}\n"));
     }
     response.exit_code.into()
+}
+
+#[cfg(feature = "live-preview")]
+fn daemon_endpoint(target: &Option<String>) -> Option<Result<daemon::DaemonEndpoint, String>> {
+    target
+        .as_deref()
+        .map(|raw| daemon::DaemonEndpoint::parse(raw, None))
+}
+
+#[cfg(not(feature = "live-preview"))]
+fn daemon_endpoint(target: &Option<String>) -> Option<Result<(), String>> {
+    target.as_ref().map(|_| {
+        Err(
+            "this build was compiled without the `live-preview` feature; rebuild with `--features live-preview` to use `--daemon`"
+                .to_string(),
+        )
+    })
+}
+
+#[cfg(feature = "live-preview")]
+fn send_request_to_daemon(
+    endpoint: &daemon::DaemonEndpoint,
+    request: SessionRequest,
+    registry: &Registry,
+) -> Result<session::SessionResponse, String> {
+    use serde_json::{Value, json};
+
+    let (method, path, body) = match request {
+        SessionRequest::Start {
+            idle_timeout_ms,
+            observe,
+            model_hook,
+            model,
+            preview_frames,
+            ..
+        } => (
+            "POST",
+            "/start",
+            json!({
+                "idle_timeout_ms": idle_timeout_ms,
+                "observe": observe,
+                "model_hook": model_hook,
+                "model": model,
+                "preview_frames": preview_frames,
+            }),
+        ),
+        SessionRequest::Step { id, step, .. } => (
+            "POST",
+            "/step",
+            daemon::step_input_request(&id, step, registry)?,
+        ),
+        SessionRequest::Snapshot {
+            id,
+            scope_ref,
+            max_depth,
+            max_nodes,
+            ..
+        } => (
+            "POST",
+            "/snapshot",
+            json!({
+                "id": id,
+                "ref": scope_ref,
+                "max_depth": max_depth,
+                "max_nodes": max_nodes,
+            }),
+        ),
+        SessionRequest::Pause { id, reason, .. } => {
+            ("POST", "/pause", json!({ "id": id, "reason": reason }))
+        }
+        SessionRequest::Resume { id, .. } => ("POST", "/resume", json!({ "id": id })),
+        SessionRequest::Export {
+            id,
+            options,
+            out_path,
+            ..
+        } => (
+            "POST",
+            "/export",
+            json!({
+                "id": id,
+                "case_name": options.case_name,
+                "include_reads": options.include_reads,
+                "out": out_path.map(|path| {
+                    let absolute = if path.is_absolute() {
+                        path
+                    } else {
+                        std::env::current_dir()
+                            .map(|cwd| cwd.join(&path))
+                            .unwrap_or(path)
+                    };
+                    absolute.to_string_lossy().into_owned()
+                }),
+            }),
+        ),
+        SessionRequest::Stop { id, .. } => ("POST", "/stop", json!({ "id": id })),
+        SessionRequest::List { .. } => ("GET", "/list", Value::Null),
+        _ => {
+            return Err(
+                "`da session --daemon` supports start, step, snapshot, pause, resume, export, stop, and list; omit `--daemon` for this command"
+                    .to_string(),
+            );
+        }
+    };
+    let body = if method == "GET" { None } else { Some(&body) };
+    let reply = endpoint.request(method, path, body)?;
+    let exit_code = match reply.exit_code {
+        Some(0) => DaExitCode::Success,
+        Some(1) => DaExitCode::TestFailure,
+        Some(2) => DaExitCode::Usage,
+        Some(3) => DaExitCode::InvalidCase,
+        Some(4) => DaExitCode::Environment,
+        Some(5) => DaExitCode::Timeout,
+        Some(9) => DaExitCode::NotImplemented,
+        Some(130) => DaExitCode::Interrupted,
+        Some(_) | None if reply.is_success() => DaExitCode::Success,
+        Some(_) | None => DaExitCode::Environment,
+    };
+    let raw_yaml = reply
+        .payload
+        .get("yaml")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Ok(session::SessionResponse {
+        exit_code,
+        payload: reply.payload,
+        raw_yaml,
+        raw_text: None,
+    })
+}
+
+#[cfg(feature = "live-preview")]
+fn run_session_daemon(
+    format: OutputFormat,
+    registry: &Registry,
+    sessions_dir: PathBuf,
+    idle_timeout_ms: u64,
+    port: u16,
+    session_plugins: &[String],
+) -> ExitCode {
+    use do_anything::session::daemon::{DaemonConfig, SessionDaemon};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let config = DaemonConfig {
+        sessions_dir,
+        idle_timeout_ms,
+        port,
+        plugins: session_plugins.to_vec(),
+    };
+    if let Err(message) = config.validate() {
+        return session_usage_error(format, &message);
+    }
+    let mut daemon = match SessionDaemon::start(config, registry.clone()) {
+        Ok(daemon) => daemon,
+        Err(message) => {
+            if format == OutputFormat::Json {
+                let err =
+                    json!({ "ok": false, "error": { "kind": "environment", "message": message } });
+                let _ = write_stdout(&format!("{err}\n"));
+            } else {
+                let _ = write_stderr(&format!("da session daemon: {message}\n"));
+            }
+            return DaExitCode::Environment.into();
+        }
+    };
+    let announcement = daemon.announcement_json();
+    let _ = write_stdout(&format!("{announcement}\n"));
+
+    let stopped = Arc::new(AtomicBool::new(false));
+    let ctrlc_flag = Arc::clone(&stopped);
+    let _ = ctrlc::set_handler(move || {
+        ctrlc_flag.store(true, Ordering::SeqCst);
+    });
+    let stdin_flag = Arc::clone(&stopped);
+    let _ = std::thread::Builder::new()
+        .name("da-session-daemon-stdin".to_string())
+        .spawn(move || {
+            let mut stdin = io::stdin().lock();
+            let mut buf = [0u8; 64];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => {
+                        stdin_flag.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        });
+    while !stopped.load(Ordering::SeqCst) && !daemon.shutdown_requested() {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let report = daemon.shutdown();
+    if !report.errors.is_empty() {
+        for error in &report.errors {
+            let _ = write_stderr(&format!("da session daemon: {error}\n"));
+        }
+        return DaExitCode::Environment.into();
+    }
+    DaExitCode::Success.into()
 }
 
 fn session_usage_error(format: OutputFormat, message: &str) -> ExitCode {

@@ -321,6 +321,10 @@ pub struct Sessions {
     base_directory: Option<PathBuf>,
     /// Whether steps execute inside an interactive `da session` command.
     interactive: bool,
+    /// Whether resources opened by this case stay owned by the hosting process
+    /// (for example `da session daemon`) instead of being launched detached for
+    /// a later process to reconnect to.
+    host_owned: bool,
     /// Optional per-step target geometry recorded by stateless steps.
     last_target_bounds: Option<Value>,
 }
@@ -358,6 +362,17 @@ impl Sessions {
     /// Whether steps execute inside an interactive `da session` command.
     pub fn is_interactive(&self) -> bool {
         self.interactive
+    }
+
+    /// Marks whether resources opened by this case stay owned by the hosting
+    /// process instead of being launched detached for a later process.
+    pub fn set_host_owned(&mut self, host_owned: bool) {
+        self.host_owned = host_owned;
+    }
+
+    /// Whether resources opened by this case stay owned by the hosting process.
+    pub fn is_host_owned(&self) -> bool {
+        self.host_owned
     }
 
     /// Inserts a reattached session under `kind`.
