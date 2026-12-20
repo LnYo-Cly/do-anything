@@ -1559,6 +1559,8 @@ fn check_contract_preservation(
             baseline_cases: std::slice::from_ref(baseline),
             candidate_inputs: &single_input,
             candidate_cases: std::slice::from_ref(candidate),
+            baseline_hooks: &[],
+            candidate_hooks: &[],
             registry,
             filters: &Filters::default(),
             acknowledged: false,

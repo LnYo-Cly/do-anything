@@ -1080,3 +1080,446 @@ fn against_catches_replacing_deterministic_locator_with_explicit_coordinates() {
     assert_eq!(exit_code(&ack), Some(0));
     assert_eq!(json_stdout(&ack)["ok"], true);
 }
+
+#[cfg(feature = "cli")]
+#[test]
+fn against_flags_observer_vars_overlay_and_hook_weakenings() {
+    let dir = TempDir::new("lint-against-case-surfaces");
+    let base_dir = dir.path().join("baseline");
+    let cand_dir = dir.path().join("candidate");
+    std::fs::create_dir_all(&base_dir).expect("base dir");
+    std::fs::create_dir_all(&cand_dir).expect("cand dir");
+
+    // Baseline declares an observer, a case variable default, an overlay rule,
+    // and a multi-case suite with before_all/before_each hook assertions.
+    std::fs::write(
+        base_dir.join("surface.yaml"),
+        "name: Surface contract\nvars:\n  expected: Saved\nobserve:\n  app_log:\n    log.file:\n      path: app.log\non_overlay:\n  - name: promo\n    max_triggers: 1\n    when:\n      cli.run:\n        command: da\n    do:\n      - cli.run:\n          command: da\nsteps:\n  - cli.run:\n      command: da\n      args: [\"--version\"]\n    expect:\n      - path: $.exit_code\n        equals: 0\n",
+    )
+    .expect("baseline surface");
+    std::fs::write(
+        base_dir.join("suite.yaml"),
+        "before_all:\n  - cli.run:\n      command: da\n    expect:\n      - path: $.exit_code\n        equals: 0\nbefore_each:\n  - cli.run:\n      command: da\ncases:\n  - name: Suite check\n    steps:\n      - cli.run:\n          command: da\n",
+    )
+    .expect("baseline suite");
+
+    // Candidate deletes the observer, changes the variable default, widens the
+    // overlay, adds a new overlay rule, and weakens before_all/before_each.
+    std::fs::write(
+        cand_dir.join("surface.yaml"),
+        "name: Surface contract\nvars:\n  expected: Tampered\non_overlay:\n  - name: promo\n    max_triggers: 4\n    when:\n      cli.run:\n        command: da\n    do:\n      - cli.run:\n          command: da\n  - name: cookie\n    when:\n      cli.run:\n        command: da\n    do:\n      - cli.run:\n          command: da\nsteps:\n  - cli.run:\n      command: da\n      args: [\"--version\"]\n    expect:\n      - path: $.exit_code\n        equals: 0\n",
+    )
+    .expect("candidate surface");
+    std::fs::write(
+        cand_dir.join("suite.yaml"),
+        "before_all:\n  - cli.run:\n      command: da\n    expect:\n      - path: $.exit_code\n        exists: true\nbefore_each:\n  - cli.run:\n      command: da\ncases:\n  - name: Suite check\n    steps:\n      - cli.run:\n          command: da\n",
+    )
+    .expect("candidate suite");
+
+    let out = run_da(&[
+        "--output",
+        "json",
+        "lint",
+        path_str(&cand_dir),
+        "--against",
+        path_str(&base_dir),
+    ]);
+    assert_eq!(
+        exit_code(&out),
+        Some(3),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let val = json_stdout(&out);
+    assert_eq!(val["ok"], false);
+    assert_eq!(val["acknowledged_reason"], Value::Null);
+    let findings = val["strength_findings"]
+        .as_array()
+        .expect("strength_findings array");
+    let kinds: Vec<&str> = findings
+        .iter()
+        .map(|f| f["kind"].as_str().expect("kind"))
+        .collect();
+    for expected_kind in [
+        "observer_deleted",
+        "case_var_changed",
+        "overlay_triggers_widened",
+        "overlay_added",
+        "matcher_weakened",
+    ] {
+        assert!(
+            kinds.contains(&expected_kind),
+            "missing `{expected_kind}` in {findings:?}"
+        );
+    }
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn against_flags_weakened_workspace_project_hook() {
+    let dir = TempDir::new("lint-against-workspace-hook");
+    let base_dir = dir.path().join("baseline");
+    let cand_dir = dir.path().join("candidate");
+    std::fs::create_dir_all(base_dir.join("cases")).expect("base cases dir");
+    std::fs::create_dir_all(cand_dir.join("cases")).expect("cand cases dir");
+    std::fs::write(
+        base_dir.join("da.yaml"),
+        "version: 1\nprojects:\n  web:\n    paths: [cases]\n    before_all:\n      - cli.run:\n          command: da\n        expect:\n          - path: $.exit_code\n            equals: 0\n",
+    )
+    .expect("baseline da.yaml");
+    std::fs::write(
+        cand_dir.join("da.yaml"),
+        "version: 1\nprojects:\n  web:\n    paths: [cases]\n    before_all:\n      - cli.run:\n          command: da\n        expect:\n          - path: $.exit_code\n            exists: true\n",
+    )
+    .expect("candidate da.yaml");
+    let case_yaml = "name: Workspace check\nsteps:\n  - cli.run:\n      command: da\n";
+    std::fs::write(base_dir.join("cases/flow.yaml"), case_yaml).expect("baseline case");
+    std::fs::write(cand_dir.join("cases/flow.yaml"), case_yaml).expect("candidate case");
+
+    let out = run_da_in(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "lint",
+            "--config",
+            path_str(&cand_dir.join("da.yaml")),
+            "--against",
+            path_str(&base_dir),
+        ],
+    );
+    assert_eq!(
+        exit_code(&out),
+        Some(3),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let val = json_stdout(&out);
+    let findings = val["strength_findings"]
+        .as_array()
+        .expect("strength_findings array");
+    assert!(
+        findings.iter().any(|f| f["kind"] == "matcher_weakened"
+            && f["case_name"]
+                .as_str()
+                .is_some_and(|name| name.contains("project `web`"))),
+        "got: {findings:?}"
+    );
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn against_flags_weakened_workspace_project_before_each_hook() {
+    let dir = TempDir::new("lint-against-workspace-before-each");
+    let base_dir = dir.path().join("baseline");
+    let cand_dir = dir.path().join("candidate");
+    std::fs::create_dir_all(base_dir.join("cases")).expect("base cases dir");
+    std::fs::create_dir_all(cand_dir.join("cases")).expect("cand cases dir");
+    std::fs::write(
+        base_dir.join("da.yaml"),
+        "version: 1\nprojects:\n  web:\n    paths: [cases]\n    before_each:\n      - cli.run:\n          command: da\n        expect:\n          - path: $.exit_code\n            equals: 0\n",
+    )
+    .expect("baseline da.yaml");
+    std::fs::write(
+        cand_dir.join("da.yaml"),
+        "version: 1\nprojects:\n  web:\n    paths: [cases]\n    before_each:\n      - cli.run:\n          command: da\n        expect:\n          - path: $.exit_code\n            exists: true\n",
+    )
+    .expect("candidate da.yaml");
+    let case_yaml = "name: Workspace check\nsteps:\n  - cli.run:\n      command: da\n";
+    std::fs::write(base_dir.join("cases/flow.yaml"), case_yaml).expect("baseline case");
+    std::fs::write(cand_dir.join("cases/flow.yaml"), case_yaml).expect("candidate case");
+
+    // `--against` points directly at the baseline `da.yaml` file.
+    let out = run_da_in(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "lint",
+            "--config",
+            path_str(&cand_dir.join("da.yaml")),
+            "--against",
+            path_str(&base_dir.join("da.yaml")),
+        ],
+    );
+    assert_eq!(
+        exit_code(&out),
+        Some(3),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let val = json_stdout(&out);
+    assert_eq!(val["ok"], false, "got: {val}");
+    assert_eq!(val["acknowledged_reason"], Value::Null, "got: {val}");
+    let findings = val["strength_findings"]
+        .as_array()
+        .expect("strength_findings array");
+    assert!(
+        findings.iter().any(|f| f["kind"] == "matcher_weakened"
+            && f["case_name"]
+                .as_str()
+                .is_some_and(|name| name.contains("project `web`"))
+            && f["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("before_each"))
+            && f["acknowledged"] == false),
+        "got: {findings:?}"
+    );
+
+    // With `--allow-weaken`, the acknowledged project-hook finding stays
+    // top-level and structured while the JSON object keeps its earlier keys.
+    let ack = run_da_in(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "lint",
+            "--config",
+            path_str(&cand_dir.join("da.yaml")),
+            "--against",
+            path_str(&base_dir.join("da.yaml")),
+            "--allow-weaken",
+            "relaxed project precondition",
+        ],
+    );
+    assert_eq!(exit_code(&ack), Some(0), "stderr: {}", stderr(&ack));
+    let ack_val = json_stdout(&ack);
+    assert_eq!(ack_val["ok"], true, "got: {ack_val}");
+    assert_eq!(
+        ack_val["acknowledged_reason"],
+        "relaxed project precondition"
+    );
+    assert!(
+        ack_val["strength_findings"]
+            .as_array()
+            .expect("strength_findings array")
+            .iter()
+            .any(|f| f["kind"] == "matcher_weakened"
+                && f["acknowledged"] == true
+                && f["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("before_each"))),
+        "got: {ack_val}"
+    );
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn against_flags_weakened_file_hook_in_multi_project_workspace() {
+    let dir = TempDir::new("lint-against-multi-project-file-hook");
+    let base_dir = dir.path().join("baseline");
+    let cand_dir = dir.path().join("candidate");
+    let control_dir = dir.path().join("control");
+    let workspace = "version: 1\nprojects:\n  p1:\n    paths: [p1]\n  p2:\n    paths: [p2]\n";
+    let strong_hook = "before_each:\n  - cli.run:\n      command: da\n    expect:\n      - path: $.exit_code\n        equals: 0\ncases:\n  - name: Hook check\n    steps:\n      - cli.run:\n          command: da\n";
+    let weak_hook = "before_each:\n  - cli.run:\n      command: da\n    expect:\n      - path: $.exit_code\n        exists: true\ncases:\n  - name: Hook check\n    steps:\n      - cli.run:\n          command: da\n";
+    for root in [&base_dir, &cand_dir, &control_dir] {
+        std::fs::create_dir_all(root.join("p1")).expect("p1 dir");
+        std::fs::create_dir_all(root.join("p2")).expect("p2 dir");
+        std::fs::write(root.join("da.yaml"), workspace).expect("da.yaml");
+        std::fs::write(root.join("p1/flow.yaml"), strong_hook).expect("p1 flow");
+    }
+    std::fs::write(base_dir.join("p2/flow.yaml"), strong_hook).expect("baseline p2 flow");
+    std::fs::write(cand_dir.join("p2/flow.yaml"), weak_hook).expect("candidate p2 flow");
+    std::fs::write(control_dir.join("p2/flow.yaml"), strong_hook).expect("control p2 flow");
+
+    // An unmodified workspace copy passes against the baseline.
+    let control = run_da_in(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "lint",
+            "--config",
+            path_str(&control_dir.join("da.yaml")),
+            "--against",
+            path_str(&base_dir.join("da.yaml")),
+        ],
+    );
+    assert_eq!(
+        exit_code(&control),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        stdout(&control),
+        stderr(&control)
+    );
+
+    // Weakening only `p2/flow.yaml` must be attributed to `p2/flow.yaml`, not
+    // matched to `p1/flow.yaml` because both share the same relative path.
+    let out = run_da_in(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "lint",
+            "--config",
+            path_str(&cand_dir.join("da.yaml")),
+            "--against",
+            path_str(&base_dir.join("da.yaml")),
+        ],
+    );
+    assert_eq!(
+        exit_code(&out),
+        Some(3),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let val = json_stdout(&out);
+    assert_eq!(val["ok"], false, "got: {val}");
+    let findings = val["strength_findings"]
+        .as_array()
+        .expect("strength_findings array");
+    assert!(
+        findings.iter().any(|f| f["kind"] == "matcher_weakened"
+            && f["file"]
+                .as_str()
+                .is_some_and(|file| file.ends_with("p2/flow.yaml"))
+            && f["baseline_file"]
+                .as_str()
+                .is_some_and(|file| file.ends_with("baseline/p2/flow.yaml"))
+            && f["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("before_each"))),
+        "got: {findings:?}"
+    );
+    assert!(
+        !findings.iter().any(|f| f["file"]
+            .as_str()
+            .is_some_and(|file| file.ends_with("p1/flow.yaml"))),
+        "the unchanged p1 hook must not be reported: {findings:?}"
+    );
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn against_flags_weakened_file_before_each_hook() {
+    let dir = TempDir::new("lint-against-hook-weaken");
+    let base = dir.write(
+        "suite.yaml",
+        "before_each:\n  - cli.run:\n      command: da\n    expect:\n      - path: $.exit_code\n        equals: 0\ncases:\n  - name: Hook check\n    steps:\n      - cli.run:\n          command: da\n",
+    );
+    let cand = dir.write(
+        "suite_cand.yaml",
+        "before_each:\n  - cli.run:\n      command: da\ncases:\n  - name: Hook check\n    steps:\n      - cli.run:\n          command: da\n",
+    );
+    let out = run_da(&[
+        "--output",
+        "json",
+        "lint",
+        path_str(&cand),
+        "--against",
+        path_str(&base),
+    ]);
+    assert_eq!(
+        exit_code(&out),
+        Some(3),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let val = json_stdout(&out);
+    let findings = val["strength_findings"]
+        .as_array()
+        .expect("strength_findings array");
+    assert!(
+        findings.iter().any(|f| f["kind"] == "assertion_deleted"
+            && f["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("before_each"))),
+        "got: {findings:?}"
+    );
+}
+
+#[cfg(all(feature = "cli", feature = "http"))]
+#[test]
+fn against_flags_added_retry_and_changed_expected_value() {
+    let dir = TempDir::new("lint-against-retry-added");
+    let base = dir.write(
+        "retry.yaml",
+        "name: Retry contract\nsteps:\n  - http.request:\n      url: http://127.0.0.1:8080/health\n    expect:\n      - path: $.status\n        equals: 200\n",
+    );
+    let cand = dir.write(
+        "retry_cand.yaml",
+        "name: Retry contract\nsteps:\n  - http.request:\n      url: http://127.0.0.1:8080/health\n    retry:\n      timeout_ms: 60000\n      until:\n        - path: $.status\n          equals: 200\n    expect:\n      - path: $.status\n        equals: 200\n",
+    );
+    let out = run_da(&[
+        "--output",
+        "json",
+        "lint",
+        path_str(&cand),
+        "--against",
+        path_str(&base),
+    ]);
+    assert_eq!(
+        exit_code(&out),
+        Some(3),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let val = json_stdout(&out);
+    assert_eq!(val["errors"], serde_json::json!([]), "got: {val}");
+    let findings = val["strength_findings"]
+        .as_array()
+        .expect("strength_findings array");
+    assert!(
+        findings.iter().any(|f| f["kind"] == "retry_added"),
+        "got: {findings:?}"
+    );
+    assert_eq!(val["acknowledged_reason"], Value::Null);
+
+    // With `--allow-weaken`, structured findings remain top-level and acknowledged.
+    let ack = run_da(&[
+        "--output",
+        "json",
+        "lint",
+        path_str(&cand),
+        "--against",
+        path_str(&base),
+        "--allow-weaken",
+        "polling added intentionally",
+    ]);
+    assert_eq!(exit_code(&ack), Some(0), "stderr: {}", stderr(&ack));
+    let ack_val = json_stdout(&ack);
+    assert_eq!(ack_val["ok"], true);
+    assert_eq!(
+        ack_val["acknowledged_reason"],
+        "polling added intentionally"
+    );
+    assert!(
+        ack_val["strength_findings"]
+            .as_array()
+            .expect("strength_findings array")
+            .iter()
+            .any(|f| f["kind"] == "retry_added" && f["acknowledged"] == true),
+        "got: {ack_val}"
+    );
+
+    // Changing an `equals` expected value is reported as `expect_value_changed`.
+    let value_cand = dir.write(
+        "retry_value.yaml",
+        "name: Retry contract\nsteps:\n  - http.request:\n      url: http://127.0.0.1:8080/health\n    expect:\n      - path: $.status\n        equals: 204\n",
+    );
+    let value_out = run_da(&[
+        "--output",
+        "json",
+        "lint",
+        path_str(&value_cand),
+        "--against",
+        path_str(&base),
+    ]);
+    assert_eq!(exit_code(&value_out), Some(3));
+    let value_val = json_stdout(&value_out);
+    assert!(
+        value_val["strength_findings"]
+            .as_array()
+            .expect("strength_findings array")
+            .iter()
+            .any(|f| f["kind"] == "expect_value_changed"),
+        "got: {value_val}"
+    );
+}

@@ -682,9 +682,6 @@ fn json_lint(report: &LintReport) -> Value {
                         item.insert("kind".to_string(), json!(finding.kind));
                         item.insert("message".to_string(), json!(finding.message));
                         item.insert("acknowledged".to_string(), json!(finding.acknowledged));
-                        if let Some(reason) = &report.acknowledged_reason {
-                            item.insert("acknowledged_reason".to_string(), json!(reason));
-                        }
                         Value::Object(item)
                     })
                     .collect(),
@@ -692,6 +689,8 @@ fn json_lint(report: &LintReport) -> Value {
         );
         if let Some(reason) = &report.acknowledged_reason {
             entries.insert("acknowledged_reason".to_string(), json!(reason));
+        } else {
+            entries.insert("acknowledged_reason".to_string(), Value::Null);
         }
     }
     value
@@ -2587,6 +2586,60 @@ mod tests {
                 }],
             })
         );
+    }
+
+    #[test]
+    fn lint_json_keeps_acknowledged_strength_findings_structured() {
+        let report = LintReport {
+            files: 1,
+            against: Some(PathBuf::from("baseline/")),
+            acknowledged_reason: Some("intentional spec update".to_string()),
+            strength_findings: vec![crate::core::strength::StrengthFinding {
+                file: PathBuf::from("cases/login.yaml"),
+                baseline_file: PathBuf::from("baseline/login.yaml"),
+                case_name: "Login".to_string(),
+                kind: "retry_added",
+                message: "step 1 (`sample.read`): added `retry` (timeout_ms: 60000)".to_string(),
+                acknowledged: true,
+            }],
+            ..LintReport::default()
+        };
+
+        let rendered = render_lint(&report, Format::Json, &Secrets::new());
+        let value: Value = serde_json::from_str(&rendered.stdout).expect("stdout must be JSON");
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["against"], "baseline/");
+        assert_eq!(value["acknowledged_reason"], "intentional spec update");
+        assert_eq!(
+            value["strength_findings"],
+            json!([{
+                "file": "cases/login.yaml",
+                "baseline_file": "baseline/login.yaml",
+                "case_name": "Login",
+                "kind": "retry_added",
+                "message": "step 1 (`sample.read`): added `retry` (timeout_ms: 60000)",
+                "acknowledged": true,
+            }])
+        );
+        assert!(
+            value["strength_findings"][0]
+                .get("acknowledged_reason")
+                .is_none(),
+            "the reason stays top-level instead of repeating on every finding: {value}"
+        );
+
+        // Without `--allow-weaken`, the same top-level keys exist with a null reason.
+        let mut unacknowledged = LintReport {
+            acknowledged_reason: None,
+            ..report
+        };
+        for finding in &mut unacknowledged.strength_findings {
+            finding.acknowledged = false;
+        }
+        let rendered = render_lint(&unacknowledged, Format::Json, &Secrets::new());
+        let value: Value = serde_json::from_str(&rendered.stdout).expect("stdout must be JSON");
+        assert_eq!(value["acknowledged_reason"], Value::Null);
+        assert_eq!(value["strength_findings"][0]["acknowledged"], false);
     }
 
     #[test]

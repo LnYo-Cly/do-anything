@@ -530,6 +530,8 @@ steps:
             baseline_cases: &[baseline],
             candidate_inputs: std::slice::from_ref(&out_path),
             candidate_cases: &[candidate],
+            baseline_hooks: &[],
+            candidate_hooks: &[],
             registry: &reg,
             filters: &Filters::default(),
             acknowledged: false,
