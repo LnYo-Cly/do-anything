@@ -1184,6 +1184,152 @@ mod tests {
     }
 
     #[test]
+    fn privacy_mode_suppresses_every_step_and_preview_writer_on_disk() {
+        let dir = temp_session_dir("privacy-writers");
+        let secrets = Secrets::new();
+        let state = SessionState {
+            schema_version: 1,
+            id: "s-privacy-writers".to_string(),
+            created_at_ms: 1,
+            last_active_ms: 1,
+            idle_timeout_ms: 60_000,
+            handles: BTreeMap::new(),
+            vars: BTreeMap::new(),
+            env_names: BTreeSet::new(),
+            observe: Vec::new(),
+            plugins: Vec::new(),
+            model_hook: None,
+            model: None,
+            preview_frames: true,
+            paused_for_human: false,
+            paused_reason: None,
+            paused_at_ms: None,
+            privacy_mode: false,
+            context_frozen: false,
+        };
+        save_state(&dir, &state, &secrets).unwrap();
+
+        let sample = |index: usize, action: &str| StepRecord {
+            index,
+            action: action.to_string(),
+            raw_args: serde_json::json!({ "text": "human-typed-otp" }),
+            redacted_args: false,
+            expect: Vec::new(),
+            save: BTreeMap::new(),
+            optional: false,
+            status: "passed".to_string(),
+            error: None,
+            used_ref: None,
+            synthesized_locator: None,
+            fragile: false,
+            observed_viewport: None,
+            started_at_ms: 1,
+            duration_ms: 2,
+            result: None,
+            target_bounds: None,
+            model: None,
+            latency_ms: None,
+            usage: None,
+            trace_id: None,
+            confidence: None,
+            origin: None,
+        };
+        let record = sample(1, "browser.type");
+        let steps_sentinel = format!(
+            "{}\n",
+            serde_json::to_string(&sample(0, "browser.open")).unwrap()
+        )
+        .into_bytes();
+        let png_sentinel = b"PNG-BEFORE-PRIVACY".to_vec();
+        let meta_sentinel = b"{\"sentinel\":\"before\"}\n".to_vec();
+        fs::write(dir.join(STEPS_FILE), &steps_sentinel).unwrap();
+        fs::write(dir.join(PREVIEW_IMAGE_FILE), &png_sentinel).unwrap();
+        fs::write(dir.join(PREVIEW_META_FILE), &meta_sentinel).unwrap();
+
+        // Privacy-only flag (no human pause) blocks every step/preview writer.
+        set_privacy_flag(&dir, true).unwrap();
+        assert!(privacy_active(&dir));
+        append_step(&dir, &record, &secrets).expect("append_step is a no-op in privacy mode");
+        assert_eq!(
+            tag_steps_origin_from(&dir, 0, "healed", &secrets).unwrap(),
+            0
+        );
+        assert!(
+            write_preview_frame(
+                &dir,
+                b"PNG-DURING-PRIVACY",
+                &serde_json::json!({ "step_seq": 9 }),
+                &secrets,
+            )
+            .is_err()
+        );
+        update_preview_paused(&dir, true, Some("typing otp"), 99, &secrets).unwrap();
+        assert_eq!(fs::read(dir.join(STEPS_FILE)).unwrap(), steps_sentinel);
+        assert_eq!(
+            fs::read(dir.join(PREVIEW_IMAGE_FILE)).unwrap(),
+            png_sentinel
+        );
+        assert_eq!(
+            fs::read(dir.join(PREVIEW_META_FILE)).unwrap(),
+            meta_sentinel
+        );
+
+        // `state.json` privacy is fail-closed when no lock-free flag contradicts it.
+        set_privacy_flag(&dir, false).unwrap();
+        assert!(!privacy_active(&dir));
+        let mut state_only = load_state(&dir).unwrap();
+        state_only.privacy_mode = true;
+        save_state(&dir, &state_only, &secrets).unwrap();
+        assert!(privacy_active(&dir));
+        append_step(&dir, &record, &secrets).unwrap();
+        assert!(
+            write_preview_frame(&dir, b"PNG-STATE-PRIVACY", &serde_json::json!({}), &secrets)
+                .is_err()
+        );
+        assert_eq!(fs::read(dir.join(STEPS_FILE)).unwrap(), steps_sentinel);
+        assert_eq!(
+            fs::read(dir.join(PREVIEW_IMAGE_FILE)).unwrap(),
+            png_sentinel
+        );
+
+        // Clearing privacy restores every writer on real disk files.
+        state_only.privacy_mode = false;
+        save_state(&dir, &state_only, &secrets).unwrap();
+        assert!(!privacy_active(&dir));
+        append_step(&dir, &record, &secrets).unwrap();
+        let steps_after = fs::read_to_string(dir.join(STEPS_FILE)).unwrap();
+        assert!(
+            steps_after.starts_with(std::str::from_utf8(&steps_sentinel).unwrap()),
+            "{steps_after}"
+        );
+        assert!(steps_after.contains("human-typed-otp"), "{steps_after}");
+        write_preview_frame(
+            &dir,
+            b"PNG-AFTER-PRIVACY",
+            &serde_json::json!({ "step_seq": 2 }),
+            &secrets,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(dir.join(PREVIEW_IMAGE_FILE)).unwrap(),
+            b"PNG-AFTER-PRIVACY"
+        );
+        let meta_after: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join(PREVIEW_META_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(meta_after["step_seq"], serde_json::json!(2));
+        assert_eq!(
+            tag_steps_origin_from(&dir, 1, "healed", &secrets).unwrap(),
+            1
+        );
+        let loaded = load_steps(&dir).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[1].origin.as_deref(), Some("healed"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn close_and_remove_session_retains_only_unclosed_handles_and_redacts_errors() {
         use crate::core::registry::SessionDefinition;
         use crate::core::session::Session;

@@ -11452,14 +11452,15 @@ fn active_or_default_session(
     sessions: &mut Sessions,
     interactive: bool,
 ) -> Result<&mut BrowserSession, StepError> {
+    let launch_detached = interactive && !sessions.is_host_owned();
     let pool = sessions
         .get_or_create(SESSION_KIND, || {
-            BrowserSessionPool::open_default(interactive)
+            BrowserSessionPool::open_default(launch_detached)
         })
         .map_err(StepError::Environment)?;
     if pool.active_mut().is_none() {
         let default_ctx =
-            BrowserSession::open_default(interactive).map_err(StepError::Environment)?;
+            BrowserSession::open_default(launch_detached).map_err(StepError::Environment)?;
         pool.insert_and_activate(DEFAULT_CONTEXT_NAME.to_string(), default_ctx);
     }
     pool.active_mut().ok_or_else(|| {
@@ -11525,6 +11526,10 @@ fn run_open(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
         (None, _) => None,
     };
     let interactive = sessions.is_interactive();
+    // A daemon-hosted session owns the browser directly inside its long-lived
+    // process, so it must not pay the per-launch PowerShell `Start-Process`
+    // isolation used by short-lived standalone CLI invocations.
+    let launch_detached = interactive && !sessions.is_host_owned();
     let initial_origins = normalized_origins.clone().unwrap_or_default();
     let pool = sessions
         .get_or_create(SESSION_KIND, || Ok(BrowserSessionPool::new()))
@@ -11536,7 +11541,7 @@ fn run_open(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
         pool.mark_active(&context_name);
     } else {
         let new_session =
-            BrowserSession::open(&args, connect.as_ref(), initial_origins, interactive)
+            BrowserSession::open(&args, connect.as_ref(), initial_origins, launch_detached)
                 .map_err(StepError::Environment)?;
         pool.insert_and_activate(context_name.clone(), new_session);
     }

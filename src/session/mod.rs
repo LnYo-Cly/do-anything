@@ -5,6 +5,8 @@
 //! Session state, step logs and saved variables live under `.da/sessions/<id>/`
 //! without ever persisting resolved environment secrets.
 
+#[cfg(feature = "live-preview")]
+pub mod daemon;
 pub mod export;
 #[cfg(feature = "live-preview")]
 pub mod live_preview;
@@ -54,6 +56,22 @@ use crate::core::session::{MaskedSomMark, MaskedViewportCapture, SynthesizedTarg
 
 /// Default directory relative to the working directory for session storage.
 pub const DEFAULT_SESSIONS_DIR: &str = ".da/sessions";
+
+thread_local! {
+    static DAEMON_HOSTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the current thread as executing session operations on behalf of
+/// `da session daemon`, where launched browsers are owned directly by the
+/// long-lived daemon process instead of being launched detached for another process.
+pub fn set_daemon_hosted(hosted: bool) {
+    DAEMON_HOSTED.with(|cell| cell.set(hosted));
+}
+
+/// Whether the current thread is executing inside `da session daemon`.
+pub fn is_daemon_hosted() -> bool {
+    DAEMON_HOSTED.with(std::cell::Cell::get)
+}
 
 /// Default idle timeout before `start` or `list` reaps a session (30 minutes).
 pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 1_800_000;
@@ -792,6 +810,7 @@ fn reattach_sessions(
 ) -> Result<Sessions, String> {
     let mut sessions = Sessions::new();
     sessions.set_interactive(true);
+    sessions.set_host_owned(is_daemon_hosted());
     sessions.set_base_directory(base_directory);
     for (kind, handle) in &state.handles {
         let Some(def) = registry.session(kind) else {
@@ -8423,7 +8442,7 @@ fn handle_list(
     }
 }
 
-fn parse_step_input(input: StepInput, registry: &Registry) -> Result<Step, String> {
+pub(crate) fn parse_step_input(input: StepInput, registry: &Registry) -> Result<Step, String> {
     match input {
         StepInput::Text(text) => case::parse_single_step(&text),
         StepInput::Flags {
