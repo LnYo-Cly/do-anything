@@ -88,6 +88,10 @@ Structure rules:
 - Never log a secret. Redact secrets in output, reports and failure bundles.
 - Code, comments, documentation and commit messages are in English.
 
+### File size
+
+A production source file stays at or under 800 lines, counting everything except the items gated by `#[cfg(test)]`. `src/main.rs` stays at or under 300 lines: it starts the process, and every command lives in `src/cli/`. `tests/architecture.rs` enforces both and pins the files that were already larger to the size they had when the rule landed, so they can only shrink. When a pinned file drops below 800 lines, delete its entry in the same change.
+
 Cross-platform rules:
 
 - Build paths with `std::path`; never hard-code a separator.
