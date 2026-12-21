@@ -291,7 +291,6 @@ fn bundle_errors(report: &crate::core::report::RunReport) -> String {
     stderr
 }
 
-
 fn json_report(outcome: &RunOutcome) -> Value {
     let mut object = Map::new();
     object.insert("ok".to_string(), Value::Bool(outcome.is_ok()));
@@ -632,4 +631,3 @@ fn problem_value(problem: &Problem) -> Value {
         "message": problem.message,
     })
 }
-

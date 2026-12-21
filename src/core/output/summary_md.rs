@@ -346,7 +346,6 @@ fn hook_summary_detail(hook: &HookReport) -> Option<String> {
     None
 }
 
-
 /// Renders the result of `da report`.
 pub fn render_report(summary: &ReportSummary, path: &std::path::Path, format: Format) -> Rendered {
     match format {

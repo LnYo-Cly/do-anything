@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::core::case::Case;
 use crate::core::observer::Observer;
