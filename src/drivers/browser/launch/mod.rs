@@ -35,6 +35,9 @@ mod kill;
 mod launch_flags;
 mod process_probe;
 mod process_unix;
+// Every item in `process_windows` is `cfg(any(windows, test))`, so on other
+// targets the module and its re-export would be empty and warn as unused.
+#[cfg(any(windows, test))]
 mod process_windows;
 mod profile_lock;
 mod profile_path;
@@ -49,6 +52,7 @@ pub(crate) use self::kill::*;
 pub(crate) use self::launch_flags::*;
 pub(crate) use self::process_probe::*;
 pub(crate) use self::process_unix::*;
+#[cfg(any(windows, test))]
 pub(crate) use self::process_windows::*;
 pub use self::profile_lock::*;
 pub(crate) use self::profile_path::*;
