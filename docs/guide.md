@@ -309,6 +309,11 @@ CI never promotes a flake to a clean pass. `--repeat-failures` cannot be
 combined with `--repeat > 1`, `--retries > 0`, `--checkpoint` or `--resume`
 (exit 2).
 
+With `--data <FILE>`, every dataset row is its own case, so only the rows that
+failed on the first pass are re-run and the rows that passed keep a single
+attempt. `--checkpoint` and `--resume` stay refused in this mode, because a
+classification needs every attempt to start from a fresh run.
+
 Pressing `Ctrl+C` (or sending `SIGTERM` on Unix) triggers cooperative
 cancellation: `da` stops starting new cases and remaining main steps, still
 executes active `finally:` cleanup steps, closes every open session in reverse

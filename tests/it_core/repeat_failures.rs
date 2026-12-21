@@ -26,6 +26,9 @@ fn exit_code(output: &Output) -> Option<i32> {
     output.status.code()
 }
 
+/// Only the driver-gated tests read standard output, so a build without
+/// drivers must not compile this helper.
+#[cfg(any(feature = "cli", feature = "http"))]
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
@@ -393,4 +396,74 @@ fn text_output_reports_every_classification() {
     assert!(rendered.contains("FLAKY"), "text: {rendered}");
     assert!(rendered.contains("STABLE_FAIL"), "text: {rendered}");
     assert!(rendered.contains("STABLE_PASS"), "text: {rendered}");
+}
+
+#[cfg(feature = "http")]
+#[test]
+fn repeat_failures_reclassifies_only_the_failing_data_rows() {
+    use serde_json::Value;
+
+    let server = server::Server::start();
+    let dir = TempDir::new("repeat-failures-data");
+    let case = dir.write(
+        "row.yaml",
+        &format!(
+            "name: Row\nsteps:\n  - http.request:\n      url: {}/${{route}}\n    expect:\n      - path: $.status\n        equals: 200\n",
+            server.base_url()
+        ),
+    );
+    let rows = dir.write("rows.csv", "route\npass\nrecover\n");
+
+    let out = run_da(&[
+        "--output",
+        "json",
+        "run",
+        path_str(&case),
+        "--data",
+        path_str(&rows),
+        "--repeat-failures",
+        "2",
+        "--no-bundle",
+    ]);
+    assert_eq!(exit_code(&out), Some(1), "stderr: {}", stderr(&out));
+
+    let value: Value = serde_json::from_slice(&out.stdout).expect("repeat JSON");
+    assert_eq!(value["summary"]["cases"], 2, "value: {value}");
+    assert_eq!(value["summary"]["stable_pass"], 1, "value: {value}");
+    assert_eq!(value["summary"]["flaky"], 1, "value: {value}");
+    assert_eq!(value["summary"]["stable_fail"], 0, "value: {value}");
+    assert_eq!(
+        value["summary"]["total_attempts"], 3,
+        "the passing row runs once and the failing row twice: {value}"
+    );
+}
+
+#[test]
+fn repeat_failures_is_rejected_with_checkpoint_and_resume() {
+    let dir = TempDir::new("repeat-failures-checkpoint");
+    let case = dir.write("a.yaml", "name: A\nsteps:\n  - unknown.step: {}\n");
+    let rows = dir.write("rows.csv", "id\n1\n");
+    let checkpoint = dir.path().join("ckpt.jsonl");
+
+    let with_checkpoint = run_da(&[
+        "run",
+        path_str(&case),
+        "--data",
+        path_str(&rows),
+        "--checkpoint",
+        path_str(&checkpoint),
+        "--repeat-failures",
+        "3",
+    ]);
+    assert_eq!(
+        exit_code(&with_checkpoint),
+        Some(2),
+        "stderr: {}",
+        stderr(&with_checkpoint)
+    );
+    assert!(
+        stderr(&with_checkpoint).contains("--repeat-failures"),
+        "stderr: {}",
+        stderr(&with_checkpoint)
+    );
 }
