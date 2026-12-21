@@ -14,6 +14,7 @@ mod fs_watch;
 mod hooks;
 mod jobs;
 mod lint;
+mod manifest;
 mod observers;
 mod on_overlay;
 mod optional;

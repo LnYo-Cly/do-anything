@@ -352,6 +352,9 @@ struct CompareArgs {
     /// Candidate directory written by `da run --record`.
     #[arg(value_name = "CANDIDATE_DIR")]
     candidate_dir: PathBuf,
+    /// Treat baseline cases the candidate never executed as `not_run` instead of `removed`.
+    #[arg(long)]
+    partial: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1191,7 +1194,12 @@ fn run_main() -> ExitCode {
 
     match cli.command {
         Command::Run(args) => dispatch_run(default_output, &mut registry, &plugin_paths, *args),
-        Command::Compare(args) => compare(default_output, &args.baseline_dir, &args.candidate_dir),
+        Command::Compare(args) => compare(
+            default_output,
+            &args.baseline_dir,
+            &args.candidate_dir,
+            args.partial,
+        ),
         Command::Report(args) => report(
             default_output,
             &args.directory,
@@ -3802,6 +3810,18 @@ fn run(format: OutputFormat, registry: &Registry, options: RunOptions) -> ExitCo
             PrepareOutcome::Rejected(errors) => RunOutcome::Rejected { errors },
             PrepareOutcome::NoMatch(message) => RunOutcome::NoMatch { message },
         };
+        // The run-level manifest is the last file of a recorded run: every case
+        // bundle is already complete when it is written.
+        let mut attestation = None;
+        if let RunOutcome::Completed(report) = &mut outcome {
+            let built = run_attestation(report, &options);
+            if let Some(record_dir) = &options.record
+                && let Err(message) = bundle::write_manifest(record_dir, &built.manifest, &secrets)
+            {
+                report.bundle_errors.push(message);
+            }
+            attestation = Some(built.cases_digest);
+        }
         if let Some(summary_path) = &options.summary_md {
             let link = options
                 .report_link
@@ -3817,7 +3837,17 @@ fn run(format: OutputFormat, registry: &Registry, options: RunOptions) -> ExitCo
                 }
             }
         }
-        let rendered = output::render(&outcome, format.into(), &secrets);
+        let mut rendered = output::render(&outcome, format.into(), &secrets);
+        if let Some(digest) = &attestation
+            && format == OutputFormat::Json
+        {
+            rendered.stdout = output::with_run_attestation(
+                &rendered.stdout,
+                options.ai_config.is_some(),
+                digest,
+                &secrets,
+            );
+        }
         // A write error must not replace the run's exit code. The common case is a
         // reader that exits early, such as `head` or `jq`; there is usually nowhere
         // left to report the failure either.
@@ -4034,7 +4064,16 @@ fn prepare_run_cases(
                 .filter_map(|scope| filter_project_scope(scope, &options.filters))
                 .collect();
             let selected_count = count_scope_cases(&selected_scopes);
-            if selected_count == 0 && !options.filters.is_empty() {
+            if selected_count == 0 {
+                if options.filters.is_empty() {
+                    // A run that selects nothing must never look like a pass:
+                    // an empty selection is a configuration problem, not a
+                    // green run.
+                    return PrepareOutcome::NoMatch(
+                        "no case was selected: the given paths declare no runnable case; pass a case file or a directory that contains one"
+                            .to_string(),
+                    );
+                }
                 let all_cases: Vec<LoadedCase> = scopes
                     .iter()
                     .flat_map(|project| project.files.iter())
@@ -4233,10 +4272,18 @@ fn execute_repeat_prepared(
             RunOutcome::Completed(mut report) => {
                 report.filtered += prepared.filtered;
                 let was_interrupted = report.interrupted;
-                if let Some(dir) = &attempt_record_dir
-                    && report.cases.is_empty()
-                {
+                if let Some(rt) = &prepared.ai_runtime {
+                    let usage = rt.usage_totals();
+                    if usage.calls > 0 {
+                        report.usage = Some(usage);
+                    }
+                }
+                if let Some(dir) = &attempt_record_dir {
                     let _ = std::fs::create_dir_all(dir);
+                    let built = run_attestation(&report, options);
+                    if let Err(message) = bundle::write_manifest(dir, &built.manifest, secrets) {
+                        report.bundle_errors.push(message);
+                    }
                 }
                 attempt_reports.push(report);
                 if was_interrupted || cancel.is_cancelled() {
@@ -4473,8 +4520,10 @@ fn compare(
     format: OutputFormat,
     baseline_dir: &std::path::Path,
     candidate_dir: &std::path::Path,
+    partial: bool,
 ) -> ExitCode {
-    match run_compare::compare(baseline_dir, candidate_dir) {
+    let options = run_compare::CompareOptions { partial };
+    match run_compare::compare_with_options(baseline_dir, candidate_dir, options) {
         Ok(report) => {
             let rendered = output::render_compare(&report, format.into());
             let _ = write_stdout(&rendered.stdout);
@@ -4653,6 +4702,86 @@ fn execute_prepared(
         }
     }
     outcome
+}
+
+/// Run-level attestation of a completed run.
+struct RunAttestation {
+    /// The `manifest.json` document written last into a `--record` directory.
+    manifest: serde_json::Value,
+    /// Canonical digest over the case identities of the run.
+    cases_digest: String,
+}
+
+/// Builds the run-level attestation from a completed report and the options
+/// that produced it.
+///
+/// The attestation describes the run itself rather than any single case: what
+/// was authorized, what was selected, and what the run concluded.
+fn run_attestation(report: &RunReport, options: &RunOptions) -> RunAttestation {
+    let cases: Vec<bundle::ManifestCase> = report
+        .cases
+        .iter()
+        .map(|case| bundle::ManifestCase {
+            case_file: run_compare::normalize_case_file(&core_paths::display(&case.file)),
+            case_name: case.name.clone(),
+            case_sha256: case.case_sha256.clone(),
+        })
+        .collect();
+    let cases_digest = bundle::cases_digest(&cases);
+    let summary = report.summary();
+    let filters = &options.filters;
+    let ai_calls = report.usage.as_ref().map_or(0, |usage| usage.calls as u64);
+    let config_sha256 = match &options.source {
+        CaseSource::Workspace { config, .. } => std::fs::read(&config.path)
+            .ok()
+            .map(|bytes| do_anything::core::sha256::hex(&bytes)),
+        CaseSource::Direct { .. } => None,
+    };
+    let mut manifest = serde_json::json!({
+        "schema_version": bundle::MANIFEST_SCHEMA_VERSION,
+        "da_version": env!("CARGO_PKG_VERSION"),
+        "created_at": bundle::now_millis(),
+        "allow_ai": options.ai_config.is_some(),
+        "ai_calls": ai_calls,
+        "filters": {
+            "project": &filters.project,
+            "suite": &filters.suite,
+            "layer": &filters.layer,
+            "tag": &filters.tag,
+            "skip_tag": &filters.skip_tag,
+        },
+        "coverage_scope": if filters.is_empty() { "full" } else { "partial" },
+        "cases_digest": cases_digest,
+        "case_count": report.cases.len(),
+        "summary": {
+            "cases": summary.cases,
+            "passed": summary.cases_passed,
+            "failed": summary.cases_failed,
+            "errored": summary.cases_errored,
+            "flaky": summary.cases_flaky,
+            "not_run": summary.not_run,
+            "filtered": summary.filtered,
+            "skipped_resumed": summary.skipped_resumed,
+        },
+        "exit_code": do_anything::core::report::report_exit_code(report) as u8,
+        "bailed": report.bailed,
+        "interrupted": report.interrupted,
+    });
+    if let Some(usage) = &report.usage {
+        manifest["usage"] = serde_json::json!({
+            "calls": usage.calls,
+            "input_tokens": usage.input_tokens,
+            "output_tokens": usage.output_tokens,
+            "total_tokens": usage.total_tokens,
+        });
+    }
+    if let Some(hash) = config_sha256 {
+        manifest["config_sha256"] = serde_json::Value::String(hash);
+    }
+    RunAttestation {
+        manifest,
+        cases_digest,
+    }
 }
 
 struct LintOptions {

@@ -616,7 +616,11 @@ fn classifies_all_outcomes_across_shifted_positions_and_cross_os_paths() {
         text.contains("REMOVED cases/legacy.yaml [Legacy] passed -> none (4 ms)"),
         "got:\n{text}"
     );
-    assert!(text.contains("Summary: 6 cases (1 regressed, 1 fixed, 1 still_failing, 1 still_passing, 1 added, 1 removed, 1 case_changed)"), "got:\n{text}");
+    assert!(text.contains("Summary: 6 cases (1 regressed, 1 fixed, 1 still_failing, 1 still_passing, 1 added, 1 removed, 0 not_run, 1 case_changed)"), "got:\n{text}");
+    assert!(
+        text.contains("Coverage: full (full comparison)"),
+        "got:\n{text}"
+    );
 
     let json_out = run_da(&[
         "--output",
@@ -804,4 +808,190 @@ fn end_to_end_recorded_runs_detect_regression_and_keep_secrets_redacted() {
         !stdout(&cmp_text).contains("ultra-secret-compare-token-99"),
         "secret leaked in compare text"
     );
+}
+
+#[test]
+fn contradictory_meta_and_report_status_fails_closed_with_exit_three() {
+    let dir = TempDir::new("compare-contradiction");
+
+    let tampered = dir.path().join("tampered");
+    write_bundle(
+        &tampered,
+        "0-health",
+        &meta_obj("cases/health.yaml", "Health", "sha-health", "passed"),
+        &report_obj(
+            "cases/health.yaml",
+            "Health",
+            "failed",
+            4,
+            json!([]),
+            json!({ "kind": "assertion", "message": "broken" }),
+        ),
+    );
+
+    let out = run_da(&["compare", path_str(&tampered), path_str(&tampered)]);
+    assert_eq!(
+        exit_code(&out),
+        Some(3),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("contradicts itself"),
+        "stderr: {}",
+        stderr(&out)
+    );
+
+    let json_out = run_da(&[
+        "--output",
+        "json",
+        "compare",
+        path_str(&tampered),
+        path_str(&tampered),
+    ]);
+    assert_eq!(exit_code(&json_out), Some(3));
+    let value: Value = serde_json::from_slice(&json_out.stdout).expect("valid error JSON");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["error"]["kind"], "invalid_case");
+}
+
+#[test]
+fn documented_timeout_refinement_stays_accepted() {
+    let dir = TempDir::new("compare-timeout-refinement");
+    let record = dir.path().join("record");
+    write_bundle(
+        &record,
+        "0-slow",
+        &meta_obj("cases/slow.yaml", "Slow", "sha-slow", "timeout"),
+        &report_obj(
+            "cases/slow.yaml",
+            "Slow",
+            "error",
+            9,
+            json!([]),
+            json!({ "kind": "timeout", "message": "exceeded budget" }),
+        ),
+    );
+
+    let out = run_da(&["compare", path_str(&record), path_str(&record)]);
+    assert_eq!(
+        exit_code(&out),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).contains("timeout -> timeout"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn partial_flag_classifies_baseline_only_cases_as_not_run() {
+    let dir = TempDir::new("compare-partial-flag");
+
+    let baseline = dir.path().join("baseline");
+    write_bundle(
+        &baseline,
+        "0-health",
+        &meta_obj("cases/health.yaml", "Health", "sha-health", "passed"),
+        &report_obj(
+            "cases/health.yaml",
+            "Health",
+            "passed",
+            3,
+            json!([]),
+            Value::Null,
+        ),
+    );
+    write_bundle(
+        &baseline,
+        "1-login",
+        &meta_obj("cases/login.yaml", "Login", "sha-login", "passed"),
+        &report_obj(
+            "cases/login.yaml",
+            "Login",
+            "passed",
+            5,
+            json!([]),
+            Value::Null,
+        ),
+    );
+
+    let candidate = dir.path().join("candidate");
+    write_bundle(
+        &candidate,
+        "0-health",
+        &meta_obj("cases/health.yaml", "Health", "sha-health", "passed"),
+        &report_obj(
+            "cases/health.yaml",
+            "Health",
+            "passed",
+            3,
+            json!([]),
+            Value::Null,
+        ),
+    );
+    fs::write(
+        candidate.join("manifest.json"),
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 1,
+            "coverage_scope": "partial",
+        }))
+        .expect("serialize manifest"),
+    )
+    .expect("write manifest.json");
+
+    // Default comparison stays strict: a baseline case the candidate lacks is a deletion.
+    let strict = run_da(&[
+        "--output",
+        "json",
+        "compare",
+        path_str(&baseline),
+        path_str(&candidate),
+    ]);
+    assert_eq!(exit_code(&strict), Some(0), "stderr: {}", stderr(&strict));
+    let strict_value: Value = serde_json::from_slice(&strict.stdout).expect("valid JSON");
+    assert_eq!(strict_value["partial"], false);
+    assert_eq!(strict_value["summary"]["removed"], 1);
+    assert_eq!(strict_value["summary"]["not_run"], 0);
+    assert_eq!(strict_value["coverage_scope"], "partial");
+
+    // `--partial` reports the same case as never executed, and surfaces the scope.
+    let partial = run_da(&[
+        "--output",
+        "json",
+        "compare",
+        "--partial",
+        path_str(&baseline),
+        path_str(&candidate),
+    ]);
+    assert_eq!(exit_code(&partial), Some(0), "stderr: {}", stderr(&partial));
+    let partial_value: Value = serde_json::from_slice(&partial.stdout).expect("valid JSON");
+    assert_eq!(partial_value["partial"], true);
+    assert_eq!(partial_value["coverage_scope"], "partial");
+    assert_eq!(partial_value["summary"]["removed"], 0);
+    assert_eq!(partial_value["summary"]["not_run"], 1);
+    let classifications: Vec<&str> = partial_value["cases"]
+        .as_array()
+        .expect("cases array")
+        .iter()
+        .filter_map(|case| case["classification"].as_str())
+        .collect();
+    assert!(classifications.contains(&"not_run"), "{classifications:?}");
+
+    let partial_text = run_da(&[
+        "compare",
+        "--partial",
+        path_str(&baseline),
+        path_str(&candidate),
+    ]);
+    assert_eq!(exit_code(&partial_text), Some(0));
+    let text = stdout(&partial_text);
+    assert!(text.contains("NOT_RUN cases/login.yaml [Login]"), "{text}");
+    assert!(text.contains("1 not_run"), "{text}");
+    assert!(text.contains("Coverage: partial"), "{text}");
 }

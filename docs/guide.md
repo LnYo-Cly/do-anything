@@ -242,6 +242,10 @@ the other cases still run. A step marked `optional: true` is the exception: it i
 reported as `skipped` and the case continues (see
 [Optional steps](#optional-steps)).
 
+A run that selects zero cases never reports a pass: whether the selection was
+narrowed by filters or the given paths declare no runnable case at all, `da run`
+fails with exit 2 and an actionable message instead of an empty green run.
+
 `--var name=value` defines a variable for every case of the run and may be
 repeated. It overrides a variable of the same name in the case's `vars:`. A
 `--var` without `=` or with an empty name is a usage error (exit 2).
@@ -4528,9 +4532,27 @@ evidence/
 │   │   ├── screenshot.png
 │   │   └── dom.html
 │   └── meta.json                  written last
-└── 1-a-case-that-failed/
-    └── ...
+├── 1-a-case-that-failed/
+│   └── ...
+└── manifest.json                  run-level attestation, written last
 ```
+
+`manifest.json` is written after every case directory is complete (staged under a
+temporary name and renamed into place, redacted like every other file). It
+attests the run itself rather than one case:
+
+| Field | Meaning |
+| --- | --- |
+| `schema_version`, `da_version`, `created_at` | Layout version, `da` version and write time. |
+| `allow_ai`, `ai_calls`, `usage` | Whether model calls were authorized, how many were made, and the token counters when any call happened. A default `da run` attests `allow_ai: false` and `ai_calls: 0`. |
+| `filters` | The active `project`, `suite`, `layer`, `tag` and `skip_tag` selection. |
+| `coverage_scope` | `"full"` when no filter narrowed the run, `"partial"` otherwise. |
+| `cases_digest` | SHA-256 over the sorted `(case_file, case_name, case_sha256)` identities, so it does not depend on execution order. |
+| `config_sha256` | SHA-256 of the workspace config file, when `--config`/`da.yaml` was used. |
+| `case_count`, `summary`, `exit_code`, `bailed`, `interrupted` | What the run selected and concluded. |
+
+`da run --output json` reports the same `allow_ai` and `cases_digest` at the top
+level, so a caller can attest a run without reading its record directory.
 
 The directory must be empty or absent. A run record is never mixed with an
 older one, and `da` does not delete a directory it did not create. The runner
@@ -4825,6 +4847,20 @@ one does not turn it into an added and a removed case.
 | `still_passing` | Passed in both records. |
 | `added` | Present only in the candidate. |
 | `removed` | Present only in the baseline. |
+| `not_run` | Present only in the baseline, under `--partial`. |
+
+`meta.json` and `report.json` must agree on the case status. The one documented
+refinement is a timeout: `report.json` may report `error` with
+`error.kind == "timeout"` while `meta.json` says `timeout` or `error`. Any other
+divergence means the evidence contradicts itself, so `da compare` refuses the
+record with exit 3 instead of silently trusting one side.
+
+When the candidate ran only an impacted subset, add `--partial`: a baseline case
+the candidate never executed is classified as `not_run` instead of `removed`,
+and the summary counts `not_run` explicitly. `da compare` also reports
+`coverage_scope` read from the candidate `manifest.json` when one exists, in
+both text and JSON output. Without `--partial` the comparison stays strict: a
+baseline case missing from the candidate is a deletion.
 
 Each comparison also reports the baseline and candidate status, step and
 assertion counts with signed deltas, per-step differences (`phase`,
@@ -4839,6 +4875,7 @@ report but is not a regression; use `da lint --against` to reject deleted cases.
 ```sh
 da compare baseline-evidence/ candidate-evidence/
 da --output json compare baseline-evidence/ candidate-evidence/
+da compare --partial baseline-evidence/ candidate-evidence/
 ```
 
 Text output starts with one line per case and lists only the steps that changed:
@@ -4847,13 +4884,15 @@ Text output starts with one line per case and lists only the steps that changed:
 REGRESSED cases/login.yaml [Login returns a token] passed -> failed (-2 ms, case_changed)
   step 2 http.request: failed -> failed (assertions 1/2 -> 0/2): 0 of 2 assertions passed
   candidate bundle: candidate-evidence/1-login-returns-a-token
-Summary: 1 case (1 regressed, 0 fixed, 0 still_failing, 0 still_passing, 0 added, 0 removed, 1 case_changed), -2 ms
+Summary: 1 case (1 regressed, 0 fixed, 0 still_failing, 0 still_passing, 0 added, 0 removed, 0 not_run, 1 case_changed), -2 ms
+Coverage: full (full comparison)
 ```
 
 In JSON, `summary` carries every classification count, the total baseline and
 candidate durations and `duration_delta_ms`; `cases` carries one object per case
 with `steps.baseline`, `steps.candidate`, `steps.delta`, `steps.diffs`,
-`assertions.baseline`, `assertions.candidate` and `assertions.delta`.
+`assertions.baseline`, `assertions.candidate` and `assertions.delta`. The top
+level also carries `partial` and `coverage_scope`.
 
 ### `da run --repeat`: the flakiness classifier
 

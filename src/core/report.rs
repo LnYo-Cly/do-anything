@@ -603,34 +603,41 @@ impl RunOutcome {
     /// When several problems occur in one run the most fundamental one wins:
     /// invalid input, then environment, then timeout, then a failed assertion.
     pub fn exit_code(&self) -> ExitCode {
-        let report = match self {
-            Self::Rejected { errors } => return rejected_exit_code(errors),
-            Self::NoMatch { .. } => return ExitCode::Usage,
-            Self::Completed(report) => report,
-        };
-        if report.interrupted {
-            return ExitCode::Interrupted;
+        match self {
+            Self::Rejected { errors } => rejected_exit_code(errors),
+            Self::NoMatch { .. } => ExitCode::Usage,
+            Self::Completed(report) => report_exit_code(report),
         }
-        let kinds = report.problem_kinds();
-        if kinds.contains(&ProblemKind::InvalidInput) {
-            return ExitCode::InvalidCase;
-        }
-        if kinds.contains(&ProblemKind::Environment) {
-            return ExitCode::Environment;
-        }
-        if kinds.contains(&ProblemKind::Timeout) {
-            return ExitCode::Timeout;
-        }
-        if !kinds.is_empty() {
-            return ExitCode::TestFailure;
-        }
-        ExitCode::Success
     }
 
     /// Whether every case ran and passed.
     pub fn is_ok(&self) -> bool {
         self.exit_code() == ExitCode::Success
     }
+}
+
+/// The exit code of a completed run, without wrapping it in a [`RunOutcome`].
+///
+/// The run-level manifest attests the exit code of the report it describes, so
+/// it needs the verdict of a report it only borrows.
+pub fn report_exit_code(report: &RunReport) -> ExitCode {
+    if report.interrupted {
+        return ExitCode::Interrupted;
+    }
+    let kinds = report.problem_kinds();
+    if kinds.contains(&ProblemKind::InvalidInput) {
+        return ExitCode::InvalidCase;
+    }
+    if kinds.contains(&ProblemKind::Environment) {
+        return ExitCode::Environment;
+    }
+    if kinds.contains(&ProblemKind::Timeout) {
+        return ExitCode::Timeout;
+    }
+    if !kinds.is_empty() {
+        return ExitCode::TestFailure;
+    }
+    ExitCode::Success
 }
 
 /// Maps rejected load or preflight errors to the process exit code using the
