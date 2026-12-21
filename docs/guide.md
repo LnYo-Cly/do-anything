@@ -299,6 +299,25 @@ attempt exits 0 but is explicitly labeled `FLAKY` (`"flaky": true`,
 `"attempts": k`, and `summary.cases_flaky` in JSON) so instability is never
 masked silently.
 
+`--repeat-failures N` (`N` at least 2) measures flakiness without paying for a
+green suite. The first pass runs every selected case once, honoring `--jobs`;
+when every case passes, `da` exits 0 immediately at the cost of a single run.
+Only the cases that failed or errored on that pass — `InvalidInput` defects
+excluded, because re-running them repeats the same rejection — are executed
+again until each has `N` attempts, each attempt starting from a fresh, fully
+torn-down scope. Every case is then classified as `stable_pass`, `stable_fail`
+or `flaky`, exactly as `--repeat` does, in text, JSON and `--summary-md`
+output, and `--record` writes `attempt-1` … `attempt-N`. The exit code is strict:
+`0` only when every case is `stable_pass`, so a `flaky` case stays non-zero and
+CI never promotes a flake to a clean pass. `--repeat-failures` cannot be
+combined with `--repeat > 1`, `--retries > 0`, `--checkpoint` or `--resume`
+(exit 2).
+
+With `--data <FILE>`, every dataset row is its own case, so only the rows that
+failed on the first pass are re-run and the rows that passed keep a single
+attempt. `--checkpoint` and `--resume` stay refused in this mode, because a
+classification needs every attempt to start from a fresh run.
+
 Pressing `Ctrl+C` (or sending `SIGTERM` on Unix) triggers cooperative
 cancellation: `da` stops starting new cases and remaining main steps, still
 executes active `finally:` cleanup steps, closes every open session in reverse
@@ -386,6 +405,23 @@ the same state — one test account, one row, one file under a fixed path — ca
 pass alone and fail together, and the failure looks like a race in the service.
 Run that group with `--jobs 1` and a filter of its own, such as `--tag slow`,
 and give the rest of the cases a run of their own.
+
+Every case can read which worker slot runs it, so a case that needs a resource
+of its own — a port, a tenant prefix, a SQLite file — can derive one from its
+slot instead of sharing a fixed value:
+
+| Variable | Value |
+| --- | --- |
+| `${worker_id}` / `${DA_WORKER_ID}` | 0-based slot of the worker running the case (`0..N-1`). |
+| `${worker_total}` | Number of worker slots the run uses. |
+| `${case_index}` | 0-based position of the case in the run. |
+
+They are available in `before_each`, `steps`, `finally` and `after_each`, they
+are read-only, and a `--var` or a case `vars:` entry of the same name wins. Two
+cases that run at the same time never share a `worker_id`, so
+`sqlite://test-${worker_id}.db` or `port: 8100 + worker_id` isolates the slots.
+`da lint` and preflight know these names, so a case that uses them is not
+reported as an undefined variable.
 
 A listener receives the events of one case in order — `CaseStarted`, the
 events of its steps, then `CaseFinished` — but the events of different cases

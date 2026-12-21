@@ -5,6 +5,7 @@
 //! executes the selected cases `N` times and classifies each case as
 //! `stable_pass`, `stable_fail`, or `flaky`.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -174,6 +175,91 @@ impl RepeatReport {
                     attempts,
                 });
             }
+        }
+
+        Self {
+            repeat_count,
+            cases,
+            filtered,
+            duration,
+            bundle_errors,
+            interrupted,
+            problem_kinds,
+        }
+    }
+
+    /// Aggregates a first full pass plus the extra attempts that re-ran only the
+    /// cases which failed or errored on that pass (`--repeat-failures N`).
+    ///
+    /// A case that passed the first pass keeps exactly one attempt and is
+    /// classified `stable_pass`; every re-run case is classified across all of
+    /// its attempts. Extra attempts are matched to first-pass cases by file,
+    /// name and occurrence order, so a narrowed attempt report may carry a
+    /// subset of the first-pass cases.
+    pub fn from_failure_only_attempts(
+        repeat_count: usize,
+        first: RunReport,
+        retries: Vec<RunReport>,
+        duration: Duration,
+        mut bundle_errors: Vec<String>,
+    ) -> Self {
+        let filtered = first.filtered;
+        let mut interrupted = first.interrupted;
+        let mut problem_kinds = first.all_problem_kinds();
+        bundle_errors.extend(first.bundle_errors.iter().cloned());
+
+        let mut extra: BTreeMap<(PathBuf, String), VecDeque<CaseReport>> = BTreeMap::new();
+        for report in retries {
+            interrupted |= report.interrupted;
+            problem_kinds.extend(report.all_problem_kinds());
+            bundle_errors.extend(report.bundle_errors.iter().cloned());
+            for case in report.cases {
+                extra
+                    .entry((case.file.clone(), case.name.clone()))
+                    .or_default()
+                    .push_back(case);
+            }
+        }
+
+        let mut cases = Vec::with_capacity(first.cases.len());
+        for case in first.cases {
+            let mut attempts = vec![case];
+            if let Some(queue) =
+                extra.get_mut(&(attempts[0].file.clone(), attempts[0].name.clone()))
+            {
+                attempts.extend(queue.drain(..));
+            }
+            let total_runs = attempts.len();
+            let passed_runs = attempts
+                .iter()
+                .filter(|attempt| attempt.status == CaseStatus::Passed)
+                .count();
+            let failed_runs = total_runs.saturating_sub(passed_runs);
+            let case_duration = attempts
+                .iter()
+                .fold(Duration::ZERO, |sum, attempt| sum + attempt.duration);
+            let classification = if passed_runs == total_runs {
+                RepeatClassification::StablePass
+            } else if passed_runs == 0 {
+                RepeatClassification::StableFail
+            } else {
+                RepeatClassification::Flaky
+            };
+            let first_attempt = &attempts[0];
+            cases.push(RepeatedCaseReport {
+                file: first_attempt.file.clone(),
+                name: first_attempt.name.clone(),
+                project: first_attempt.project.clone(),
+                suite: first_attempt.suite.clone(),
+                layer: first_attempt.layer.clone(),
+                tags: first_attempt.tags.clone(),
+                repeat_count: total_runs,
+                passed_runs,
+                failed_runs,
+                classification,
+                duration: case_duration,
+                attempts,
+            });
         }
 
         Self {
@@ -388,6 +474,111 @@ mod tests {
             RepeatClassification::StableFail
         );
         assert_eq!(report.exit_code(), ExitCode::TestFailure);
+    }
+
+    #[test]
+    fn failure_only_attempts_classify_retried_cases_and_keep_passing_cases_single() {
+        let first = RunReport {
+            cases: vec![
+                sample_case("pass", CaseStatus::Passed, None),
+                sample_case("flaky", CaseStatus::Failed, Some(ProblemKind::Assertion)),
+                sample_case("fail", CaseStatus::Failed, Some(ProblemKind::Assertion)),
+            ],
+            hooks: Vec::new(),
+            filtered: 2,
+            duration: Duration::from_millis(6),
+            bundle_errors: Vec::new(),
+            interrupted: false,
+            bailed: false,
+            not_run: 0,
+            skipped_resumed: 0,
+            usage: None,
+        };
+        let retry_1 = RunReport {
+            cases: vec![
+                sample_case("flaky", CaseStatus::Passed, None),
+                sample_case("fail", CaseStatus::Failed, Some(ProblemKind::Assertion)),
+            ],
+            hooks: Vec::new(),
+            filtered: 0,
+            duration: Duration::from_millis(4),
+            bundle_errors: Vec::new(),
+            interrupted: false,
+            bailed: false,
+            not_run: 0,
+            skipped_resumed: 0,
+            usage: None,
+        };
+        let retry_2 = RunReport {
+            cases: vec![
+                sample_case("flaky", CaseStatus::Failed, Some(ProblemKind::Assertion)),
+                sample_case("fail", CaseStatus::Failed, Some(ProblemKind::Assertion)),
+            ],
+            ..retry_1.clone()
+        };
+
+        let report = RepeatReport::from_failure_only_attempts(
+            3,
+            first,
+            vec![retry_1, retry_2],
+            Duration::from_millis(14),
+            Vec::new(),
+        );
+        assert_eq!(report.repeat_count, 3);
+        assert_eq!(report.filtered, 2);
+
+        let summary = report.summary();
+        assert_eq!(summary.cases, 3);
+        assert_eq!(summary.stable_pass, 1);
+        assert_eq!(summary.flaky, 1);
+        assert_eq!(summary.stable_fail, 1);
+        assert_eq!(summary.total_attempts, 1 + 3 + 3);
+
+        assert_eq!(
+            report.cases[0].attempts.len(),
+            1,
+            "a passing case runs once"
+        );
+        assert_eq!(report.cases[0].repeat_count, 1);
+        assert_eq!(
+            report.cases[0].classification,
+            RepeatClassification::StablePass
+        );
+        assert_eq!(report.cases[1].attempts.len(), 3);
+        assert_eq!(report.cases[1].passed_runs, 1);
+        assert_eq!(report.cases[1].failed_runs, 2);
+        assert_eq!(report.cases[1].classification, RepeatClassification::Flaky);
+        assert_eq!(
+            report.cases[2].classification,
+            RepeatClassification::StableFail
+        );
+        assert_eq!(report.exit_code(), ExitCode::TestFailure);
+    }
+
+    #[test]
+    fn failure_only_attempts_stay_green_when_every_case_passed_the_first_pass() {
+        let first = RunReport {
+            cases: vec![sample_case("pass", CaseStatus::Passed, None)],
+            hooks: Vec::new(),
+            filtered: 0,
+            duration: Duration::from_millis(2),
+            bundle_errors: Vec::new(),
+            interrupted: false,
+            bailed: false,
+            not_run: 0,
+            skipped_resumed: 0,
+            usage: None,
+        };
+        let report = RepeatReport::from_failure_only_attempts(
+            3,
+            first,
+            Vec::new(),
+            Duration::from_millis(2),
+            Vec::new(),
+        );
+        assert_eq!(report.summary().stable_pass, 1);
+        assert_eq!(report.summary().total_attempts, 1);
+        assert_eq!(report.exit_code(), ExitCode::Success);
     }
 
     #[test]

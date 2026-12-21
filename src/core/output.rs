@@ -13,7 +13,7 @@ use crate::core::assert::AssertionReport;
 use crate::core::case::{CaseError, CaseWarning, LoadedCase};
 use crate::core::filter::{Available, MatchReason};
 use crate::core::paths;
-use crate::core::repeat::{RepeatOutcome, RepeatReport};
+use crate::core::repeat::{RepeatClassification, RepeatOutcome, RepeatReport, RepeatedCaseReport};
 use crate::core::report::{
     CaseReport, CaseStatus, HookReport, Problem, RunOutcome, StepReport, StepStatus, Summary,
 };
@@ -2062,6 +2062,92 @@ pub fn render_repeat(outcome: &RepeatOutcome, format: Format, secrets: &Secrets)
         },
         Format::Text => text_repeat(outcome, secrets),
     }
+}
+
+/// Renders a compact, secret-redacted Markdown summary for a [`RepeatOutcome`].
+///
+/// Used for `--summary-md` on `--repeat` and `--repeat-failures` runs; the
+/// per-case table lists every case that is not `stable_pass`.
+pub fn render_repeat_summary_markdown(outcome: &RepeatOutcome, secrets: &Secrets) -> String {
+    let mut md = String::new();
+    match outcome {
+        RepeatOutcome::Rejected { errors, .. } => {
+            md.push_str("## do-anything Summary — REJECTED\n\n");
+            md.push_str(&format!(
+                "Validation rejected **{}** {} before execution.\n\n",
+                errors.len(),
+                noun(errors.len(), "error", "errors")
+            ));
+            md.push_str("| File | Kind | Message |\n| --- | --- | --- |\n");
+            for error in errors {
+                md.push_str(&format!(
+                    "| `{}` | `{}` | {} |\n",
+                    escape_md_cell(&paths::display(&error.file)),
+                    escape_md_cell(error.kind.as_str()),
+                    escape_md_cell(&first_line(&error.message)),
+                ));
+            }
+        }
+        RepeatOutcome::NoMatch { message, .. } => {
+            md.push_str("## do-anything Summary — NO MATCH\n\n");
+            md.push_str(&format!("{}\n", first_line(message)));
+        }
+        RepeatOutcome::Completed(report) => {
+            let s = report.summary();
+            let verdict = if report.interrupted {
+                "INTERRUPTED"
+            } else if outcome.is_ok() {
+                "PASS"
+            } else {
+                "FAIL"
+            };
+            md.push_str(&format!("## do-anything Summary — {verdict}\n\n"));
+            md.push_str(
+                "| Cases | Stable pass | Flaky | Stable fail | Filtered | Attempts | Passed attempts | Duration |\n",
+            );
+            md.push_str("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+            md.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} | {} | {} ms |\n",
+                s.cases,
+                s.stable_pass,
+                s.flaky,
+                s.stable_fail,
+                s.filtered,
+                s.total_attempts,
+                s.passed_attempts,
+                millis(report.duration),
+            ));
+
+            let rows: Vec<&RepeatedCaseReport> = report
+                .cases
+                .iter()
+                .filter(|case| case.classification != RepeatClassification::StablePass)
+                .collect();
+            if !rows.is_empty() {
+                md.push_str("\n### Cases\n\n");
+                md.push_str("| Classification | File | Case | Passed | Attempts | Detail |\n");
+                md.push_str("| --- | --- | --- | ---: | ---: | --- |\n");
+                for case in rows {
+                    let detail = case
+                        .attempts
+                        .iter()
+                        .find_map(|attempt| attempt.error.as_ref())
+                        .map(|problem| first_line(&problem.message))
+                        .unwrap_or_else(|| "-".to_string());
+                    md.push_str(&format!(
+                        "| `{}` | `{}` | `{}` | {} | {} | {} |\n",
+                        escape_md_cell(case.classification.as_str()),
+                        escape_md_cell(&paths::display(&case.file)),
+                        escape_md_cell(&case.name),
+                        case.passed_runs,
+                        case.repeat_count,
+                        escape_md_cell(&detail),
+                    ));
+                }
+            }
+        }
+    }
+    secrets.redact(&md)
 }
 
 fn repeat_bundle_errors(report: &RepeatReport) -> String {

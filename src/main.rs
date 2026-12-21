@@ -19,7 +19,7 @@ use do_anything::core::output::{self, Format};
 use do_anything::core::paths as core_paths;
 use do_anything::core::registry::Registry;
 use do_anything::core::repeat::{RepeatOutcome, RepeatReport};
-use do_anything::core::report::{RunOutcome, RunReport, rejected_exit_code};
+use do_anything::core::report::{CaseReport, RunOutcome, RunReport, rejected_exit_code};
 use do_anything::core::runner;
 use do_anything::core::schema;
 use do_anything::core::secrets::Secrets;
@@ -316,6 +316,9 @@ struct RunArgs {
     /// Executes each selected case N times to classify flaky cases. Defaults to 1.
     #[arg(long, value_name = "N", default_value_t = 1, value_parser = parse_repeat)]
     repeat: usize,
+    /// Runs every selected case once, then re-runs only the failing or errored cases until they have N attempts.
+    #[arg(long, value_name = "N", value_parser = parse_repeat_failures)]
+    repeat_failures: Option<usize>,
     /// Write a compact, secret-redacted Markdown summary to `FILE`.
     #[arg(long, value_name = "FILE")]
     summary_md: Option<PathBuf>,
@@ -1099,6 +1102,21 @@ fn parse_jobs(text: &str) -> Result<usize, String> {
     }
 }
 
+/// Reads the `--repeat-failures` count, refusing fewer than two attempts so a
+/// classification always compares at least one re-run against the first pass.
+fn parse_repeat_failures(text: &str) -> Result<usize, String> {
+    match text.parse::<usize>() {
+        Ok(0) | Ok(1) => Err(
+            "`--repeat-failures` needs at least 2 attempts; write `--repeat-failures 2` to re-run each failure once"
+                .to_string(),
+        ),
+        Ok(repeat) => Ok(repeat),
+        Err(_) => Err(format!(
+            "`{text}` is not a valid repeat count; write `--repeat-failures N` with N at least 2"
+        )),
+    }
+}
+
 /// Reads the `--repeat` count, refusing zero so every repeat run executes at least once.
 fn parse_repeat(text: &str) -> Result<usize, String> {
     match text.parse::<usize>() {
@@ -1536,6 +1554,16 @@ fn dispatch_run(
             "`--retries` and `--repeat > 1` cannot be combined; use `--retries` for CI recovery or `--repeat` to measure flakiness",
         );
     }
+    if args.repeat_failures.is_some() && (args.repeat > 1 || args.retries.is_some_and(|n| n > 0)) {
+        return usage_error(
+            "`--repeat-failures` cannot be combined with `--repeat > 1` or `--retries > 0`; run `--repeat-failures N` alone to classify only the cases that fail",
+        );
+    }
+    if args.repeat_failures.is_some() && (args.checkpoint.is_some() || args.resume) {
+        return usage_error(
+            "`--repeat-failures` cannot be combined with `--checkpoint` or `--resume`; every attempt must start from a fresh run",
+        );
+    }
     let data_batch = match parse_run_data_options(
         &args.data_input,
         args.checkpoint,
@@ -1717,6 +1745,7 @@ fn dispatch_run(
             bail,
             retries,
             repeat: args.repeat,
+            repeat_failures: args.repeat_failures,
             summary_md: args.summary_md,
             report_link: args.report_link,
             on_failure,
@@ -3731,6 +3760,7 @@ struct RunOptions {
     bail: bool,
     retries: usize,
     repeat: usize,
+    repeat_failures: Option<usize>,
     summary_md: Option<PathBuf>,
     report_link: Option<String>,
     on_failure: RunOnFailure,
@@ -3762,7 +3792,7 @@ fn install_interrupt_handler() -> runner::CancelToken {
 
 fn run(format: OutputFormat, registry: &Registry, options: RunOptions) -> ExitCode {
     let cancel = install_interrupt_handler();
-    if options.repeat <= 1 {
+    if options.repeat <= 1 && options.repeat_failures.is_none() {
         let mut secrets = Secrets::new();
         let mut outcome = match prepare_run_cases(registry, &options, &mut secrets) {
             PrepareOutcome::Ready(prepared) => {
@@ -3827,10 +3857,18 @@ fn run(format: OutputFormat, registry: &Registry, options: RunOptions) -> ExitCo
     }
 
     let mut secrets = Secrets::new();
+    let requested_attempts = options.repeat_failures.unwrap_or(options.repeat);
     let mut outcome = match prepare_run_cases(registry, &options, &mut secrets) {
-        PrepareOutcome::Ready(prepared) => {
-            execute_repeat_prepared(&prepared, &options, &mut secrets, &cancel)
-        }
+        PrepareOutcome::Ready(prepared) => match options.repeat_failures {
+            Some(attempts) => execute_repeat_failures_prepared(
+                &prepared,
+                &options,
+                attempts,
+                &mut secrets,
+                &cancel,
+            ),
+            None => execute_repeat_prepared(&prepared, &options, &mut secrets, &cancel),
+        },
         PrepareOutcome::DisallowedAi { file, action } => {
             return session_usage_error(
                 format,
@@ -3841,14 +3879,25 @@ fn run(format: OutputFormat, registry: &Registry, options: RunOptions) -> ExitCo
             );
         }
         PrepareOutcome::Rejected(errors) => RepeatOutcome::Rejected {
-            repeat_count: options.repeat,
+            repeat_count: requested_attempts,
             errors,
         },
         PrepareOutcome::NoMatch(message) => RepeatOutcome::NoMatch {
-            repeat_count: options.repeat,
+            repeat_count: requested_attempts,
             message,
         },
     };
+    if let Some(summary_path) = &options.summary_md {
+        let md = output::render_repeat_summary_markdown(&outcome, &secrets);
+        if let Err(message) = write_markdown_summary(summary_path, &md) {
+            match &mut outcome {
+                RepeatOutcome::Completed(report) => report.bundle_errors.push(message),
+                _ => {
+                    let _ = write_stderr(&format!("error: {message}\n"));
+                }
+            }
+        }
+    }
     if let (Some(record_dir), RepeatOutcome::Completed(_)) = (&options.record, &outcome) {
         let summary_value = output::repeat_json(&outcome, &secrets);
         if let Err(message) = write_repeat_summary(record_dir, &summary_value)
@@ -4247,6 +4296,217 @@ fn execute_repeat_prepared(
     let mut report = RepeatReport::from_attempts(
         options.repeat,
         attempt_reports,
+        started.elapsed(),
+        Vec::new(),
+    );
+    if cancel.is_cancelled() {
+        report.interrupted = true;
+    }
+    RepeatOutcome::Completed(report)
+}
+
+/// Whether a case that did not pass on the first pass may be re-run for
+/// classification. Invalid input is a case defect, not a flake: re-running it
+/// would only repeat the same rejection.
+fn is_retry_eligible(case: &CaseReport) -> bool {
+    use do_anything::core::report::{CaseStatus, ProblemKind};
+
+    if case.status == CaseStatus::Passed {
+        return false;
+    }
+    let invalid_input = case
+        .error
+        .as_ref()
+        .is_some_and(|problem| problem.kind == ProblemKind::InvalidInput)
+        || case.steps.iter().any(|step| {
+            step.error
+                .as_ref()
+                .is_some_and(|problem| problem.kind == ProblemKind::InvalidInput)
+        });
+    !invalid_input
+}
+
+/// Narrows prepared scopes to the cases identified by `(file, name)`, keeping
+/// discovery order and dropping files and projects that keep no case.
+fn narrow_scopes_to_cases(
+    scopes: &[runner::ProjectScope],
+    targets: &[(PathBuf, String)],
+) -> Vec<runner::ProjectScope> {
+    let mut remaining = targets.to_vec();
+    let mut narrowed = Vec::new();
+    for scope in scopes {
+        let mut files = Vec::new();
+        for file in &scope.files {
+            let cases: Vec<LoadedCase> = file
+                .cases
+                .iter()
+                .filter(|loaded| {
+                    let key = (loaded.path.clone(), loaded.case.name.clone());
+                    match remaining.iter().position(|candidate| *candidate == key) {
+                        Some(position) => {
+                            remaining.remove(position);
+                            true
+                        }
+                        None => false,
+                    }
+                })
+                .cloned()
+                .collect();
+            if !cases.is_empty() {
+                files.push(runner::FileScope {
+                    path: file.path.clone(),
+                    source_yaml: file.source_yaml.clone(),
+                    vars: file.vars.clone(),
+                    hooks: file.hooks.clone(),
+                    cases,
+                });
+            }
+        }
+        if !files.is_empty() {
+            narrowed.push(runner::ProjectScope {
+                name: scope.name.clone(),
+                source_file: scope.source_file.clone(),
+                base_dir: scope.base_dir.clone(),
+                vars: scope.vars.clone(),
+                hooks: scope.hooks.clone(),
+                files,
+            });
+        }
+    }
+    narrowed
+}
+
+/// Runs every selected case once, then re-runs only the cases that failed or
+/// errored on that first pass until each has `attempts` total attempts.
+///
+/// A green first pass costs exactly one execution per case; every extra
+/// attempt runs a fresh, fully torn-down scope narrowed to the failing cases.
+fn execute_repeat_failures_prepared(
+    prepared: &PreparedRun,
+    options: &RunOptions,
+    attempts: usize,
+    secrets: &mut Secrets,
+    cancel: &runner::CancelToken,
+) -> RepeatOutcome {
+    let failure_handler: Option<Arc<dyn runner::FailureHandler>> =
+        if options.on_failure == RunOnFailure::AiHeal {
+            prepared
+                .ai_runtime
+                .as_ref()
+                .map(|rt| Arc::clone(rt) as Arc<dyn runner::FailureHandler>)
+        } else {
+            None
+        };
+
+    warn_parallel_browser_profiles(&prepared.selected_scopes, options.jobs, secrets);
+
+    let started = Instant::now();
+    let run_attempt =
+        |scopes: &[runner::ProjectScope], attempt: usize, secrets: &mut Secrets| -> RunOutcome {
+            let mut bundles = if options.no_bundle {
+                None
+            } else {
+                Some(FailureBundles::new(
+                    options
+                        .bundle_dir
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(bundle::DEFAULT_DIRECTORY)),
+                ))
+            };
+            let attempt_record_dir = options
+                .record
+                .as_ref()
+                .map(|root| root.join(format!("attempt-{attempt}")));
+            let mut record = attempt_record_dir.clone().map(FailureBundles::record);
+            let bus = EventBus::new();
+            let outcome = runner::run_scoped(
+                scopes,
+                &prepared.active_registry,
+                &bus,
+                runner::RecordWriters {
+                    failures: bundles.as_mut(),
+                    record: record.as_mut(),
+                    trace_steps: options.trace_steps,
+                },
+                secrets,
+                &runner::RunConfig {
+                    jobs: options.jobs,
+                    bail: options.bail,
+                    retries: 0,
+                    cancel: Some(cancel.clone()),
+                    failure_handler: failure_handler.clone(),
+                    completion_sink: None,
+                },
+            );
+            if let (Some(dir), RunOutcome::Completed(report)) = (&attempt_record_dir, &outcome)
+                && report.cases.is_empty()
+            {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            outcome
+        };
+
+    let first = match run_attempt(&prepared.selected_scopes, 1, secrets) {
+        RunOutcome::Rejected { errors } => {
+            return RepeatOutcome::Rejected {
+                repeat_count: attempts,
+                errors,
+            };
+        }
+        RunOutcome::NoMatch { message } => {
+            return RepeatOutcome::NoMatch {
+                repeat_count: attempts,
+                message,
+            };
+        }
+        RunOutcome::Completed(mut report) => {
+            report.filtered += prepared.filtered;
+            report
+        }
+    };
+
+    let targets: Vec<(PathBuf, String)> = first
+        .cases
+        .iter()
+        .filter(|case| is_retry_eligible(case))
+        .map(|case| (case.file.clone(), case.name.clone()))
+        .collect();
+
+    let mut retry_reports = Vec::new();
+    if !targets.is_empty() && !first.interrupted && !cancel.is_cancelled() {
+        let narrowed = narrow_scopes_to_cases(&prepared.selected_scopes, &targets);
+        for attempt in 2..=attempts {
+            if cancel.is_cancelled() {
+                break;
+            }
+            match run_attempt(&narrowed, attempt, secrets) {
+                RunOutcome::Completed(report) => {
+                    let was_interrupted = report.interrupted;
+                    retry_reports.push(report);
+                    if was_interrupted || cancel.is_cancelled() {
+                        break;
+                    }
+                }
+                RunOutcome::Rejected { errors } => {
+                    return RepeatOutcome::Rejected {
+                        repeat_count: attempts,
+                        errors,
+                    };
+                }
+                RunOutcome::NoMatch { message } => {
+                    return RepeatOutcome::NoMatch {
+                        repeat_count: attempts,
+                        message,
+                    };
+                }
+            }
+        }
+    }
+
+    let mut report = RepeatReport::from_failure_only_attempts(
+        attempts,
+        first,
+        retry_reports,
         started.elapsed(),
         Vec::new(),
     );

@@ -21,6 +21,7 @@ mod optional;
 mod proc;
 mod record;
 mod repeat;
+mod repeat_failures;
 mod report;
 mod retry;
 mod run_controls;
