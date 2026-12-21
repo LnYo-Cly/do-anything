@@ -185,6 +185,42 @@ const CANCEL_POLL_SLICE: Duration = Duration::from_millis(25);
 /// Maximum reactive `on_overlay` recovery cycles attempted for a single main step.
 pub const MAX_OVERLAY_RECOVERIES_PER_STEP: usize = 2;
 
+/// Built-in read-only runtime variables available to hooks and steps.
+///
+/// `worker_id` is the 0-based slot of the worker running the case, `worker_total`
+/// is the number of concurrent worker slots and `case_index` is the 0-based
+/// position of the case in the run. User `--var` and case `vars:` definitions
+/// with the same name take precedence.
+pub const BUILTIN_RUNTIME_VARS: [&str; 4] =
+    ["worker_id", "worker_total", "case_index", "DA_WORKER_ID"];
+
+/// Injects the built-in runtime variables for one case execution, keeping any
+/// explicit user or case definition of the same name.
+fn inject_runtime_vars(
+    vars: &mut BTreeMap<String, String>,
+    worker_id: usize,
+    worker_total: usize,
+    case_index: usize,
+) {
+    vars.entry("worker_id".to_string())
+        .or_insert_with(|| worker_id.to_string());
+    vars.entry("DA_WORKER_ID".to_string())
+        .or_insert_with(|| worker_id.to_string());
+    vars.entry("worker_total".to_string())
+        .or_insert_with(|| worker_total.to_string());
+    vars.entry("case_index".to_string())
+        .or_insert_with(|| case_index.to_string());
+}
+
+/// Defines placeholder values for the built-in runtime variables so preflight
+/// and `da lint` recognize them as defined without flagging them as undefined.
+fn define_runtime_var_placeholders(vars: &mut BTreeMap<String, String>) {
+    for name in BUILTIN_RUNTIME_VARS {
+        vars.entry(name.to_string())
+            .or_insert_with(|| "0".to_string());
+    }
+}
+
 /// Validates every case, then runs the ones the filters select.
 ///
 /// Validation covers step registration, argument schemas and variable
@@ -332,9 +368,13 @@ pub fn run_configured(
     let bundles = writers.failures.map(Mutex::new);
     let record = writers.record.map(Mutex::new);
     let workers = config.jobs.max(1).min(selected.len());
+    // Each spawned worker claims one distinct slot id, so a case can read its
+    // own `${worker_id}` without any two concurrent slots sharing a value.
+    let next_worker = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
+                let worker_id = next_worker.fetch_add(1, Ordering::AcqRel);
                 loop {
                     if cancel.is_cancelled() || (config.bail && bailed.load(Ordering::Acquire)) {
                         break;
@@ -347,6 +387,8 @@ pub fn run_configured(
                     }
                     run_one(
                         index,
+                        worker_id,
+                        workers,
                         selected[index],
                         registry,
                         bus,
@@ -566,9 +608,14 @@ pub fn run_scoped(
                     let next = AtomicUsize::new(0);
                     let collected = Mutex::new(Collected::new(file.cases.len()));
                     let workers = config.jobs.max(1).min(file.cases.len());
+                    // Each spawned worker claims one distinct slot id, so a case
+                    // can read its own `${worker_id}` without any two concurrent
+                    // slots sharing a value.
+                    let next_worker = AtomicUsize::new(0);
                     std::thread::scope(|scope| {
                         for _ in 0..workers {
                             scope.spawn(|| {
+                                let worker_id = next_worker.fetch_add(1, Ordering::AcqRel);
                                 loop {
                                     if cancel.is_cancelled()
                                         || (config.bail && bailed.load(Ordering::Acquire))
@@ -587,6 +634,8 @@ pub fn run_scoped(
                                     run_one_with_hooks(
                                         local_index,
                                         base_global_index + local_index,
+                                        worker_id,
+                                        workers,
                                         &file.cases[local_index],
                                         case_hooks,
                                         registry,
@@ -963,6 +1012,8 @@ fn is_non_retryable(report: &CaseReport) -> bool {
 )]
 fn run_one(
     index: usize,
+    worker_id: usize,
+    worker_total: usize,
     loaded: &LoadedCase,
     registry: &Registry,
     bus: &EventBus,
@@ -979,6 +1030,8 @@ fn run_one(
     run_one_with_hooks(
         index,
         index,
+        worker_id,
+        worker_total,
         loaded,
         CaseHooks::empty(&empty_saved),
         registry,
@@ -996,11 +1049,13 @@ fn run_one(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "worker dispatch carries local/global positions, lifecycle hooks, writers, collectors, cancellation, retry, and bail controls"
+    reason = "worker dispatch carries local/global positions, worker slot isolation, lifecycle hooks, writers, collectors, cancellation, retry, and bail controls"
 )]
 fn run_one_with_hooks(
     slot_index: usize,
     global_index: usize,
+    worker_id: usize,
+    worker_total: usize,
     loaded: &LoadedCase,
     hooks: CaseHooks<'_>,
     registry: &Registry,
@@ -1027,6 +1082,8 @@ fn run_one_with_hooks(
         attempt += 1;
         let run = run_case_with_hooks(
             global_index,
+            worker_id,
+            worker_total,
             loaded,
             hooks,
             registry,
@@ -1168,6 +1225,7 @@ pub fn preflight(
 
     for loaded in cases {
         let mut vars = loaded.case.vars.clone();
+        define_runtime_var_placeholders(&mut vars);
         check_loaded_case(loaded, &mut vars, registry, secrets, &hint, &mut errors);
     }
 
@@ -1240,6 +1298,7 @@ pub fn preflight_scopes(
                 let mut vars = loaded.case.vars.clone();
                 vars.extend(project_saved.iter().map(|(k, v)| (k.clone(), v.clone())));
                 vars.extend(file_saved.iter().map(|(k, v)| (k.clone(), v.clone())));
+                define_runtime_var_placeholders(&mut vars);
 
                 for (index, step) in project.hooks.before_each.iter().enumerate() {
                     let label = format!("before_each step {}", index + 1);
@@ -1405,6 +1464,7 @@ pub fn preflight_warnings(
     let mut warnings = Vec::new();
     for loaded in cases {
         let mut vars = loaded.case.vars.clone();
+        define_runtime_var_placeholders(&mut vars);
         check_loaded_case_warnings(loaded, &mut vars, registry, secrets, &mut warnings);
     }
     warnings
@@ -1467,6 +1527,7 @@ pub fn preflight_warnings_scopes(
                 let mut vars = loaded.case.vars.clone();
                 vars.extend(project_saved.iter().map(|(k, v)| (k.clone(), v.clone())));
                 vars.extend(file_saved.iter().map(|(k, v)| (k.clone(), v.clone())));
+                define_runtime_var_placeholders(&mut vars);
 
                 for (index, step) in project.hooks.before_each.iter().enumerate() {
                     check_step_warnings(
@@ -1816,6 +1877,8 @@ fn interrupted_problem() -> Problem {
 )]
 fn run_case_with_hooks(
     index: usize,
+    worker_id: usize,
+    worker_total: usize,
     loaded: &LoadedCase,
     hooks: CaseHooks<'_>,
     registry: &Registry,
@@ -1829,6 +1892,7 @@ fn run_case_with_hooks(
 ) -> CaseRun {
     let started = Instant::now();
     let mut vars = loaded.case.vars.clone();
+    inject_runtime_vars(&mut vars, worker_id, worker_total, index);
     vars.extend(
         hooks
             .inherited_saved
@@ -6964,5 +7028,191 @@ cases:
                 "close:proj_sess",
             ]
         );
+    }
+
+    /// Records which worker slots were busy while a step ran, so a slot that
+    /// ran two cases at once is detected as a collision.
+    static SLOT_ACTIVE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static SLOT_COLLISIONS: AtomicUsize = AtomicUsize::new(0);
+    static SLOT_SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    /// The two slot tests share the statics above, so they must not overlap.
+    static SLOT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn slot_registry() -> Registry {
+        use crate::core::registry::{StepDefinition, disallow_retry};
+        let mut registry = Registry::new();
+        registry
+            .register(StepDefinition {
+                name: "test.slot",
+                description: "Occupies its worker slot for a moment.",
+                args_schema: json!({"type": "object"}),
+                validate: |_| Ok(()),
+                check_retry: disallow_retry,
+                lint_warnings: |_| Vec::new(),
+                run: |args: &Value, _sessions: &mut Sessions| {
+                    let worker = args
+                        .get("worker")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    {
+                        let mut active = SLOT_ACTIVE
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if active.contains(&worker) {
+                            SLOT_COLLISIONS.fetch_add(1, Ordering::SeqCst);
+                        }
+                        active.push(worker.clone());
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                    SLOT_ACTIVE
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .retain(|slot| *slot != worker);
+                    SLOT_SEEN
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(worker.clone());
+                    Ok(json!({
+                        "worker": worker,
+                        "total": args.get("total").cloned().unwrap_or(Value::Null),
+                        "da": args.get("da").cloned().unwrap_or(Value::Null),
+                        "index": args.get("index").cloned().unwrap_or(Value::Null),
+                    }))
+                },
+            })
+            .expect("the slot test step must register");
+        registry
+    }
+
+    fn slot_case(name: &str) -> LoadedCase {
+        let yaml = format!(
+            "name: {name}\nsteps:\n  - test.slot:\n      worker: \"${{worker_id}}\"\n      total: \"${{worker_total}}\"\n      da: \"${{DA_WORKER_ID}}\"\n      index: \"${{case_index}}\"\n"
+        );
+        load_case_text(&format!("cases/{name}.yaml"), &yaml)
+    }
+
+    #[test]
+    fn parallel_workers_get_distinct_worker_ids_and_never_share_a_slot() {
+        let _guard = SLOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let registry = slot_registry();
+        SLOT_COLLISIONS.store(0, Ordering::SeqCst);
+        SLOT_ACTIVE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        SLOT_SEEN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+
+        let cases: Vec<LoadedCase> = (0..12)
+            .map(|index| slot_case(&format!("slot-{index}")))
+            .collect();
+        let outcome = run(
+            &cases,
+            &registry,
+            &EventBus::new(),
+            None,
+            &Filters::default(),
+            &mut Secrets::new(),
+            4,
+        );
+        assert_eq!(outcome.exit_code(), crate::exit::ExitCode::Success);
+        let RunOutcome::Completed(report) = outcome else {
+            panic!("expected a completed report");
+        };
+        assert_eq!(report.cases.len(), 12);
+
+        let mut observed: Vec<String> = Vec::new();
+        let mut indices: Vec<usize> = Vec::new();
+        for case in &report.cases {
+            let result = case.steps[0]
+                .result
+                .clone()
+                .expect("the slot step must report a result");
+            let worker = result["worker"].as_str().expect("worker").to_string();
+            assert_eq!(result["total"].as_str(), Some("4"));
+            assert_eq!(result["da"].as_str(), Some(worker.as_str()));
+            indices.push(
+                result["index"]
+                    .as_str()
+                    .expect("index")
+                    .parse::<usize>()
+                    .expect("case_index must be a number"),
+            );
+            observed.push(worker);
+        }
+
+        let mut sorted = observed.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(
+            sorted,
+            vec![
+                "0".to_string(),
+                "1".to_string(),
+                "2".to_string(),
+                "3".to_string()
+            ],
+            "every worker slot in 0..workers must be used exactly as a distinct id"
+        );
+        indices.sort_unstable();
+        assert_eq!(
+            indices,
+            (0..12).collect::<Vec<usize>>(),
+            "case_index must be the global 0-based position"
+        );
+        assert_eq!(
+            SLOT_COLLISIONS.load(Ordering::SeqCst),
+            0,
+            "no two concurrently running cases may share a worker slot"
+        );
+        let seen = SLOT_SEEN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert_eq!(seen.len(), 12);
+    }
+
+    #[test]
+    fn explicit_case_var_wins_over_the_builtin_worker_id() {
+        let _guard = SLOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let registry = slot_registry();
+        SLOT_COLLISIONS.store(0, Ordering::SeqCst);
+        SLOT_ACTIVE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        SLOT_SEEN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+
+        let yaml = "name: overridden\nvars:\n  worker_id: \"custom\"\nsteps:\n  - test.slot:\n      worker: \"${worker_id}\"\n      total: \"${worker_total}\"\n      da: \"${DA_WORKER_ID}\"\n      index: \"${case_index}\"\n";
+        let case = load_case_text("cases/overridden.yaml", yaml);
+        let outcome = run(
+            std::slice::from_ref(&case),
+            &registry,
+            &EventBus::new(),
+            None,
+            &Filters::default(),
+            &mut Secrets::new(),
+            1,
+        );
+        assert_eq!(outcome.exit_code(), crate::exit::ExitCode::Success);
+        let RunOutcome::Completed(report) = outcome else {
+            panic!("expected a completed report");
+        };
+        let result = report.cases[0].steps[0]
+            .result
+            .clone()
+            .expect("the slot step must report a result");
+        assert_eq!(result["worker"].as_str(), Some("custom"));
+        assert_eq!(result["da"].as_str(), Some("0"));
     }
 }
