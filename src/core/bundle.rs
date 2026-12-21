@@ -19,6 +19,8 @@ use crate::core::session::{EvidenceContent, SessionEvidence, check_kind};
 
 /// Version of the bundle layout this build writes.
 pub const SCHEMA_VERSION: u64 = 1;
+/// Version of the run-level `manifest.json` layout this build writes.
+pub const MANIFEST_SCHEMA_VERSION: u64 = 1;
 /// Directory that holds failure bundles unless `--bundle-dir` is given.
 pub const DEFAULT_DIRECTORY: &str = ".da/failures";
 /// Longest part of a directory name taken from a case name.
@@ -427,6 +429,56 @@ fn write_json(path: &Path, value: &Value) -> Result<(), String> {
         .map_err(|error| format!("could not write `{}`: {error}", paths::display(path)))
 }
 
+/// One case identity attested by a run-level manifest.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ManifestCase {
+    /// Normalized case file path.
+    pub case_file: String,
+    /// Case name.
+    pub case_name: String,
+    /// Lowercase hex SHA-256 of the case source, when known.
+    pub case_sha256: Option<String>,
+}
+
+/// Canonical SHA-256 over the sorted case identities of one run.
+///
+/// The tuples are sorted before hashing, so the digest depends only on which
+/// cases ran and what their sources were, never on execution order.
+pub fn cases_digest(cases: &[ManifestCase]) -> String {
+    let mut sorted: Vec<&ManifestCase> = cases.iter().collect();
+    sorted.sort();
+    let mut canonical = String::new();
+    for case in sorted {
+        canonical.push_str(&case.case_file);
+        canonical.push('\u{1f}');
+        canonical.push_str(&case.case_name);
+        canonical.push('\u{1f}');
+        canonical.push_str(case.case_sha256.as_deref().unwrap_or(""));
+        canonical.push('\n');
+    }
+    crate::core::sha256::hex(canonical.as_bytes())
+}
+
+/// Writes `<dir>/manifest.json` atomically, redacted through `secrets`.
+///
+/// The file is staged under a temporary name in the same directory and renamed
+/// into place, so a reader that sees `manifest.json` reads a complete run.
+pub fn write_manifest(dir: &Path, manifest: &Value, secrets: &Secrets) -> Result<(), String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|error| format!("could not create `{}`: {error}", paths::display(dir)))?;
+    let staging = dir.join(format!(".manifest-{}.tmp", std::process::id()));
+    write_json(&staging, &secrets.redact_json(manifest))?;
+    let target = dir.join("manifest.json");
+    std::fs::rename(&staging, &target).map_err(|error| {
+        let _ = std::fs::remove_file(&staging);
+        format!(
+            "could not move `{}` to `{}`: {error}",
+            paths::display(&staging),
+            paths::display(&target)
+        )
+    })
+}
+
 /// Creates `<root>/<millis>-<pid>` and returns it.
 ///
 /// A name that is already taken gets a counter suffix, so a second run in the
@@ -459,7 +511,7 @@ fn create_run_directory(root: &Path) -> Result<PathBuf, String> {
 }
 
 /// Milliseconds since the Unix epoch, or 0 when the clock is set before it.
-fn now_millis() -> u64 {
+pub fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| {
@@ -921,5 +973,63 @@ mod tests {
         assert_eq!(meta["local_only_reason"], json!("profile ***"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cases_digest_ignores_order_and_separates_identities() {
+        let first = ManifestCase {
+            case_file: "cases/a.yaml".to_string(),
+            case_name: "A".to_string(),
+            case_sha256: Some("aaa".to_string()),
+        };
+        let second = ManifestCase {
+            case_file: "cases/b.yaml".to_string(),
+            case_name: "B".to_string(),
+            case_sha256: None,
+        };
+        let forward = cases_digest(&[first.clone(), second.clone()]);
+        let backward = cases_digest(&[second.clone(), first.clone()]);
+        assert_eq!(forward, backward, "the digest must not depend on order");
+        assert_eq!(forward.len(), 64);
+
+        let edited = ManifestCase {
+            case_sha256: Some("bbb".to_string()),
+            ..first.clone()
+        };
+        assert_ne!(cases_digest(&[edited, second]), forward);
+
+        // Field boundaries must matter: `ab` + `c` is not `a` + `bc`.
+        let left = ManifestCase {
+            case_file: "cases/ab".to_string(),
+            case_name: "c".to_string(),
+            case_sha256: None,
+        };
+        let right = ManifestCase {
+            case_file: "cases/a".to_string(),
+            case_name: "bc".to_string(),
+            case_sha256: None,
+        };
+        assert_ne!(cases_digest(&[left]), cases_digest(&[right]));
+    }
+
+    #[test]
+    fn writes_a_redacted_manifest_without_leaving_a_staging_file() {
+        let dir = fixture("manifest");
+        let mut secrets = Secrets::new();
+        secrets.record("s3cr3t-manifest-token");
+        let manifest = json!({
+            "schema_version": MANIFEST_SCHEMA_VERSION,
+            "allow_ai": false,
+            "note": "token s3cr3t-manifest-token",
+        });
+
+        write_manifest(&dir, &manifest, &secrets).expect("the manifest must be written");
+
+        let text = std::fs::read_to_string(dir.join("manifest.json")).expect("manifest readable");
+        assert!(!text.contains("s3cr3t-manifest-token"), "got: {text}");
+        let value: Value = serde_json::from_str(&text).expect("manifest must be JSON");
+        assert_eq!(value["schema_version"], json!(1));
+        assert_eq!(value["allow_ai"], json!(false));
+        assert_eq!(names(&dir), vec!["manifest.json"]);
     }
 }

@@ -72,11 +72,32 @@ impl std::fmt::Display for CompareError {
 
 impl std::error::Error for CompareError {}
 
+/// Options that change how two recorded runs are paired.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompareOptions {
+    /// Classify baseline cases the candidate never executed as `not_run`
+    /// instead of `removed`.
+    pub partial: bool,
+}
+
 /// Compares `candidate_dir` against `baseline_dir` and returns the structured
 /// regression report.
+///
+/// This is the strict full-suite comparison: a baseline case the candidate
+/// does not contain is a deletion.
 pub fn compare(baseline_dir: &Path, candidate_dir: &Path) -> Result<CompareReport, CompareError> {
+    compare_with_options(baseline_dir, candidate_dir, CompareOptions::default())
+}
+
+/// Compares `candidate_dir` against `baseline_dir` under `options`.
+pub fn compare_with_options(
+    baseline_dir: &Path,
+    candidate_dir: &Path,
+    options: CompareOptions,
+) -> Result<CompareReport, CompareError> {
     let baseline_cases = read_recorded_run(baseline_dir, "baseline")?;
     let candidate_cases = read_recorded_run(candidate_dir, "candidate")?;
+    let coverage_scope = read_coverage_scope(candidate_dir);
 
     let mut base_groups: BTreeMap<(String, String), VecDeque<RecordedCase>> = BTreeMap::new();
     let mut cand_groups: BTreeMap<(String, String), VecDeque<RecordedCase>> = BTreeMap::new();
@@ -122,7 +143,9 @@ pub fn compare(baseline_dir: &Path, candidate_dir: &Path) -> Result<CompareRepor
                         CompareClassification::Fixed => summary.fixed += 1,
                         CompareClassification::StillFailing => summary.still_failing += 1,
                         CompareClassification::StillPassing => summary.still_passing += 1,
-                        CompareClassification::Added | CompareClassification::Removed => {}
+                        CompareClassification::Added
+                        | CompareClassification::Removed
+                        | CompareClassification::NotRun => {}
                     }
                     if case_changed {
                         summary.case_changed += 1;
@@ -185,7 +208,15 @@ pub fn compare(baseline_dir: &Path, candidate_dir: &Path) -> Result<CompareRepor
                     });
                 }
                 (Some(base), None) => {
-                    summary.removed += 1;
+                    let classification = if options.partial {
+                        CompareClassification::NotRun
+                    } else {
+                        CompareClassification::Removed
+                    };
+                    match classification {
+                        CompareClassification::NotRun => summary.not_run += 1,
+                        _ => summary.removed += 1,
+                    }
                     summary.total += 1;
                     summary.baseline_duration_ms = summary
                         .baseline_duration_ms
@@ -193,7 +224,7 @@ pub fn compare(baseline_dir: &Path, candidate_dir: &Path) -> Result<CompareRepor
                     comparisons.push(CaseComparison {
                         case_file: key.0.clone(),
                         case_name: key.1.clone(),
-                        classification: CompareClassification::Removed,
+                        classification,
                         baseline_status: Some(base.status),
                         candidate_status: None,
                         baseline_bundle: Some(base.directory),
@@ -222,9 +253,25 @@ pub fn compare(baseline_dir: &Path, candidate_dir: &Path) -> Result<CompareRepor
     Ok(CompareReport {
         baseline_dir: baseline_dir.to_path_buf(),
         candidate_dir: candidate_dir.to_path_buf(),
+        partial: options.partial,
+        coverage_scope,
         summary,
         cases: comparisons,
     })
+}
+
+/// Reads `coverage_scope` from the candidate run-level `manifest.json`.
+///
+/// A record written before manifests existed, or a manifest that cannot be
+/// parsed, simply has no attested scope; the comparison still runs.
+fn read_coverage_scope(candidate_dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(candidate_dir.join("manifest.json")).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    value
+        .get("coverage_scope")
+        .and_then(Value::as_str)
+        .filter(|scope| !scope.is_empty())
+        .map(str::to_string)
 }
 
 #[derive(Debug, Clone)]
@@ -378,18 +425,28 @@ fn parse_recorded_case(case_dir: &Path) -> Result<RecordedCase, CompareError> {
     let report_path = case_dir.join("report.json");
     let report = read_json_object(&report_path)?;
     let report_status = required_case_status(&report, "status", &report_path)?;
-    // If `report.json` carries `error.kind == "timeout"`, surface `"timeout"`
-    // when neither status already says so, or preserve `"passed"`/`"failed"`/`"error"`/`"timeout"`.
+    // `meta.json` and `report.json` describe the same execution. A divergence
+    // means the evidence was edited or corrupted, so the record is refused
+    // instead of silently trusting one side. The one documented refinement is
+    // a timeout: `report.json` reports `error` with `error.kind == "timeout"`
+    // while `meta.json` may already say `timeout`.
     let report_says_timeout = report_status == "error"
         && report
             .get("error")
             .and_then(|err| err.get("kind"))
             .and_then(Value::as_str)
             == Some("timeout");
-    let status = if report_says_timeout || meta_status == "timeout" {
+    let status = if report_says_timeout && matches!(meta_status.as_str(), "timeout" | "error") {
         "timeout".to_string()
-    } else {
+    } else if meta_status == report_status {
         report_status
+    } else {
+        return Err(CompareError::invalid_case(format!(
+            "`{}` reports status `{report_status}` while `{}` reports status `{meta_status}`; the recorded evidence of `{}` contradicts itself, so re-run `da run --record`",
+            paths::display(&report_path),
+            paths::display(&meta_path),
+            paths::display(case_dir)
+        )));
     };
 
     let duration_ms = match report.get("duration_ms") {

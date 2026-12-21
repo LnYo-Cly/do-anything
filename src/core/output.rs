@@ -927,6 +927,36 @@ fn json_list(report: &ListReport) -> Value {
 /// value that came from the environment cannot reach the terminal even when a
 /// step, an assertion or an error message carries it. A failure bundle applies
 /// the same redaction before it writes its files.
+/// Adds the run-level attestation fields to a rendered `--output json` run
+/// document.
+///
+/// The added fields are redacted together with the document: a digest is
+/// arbitrary hex, so it can contain a short secret or PII value by chance, and
+/// an attestation must never be the way such a value leaves the process. A
+/// document that is not a JSON object is returned unchanged.
+pub fn with_run_attestation(
+    rendered: &str,
+    allow_ai: bool,
+    cases_digest: &str,
+    secrets: &Secrets,
+) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(rendered) else {
+        return rendered.to_string();
+    };
+    let Some(object) = value.as_object_mut() else {
+        return rendered.to_string();
+    };
+    object.insert("allow_ai".to_string(), json!(allow_ai));
+    object.insert("cases_digest".to_string(), json!(cases_digest));
+    serde_json::to_string(&secrets.redact_json(&value)).unwrap_or_else(|_| rendered.to_string())
+}
+
+/// Renders an outcome in the requested format.
+///
+/// Every string that leaves the process goes through `secrets` here, so a
+/// value that came from the environment cannot reach the terminal even when a
+/// step, an assertion or an error message carries it. A failure bundle applies
+/// the same redaction before it writes its files.
 pub fn render(outcome: &RunOutcome, format: Format, secrets: &Secrets) -> Rendered {
     match format {
         Format::Json => Rendered {
@@ -1576,6 +1606,8 @@ pub enum CompareClassification {
     Added,
     /// Present in baseline and absent in candidate.
     Removed,
+    /// Present in baseline and not executed by the candidate (`--partial`).
+    NotRun,
 }
 
 impl CompareClassification {
@@ -1588,6 +1620,7 @@ impl CompareClassification {
             Self::StillPassing => "still_passing",
             Self::Added => "added",
             Self::Removed => "removed",
+            Self::NotRun => "not_run",
         }
     }
 
@@ -1600,6 +1633,7 @@ impl CompareClassification {
             Self::StillPassing => "STILL_PASSING",
             Self::Added => "ADDED",
             Self::Removed => "REMOVED",
+            Self::NotRun => "NOT_RUN",
         }
     }
 }
@@ -1717,6 +1751,9 @@ pub struct CompareSummary {
     pub added: usize,
     /// Cases classified as `removed`.
     pub removed: usize,
+    /// Baseline cases the candidate never executed, classified as `not_run`
+    /// under `--partial`.
+    pub not_run: usize,
     /// Paired cases whose `case_sha256` changed.
     pub case_changed: usize,
     /// Sum of baseline case durations (`ms`).
@@ -1734,6 +1771,10 @@ pub struct CompareReport {
     pub baseline_dir: PathBuf,
     /// Candidate record directory.
     pub candidate_dir: PathBuf,
+    /// Whether `--partial` classified baseline-only cases as `not_run`.
+    pub partial: bool,
+    /// `coverage_scope` attested by the candidate `manifest.json`, when present.
+    pub coverage_scope: Option<String>,
     /// Aggregate classification counts.
     pub summary: CompareSummary,
     /// Deterministic per-case comparisons.
@@ -1858,7 +1899,7 @@ fn text_compare(report: &CompareReport) -> String {
 
     let s = &report.summary;
     stdout.push_str(&format!(
-        "Summary: {} {} ({} regressed, {} fixed, {} still_failing, {} still_passing, {} added, {} removed, {} case_changed), {:+} ms\n",
+        "Summary: {} {} ({} regressed, {} fixed, {} still_failing, {} still_passing, {} added, {} removed, {} not_run, {} case_changed), {:+} ms\n",
         s.total,
         noun(s.total, "case", "cases"),
         s.regressed,
@@ -1867,8 +1908,21 @@ fn text_compare(report: &CompareReport) -> String {
         s.still_passing,
         s.added,
         s.removed,
+        s.not_run,
         s.case_changed,
         s.duration_delta_ms,
+    ));
+    let scope = report
+        .coverage_scope
+        .as_deref()
+        .unwrap_or(if report.partial { "partial" } else { "full" });
+    stdout.push_str(&format!(
+        "Coverage: {scope} ({})\n",
+        if report.partial {
+            "partial comparison"
+        } else {
+            "full comparison"
+        }
     ));
     stdout
 }
@@ -1879,6 +1933,8 @@ fn json_compare(report: &CompareReport) -> Value {
         "ok": report.is_ok(),
         "baseline_dir": paths::display(&report.baseline_dir),
         "candidate_dir": paths::display(&report.candidate_dir),
+        "partial": report.partial,
+        "coverage_scope": report.coverage_scope,
         "summary": {
             "total": s.total,
             "regressed": s.regressed,
@@ -1887,6 +1943,7 @@ fn json_compare(report: &CompareReport) -> Value {
             "still_passing": s.still_passing,
             "added": s.added,
             "removed": s.removed,
+            "not_run": s.not_run,
             "case_changed": s.case_changed,
             "baseline_duration_ms": s.baseline_duration_ms,
             "candidate_duration_ms": s.candidate_duration_ms,
