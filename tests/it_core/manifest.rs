@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use crate::support::TempDir;
+#[cfg(feature = "cli")]
 use serde_json::Value;
 
 fn da() -> &'static str {
@@ -24,6 +25,9 @@ fn path_str(path: &Path) -> &str {
     path.to_str().expect("test paths must be valid UTF-8")
 }
 
+/// Builds a case whose only step shells out to the `da` binary, so the tests
+/// below need the `cli` feature for `cli.run` to be a registered step.
+#[cfg(feature = "cli")]
 fn passing_case(da_escaped: &str, suite: &str, name: &str) -> String {
     format!(
         "name: {name}\nsuite: {suite}\nsteps:\n  - cli.run:\n      command: \"{da_escaped}\"\n      args: [\"--version\"]\n    expect:\n      - path: $.exit_code\n        equals: 0\n"
@@ -31,6 +35,7 @@ fn passing_case(da_escaped: &str, suite: &str, name: &str) -> String {
 }
 
 #[test]
+#[cfg(feature = "cli")]
 fn recorded_run_writes_a_redacted_run_level_manifest() {
     let dir = TempDir::new("manifest-run");
     let cases = dir.path().join("cases");
@@ -101,6 +106,7 @@ fn recorded_run_writes_a_redacted_run_level_manifest() {
 }
 
 #[test]
+#[cfg(feature = "cli")]
 fn manifest_marks_a_filtered_run_as_partial_coverage() {
     let dir = TempDir::new("manifest-partial");
     let cases = dir.path().join("cases");
@@ -148,6 +154,7 @@ fn manifest_marks_a_filtered_run_as_partial_coverage() {
 }
 
 #[test]
+#[cfg(feature = "cli")]
 fn run_json_output_exposes_allow_ai_and_cases_digest() {
     let dir = TempDir::new("manifest-json");
     let cases = dir.path().join("cases");
