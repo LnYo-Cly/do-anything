@@ -23,6 +23,8 @@ pub mod repair;
 pub mod report;
 pub mod run_ai;
 pub mod sdk;
+#[cfg(feature = "desktop")]
+pub mod sdk_desktop;
 pub mod session;
 #[cfg(feature = "live-preview")]
 pub mod studio;
