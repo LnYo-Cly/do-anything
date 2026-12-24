@@ -47,9 +47,8 @@ use super::shared::{
 };
 use super::{
     AttachArgs, ClickButton, DesktopLocator, DesktopModifier, DesktopPoint, DesktopRole,
-    DragButton, FocusWindowArgs, LaunchArgs, ListWindowsArgs, ResolvedDragEndpoint,
-    ResolvedDragPoint, WaitState, X11KeymapTable, drag_step_delay, interpolate_drag_points,
-    scroll_delta_to_notches,
+    FocusWindowArgs, LaunchArgs, ListWindowsArgs, ResolvedDragEndpoint, ResolvedDragPoint,
+    WaitState, X11KeymapTable, scroll_delta_to_notches,
 };
 
 const ATSPI_REGISTRY_DEST: &str = "org.a11y.atspi.Registry";
@@ -90,8 +89,8 @@ struct LiveNodeRef {
     child_index_in_parent: Option<i32>,
 }
 
-struct LiveLinuxTree {
-    data: SharedTreeData,
+pub(super) struct LiveLinuxTree {
+    pub(super) data: SharedTreeData,
     refs: Vec<LiveNodeRef>,
 }
 
@@ -124,15 +123,15 @@ struct X11Atoms {
     net_active_window: u32,
 }
 
-enum X11OpError {
+pub(super) enum X11OpError {
     Disconnected(String),
     Other(StepError),
 }
 
-struct X11State {
-    conn: RustConnection,
+pub(super) struct X11State {
+    pub(super) conn: RustConnection,
     screen_num: usize,
-    root: X11Window,
+    pub(super) root: X11Window,
     root_width: u16,
     root_height: u16,
     atoms: X11Atoms,
@@ -189,7 +188,7 @@ impl X11State {
     /// Resolves `keysym` via the cached keymap table, binding the scratch keycode
     /// only when the keysym is absent from the server's static mapping.
     /// Returns `(keycode, needs_shift, rebound_scratch)`.
-    fn resolve_keycode(&mut self, keysym: u32) -> Result<(u8, bool, bool), X11OpError> {
+    pub(super) fn resolve_keycode(&mut self, keysym: u32) -> Result<(u8, bool, bool), X11OpError> {
         if let Some((kc, shift)) = self.ensure_keymap()?.resolve(keysym) {
             return Ok((kc, shift, false));
         }
@@ -250,13 +249,13 @@ pub struct DesktopBackend {
     conn: Option<Connection>,
     x11: Option<X11State>,
     child: Option<Child>,
-    pid: u32,
-    hwnd: i64,
+    pub(super) pid: u32,
+    pub(super) hwnd: i64,
     win_bus: String,
     win_path: String,
     owned_launch: bool,
     owned_pid: Option<u32>,
-    screen_mode: bool,
+    pub(super) screen_mode: bool,
     mask_inputs: bool,
     process_start_token: Option<String>,
     local_only_reason: Option<String>,
@@ -638,7 +637,7 @@ impl DesktopBackend {
 
     /// Executes an X11 operation using the cached persistent `RustConnection`,
     /// reconnecting transparently once if the X11 socket dropped.
-    fn with_x11<T, F>(&mut self, mut op: F) -> Result<T, StepError>
+    pub(super) fn with_x11<T, F>(&mut self, mut op: F) -> Result<T, StepError>
     where
         F: FnMut(&mut X11State) -> Result<T, X11OpError>,
     {
@@ -1032,54 +1031,7 @@ impl DesktopBackend {
 
     // Matches the cross-platform DesktopBackend::drag signature shared by all backends.
     #[allow(clippy::too_many_arguments)]
-    pub fn drag(
-        &mut self,
-        from: &ResolvedDragEndpoint,
-        to: &ResolvedDragEndpoint,
-        button: DragButton,
-        steps: u32,
-        duration_ms: u64,
-        timeout_ms: u64,
-        _interactive: bool,
-    ) -> Result<Value, StepError> {
-        self.last_step_meta = None;
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        let from_pt = self.resolve_drag_point(from, deadline, timeout_ms)?;
-        let to_pt = self.resolve_drag_point(to, deadline, timeout_ms)?;
-
-        let _lock = acquire_desktop_input_lock(timeout_ms)?;
-        let focus_target = (!self.screen_mode).then_some((self.pid, self.hwnd));
-        self.with_x11(|x11| {
-            x11_drag_on_state(
-                x11,
-                focus_target,
-                from_pt.screen,
-                to_pt.screen,
-                button,
-                steps,
-                duration_ms,
-            )
-        })?;
-
-        self.last_target_bounds = Some(super::desktop_point_target_bounds(
-            to_pt.rel.0,
-            to_pt.rel.1,
-            from_pt.win_width,
-            from_pt.win_height,
-        ));
-        Ok(json!({
-            "dragged": true,
-            "button": button.as_str(),
-            "steps": steps,
-            "duration_ms": duration_ms,
-            "from": { "x": from_pt.rel.0, "y": from_pt.rel.1 },
-            "to": { "x": to_pt.rel.0, "y": to_pt.rel.1 },
-            "window": { "width": from_pt.win_width, "height": from_pt.win_height },
-            "viewport": { "width": from_pt.win_width, "height": from_pt.win_height },
-        }))
-    }
-
-    fn resolve_drag_point(
+    pub(super) fn resolve_drag_point(
         &mut self,
         ep: &ResolvedDragEndpoint,
         deadline: Instant,
@@ -1762,7 +1714,7 @@ impl DesktopBackend {
         )))
     }
 
-    fn ensure_and_collect_tree(&mut self) -> Result<LiveLinuxTree, StepError> {
+    pub(super) fn ensure_and_collect_tree(&mut self) -> Result<LiveLinuxTree, StepError> {
         if self.screen_mode {
             return self.collect_screen_tree();
         }
@@ -1961,11 +1913,11 @@ fn has_non_empty_env(name: &str) -> bool {
     std::env::var(name).is_ok_and(|val| !val.trim().is_empty())
 }
 
-fn map_conn_err(ctx: &str, err: ConnectionError) -> X11OpError {
+pub(super) fn map_conn_err(ctx: &str, err: ConnectionError) -> X11OpError {
     X11OpError::Disconnected(format!("{ctx}: {err}"))
 }
 
-fn map_reply_err(ctx: &str, err: ReplyError) -> X11OpError {
+pub(super) fn map_reply_err(ctx: &str, err: ReplyError) -> X11OpError {
     match err {
         ReplyError::ConnectionError(c) => X11OpError::Disconnected(format!("{ctx}: {c}")),
         other => X11OpError::Other(StepError::Execution(format!("{ctx}: {other}"))),
@@ -3430,7 +3382,11 @@ fn x11_activate_window(state: &X11State, win: X11Window) -> Result<(), X11OpErro
         .map_err(|e| map_reply_err("X11 sync after window focus failed", e))
 }
 
-fn raise_and_focus_x11_state(state: &X11State, pid: u32, hwnd: i64) -> Result<(), X11OpError> {
+pub(super) fn raise_and_focus_x11_state(
+    state: &X11State,
+    pid: u32,
+    hwnd: i64,
+) -> Result<(), X11OpError> {
     let target = if hwnd > 0 {
         u32::try_from(hwnd).ok()
     } else {
@@ -3560,7 +3516,7 @@ fn capture_x11_window_png(
     Ok((png_bytes, width, height, masked_count))
 }
 
-fn x11_coord_i16(axis: &str, value: i32) -> Result<i16, X11OpError> {
+pub(super) fn x11_coord_i16(axis: &str, value: i32) -> Result<i16, X11OpError> {
     i16::try_from(value).map_err(|_| {
         X11OpError::Other(StepError::Execution(format!(
             "X11 {axis} coordinate `{value}` overflows i16"
@@ -3823,118 +3779,6 @@ fn x11_scroll_on_state(
         .map_err(|err| map_reply_err("X11 sync after scroll failed", err))
 }
 
-fn x11_drag_on_state(
-    state: &mut X11State,
-    focus_target: Option<(u32, i64)>,
-    from: (i32, i32),
-    to: (i32, i32),
-    button: DragButton,
-    steps: u32,
-    duration_ms: u64,
-) -> Result<(), X11OpError> {
-    if let Some((pid, hwnd)) = focus_target {
-        raise_and_focus_x11_state(state, pid, hwnd)?;
-    }
-    let btn_detail = match button {
-        DragButton::Left => 1u8,
-        DragButton::Middle => 2u8,
-        DragButton::Right => 3u8,
-    };
-    let fx = x11_coord_i16("X", from.0)?;
-    let fy = x11_coord_i16("Y", from.1)?;
-    let _ = state
-        .conn
-        .xtest_fake_input(
-            xproto::MOTION_NOTIFY_EVENT,
-            0,
-            x11rb::CURRENT_TIME,
-            state.root,
-            fx,
-            fy,
-            0,
-        )
-        .map_err(|err| map_conn_err("XTEST drag start move failed", err))?;
-    let _ = state
-        .conn
-        .xtest_fake_input(
-            xproto::BUTTON_PRESS_EVENT,
-            btn_detail,
-            x11rb::CURRENT_TIME,
-            state.root,
-            0,
-            0,
-            0,
-        )
-        .map_err(|err| map_conn_err("XTEST drag button press failed", err))?;
-    state
-        .conn
-        .sync()
-        .map_err(|err| map_reply_err("X11 sync after drag press failed", err))?;
-
-    let delay = drag_step_delay(duration_ms, steps);
-    let mut motion_err: Option<X11OpError> = None;
-    for (x, y) in interpolate_drag_points(from, to, steps) {
-        if !delay.is_zero() {
-            thread::sleep(delay);
-        }
-        let (rx, ry) = match (x11_coord_i16("X", x), x11_coord_i16("Y", y)) {
-            (Ok(rx), Ok(ry)) => (rx, ry),
-            (Err(err), _) | (_, Err(err)) => {
-                motion_err = Some(err);
-                break;
-            }
-        };
-        if let Err(err) = state
-            .conn
-            .xtest_fake_input(
-                xproto::MOTION_NOTIFY_EVENT,
-                0,
-                x11rb::CURRENT_TIME,
-                state.root,
-                rx,
-                ry,
-                0,
-            )
-            .map_err(|err| map_conn_err("XTEST drag motion failed", err))
-        {
-            motion_err = Some(err);
-            break;
-        }
-        if let Err(err) = state
-            .conn
-            .flush()
-            .map_err(|err| map_conn_err("X11 flush during drag failed", err))
-        {
-            motion_err = Some(err);
-            break;
-        }
-    }
-
-    let release_res = state
-        .conn
-        .xtest_fake_input(
-            xproto::BUTTON_RELEASE_EVENT,
-            btn_detail,
-            x11rb::CURRENT_TIME,
-            state.root,
-            0,
-            0,
-            0,
-        )
-        .map_err(|err| map_conn_err("XTEST drag button release failed", err))
-        .and_then(|_| {
-            state
-                .conn
-                .sync()
-                .map_err(|err| map_reply_err("X11 sync after drag release failed", err))
-        });
-
-    if let Some(err) = motion_err {
-        return Err(err);
-    }
-    release_res
-}
-
 fn desktop_modifier_keysym(modifier: DesktopModifier) -> u32 {
     match modifier {
         DesktopModifier::Ctrl => 0xffe3,
@@ -3982,7 +3826,7 @@ fn main_key_keysym(key: &MainKey) -> u32 {
     }
 }
 
-fn char_to_x11_keysym(ch: char) -> u32 {
+pub(super) fn char_to_x11_keysym(ch: char) -> u32 {
     match ch {
         '\n' | '\r' => 0xff0d,
         '\t' => 0xff09,
