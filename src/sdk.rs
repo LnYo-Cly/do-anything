@@ -1,21 +1,9 @@
 //! Embedded Rust fluent SDK over `do-anything`'s engine and interactive session runtime.
 //!
-//! This module gives Rust developers and `cargo test` suites a concise,
-//! strongly-typed entry point over [`Registry`], [`runner`], [`crate::report`],
-//! and [`crate::session::handle`] without spawning the `da` binary or adding
-//! extra crates.
-//!
-//! Two execution styles share the same registry, drivers, secret redaction,
-//! and assertion matchers:
-//!
-//! - **Deterministic cases and suites** via [`Da`], [`CaseBuilder`],
-//!   [`StepBuilder`], and [`RetryBuilder`] (plus typed builders such as
-//!   `HttpStep`, `DbQueryStep`, `RedisStep`, `CliStep`, `ProcStartStep`, and
-//!   `BrowserOpenStep` when their Cargo features are enabled).
-//! - **Stateful interactive and hybrid sessions** via [`Da::session`] and
-//!   [`LiveSession`], supporting step-by-step execution, YAML skeleton replay
-//!   with optional bounded local AI heal, exploration export to deterministic
-//!   YAML, and RAII cleanup on drop.
+//! Exposes three styles over the same registry, drivers, secret redaction, and matchers:
+//! - Deterministic cases via [`Da`], [`CaseBuilder`], [`StepBuilder`], and [`RetryBuilder`].
+//! - Persistent interactive sessions via [`Da::session`] and [`LiveSession`].
+//! - In-memory lock-free desktop control via [`DirectDesktop`] (`--features desktop`).
 //!
 //! # Example
 //!
@@ -62,9 +50,14 @@
 //! # Ok::<(), do_anything::sdk::SdkError>(())
 //! ```
 
+#[cfg(feature = "desktop")]
+pub use crate::sdk_desktop::DirectDesktop;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
-use std::path::{Path, PathBuf};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
 
 use serde_json::{Map, Value, json};
 use serde_saphyr::Location;
