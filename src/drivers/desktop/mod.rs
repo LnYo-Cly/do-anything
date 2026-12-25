@@ -5,6 +5,7 @@
 //! (`#[cfg(target_os = "macos")]`) behind a single platform-neutral step
 //! schema, locator contract, and input-masked screenshot pipeline.
 
+pub mod capture;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -20,6 +21,10 @@ mod unsupported;
 mod windows;
 #[cfg(windows)]
 mod windows_realtime;
+
+pub use capture::{
+    CaptureFormat, CapturedFrame, DirtyRegion, FrameBuffer, FrameDiff, FrameDiffOptions,
+};
 
 use crate::drivers::vision::{self, ocr};
 pub use crate::drivers::vision::{
@@ -2711,26 +2716,7 @@ fn load_template_image(path: &Path) -> Result<vision::RgbaImage, StepError> {
 
 fn capture_live_rgba(session: &mut DesktopSession) -> Result<vision::RgbaImage, StepError> {
     let mask_inputs = session.mask_inputs;
-    let cap = session
-        .active_mut()?
-        .viewport_capture(mask_inputs)
-        .map_err(|msg| {
-            if msg.contains("unsupported") || msg.contains("no active desktop") {
-                StepError::Environment(msg)
-            } else {
-                StepError::Execution(msg)
-            }
-        })?
-        .ok_or_else(|| {
-            StepError::Environment(
-                "desktop backend returned no window capture for visual locator".to_string(),
-            )
-        })?;
-    vision::decode_png(&cap.png).map_err(|err| {
-        StepError::Execution(format!(
-            "failed to decode captured desktop window PNG: {err}"
-        ))
-    })
+    capture::capture_session_rgba(session, mask_inputs)
 }
 
 fn visual_click_point(
