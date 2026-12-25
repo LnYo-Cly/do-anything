@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use x11rb::connection::Connection as X11Connection;
 use x11rb::protocol::xproto;
 use x11rb::protocol::xtest::ConnectionExt as XtestExt;
+use x11rb::wrapper::ConnectionExt as _;
 
 use crate::core::registry::StepError;
 use crate::core::runner::CancelToken;

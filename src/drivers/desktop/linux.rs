@@ -261,8 +261,8 @@ pub struct DesktopBackend {
     local_only_reason: Option<String>,
     title: String,
     refs: BTreeMap<String, StoredRef>,
-    last_step_meta: Option<Value>,
-    last_target_bounds: Option<Value>,
+    pub(super) last_step_meta: Option<Value>,
+    pub(super) last_target_bounds: Option<Value>,
 }
 
 impl DesktopBackend {
