@@ -51,7 +51,10 @@
 //! ```
 
 #[cfg(feature = "desktop")]
-pub use crate::sdk_desktop::DirectDesktop;
+pub use crate::sdk_desktop::{
+    CaptureFormat, CapturedFrame, DesktopPoint, DirectDesktop, DirtyRegion, DragButton,
+    FrameBuffer, FrameDiff, FrameDiffOptions,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::{
