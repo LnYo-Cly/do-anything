@@ -7,7 +7,7 @@ use std::fs;
 #[cfg(feature = "http")]
 use std::io::{Read, Write};
 #[cfg(feature = "http")]
-use std::net::TcpListener;
+use std::net::{Shutdown, TcpListener};
 use std::path::Path;
 use std::process::{Command, Output};
 #[cfg(feature = "http")]
@@ -160,6 +160,7 @@ fn retries_recover_transient_http_failure_and_mark_case_flaky() {
         while !server_stop.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
                     let mut buf = [0u8; 1024];
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                     let _ = stream.read(&mut buf);
@@ -170,6 +171,8 @@ fn retries_recover_transient_http_failure_and_mark_case_flaky() {
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"attempt\":2}"
                     };
                     let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(Shutdown::Write);
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(5));
@@ -234,12 +237,15 @@ fn retries_exhausted_leaves_failure_bundle_and_reports_attempts() {
         while !server_stop.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
                     let mut buf = [0u8; 1024];
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                     let _ = stream.read(&mut buf);
                     server_hits.fetch_add(1, Ordering::SeqCst);
                     let response = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail";
                     let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(Shutdown::Write);
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(5));
