@@ -7,12 +7,19 @@
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod linux_realtime;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macos_realtime;
+mod realtime_input;
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod unsupported;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+mod windows_realtime;
 
 use crate::drivers::vision::{self, ocr};
 pub use crate::drivers::vision::{
@@ -1069,6 +1076,7 @@ pub struct DesktopSession {
     backend: Option<backend::DesktopBackend>,
     override_target_bounds: Option<Value>,
     mask_inputs: bool,
+    cancel: Option<crate::core::runner::CancelToken>,
 }
 
 impl DesktopSession {
@@ -1077,6 +1085,7 @@ impl DesktopSession {
             backend: None,
             override_target_bounds: None,
             mask_inputs: true,
+            cancel: None,
         }
     }
 
@@ -1086,6 +1095,7 @@ impl DesktopSession {
             backend: Some(inner),
             override_target_bounds: None,
             mask_inputs,
+            cancel: None,
         }
     }
 
@@ -1461,6 +1471,7 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
     registry.register_session_validator("desktop.wait", validate_wait_session)?;
     registry.register_session_validator("desktop.read", validate_read_session)?;
     registry.register_arg_redactor("desktop.set_clipboard", redact_set_clipboard_args)?;
+    realtime_input::register_steps(registry)?;
 
     Ok(())
 }
@@ -2365,37 +2376,8 @@ pub(super) fn scroll_delta_to_notches(delta: f64) -> i32 {
     sign * notches
 }
 
-/// Interpolates `steps` intermediate points from `from` to `to`, ending exactly at `to`.
-#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
-pub(super) fn interpolate_drag_points(
-    from: (i32, i32),
-    to: (i32, i32),
-    steps: u32,
-) -> Vec<(i32, i32)> {
-    let count = steps.max(1);
-    let mut out = Vec::with_capacity(count as usize);
-    for idx in 1..=count {
-        if idx == count {
-            out.push(to);
-        } else {
-            let t = f64::from(idx) / f64::from(count);
-            let x = (f64::from(from.0) + f64::from(to.0 - from.0) * t).round() as i32;
-            let y = (f64::from(from.1) + f64::from(to.1 - from.1) * t).round() as i32;
-            out.push((x, y));
-        }
-    }
-    out
-}
-
-/// Computes per-step sleep interval for a drag gesture across `steps` segments.
-#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
-pub(super) fn drag_step_delay(duration_ms: u64, steps: u32) -> Duration {
-    if duration_ms == 0 {
-        return Duration::ZERO;
-    }
-    let count = u64::from(steps.max(1));
-    Duration::from_micros(duration_ms.saturating_mul(1_000) / count)
-}
+#[cfg(test)]
+use realtime_input::{drag_step_delay, interpolate_drag_points};
 
 /// Pure cached X11 keyboard mapping lookup table built once from `GetKeyboardMapping`.
 #[cfg(any(target_os = "linux", test))]
@@ -3433,14 +3415,15 @@ fn run_drag(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
     let deadline = Instant::now() + Duration::from_millis(parsed.timeout_ms);
     let from = resolve_drag_endpoint_arg("from", &parsed.from, session, &base, deadline)?;
     let to = resolve_drag_endpoint_arg("to", &parsed.to, session, &base, deadline)?;
-    session.active_mut()?.drag(
+    let cancel = session.cancel.clone();
+    session.active_mut()?.drag_cancellable(
         &from,
         &to,
         parsed.button,
         parsed.steps,
         parsed.duration_ms,
         remaining_timeout_ms(deadline),
-        interactive,
+        cancel.as_ref(),
     )
 }
 
@@ -3703,7 +3686,11 @@ fn run_wait(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
                         parsed.timeout_ms, res.best_score
                     )));
                 }
-                thread::sleep(VISUAL_POLL_INTERVAL);
+                realtime_input::sleep_cancellable(
+                    VISUAL_POLL_INTERVAL,
+                    session.cancel.as_ref(),
+                    "desktop.wait",
+                )?;
             }
         }
         let (matched, all, win_w, win_h) =
@@ -3749,7 +3736,11 @@ fn run_wait(args: &Value, sessions: &mut Sessions) -> Result<Value, StepError> {
                         parsed.timeout_ms, doc.engine
                     )));
                 }
-                thread::sleep(VISUAL_POLL_INTERVAL);
+                realtime_input::sleep_cancellable(
+                    VISUAL_POLL_INTERVAL,
+                    session.cancel.as_ref(),
+                    "desktop.wait",
+                )?;
             }
         }
         let (matched, all, engine, win_w, win_h) =

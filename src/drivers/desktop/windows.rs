@@ -44,7 +44,7 @@ use crate::core::session::{Evidence, MaskedViewportCapture, SynthesizedTarget};
 
 use super::{
     AttachArgs, ClickButton, DesktopLocator, DesktopModifier, DesktopPoint, DesktopRole,
-    DragButton, FocusWindowArgs, LaunchArgs, ListWindowsArgs, LocatorFilter, ResolvedDragEndpoint,
+    FocusWindowArgs, LaunchArgs, ListWindowsArgs, LocatorFilter, ResolvedDragEndpoint,
     ResolvedDragPoint, WaitState,
 };
 
@@ -142,11 +142,11 @@ pub(super) fn maybe_run_internal_uia_invoke() -> Option<u8> {
 
 type WorkerJob = Box<dyn FnOnce(&WorkerCtx) + Send>;
 
-struct WorkerCtx {
-    automation: UIAutomation,
+pub(super) struct WorkerCtx {
+    pub(super) automation: UIAutomation,
 }
 
-struct MtaWorker {
+pub(super) struct MtaWorker {
     tx: Option<mpsc::SyncSender<WorkerJob>>,
     join: Option<JoinHandle<()>>,
     /// Set when a COM call exceeded its deadline or triggered a modal dialog
@@ -224,7 +224,7 @@ impl MtaWorker {
         Ok(res_rx)
     }
 
-    fn exec<R, F>(&self, f: F) -> Result<R, StepError>
+    pub(super) fn exec<R, F>(&self, f: F) -> Result<R, StepError>
     where
         R: Send + 'static,
         F: FnOnce(&WorkerCtx) -> R + Send + 'static,
@@ -258,12 +258,12 @@ impl Drop for MtaWorker {
     }
 }
 
-struct DesktopInputGuard {
+pub(super) struct DesktopInputGuard {
     _thread_guard: MutexGuard<'static, ()>,
     _file_guard: File,
 }
 
-fn acquire_desktop_input_lock(timeout_ms: u64) -> Result<DesktopInputGuard, StepError> {
+pub(super) fn acquire_desktop_input_lock(timeout_ms: u64) -> Result<DesktopInputGuard, StepError> {
     let thread_guard = DESKTOP_INPUT_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -373,30 +373,30 @@ struct BoundsRect {
 }
 
 #[derive(Debug, Clone)]
-struct TreeData {
-    win_left: i32,
-    win_top: i32,
-    win_width: u32,
-    win_height: u32,
+pub(super) struct TreeData {
+    pub(super) win_left: i32,
+    pub(super) win_top: i32,
+    pub(super) win_width: u32,
+    pub(super) win_height: u32,
     title: String,
     nodes: Vec<NodeData>,
     truncated: bool,
 }
 
-struct LiveTree {
-    data: TreeData,
+pub(super) struct LiveTree {
+    pub(super) data: TreeData,
     elements: Vec<UIElement>,
 }
 
 /// Native Windows UI Automation backend managing one target desktop window or full screen.
 pub struct DesktopBackend {
-    worker: MtaWorker,
+    pub(super) worker: MtaWorker,
     child: Option<Child>,
-    pid: u32,
-    hwnd: isize,
+    pub(super) pid: u32,
+    pub(super) hwnd: isize,
     owned_launch: bool,
     owned_pid: Option<u32>,
-    screen_mode: bool,
+    pub(super) screen_mode: bool,
     mask_inputs: bool,
     process_start_filetime: Option<i64>,
     close_window_only: bool,
@@ -404,8 +404,8 @@ pub struct DesktopBackend {
     local_only_reason: Option<String>,
     title: String,
     refs: BTreeMap<String, StoredRef>,
-    last_step_meta: Option<Value>,
-    last_target_bounds: Option<Value>,
+    pub(super) last_step_meta: Option<Value>,
+    pub(super) last_target_bounds: Option<Value>,
 }
 
 impl DesktopBackend {
@@ -1557,64 +1557,7 @@ impl DesktopBackend {
     }
 
     // Matches the cross-platform DesktopBackend::drag signature shared by all backends.
-    #[allow(clippy::too_many_arguments)]
-    pub fn drag(
-        &mut self,
-        from: &ResolvedDragEndpoint,
-        to: &ResolvedDragEndpoint,
-        button: DragButton,
-        steps: u32,
-        duration_ms: u64,
-        timeout_ms: u64,
-        _interactive: bool,
-    ) -> Result<Value, StepError> {
-        self.last_step_meta = None;
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        let from_pt = self.resolve_drag_point(from, deadline)?;
-        let to_pt = self.resolve_drag_point(to, deadline)?;
-
-        let hwnd = self.hwnd;
-        let pid = self.pid;
-        let screen_mode = self.screen_mode;
-        let exit_status = self.try_child_status();
-        let _lock = acquire_desktop_input_lock(timeout_ms)?;
-        self.worker.exec(move |ctx| {
-            if !screen_mode {
-                let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
-                focus_window(&win_el)
-                    .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
-            }
-            send_mouse_drag(
-                Point::new(from_pt.screen.0, from_pt.screen.1),
-                Point::new(to_pt.screen.0, to_pt.screen.1),
-                button,
-                steps,
-                duration_ms,
-            )
-            .map_err(|msg| {
-                StepError::Execution(format_desktop_input_error("desktop mouse drag", &msg))
-            })
-        })??;
-
-        self.last_target_bounds = Some(super::desktop_point_target_bounds(
-            to_pt.rel.0,
-            to_pt.rel.1,
-            from_pt.win_width,
-            from_pt.win_height,
-        ));
-        Ok(json!({
-            "dragged": true,
-            "button": button.as_str(),
-            "steps": steps,
-            "duration_ms": duration_ms,
-            "from": { "x": from_pt.rel.0, "y": from_pt.rel.1 },
-            "to": { "x": to_pt.rel.0, "y": to_pt.rel.1 },
-            "window": { "width": from_pt.win_width, "height": from_pt.win_height },
-            "viewport": { "width": from_pt.win_width, "height": from_pt.win_height },
-        }))
-    }
-
-    fn resolve_drag_point(
+    pub(super) fn resolve_drag_point(
         &mut self,
         ep: &ResolvedDragEndpoint,
         deadline: Instant,
@@ -2592,7 +2535,7 @@ impl DesktopBackend {
         }
     }
 
-    fn try_child_status(&mut self) -> Option<String> {
+    pub(super) fn try_child_status(&mut self) -> Option<String> {
         self.child
             .as_mut()
             .and_then(|c| c.try_wait().ok().flatten())
@@ -3093,7 +3036,7 @@ fn virtual_screen_bounds() -> (i32, i32, u32, u32) {
     (0, 0, pw, ph)
 }
 
-fn collect_active_tree(
+pub(super) fn collect_active_tree(
     automation: &UIAutomation,
     screen_mode: bool,
     hwnd: isize,
@@ -3249,7 +3192,7 @@ fn collect_screen_tree(
     })
 }
 
-fn ensure_window_alive(
+pub(super) fn ensure_window_alive(
     automation: &UIAutomation,
     hwnd: isize,
     pid: u32,
@@ -3276,7 +3219,7 @@ fn ensure_window_alive(
     }
 }
 
-fn classify_uia_error(
+pub(super) fn classify_uia_error(
     automation: &UIAutomation,
     hwnd: isize,
     pid: u32,
@@ -3938,7 +3881,10 @@ fn reverse_lookup_in_tree_rect(tree: &TreeData, sx: i32, sy: i32) -> Option<(Val
     None
 }
 
-fn check_window_point_bounds(tree: &TreeData, point: &DesktopPoint) -> Result<(), StepError> {
+pub(super) fn check_window_point_bounds(
+    tree: &TreeData,
+    point: &DesktopPoint,
+) -> Result<(), StepError> {
     if let Some(expected) = point.window
         && (expected.width != tree.win_width || expected.height != tree.win_height)
     {
@@ -4003,7 +3949,7 @@ fn try_pattern_click(el: &UIElement, role: DesktopRole) -> Result<bool, uiautoma
     Ok(false)
 }
 
-fn focus_window(win_el: &UIElement) -> Result<(), uiautomation::Error> {
+pub(super) fn focus_window(win_el: &UIElement) -> Result<(), uiautomation::Error> {
     if let Ok(wp) = win_el.get_pattern::<UIWindowPattern>()
         && wp.get_window_visual_state().ok() == Some(WindowVisualState::Minimized)
     {
@@ -4027,7 +3973,7 @@ fn map_windows_modifier_vk(modifier: DesktopModifier) -> co::VK {
     }
 }
 
-fn send_winsafe_inputs(inputs: &[HwKbMouse]) -> Result<(), String> {
+pub(super) fn send_winsafe_inputs(inputs: &[HwKbMouse]) -> Result<(), String> {
     if inputs.is_empty() {
         return Ok(());
     }
@@ -4098,12 +4044,15 @@ impl Drop for ModifierHoldGuard {
     }
 }
 
-struct MouseButtonHoldGuard {
+pub(super) struct MouseButtonHoldGuard {
     up_flag: Option<co::MOUSEEVENTF>,
 }
 
 impl MouseButtonHoldGuard {
-    fn press(down_flag: co::MOUSEEVENTF, up_flag: co::MOUSEEVENTF) -> Result<Self, String> {
+    pub(super) fn press(
+        down_flag: co::MOUSEEVENTF,
+        up_flag: co::MOUSEEVENTF,
+    ) -> Result<Self, String> {
         send_winsafe_inputs(&[HwKbMouse::Mouse(MOUSEINPUT {
             dx: 0,
             dy: 0,
@@ -4117,7 +4066,7 @@ impl MouseButtonHoldGuard {
         })
     }
 
-    fn release(mut self) -> Result<(), String> {
+    pub(super) fn release(mut self) -> Result<(), String> {
         if let Some(flag) = self.up_flag.take() {
             send_winsafe_inputs(&[HwKbMouse::Mouse(MOUSEINPUT {
                 dx: 0,
@@ -4171,7 +4120,7 @@ fn normalized_virtual_desktop_coords(pt: Point) -> (i32, i32) {
     normalize_virtual_coord_in_bounds(pt.get_x(), pt.get_y(), vx, vy, vw, vh)
 }
 
-fn send_mouse_move(pt: Point) -> Result<(), String> {
+pub(super) fn send_mouse_move(pt: Point) -> Result<(), String> {
     let (dx, dy) = normalized_virtual_desktop_coords(pt);
     send_winsafe_inputs(&[HwKbMouse::Mouse(MOUSEINPUT {
         dx,
@@ -4268,34 +4217,6 @@ fn send_mouse_scroll(pt: Point, delta_x: f64, delta_y: f64) -> Result<(), String
     Ok(())
 }
 
-fn send_mouse_drag(
-    from: Point,
-    to: Point,
-    button: DragButton,
-    steps: u32,
-    duration_ms: u64,
-) -> Result<(), String> {
-    let (down, up) = match button {
-        DragButton::Left => (co::MOUSEEVENTF::LEFTDOWN, co::MOUSEEVENTF::LEFTUP),
-        DragButton::Right => (co::MOUSEEVENTF::RIGHTDOWN, co::MOUSEEVENTF::RIGHTUP),
-        DragButton::Middle => (co::MOUSEEVENTF::MIDDLEDOWN, co::MOUSEEVENTF::MIDDLEUP),
-    };
-    send_mouse_move(from)?;
-    let btn_guard = MouseButtonHoldGuard::press(down, up)?;
-    let delay = super::drag_step_delay(duration_ms, steps);
-    for (x, y) in super::interpolate_drag_points(
-        (from.get_x(), from.get_y()),
-        (to.get_x(), to.get_y()),
-        steps,
-    ) {
-        if !delay.is_zero() {
-            thread::sleep(delay);
-        }
-        send_mouse_move(Point::new(x, y))?;
-    }
-    btn_guard.release()
-}
-
 fn open_windows_clipboard(
     deadline: Instant,
 ) -> Result<winsafe::guard::CloseClipboardGuard, StepError> {
@@ -4377,7 +4298,7 @@ fn capture_display_png(
     Ok((png_bytes, width, height, masked_count))
 }
 
-fn format_desktop_input_error(action: &str, raw_err: &str) -> String {
+pub(super) fn format_desktop_input_error(action: &str, raw_err: &str) -> String {
     let lower = raw_err.to_ascii_lowercase();
     let is_access_denied = lower.contains("access is denied")
         || lower.contains("access denied")

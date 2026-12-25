@@ -267,4 +267,78 @@ impl DesktopBackend {
     pub fn close(&mut self) -> Result<(), String> {
         Ok(())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn drag_cancellable(
+        &mut self,
+        _from: &ResolvedDragEndpoint,
+        _to: &ResolvedDragEndpoint,
+        _button: DragButton,
+        _steps: u32,
+        _duration_ms: u64,
+        _timeout_ms: u64,
+        _cancel: Option<&crate::core::runner::CancelToken>,
+    ) -> Result<Value, StepError> {
+        Err(StepError::Environment(
+            UNSUPPORTED_PLATFORM_ERROR.to_string(),
+        ))
+    }
+
+    pub(super) fn mouse_down(
+        &mut self,
+        _at: Option<&DesktopPoint>,
+        _button: DragButton,
+        _timeout_ms: u64,
+    ) -> Result<Value, StepError> {
+        Err(StepError::Environment(
+            UNSUPPORTED_PLATFORM_ERROR.to_string(),
+        ))
+    }
+
+    pub(super) fn mouse_up(
+        &mut self,
+        _at: Option<&DesktopPoint>,
+        _button: DragButton,
+        _timeout_ms: u64,
+    ) -> Result<Value, StepError> {
+        Err(StepError::Environment(
+            UNSUPPORTED_PLATFORM_ERROR.to_string(),
+        ))
+    }
+
+    pub(super) fn key_down(
+        &mut self,
+        _key: &super::realtime_input::SingleKey,
+        _raw_key: &str,
+        _timeout_ms: u64,
+    ) -> Result<Value, StepError> {
+        Err(StepError::Environment(
+            UNSUPPORTED_PLATFORM_ERROR.to_string(),
+        ))
+    }
+
+    pub(super) fn key_up(
+        &mut self,
+        _key: &super::realtime_input::SingleKey,
+        _raw_key: &str,
+        _timeout_ms: u64,
+    ) -> Result<Value, StepError> {
+        Err(StepError::Environment(
+            UNSUPPORTED_PLATFORM_ERROR.to_string(),
+        ))
+    }
+
+    pub(super) fn move_path(
+        &mut self,
+        _points: &[DesktopPoint],
+        _steps_per_segment: u32,
+        _duration_ms: u64,
+        _smooth: bool,
+        _timeout_ms: u64,
+        _cancel: Option<&crate::core::runner::CancelToken>,
+    ) -> Result<Value, StepError> {
+        Err(StepError::Environment(
+            UNSUPPORTED_PLATFORM_ERROR.to_string(),
+        ))
+    }
 }

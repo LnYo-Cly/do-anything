@@ -41,9 +41,8 @@ use super::shared::{
 };
 use super::{
     AttachArgs, ClickButton, DesktopLocator, DesktopModifier, DesktopPoint, DesktopRole,
-    DragButton, FocusWindowArgs, LaunchArgs, ListWindowsArgs, ResolvedDragEndpoint,
-    ResolvedDragPoint, WaitState, drag_step_delay, interpolate_drag_points,
-    scroll_delta_to_notches,
+    FocusWindowArgs, LaunchArgs, ListWindowsArgs, ResolvedDragEndpoint, ResolvedDragPoint,
+    WaitState, scroll_delta_to_notches,
 };
 
 const MAX_AX_WALK_DEPTH: usize = 32;
@@ -52,8 +51,8 @@ const TCC_SCREEN_RECORDING_HINT: &str = "grant Screen Recording access to your t
 
 static TEMP_CAPTURE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-struct LiveMacTree {
-    data: SharedTreeData,
+pub(super) struct LiveMacTree {
+    pub(super) data: SharedTreeData,
     app_el: Option<AXUIElement>,
     win_el: Option<AXUIElement>,
     elements: Vec<Option<AXUIElement>>,
@@ -93,14 +92,14 @@ pub struct DesktopBackend {
     hwnd: i64,
     owned_launch: bool,
     owned_pid: Option<u32>,
-    screen_mode: bool,
+    pub(super) screen_mode: bool,
     mask_inputs: bool,
     process_start_token: Option<String>,
     local_only_reason: Option<String>,
     title: String,
     refs: BTreeMap<String, StoredRef>,
-    last_step_meta: Option<Value>,
-    last_target_bounds: Option<Value>,
+    pub(super) last_step_meta: Option<Value>,
+    pub(super) last_target_bounds: Option<Value>,
 }
 
 impl DesktopBackend {
@@ -773,49 +772,7 @@ impl DesktopBackend {
         }))
     }
 
-    // Matches the cross-platform DesktopBackend::drag signature shared by all backends.
-    #[allow(clippy::too_many_arguments)]
-    pub fn drag(
-        &mut self,
-        from: &ResolvedDragEndpoint,
-        to: &ResolvedDragEndpoint,
-        button: DragButton,
-        steps: u32,
-        duration_ms: u64,
-        timeout_ms: u64,
-        _interactive: bool,
-    ) -> Result<Value, StepError> {
-        self.last_step_meta = None;
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        let from_pt = self.resolve_drag_point(from, deadline, timeout_ms)?;
-        let to_pt = self.resolve_drag_point(to, deadline, timeout_ms)?;
-
-        let _lock = acquire_desktop_input_lock(timeout_ms)?;
-        if !self.screen_mode {
-            let live = self.ensure_and_collect_tree()?;
-            focus_live_window(&live);
-        }
-        enigo_mouse_drag(from_pt.screen, to_pt.screen, button, steps, duration_ms)?;
-
-        self.last_target_bounds = Some(super::desktop_point_target_bounds(
-            to_pt.rel.0,
-            to_pt.rel.1,
-            from_pt.win_width,
-            from_pt.win_height,
-        ));
-        Ok(json!({
-            "dragged": true,
-            "button": button.as_str(),
-            "steps": steps,
-            "duration_ms": duration_ms,
-            "from": { "x": from_pt.rel.0, "y": from_pt.rel.1 },
-            "to": { "x": to_pt.rel.0, "y": to_pt.rel.1 },
-            "window": { "width": from_pt.win_width, "height": from_pt.win_height },
-            "viewport": { "width": from_pt.win_width, "height": from_pt.win_height },
-        }))
-    }
-
-    fn resolve_drag_point(
+    pub(super) fn resolve_drag_point(
         &mut self,
         ep: &ResolvedDragEndpoint,
         deadline: Instant,
@@ -1372,7 +1329,7 @@ impl DesktopBackend {
         )
     }
 
-    fn ensure_and_collect_tree(&mut self) -> Result<LiveMacTree, StepError> {
+    pub(super) fn ensure_and_collect_tree(&mut self) -> Result<LiveMacTree, StepError> {
         if self.screen_mode {
             return self.collect_screen_tree();
         }
@@ -2095,7 +2052,7 @@ fn collect_macos_tree(
     })
 }
 
-fn focus_live_window(live: &LiveMacTree) {
+pub(super) fn focus_live_window(live: &LiveMacTree) {
     if let (Some(app_el), Some(win_el)) = (live.app_el.as_ref(), live.win_el.as_ref()) {
         focus_ax_window(app_el, win_el);
     }
@@ -2140,7 +2097,7 @@ fn try_ax_set_value(win_el: &AXUIElement, el: &AXUIElement, text: &str) -> bool 
     el.set_string_attribute("AXValue", text).is_ok()
 }
 
-fn new_enigo() -> Result<Enigo, StepError> {
+pub(super) fn new_enigo() -> Result<Enigo, StepError> {
     let settings = Settings {
         open_prompt_to_get_permissions: false,
         ..Settings::default()
@@ -2242,47 +2199,6 @@ fn enigo_mouse_scroll(sx: i32, sy: i32, delta_x: f64, delta_y: f64) -> Result<()
             .map_err(|e| StepError::Execution(format!("macOS horizontal scroll failed: {e}")))?;
     }
     Ok(())
-}
-
-fn enigo_mouse_drag(
-    from: (i32, i32),
-    to: (i32, i32),
-    button: DragButton,
-    steps: u32,
-    duration_ms: u64,
-) -> Result<(), StepError> {
-    let mut enigo = new_enigo()?;
-    let btn = match button {
-        DragButton::Left => Button::Left,
-        DragButton::Middle => Button::Middle,
-        DragButton::Right => Button::Right,
-    };
-    enigo
-        .move_mouse(from.0, from.1, Coordinate::Abs)
-        .map_err(|e| StepError::Execution(format!("macOS drag start move failed: {e}")))?;
-    enigo
-        .button(btn, Direction::Press)
-        .map_err(|e| StepError::Execution(format!("macOS drag button press failed: {e}")))?;
-
-    let delay = drag_step_delay(duration_ms, steps);
-    let mut motion_err: Option<StepError> = None;
-    for (x, y) in interpolate_drag_points(from, to, steps) {
-        if !delay.is_zero() {
-            thread::sleep(delay);
-        }
-        if let Err(e) = enigo.move_mouse(x, y, Coordinate::Abs) {
-            motion_err = Some(StepError::Execution(format!("macOS drag move failed: {e}")));
-            break;
-        }
-    }
-
-    let release_res = enigo
-        .button(btn, Direction::Release)
-        .map_err(|e| StepError::Execution(format!("macOS drag button release failed: {e}")));
-    if let Some(err) = motion_err {
-        return Err(err);
-    }
-    release_res
 }
 
 fn enigo_type_text(text: &str, clear_existing: bool) -> Result<(), StepError> {
