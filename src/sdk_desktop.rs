@@ -20,6 +20,11 @@ use crate::drivers::desktop::{self, DesktopSession, SESSION_KIND};
 use crate::exit::ExitCode;
 use crate::sdk::SdkError;
 
+pub use crate::drivers::desktop::{
+    CaptureFormat, CapturedFrame, DesktopPoint, DirtyRegion, DragButton, FrameBuffer, FrameDiff,
+    FrameDiffOptions,
+};
+
 /// In-memory, file-lock-free desktop automation handle for Rust embedders.
 ///
 /// Created via [`DirectDesktop::new`], [`DirectDesktop::attach_screen`],
@@ -121,9 +126,14 @@ impl DirectDesktop {
     }
 
     /// Replaces the cancellation token with a fresh uncancelled token so the handle can
-    /// accept new actions after an interruption.
+    /// accept new actions after an interruption, updating any attached [`DesktopSession`].
     pub fn reset_cancel(&mut self) -> CancelToken {
         self.cancel = CancelToken::new();
+        if let Ok(mut guard) = self.lock_sessions()
+            && let Ok(Some(session)) = guard.get::<DesktopSession>(SESSION_KIND)
+        {
+            session.set_cancel_token(Some(self.cancel.clone()));
+        }
         self.cancel.clone()
     }
 
@@ -169,9 +179,15 @@ impl DirectDesktop {
             return Err(session_error(ExitCode::InvalidCase, "invalid_input", msg));
         }
         let mut guard = self.lock_sessions()?;
+        if let Ok(Some(session)) = guard.get::<DesktopSession>(SESSION_KIND) {
+            session.set_cancel_token(Some(self.cancel.clone()));
+        }
         let outcome = definition
             .run(&args, &mut guard)
             .map_err(step_error_to_sdk)?;
+        if let Ok(Some(session)) = guard.get::<DesktopSession>(SESSION_KIND) {
+            session.set_cancel_token(Some(self.cancel.clone()));
+        }
         Ok(outcome)
     }
 
@@ -207,6 +223,132 @@ impl DirectDesktop {
     /// Sends a key or modifier chord (e.g. `"Enter"`, `"Ctrl+S"`).
     pub fn press(&mut self, key: &str) -> Result<Value, SdkError> {
         self.step("desktop.press", json!({ "key": key }))
+    }
+
+    /// Presses and holds a mouse button at optional window/screen coordinates.
+    pub fn mouse_down(
+        &mut self,
+        at: Option<(i32, i32)>,
+        button: DragButton,
+    ) -> Result<Value, SdkError> {
+        let mut obj = serde_json::Map::new();
+        obj.insert("button".to_string(), json!(button.as_str()));
+        if let Some((x, y)) = at {
+            obj.insert("at".to_string(), json!({ "x": x, "y": y }));
+        }
+        self.step("desktop.mouse_down", Value::Object(obj))
+    }
+
+    /// Releases a mouse button at optional window/screen coordinates.
+    pub fn mouse_up(
+        &mut self,
+        at: Option<(i32, i32)>,
+        button: DragButton,
+    ) -> Result<Value, SdkError> {
+        let mut obj = serde_json::Map::new();
+        obj.insert("button".to_string(), json!(button.as_str()));
+        if let Some((x, y)) = at {
+            obj.insert("at".to_string(), json!({ "x": x, "y": y }));
+        }
+        self.step("desktop.mouse_up", Value::Object(obj))
+    }
+
+    /// Presses and holds a single keyboard key until [`Self::key_up`] releases it.
+    pub fn key_down(&mut self, key: &str) -> Result<Value, SdkError> {
+        self.step("desktop.key_down", json!({ "key": key }))
+    }
+
+    /// Releases a single keyboard key previously held with [`Self::key_down`].
+    pub fn key_up(&mut self, key: &str) -> Result<Value, SdkError> {
+        self.step("desktop.key_up", json!({ "key": key }))
+    }
+
+    /// Moves the pointer smoothly along ordered waypoints, aborting promptly on cancellation.
+    pub fn move_path(
+        &mut self,
+        points: &[(i32, i32)],
+        steps_per_segment: u32,
+        duration_ms: u64,
+        smooth: bool,
+    ) -> Result<Value, SdkError> {
+        let pts: Vec<Value> = points
+            .iter()
+            .map(|(x, y)| json!({ "x": x, "y": y }))
+            .collect();
+        self.step(
+            "desktop.move_path",
+            json!({
+                "points": pts,
+                "steps_per_segment": steps_per_segment,
+                "duration_ms": duration_ms,
+                "smooth": smooth,
+            }),
+        )
+    }
+
+    /// Captures the active window or screen directly into an in-memory RGBA [`FrameBuffer`].
+    pub fn capture_frame_rgba(&mut self) -> Result<FrameBuffer, SdkError> {
+        if self.closed {
+            return Err(session_error(
+                ExitCode::Environment,
+                "closed",
+                "DirectDesktop handle has already been closed".to_string(),
+            ));
+        }
+        let mask_inputs = self.mask_inputs;
+        let mut guard = self.lock_sessions()?;
+        let Some(session) = guard
+            .get::<DesktopSession>(SESSION_KIND)
+            .map_err(|msg| session_error(ExitCode::Environment, "environment", msg))?
+        else {
+            return Err(session_error(
+                ExitCode::Environment,
+                "environment",
+                "no active desktop window; call `attach_screen`, `attach_window`, or `launch` first"
+                    .to_string(),
+            ));
+        };
+        session
+            .capture_frame_rgba(mask_inputs)
+            .map_err(step_error_to_sdk)
+    }
+
+    /// Captures the active window or screen directly into an in-memory Baseline JPEG [`CapturedFrame`].
+    pub fn capture_frame_jpeg(&mut self, quality: u8) -> Result<CapturedFrame, SdkError> {
+        let frame = self.capture_frame_rgba()?;
+        let bytes = frame
+            .encode_jpeg(quality)
+            .map_err(|msg| session_error(ExitCode::InvalidCase, "invalid_input", msg))?;
+        Ok(CapturedFrame {
+            width: frame.width,
+            height: frame.height,
+            captured_at_ms: frame.captured_at_ms,
+            masked: frame.masked,
+            format: CaptureFormat::Jpeg { quality },
+            bytes,
+        })
+    }
+
+    /// Captures an RGBA frame and compares it with `previous`, returning `Ok(None)` when unchanged.
+    pub fn capture_frame_if_changed(
+        &mut self,
+        previous: Option<&FrameBuffer>,
+        options: FrameDiffOptions,
+    ) -> Result<Option<(FrameBuffer, Option<FrameDiff>)>, SdkError> {
+        let current = self.capture_frame_rgba()?;
+        match previous {
+            None => Ok(Some((current, None))),
+            Some(prev) => {
+                let diff = current
+                    .diff(prev, options)
+                    .map_err(|msg| session_error(ExitCode::InvalidCase, "invalid_input", msg))?;
+                if diff.changed {
+                    Ok(Some((current, Some(diff))))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
     }
 
     /// Scrolls by `(delta_x, delta_y)` pixels at optional coordinates `(x, y)`.
@@ -356,6 +498,27 @@ mod tests {
         let err = handle
             .capture_viewport()
             .expect_err("unattached capture must return environment error");
+        assert_eq!(err.exit_code(), ExitCode::Environment);
+
+        // Invalid real-time inputs fail validation cleanly before touching the OS.
+        let err = handle
+            .key_down("Ctrl+S")
+            .expect_err("chord key_down must fail validation");
+        assert_eq!(err.exit_code(), ExitCode::InvalidCase);
+
+        let err = handle
+            .move_path(&[(10, 20)], 4, 100, true)
+            .expect_err("single-point move_path must fail validation");
+        assert_eq!(err.exit_code(), ExitCode::InvalidCase);
+
+        // Unattached fast RGBA/JPEG capture returns an Environment error.
+        let err = handle
+            .capture_frame_rgba()
+            .expect_err("unattached RGBA capture must fail");
+        assert_eq!(err.exit_code(), ExitCode::Environment);
+        let err = handle
+            .capture_frame_jpeg(75)
+            .expect_err("unattached JPEG capture must fail");
         assert_eq!(err.exit_code(), ExitCode::Environment);
 
         // Close is idempotent and closed handles refuse further steps.
