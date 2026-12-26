@@ -1250,18 +1250,26 @@ impl DesktopBackend {
 
         let _lock = acquire_desktop_input_lock(timeout_ms)?;
         let (win_width, win_height, reverse_meta) = self.worker.exec(move |ctx| {
-            let live = if screen_mode {
-                collect_screen_tree(&ctx.automation, hwnd, pid)?
-            } else {
-                let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
-                focus_window(&win_el)
-                    .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
-                collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?
-            };
+            if screen_mode {
+                let (win_left, win_top, win_width, win_height) = virtual_screen_bounds();
+                check_bounds_rect(win_width, win_height, &point_clone)?;
+                let sx = win_left + point_clone.x;
+                let sy = win_top + point_clone.y;
+                send_mouse_click(Point::new(sx, sy), button, &mods_vec).map_err(|msg| {
+                    StepError::Execution(format_desktop_input_error("desktop mouse click", &msg))
+                })?;
+                return Ok::<(u32, u32, Option<(Value, bool)>), StepError>((
+                    win_width, win_height, None,
+                ));
+            }
+            let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
+            focus_window(&win_el)
+                .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
+            let live = collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?;
             check_window_point_bounds(&live.data, &point_clone)?;
             let sx = live.data.win_left + point_clone.x;
             let sy = live.data.win_top + point_clone.y;
-            let meta = if interactive && !screen_mode {
+            let meta = if interactive {
                 reverse_lookup_at(&ctx.automation, &live.data, pid, Point::new(sx, sy))
             } else {
                 None
@@ -1322,18 +1330,29 @@ impl DesktopBackend {
             let point_clone = point.clone();
             let _lock = acquire_desktop_input_lock(timeout_ms)?;
             let (win_width, win_height, reverse_meta) = self.worker.exec(move |ctx| {
-                let live = if screen_mode {
-                    collect_screen_tree(&ctx.automation, hwnd, pid)?
-                } else {
-                    let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
-                    focus_window(&win_el)
-                        .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
-                    collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?
-                };
+                if screen_mode {
+                    let (win_left, win_top, win_width, win_height) = virtual_screen_bounds();
+                    check_bounds_rect(win_width, win_height, &point_clone)?;
+                    let sx = win_left + point_clone.x;
+                    let sy = win_top + point_clone.y;
+                    send_mouse_move(Point::new(sx, sy)).map_err(|msg| {
+                        StepError::Execution(format_desktop_input_error(
+                            "desktop mouse hover",
+                            &msg,
+                        ))
+                    })?;
+                    return Ok::<(u32, u32, Option<(Value, bool)>), StepError>((
+                        win_width, win_height, None,
+                    ));
+                }
+                let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
+                focus_window(&win_el)
+                    .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
+                let live = collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?;
                 check_window_point_bounds(&live.data, &point_clone)?;
                 let sx = live.data.win_left + point_clone.x;
                 let sy = live.data.win_top + point_clone.y;
-                let meta = if interactive && !screen_mode {
+                let meta = if interactive {
                     reverse_lookup_at(&ctx.automation, &live.data, pid, Point::new(sx, sy))
                 } else {
                     None
@@ -1434,21 +1453,21 @@ impl DesktopBackend {
             let point_clone = point.clone();
             let _lock = acquire_desktop_input_lock(timeout_ms)?;
             let (win_width, win_height) = self.worker.exec(move |ctx| {
-                let live = if screen_mode {
-                    collect_screen_tree(&ctx.automation, hwnd, pid)?
-                } else {
-                    let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
-                    focus_window(&win_el)
-                        .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
-                    collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?
-                };
-                check_window_point_bounds(&live.data, &point_clone)?;
-                let sx = live.data.win_left + point_clone.x;
-                let sy = live.data.win_top + point_clone.y;
+                let (win_left, win_top, win_width, win_height) = resolve_active_bounds(
+                    &ctx.automation,
+                    screen_mode,
+                    hwnd,
+                    pid,
+                    exit_status,
+                    true,
+                )?;
+                check_bounds_rect(win_width, win_height, &point_clone)?;
+                let sx = win_left + point_clone.x;
+                let sy = win_top + point_clone.y;
                 send_mouse_scroll(Point::new(sx, sy), delta_x, delta_y).map_err(|msg| {
                     StepError::Execution(format_desktop_input_error("desktop scroll", &msg))
                 })?;
-                Ok::<(u32, u32), StepError>((live.data.win_width, live.data.win_height))
+                Ok::<(u32, u32), StepError>((win_width, win_height))
             })??;
             self.last_target_bounds = Some(super::desktop_point_target_bounds(
                 point.x, point.y, win_width, win_height,
@@ -1521,27 +1540,16 @@ impl DesktopBackend {
         let exit_status = self.try_child_status();
         let _lock = acquire_desktop_input_lock(timeout_ms)?;
         let (rel_x, rel_y, win_width, win_height) = self.worker.exec(move |ctx| {
-            let live = if screen_mode {
-                collect_screen_tree(&ctx.automation, hwnd, pid)?
-            } else {
-                let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
-                focus_window(&win_el)
-                    .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
-                collect_live_tree(&ctx.automation, &win_el, pid, hwnd)?
-            };
-            let rx = (live.data.win_width / 2) as i32;
-            let ry = (live.data.win_height / 2) as i32;
-            let sx = live.data.win_left + rx;
-            let sy = live.data.win_top + ry;
+            let (win_left, win_top, win_width, win_height) =
+                resolve_active_bounds(&ctx.automation, screen_mode, hwnd, pid, exit_status, true)?;
+            let rx = (win_width / 2) as i32;
+            let ry = (win_height / 2) as i32;
+            let sx = win_left + rx;
+            let sy = win_top + ry;
             send_mouse_scroll(Point::new(sx, sy), delta_x, delta_y).map_err(|msg| {
                 StepError::Execution(format_desktop_input_error("desktop scroll", &msg))
             })?;
-            Ok::<(i32, i32, u32, u32), StepError>((
-                rx,
-                ry,
-                live.data.win_width,
-                live.data.win_height,
-            ))
+            Ok::<(i32, i32, u32, u32), StepError>((rx, ry, win_width, win_height))
         })??;
         self.last_target_bounds = Some(super::desktop_point_target_bounds(
             rel_x, rel_y, win_width, win_height,
@@ -1574,16 +1582,22 @@ impl DesktopBackend {
                 let exit_status = self.try_child_status();
                 let pt_clone = pt.clone();
                 self.worker.exec(move |ctx| {
-                    let live =
-                        collect_active_tree(&ctx.automation, screen_mode, hwnd, pid, exit_status)?;
-                    check_window_point_bounds(&live.data, &pt_clone)?;
-                    let sx = live.data.win_left + pt_clone.x;
-                    let sy = live.data.win_top + pt_clone.y;
+                    let (win_left, win_top, win_width, win_height) = resolve_active_bounds(
+                        &ctx.automation,
+                        screen_mode,
+                        hwnd,
+                        pid,
+                        exit_status,
+                        false,
+                    )?;
+                    check_bounds_rect(win_width, win_height, &pt_clone)?;
+                    let sx = win_left + pt_clone.x;
+                    let sy = win_top + pt_clone.y;
                     Ok::<_, StepError>(ResolvedDragPoint {
                         screen: (sx, sy),
                         rel: (pt_clone.x, pt_clone.y),
-                        win_width: live.data.win_width,
-                        win_height: live.data.win_height,
+                        win_width,
+                        win_height,
                     })
                 })?
             }
@@ -3881,29 +3895,57 @@ fn reverse_lookup_in_tree_rect(tree: &TreeData, sx: i32, sy: i32) -> Option<(Val
     None
 }
 
+pub(super) fn resolve_active_bounds(
+    automation: &UIAutomation,
+    screen_mode: bool,
+    hwnd: isize,
+    pid: u32,
+    exit_status: Option<String>,
+    focus_non_screen: bool,
+) -> Result<(i32, i32, u32, u32), StepError> {
+    if screen_mode {
+        return Ok(virtual_screen_bounds());
+    }
+    let win_el = ensure_window_alive(automation, hwnd, pid, exit_status)?;
+    if focus_non_screen {
+        focus_window(&win_el).map_err(|err| classify_uia_error(automation, hwnd, pid, err))?;
+    }
+    let live = collect_live_tree(automation, &win_el, pid, hwnd)?;
+    Ok((
+        live.data.win_left,
+        live.data.win_top,
+        live.data.win_width,
+        live.data.win_height,
+    ))
+}
+
+pub(super) fn check_bounds_rect(
+    win_width: u32,
+    win_height: u32,
+    point: &DesktopPoint,
+) -> Result<(), StepError> {
+    if let Some(expected) = point.window
+        && (expected.width != win_width || expected.height != win_height)
+    {
+        return Err(StepError::Execution(format!(
+            "desktop window size {}x{} does not match expected {}x{} in `at.window`",
+            win_width, win_height, expected.width, expected.height
+        )));
+    }
+    if point.x < 0 || point.y < 0 || point.x >= win_width as i32 || point.y >= win_height as i32 {
+        return Err(StepError::Execution(format!(
+            "coordinates ({}, {}) fall outside target window bounds {}x{}",
+            point.x, point.y, win_width, win_height
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn check_window_point_bounds(
     tree: &TreeData,
     point: &DesktopPoint,
 ) -> Result<(), StepError> {
-    if let Some(expected) = point.window
-        && (expected.width != tree.win_width || expected.height != tree.win_height)
-    {
-        return Err(StepError::Execution(format!(
-            "desktop window size {}x{} does not match expected {}x{} in `at.window`",
-            tree.win_width, tree.win_height, expected.width, expected.height
-        )));
-    }
-    if point.x < 0
-        || point.y < 0
-        || point.x >= tree.win_width as i32
-        || point.y >= tree.win_height as i32
-    {
-        return Err(StepError::Execution(format!(
-            "coordinates ({}, {}) fall outside target window bounds {}x{}",
-            point.x, point.y, tree.win_width, tree.win_height
-        )));
-    }
-    Ok(())
+    check_bounds_rect(tree.win_width, tree.win_height, point)
 }
 
 fn try_pattern_click(el: &UIElement, role: DesktopRole) -> Result<bool, uiautomation::Error> {
