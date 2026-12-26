@@ -15,9 +15,9 @@ use super::realtime_input::{
     interpolate_drag_points, interpolate_path_points, sleep_cancellable,
 };
 use super::windows::{
-    DesktopBackend, MouseButtonHoldGuard, acquire_desktop_input_lock, check_window_point_bounds,
-    classify_uia_error, collect_active_tree, ensure_window_alive, focus_window,
-    format_desktop_input_error, send_mouse_move, send_winsafe_inputs,
+    DesktopBackend, MouseButtonHoldGuard, acquire_desktop_input_lock, check_bounds_rect,
+    classify_uia_error, ensure_window_alive, focus_window, format_desktop_input_error,
+    resolve_active_bounds, send_mouse_move, send_winsafe_inputs,
 };
 use super::{DesktopPoint, DragButton, ResolvedDragEndpoint};
 
@@ -321,30 +321,18 @@ impl DesktopBackend {
         };
         let _lock = acquire_desktop_input_lock(timeout_ms)?;
         let resolved = self.worker.exec(move |ctx| {
-            let live =
-                collect_active_tree(&ctx.automation, screen_mode, hwnd, pid, exit_status.clone())?;
-            if !screen_mode {
-                let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
-                focus_window(&win_el)
-                    .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
-            }
+            let (win_left, win_top, win_width, win_height) =
+                resolve_active_bounds(&ctx.automation, screen_mode, hwnd, pid, exit_status, true)?;
             let screen_pt = if let Some(pt) = &at_owned {
-                check_window_point_bounds(&live.data, pt)?;
-                Some((
-                    Point::new(live.data.win_left + pt.x, live.data.win_top + pt.y),
-                    (pt.x, pt.y),
-                ))
+                check_bounds_rect(win_width, win_height, pt)?;
+                Some((Point::new(win_left + pt.x, win_top + pt.y), (pt.x, pt.y)))
             } else {
                 None
             };
             send_mouse_button_event(screen_pt.map(|(p, _)| p), button, down).map_err(|msg| {
                 StepError::Execution(format_desktop_input_error(action_label, &msg))
             })?;
-            Ok::<_, StepError>((
-                screen_pt.map(|(_, rel)| rel),
-                live.data.win_width,
-                live.data.win_height,
-            ))
+            Ok::<_, StepError>((screen_pt.map(|(_, rel)| rel), win_width, win_height))
         })??;
 
         if let Some((rx, ry)) = resolved.0 {
@@ -432,17 +420,12 @@ impl DesktopBackend {
         let cancel_owned = cancel.cloned();
         let _lock = acquire_desktop_input_lock(timeout_ms)?;
         let (emitted, last_rel, win_w, win_h) = self.worker.exec(move |ctx| {
-            let live =
-                collect_active_tree(&ctx.automation, screen_mode, hwnd, pid, exit_status.clone())?;
-            if !screen_mode {
-                let win_el = ensure_window_alive(&ctx.automation, hwnd, pid, exit_status)?;
-                focus_window(&win_el)
-                    .map_err(|err| classify_uia_error(&ctx.automation, hwnd, pid, err))?;
-            }
+            let (win_left, win_top, win_width, win_height) =
+                resolve_active_bounds(&ctx.automation, screen_mode, hwnd, pid, exit_status, true)?;
             let mut screen_waypoints = Vec::with_capacity(pts_owned.len());
             for pt in &pts_owned {
-                check_window_point_bounds(&live.data, pt)?;
-                screen_waypoints.push((live.data.win_left + pt.x, live.data.win_top + pt.y));
+                check_bounds_rect(win_width, win_height, pt)?;
+                screen_waypoints.push((win_left + pt.x, win_top + pt.y));
             }
             let trajectory = interpolate_path_points(&screen_waypoints, steps_per_segment, smooth);
             let total_moves = trajectory.len().saturating_sub(1).max(1) as u32;
@@ -458,12 +441,7 @@ impl DesktopBackend {
                 })?;
             }
             let last = pts_owned.last().map(|p| (p.x, p.y)).unwrap_or((0, 0));
-            Ok::<_, StepError>((
-                trajectory.len(),
-                last,
-                live.data.win_width,
-                live.data.win_height,
-            ))
+            Ok::<_, StepError>((trajectory.len(), last, win_width, win_height))
         })??;
 
         self.last_target_bounds = Some(super::desktop_point_target_bounds(
