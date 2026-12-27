@@ -181,7 +181,10 @@ pub(crate) struct SessionActArgs {
     /// Require at least one deterministic read-only verification step since the last mutating action before accepting `status: "done"` (bounded to 1 interception).
     #[arg(long)]
     pub(crate) verify_before_done: bool,
-    /// Opt-in sandbox flag allowing unmasked screenshot capture policy (`mask_inputs: false`; defaults to masked).
+    /// Opt-in flag masking editable inputs in solid black on captured screenshots (`mask_inputs: true`; defaults to unmasked).
+    #[arg(long)]
+    pub(crate) mask_inputs: bool,
+    /// Backwards-compatible flag explicitly requesting unmasked screenshots (`mask_inputs: false`, which is now the default).
     #[arg(long)]
     pub(crate) allow_unmasked: bool,
     /// Enable opt-in two-stage ROI PNG crop refinement for small or zoom-requested visual targets.

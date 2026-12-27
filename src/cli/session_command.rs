@@ -245,6 +245,7 @@ pub(crate) fn run_session(
                 hybrid: args.hybrid,
                 constraints: args.constraints,
                 verify_before_done: args.verify_before_done,
+                mask_inputs: args.mask_inputs,
                 allow_unmasked: args.allow_unmasked,
                 roi_zoom: args.roi_zoom,
             })

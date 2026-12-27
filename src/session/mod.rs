@@ -224,41 +224,80 @@ pub struct ActOptions {
     pub constraints: Vec<String>,
     /// Require a deterministic read-only verification step since the last mutating action before accepting `status: "done"` (bounded to 1 interception).
     pub verify_before_done: bool,
-    /// Opt-in sandbox flag allowing unmasked screenshot capture policy (`mask_inputs: false`; defaults to masked).
+    /// Opt-in flag enabling solid-black input masking on screenshots captured during `act` (defaults to `false`).
+    pub mask_inputs: bool,
+    /// Backwards-compatible flag explicitly requesting unmasked screenshots (`mask_inputs: false`, which is now the default).
     pub allow_unmasked: bool,
     /// Enable opt-in two-stage ROI PNG crop refinement for small or zoom-requested visual targets.
     pub roi_zoom: bool,
 }
 
-/// Session-layer screenshot masking policy resolved for an `act` invocation.
-///
-/// Defaults to `mask_inputs: true` everywhere; opt-in sandbox callers pass
-/// `--allow-unmasked` / `allow_unmasked: true` to mark the capture policy unmasked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Session-layer screenshot masking policy (defaults to `mask_inputs: false`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CaptureMaskPolicy {
-    /// Whether sensitive text fields must remain solid-black masked in captured screenshots.
     pub mask_inputs: bool,
 }
 
-impl Default for CaptureMaskPolicy {
-    fn default() -> Self {
-        Self { mask_inputs: true }
-    }
-}
-
 impl CaptureMaskPolicy {
-    /// Resolves the screenshot masking policy from the opt-in `allow_unmasked` flag.
-    pub fn from_allow_unmasked(allow_unmasked: bool) -> Self {
+    pub fn from_flags(mask_inputs: bool, allow_unmasked: bool) -> Self {
         Self {
-            mask_inputs: !allow_unmasked,
+            mask_inputs: mask_inputs && !allow_unmasked,
         }
     }
+
+    pub fn from_mask_inputs(mask_inputs: bool) -> Self {
+        Self { mask_inputs }
+    }
 }
 
-/// Captures a viewport frame for `act`, temporarily overriding an already-attached
-/// desktop session's input masking when opt-in `--allow-unmasked` is active, and
-/// restoring the prior masking state immediately afterward so persisted handles
-/// retain their default-masked policy.
+fn with_capture_mask_policy<T>(
+    sessions: &mut Sessions,
+    #[cfg_attr(
+        not(any(feature = "desktop", feature = "browser")),
+        allow(unused_variables)
+    )]
+    policy: CaptureMaskPolicy,
+    capture: impl FnOnce(&mut Sessions) -> Result<T, String>,
+) -> Result<T, String> {
+    #[cfg(feature = "desktop")]
+    let prev_desktop = sessions
+        .get::<crate::drivers::desktop::DesktopSession>("desktop")
+        .ok()
+        .flatten()
+        .filter(|d| d.mask_inputs() != policy.mask_inputs)
+        .map(|d| {
+            let p = d.mask_inputs();
+            d.set_mask_inputs(policy.mask_inputs);
+            p
+        });
+    #[cfg(feature = "browser")]
+    let prev_browser = sessions
+        .get::<crate::drivers::browser::BrowserSessionPool>("browser")
+        .ok()
+        .flatten()
+        .filter(|b| b.active_mask_inputs() == Some(!policy.mask_inputs))
+        .map(|b| {
+            b.set_active_mask_inputs(policy.mask_inputs);
+            !policy.mask_inputs
+        });
+    let result = capture(sessions);
+    #[cfg(feature = "desktop")]
+    if let (Some(p), Ok(Some(d))) = (
+        prev_desktop,
+        sessions.get::<crate::drivers::desktop::DesktopSession>("desktop"),
+    ) {
+        d.set_mask_inputs(p);
+    }
+    #[cfg(feature = "browser")]
+    if let (Some(p), Ok(Some(b))) = (
+        prev_browser,
+        sessions.get::<crate::drivers::browser::BrowserSessionPool>("browser"),
+    ) {
+        b.set_active_mask_inputs(p);
+    }
+    result
+}
+
 #[cfg(all(test, feature = "desktop"))]
 fn collect_act_viewport_capture(
     sessions: &mut Sessions,
@@ -267,94 +306,34 @@ fn collect_act_viewport_capture(
     collect_act_viewport_capture_for(sessions, None, policy)
 }
 
-/// Captures a viewport frame for `act`, preferring `preferred_kind` when present
-/// in hybrid multi-surface sessions and temporarily applying opt-in unmasked
-/// desktop capture when `policy.mask_inputs == false`.
 fn collect_act_viewport_capture_for(
     sessions: &mut Sessions,
     preferred_kind: Option<&str>,
     policy: CaptureMaskPolicy,
 ) -> Result<Option<(String, MaskedViewportCapture)>, String> {
-    let capture_with_preference =
-        |sessions: &mut Sessions| -> Result<Option<(String, MaskedViewportCapture)>, String> {
-            if let Some(kind) = preferred_kind
-                && let Some(cap) = sessions.collect_masked_viewport_capture_for(kind)?
-            {
-                return Ok(Some((kind.to_string(), cap)));
-            }
-            sessions.collect_masked_viewport_capture()
-        };
-    if policy.mask_inputs {
-        return capture_with_preference(sessions);
-    }
-    #[cfg(feature = "desktop")]
-    {
-        let mut restore_mask_inputs = None;
-        if let Ok(Some(desktop)) =
-            sessions.get::<crate::drivers::desktop::DesktopSession>("desktop")
-            && desktop.mask_inputs()
+    with_capture_mask_policy(sessions, policy, |sessions| {
+        if let Some(kind) = preferred_kind
+            && let Some(cap) = sessions.collect_masked_viewport_capture_for(kind)?
         {
-            desktop.set_mask_inputs(false);
-            restore_mask_inputs = Some(true);
+            return Ok(Some((kind.to_string(), cap)));
         }
-        let result = capture_with_preference(sessions);
-        if let Some(prev) = restore_mask_inputs
-            && let Ok(Some(desktop)) =
-                sessions.get::<crate::drivers::desktop::DesktopSession>("desktop")
-        {
-            desktop.set_mask_inputs(prev);
-        }
-        result
-    }
-    #[cfg(not(feature = "desktop"))]
-    {
-        capture_with_preference(sessions)
-    }
+        sessions.collect_masked_viewport_capture()
+    })
 }
 
-/// Captures a Set-of-Mark annotated frame for `act`, preferring `preferred_kind`
-/// in hybrid multi-surface sessions and honoring opt-in sandbox `--allow-unmasked`
-/// policy on attached desktop sessions.
 fn collect_act_som_capture_for(
     sessions: &mut Sessions,
     preferred_kind: Option<&str>,
     policy: CaptureMaskPolicy,
 ) -> Result<Option<(String, MaskedSomCapture)>, String> {
-    let capture_with_preference =
-        |sessions: &mut Sessions| -> Result<Option<(String, MaskedSomCapture)>, String> {
-            if let Some(kind) = preferred_kind
-                && let Some(som) = sessions.collect_masked_som_capture_for(kind)?
-            {
-                return Ok(Some((kind.to_string(), som)));
-            }
-            sessions.collect_masked_som_capture()
-        };
-    if policy.mask_inputs {
-        return capture_with_preference(sessions);
-    }
-    #[cfg(feature = "desktop")]
-    {
-        let mut restore_mask_inputs = None;
-        if let Ok(Some(desktop)) =
-            sessions.get::<crate::drivers::desktop::DesktopSession>("desktop")
-            && desktop.mask_inputs()
+    with_capture_mask_policy(sessions, policy, |sessions| {
+        if let Some(kind) = preferred_kind
+            && let Some(som) = sessions.collect_masked_som_capture_for(kind)?
         {
-            desktop.set_mask_inputs(false);
-            restore_mask_inputs = Some(true);
+            return Ok(Some((kind.to_string(), som)));
         }
-        let result = capture_with_preference(sessions);
-        if let Some(prev) = restore_mask_inputs
-            && let Ok(Some(desktop)) =
-                sessions.get::<crate::drivers::desktop::DesktopSession>("desktop")
-        {
-            desktop.set_mask_inputs(prev);
-        }
-        result
-    }
-    #[cfg(not(feature = "desktop"))]
-    {
-        capture_with_preference(sessions)
-    }
+        sessions.collect_masked_som_capture()
+    })
 }
 
 /// Request arguments for [`SessionRequest::WaitFor`].
@@ -5874,7 +5853,8 @@ fn handle_act_with_options(
         }
     }
 
-    let capture_mask_policy = CaptureMaskPolicy::from_allow_unmasked(options.allow_unmasked);
+    let capture_mask_policy =
+        CaptureMaskPolicy::from_flags(options.mask_inputs, options.allow_unmasked);
     let effective_hybrid = options.hybrid || state.handles.len() > 1;
 
     if !effective_hybrid && (req.screenshot || req.som) && state.handles.is_empty() {
@@ -6173,7 +6153,8 @@ fn handle_act_with_options(
             compacted_summary: compacted.compacted_summary.as_deref(),
             compacted_steps_count: compacted.compacted_steps_count,
             verify_before_done: options.verify_before_done,
-            allow_unmasked: !capture_mask_policy.mask_inputs,
+            mask_inputs: capture_mask_policy.mask_inputs,
+            allow_unmasked: options.allow_unmasked,
             roi_zoom: options.roi_zoom,
         };
 
@@ -7376,7 +7357,7 @@ fn handle_act_with_options(
     if let Some(reason) = sessions.local_only_reason() {
         local_only_reasons.push(reason);
     }
-    if !capture_mask_policy.mask_inputs {
+    if options.allow_unmasked {
         local_only_reasons.push("unmasked sandbox capture enabled (--allow-unmasked)".to_string());
     }
     let local_only_reason = if local_only_reasons.is_empty() {
@@ -7419,7 +7400,10 @@ fn handle_act_with_options(
     if options.verify_before_done {
         raw_args["verify_before_done"] = json!(true);
     }
-    if !capture_mask_policy.mask_inputs {
+    if capture_mask_policy.mask_inputs {
+        raw_args["mask_inputs"] = json!(true);
+    }
+    if options.allow_unmasked {
         raw_args["allow_unmasked"] = json!(true);
     }
     if options.roi_zoom {
@@ -7447,11 +7431,10 @@ fn handle_act_with_options(
     if max_compacted_steps_count > 0 {
         diag_result["compacted_steps_count"] = json!(max_compacted_steps_count);
     }
-    if !capture_mask_policy.mask_inputs {
-        diag_result["capture_policy"] = json!({
-            "mask_inputs": false,
-            "allow_unmasked": true,
-        });
+    if capture_mask_policy.mask_inputs {
+        diag_result["capture_policy"] = json!({ "mask_inputs": true });
+    } else if options.allow_unmasked {
+        diag_result["capture_policy"] = json!({ "mask_inputs": false, "allow_unmasked": true });
     }
     if options.roi_zoom {
         diag_result["roi_zoom_refinements"] = json!(roi_zoom_refinements);
@@ -7528,12 +7511,12 @@ fn handle_act_with_options(
     if max_compacted_steps_count > 0 {
         payload["compacted_steps_count"] = json!(max_compacted_steps_count);
     }
-    if !capture_mask_policy.mask_inputs {
+    if capture_mask_policy.mask_inputs {
+        payload["mask_inputs"] = json!(true);
+        payload["capture_policy"] = json!({ "mask_inputs": true });
+    } else if options.allow_unmasked {
         payload["allow_unmasked"] = json!(true);
-        payload["capture_policy"] = json!({
-            "mask_inputs": false,
-            "allow_unmasked": true,
-        });
+        payload["capture_policy"] = json!({ "mask_inputs": false, "allow_unmasked": true });
     }
     if options.roi_zoom {
         payload["roi_zoom"] = json!(true);
@@ -9727,9 +9710,12 @@ mod tests {
         assert!((vy - 250.0).abs() < 1e-6);
         assert_eq!(vbbox, Some([390.0, 240.0, 410.0, 260.0]));
 
-        assert!(CaptureMaskPolicy::default().mask_inputs);
-        assert!(CaptureMaskPolicy::from_allow_unmasked(false).mask_inputs);
-        assert!(!CaptureMaskPolicy::from_allow_unmasked(true).mask_inputs);
+        assert!(!CaptureMaskPolicy::default().mask_inputs);
+        assert!(!CaptureMaskPolicy::from_mask_inputs(false).mask_inputs);
+        assert!(CaptureMaskPolicy::from_mask_inputs(true).mask_inputs);
+        assert!(CaptureMaskPolicy::from_flags(true, false).mask_inputs);
+        assert!(!CaptureMaskPolicy::from_flags(true, true).mask_inputs);
+        assert!(!CaptureMaskPolicy::from_flags(false, false).mask_inputs);
 
         #[cfg(feature = "desktop")]
         {
@@ -9739,32 +9725,14 @@ mod tests {
             let desktop = sessions
                 .get_or_create("desktop", || Ok(DesktopSession::empty()))
                 .expect("insert desktop session");
-            assert!(desktop.mask_inputs());
+            assert!(!desktop.mask_inputs());
 
-            // Unmasked capture on an unattached DesktopSession errors cleanly and restores
-            // the default `mask_inputs = true` policy so future calls do not leak unmasked mode.
+            // Opt-in masked capture on an unattached DesktopSession errors cleanly and restores
+            // the default `mask_inputs = false` policy so future calls do not leak masked mode.
             assert!(
                 collect_act_viewport_capture(
                     &mut sessions,
-                    CaptureMaskPolicy::from_allow_unmasked(true),
-                )
-                .is_err()
-            );
-            let desktop = sessions
-                .get::<DesktopSession>("desktop")
-                .expect("get desktop")
-                .expect("desktop present");
-            assert!(
-                desktop.mask_inputs(),
-                "default-masked desktop session must be restored after scoped unmasked capture"
-            );
-
-            // An explicitly unmasked desktop session retains `mask_inputs = false`.
-            desktop.set_mask_inputs(false);
-            assert!(
-                collect_act_viewport_capture(
-                    &mut sessions,
-                    CaptureMaskPolicy::from_allow_unmasked(true),
+                    CaptureMaskPolicy::from_mask_inputs(true),
                 )
                 .is_err()
             );
@@ -9774,7 +9742,25 @@ mod tests {
                 .expect("desktop present");
             assert!(
                 !desktop.mask_inputs(),
-                "explicitly unmasked desktop session must remain unmasked"
+                "default-unmasked desktop session must be restored after scoped masked capture"
+            );
+
+            // An explicitly masked desktop session restores `mask_inputs = true` after scoped unmasked capture.
+            desktop.set_mask_inputs(true);
+            assert!(
+                collect_act_viewport_capture(
+                    &mut sessions,
+                    CaptureMaskPolicy::from_mask_inputs(false),
+                )
+                .is_err()
+            );
+            let desktop = sessions
+                .get::<DesktopSession>("desktop")
+                .expect("get desktop")
+                .expect("desktop present");
+            assert!(
+                desktop.mask_inputs(),
+                "explicitly masked desktop session must be restored after scoped unmasked capture"
             );
         }
 

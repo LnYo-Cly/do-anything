@@ -685,7 +685,9 @@ fn append_act_extras_prompt(prompt: &mut String, extras: &ActStepExtras<'_>) {
             "\nROI zoom: for small, dense, or AT-SPI-blind visual controls, prefer `locate_click`/`locate_type` with a tight `bbox` (or `\"zoom\": true`) and a concise `\"target\": \"<short target description>\"` rather than guessing raw coordinates in `desktop.click`, so the runner performs two-stage high-resolution crop refinement.",
         );
     }
-    if extras.allow_unmasked {
+    if extras.mask_inputs {
+        prompt.push_str("\nCapture policy: `mask_inputs: true` is active (editable fields are masked in solid black).");
+    } else if extras.allow_unmasked {
         prompt.push_str(
             "\nCapture policy: sandbox `allow_unmasked` is active (`mask_inputs: false`).",
         );
@@ -701,13 +703,9 @@ fn build_act_step_system_prompt(
     extras: &ActStepExtras<'_>,
 ) -> String {
     if session_kind == "hybrid" || extras.hybrid {
-        let capture_note = if extras.allow_unmasked {
-            "optional unmasked sandbox screenshot"
-        } else {
-            "optional masked screenshot"
-        };
+        let mask_word = if extras.mask_inputs { "masked " } else { "" };
         let mut prompt = format!(
-            "You drive a bounded hybrid OS automation loop to accomplish `goal` (see `step_index` of `max_steps`, `constraints`, `snapshot`, `compacted_summary`, `history`, `available_actions`, and {capture_note}). Reply ONLY with a JSON object.\n\
+            "You drive a bounded hybrid OS automation loop to accomplish `goal` (see `step_index` of `max_steps`, `constraints`, `snapshot`, `compacted_summary`, `history`, `available_actions`, and optional {mask_word}screenshot). Reply ONLY with a JSON object.\n\
              When continuing, set `status` to \"continue\" and return EITHER a single `action` OR a bounded `actions` chunk (1..={MAX_ACT_CHUNK_ACTIONS} sequential actions; never both; stops early on any error or unexpected modal/window/origin change):\n\
              - Single: {{\"status\":\"continue\",\"summary\":\"<short step note>\",\"action\":{{\"kind\":\"step\",\"use\":\"<action from available_actions>\",\"with\":{{...}}}},\"confidence\":<0..1 or null>}}\n\
              - Chunk:  {{\"status\":\"continue\",\"summary\":\"<short chunk note>\",\"actions\":[{{\"kind\":\"step\",\"use\":\"...\",\"with\":{{...}}}}, ...],\"confidence\":<0..1 or null>}}\n\
@@ -1755,6 +1753,7 @@ mod tests {
             compacted_summary: Some("Compacted 10 earlier turn(s)"),
             compacted_steps_count: 10,
             verify_before_done: true,
+            mask_inputs: false,
             allow_unmasked: true,
             roi_zoom: true,
         };

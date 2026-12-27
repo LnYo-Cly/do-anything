@@ -1042,10 +1042,6 @@ struct InputTextArgs {
     timeout_ms: u64,
 }
 
-fn default_true() -> bool {
-    true
-}
-
 fn default_long_press_duration_ms() -> u64 {
     DEFAULT_LONG_PRESS_DURATION_MS
 }
@@ -1058,9 +1054,8 @@ struct ScreenshotArgs {
     #[schemars(extend("minLength" = 1))]
     path: String,
     /// Mask `password="true"` UI nodes with solid `#000000` when an element tree
-    /// is available. Defaults to `true`; pass `false` to skip the UI dump for
-    /// raw captures on non-sensitive screens.
-    #[serde(default = "default_true")]
+    /// is available. Defaults to `false`; pass `true` to mask password fields.
+    #[serde(default)]
     mask_passwords: bool,
     /// Device serial for this step; overrides `DA_ANDROID_SERIAL`.
     #[schemars(extend("minLength" = 1))]

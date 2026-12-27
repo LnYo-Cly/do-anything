@@ -1613,6 +1613,7 @@ fn cli_and_mcp_wire_hybrid_constraints_verify_unmasked_and_roi_zoom() {
     assert_eq!(props["hybrid"]["type"], json!("boolean"));
     assert_eq!(props["constraints"]["type"], json!("array"));
     assert_eq!(props["verify_before_done"]["type"], json!("boolean"));
+    assert_eq!(props["mask_inputs"]["type"], json!("boolean"));
     assert_eq!(props["allow_unmasked"]["type"], json!("boolean"));
     assert_eq!(props["roi_zoom"]["type"], json!("boolean"));
 

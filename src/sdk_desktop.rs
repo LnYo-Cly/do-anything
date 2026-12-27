@@ -52,7 +52,7 @@ impl DirectDesktop {
             registry,
             sessions: Arc::new(Mutex::new(sessions)),
             cancel: CancelToken::new(),
-            mask_inputs: true,
+            mask_inputs: false,
             closed: false,
         })
     }
@@ -468,9 +468,9 @@ mod tests {
     #[test]
     fn direct_desktop_creates_zero_disk_state_and_enforces_cancellation() {
         let mut handle = DirectDesktop::new().expect("create direct handle");
-        assert!(handle.mask_inputs());
-        handle.set_mask_inputs(false).expect("toggle mask_inputs");
         assert!(!handle.mask_inputs());
+        handle.set_mask_inputs(true).expect("toggle mask_inputs");
+        assert!(handle.mask_inputs());
 
         // Unknown step fails cleanly with InvalidCase.
         let err = handle

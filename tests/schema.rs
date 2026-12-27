@@ -1981,10 +1981,11 @@ fn browser_wave1_steps_and_options_match_schema() {
             ]
         }),
         json!({
-            "name": "browser.screenshot full_page",
+            "name": "browser.screenshot full_page and opt-in mask_inputs",
             "steps": [
+                {"browser.open": {"url": "https://example.test", "mask_inputs": true}},
                 {"browser.screenshot": {"path": "full.png", "full_page": true}},
-                {"browser.screenshot": {"path": "view.png", "full_page": false}}
+                {"browser.screenshot": {"path": "view.png", "full_page": false, "mask_inputs": true}}
             ]
         }),
         json!({

@@ -892,7 +892,6 @@ steps:
         gt: 0
   - desktop.attach:
       screen: true
-      mask_inputs: false
     expect:
       - path: \"$.screen\"
         equals: true
@@ -903,16 +902,16 @@ steps:
       - path: \"$.window.height\"
         gt: 0
   - desktop.screenshot:
-      path: screen-masked-default.png
-    expect:
-      - path: \"$.masked_inputs\"
-        equals: true
-  - desktop.screenshot:
-      path: screen-unmasked.png
-      mask_inputs: false
+      path: screen-unmasked-default.png
     expect:
       - path: \"$.masked_inputs\"
         equals: false
+  - desktop.screenshot:
+      path: screen-masked.png
+      mask_inputs: true
+    expect:
+      - path: \"$.masked_inputs\"
+        equals: true
 "
         ),
     )
@@ -974,12 +973,12 @@ steps:
             output.status.success(),
             "full-screen desktop attach case failed: {report}"
         );
-        assert!(dir.path().join("screen-masked-default.png").is_file());
-        assert!(dir.path().join("screen-unmasked.png").is_file());
+        assert!(dir.path().join("screen-unmasked-default.png").is_file());
+        assert!(dir.path().join("screen-masked.png").is_file());
     }
 
-    // Also verify window-bound `desktop.attach { mask_inputs: false }` + default-masked and
-    // explicit-unmasked `desktop.screenshot` (PrintWindow works on both locked and unlocked hosts).
+    // Also verify window-bound `desktop.attach { mask_inputs: true }` + default-unmasked and
+    // explicit-masked `desktop.screenshot` (PrintWindow works on both locked and unlocked hosts).
     let win_case = dir.path().join("window-mask-optin.yaml");
     std::fs::write(
         &win_case,
@@ -990,23 +989,23 @@ steps:
   - desktop.attach:
       pid: {child_pid}
       title_contains: \"{title}\"
-      mask_inputs: false
+      mask_inputs: true
     expect:
       - path: \"$.screen\"
         equals: false
       - path: \"$.mask_inputs\"
+        equals: true
+  - desktop.screenshot:
+      path: win-unmasked-default.png
+    expect:
+      - path: \"$.masked_inputs\"
         equals: false
   - desktop.screenshot:
-      path: win-masked-default.png
+      path: win-masked.png
+      mask_inputs: true
     expect:
       - path: \"$.masked_inputs\"
         equals: true
-  - desktop.screenshot:
-      path: win-unmasked.png
-      mask_inputs: false
-    expect:
-      - path: \"$.masked_inputs\"
-        equals: false
 "
         ),
     )
@@ -1027,8 +1026,8 @@ steps:
         win_out.status.success(),
         "window attach mask_inputs opt-in case failed: {win_report}"
     );
-    assert!(dir.path().join("win-masked-default.png").is_file());
-    assert!(dir.path().join("win-unmasked.png").is_file());
+    assert!(dir.path().join("win-unmasked-default.png").is_file());
+    assert!(dir.path().join("win-masked.png").is_file());
 }
 
 #[cfg(windows)]

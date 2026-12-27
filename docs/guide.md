@@ -2726,7 +2726,7 @@ running and the user's other tabs are untouched.
 | `browser.drag` | `from` and `to` (each a locator, or explicit `at` coordinates); optional `timeout_ms`, `dialog` | `dragged` (`true`), `from: { x, y }`, `to: { x, y }`; `viewport` when an endpoint uses `at`; `dialog` when one opened |
 | `browser.set_clipboard` | `text` required (supports `${env:NAME}` secrets); optional `timeout_ms`; requires isolated `da`-launched `headless: true` browser | `characters` (character count only; never echoes `text`) |
 | `browser.read_clipboard` | optional `timeout_ms`; safe with `retry`; requires isolated `da`-launched `headless: true` browser | `text` (redacted with `***` when matching `${env:NAME}`) |
-| `browser.screenshot` | `path` required; optional `full_page` (defaults to `false`) | `path`, `bytes` |
+| `browser.screenshot` | `path` required; optional `full_page` (default `false`), `mask_inputs` (default `false`) | `path`, `bytes` |
 | `browser.mock` | `url_pattern` (`*`/`?` wildcards) with optional `method`, `status` (`100..=599`, default `200`), `headers`, `body` or `json`, `abort`, `delay_ms`, `times`; OR `clear: true` | `active_rules`, `rule_index` (or `active_rules: 0`, `cleared` on `clear: true`) |
 | `browser.set_cookies` | `cookies` (non-empty array of `{ name, value, url \| domain, path?, http_only?, secure?, same_site? }`) and/or `local_storage` (non-empty `<origin> \| current` → `{ key: value }` map); at least one of the two | `cookies_set`, `local_storage_set` |
 | `browser.save_state` | `path` required | `path`, `cookies`, `local_storage` (counts only) |
@@ -3097,14 +3097,18 @@ character. Any other key name is an argument error that `da lint` reports.
 
 `browser.screenshot` writes a PNG to `path` and returns the path and the number
 of bytes written. A relative path is resolved against the directory that holds
-the case file, so a case can keep its output beside itself. The step covers every
-visible editable field before capturing: `textarea`, `select`, elements whose
+the case file, so a case can keep its output beside itself. By default
+(`mask_inputs: false`), screenshots capture the page as rendered; pass
+`mask_inputs: true` (or `browser.open { mask_inputs: true }` for session
+captures, or `--mask-inputs` on `da session act`) to cover every visible
+editable field before capturing: `textarea`, `select`, elements whose
 `contenteditable` is on, and every `input` whose type is not `button`, `submit`,
 `reset`, `checkbox`, `radio`, `image`, `hidden`, `range` or `color`. Each field
 gets an opaque black box at its viewport position with the highest `z-index`;
 the boxes are removed immediately after the capture, and also when the capture
-fails. There is no option to turn the cover off. Use `browser.read` when the value
-of a field is what the case needs to assert.
+fails. Failure-evidence bundles and `--trace-steps` artifacts remain masked by
+default. Use `browser.read` when the value of a field is what the case needs to
+assert.
 
 Screenshots stay local. `browser.screenshot` writes only the path the case gives,
 and a failure bundle writes its copy under the bundle directory. Neither copy
@@ -3970,7 +3974,7 @@ transient `ERROR: could not get idle state.` failures while an animation settles
 | `android.swipe` | `from_x`, `from_y`, `to_x`, `to_y`, optional `duration_ms` (default 300), `serial`, `timeout_ms` | `from`, `to`, `duration_ms` |
 | `android.press` | `key` (`back`, `home`, `enter`, `recent`, `delete`, `KEYCODE_*`, or `0`-`1000`); optional `serial`, `timeout_ms` | `key`, `keycode` |
 | `android.input_text` | `text`; optional `method` (`auto`, `input`, `adb_keyboard`, `clipboard`), `serial`, `timeout_ms` | `characters`, `method` |
-| `android.screenshot` | `path`, optional `mask_passwords` (default `true`), `serial`, `timeout_ms` | `path`, `bytes`, `masked_regions`, `masked_from_tree` |
+| `android.screenshot` | `path`, optional `mask_passwords` (default `false`), `serial`, `timeout_ms` | `path`, `bytes`, `masked_regions`, `masked_from_tree` |
 | `android.dump` | optional `text`, `contains`, `resource_id`, `content_desc`, `class`, `nth`; optional `serial`, `timeout_ms` | `count`, `nodes`, and `target` when a filter is given |
 | `android.tap_on` | `text`, `contains`, `resource_id`, `content_desc` or `class` (with optional `nth`); optional `serial`, `timeout_ms` | `target`, `center` |
 | `android.long_press` | (`x`, `y`) or (`text`, `contains`, `resource_id`, `content_desc`, `class`, optional `nth`); optional `duration_ms` (default 800), `serial`, `timeout_ms` | `x`/`y` or `target`/`center`, plus `duration_ms` |
@@ -4017,10 +4021,10 @@ stay out of reports.
 `android.screenshot` writes a PNG of the screen. A relative `path` resolves
 against the directory of the case file, the way every other output path in the
 case does, and the device answer is checked for the PNG signature before it is
-written. By default (`mask_passwords: true`), every `password="true"` rectangle
-present in the UI hierarchy is painted solid `#000000` (and failure-evidence
-PNGs and XML dumps follow the same redaction rule); pass `mask_passwords: false`
-to skip the UI dump on non-sensitive screens.
+written. By default (`mask_passwords: false`), the raw screen PNG is captured
+without an extra UI dump; pass `mask_passwords: true` to paint every
+`password="true"` rectangle present in the UI hierarchy solid `#000000`
+(failure-evidence PNGs and XML dumps remain masked and redacted automatically).
 
 Device-driving Android steps automatically hold an exclusive cross-process lease
 (`ResourceLease`) per device serial for the duration of a case, so `da run
@@ -4228,7 +4232,7 @@ lock so concurrent `da` runs never interleave mouse or keyboard actions.
 | `desktop.press` | `key` or chord (for example `Enter`, `Tab`, `Ctrl+S`, `Ctrl+Shift+P`); optional `timeout_ms` | `pressed` |
 | `desktop.wait` | Locator (or `ref` in `da session`), optional `state` (`present`, `gone`, `enabled`, `visible`), `timeout_ms` | `matched`, `state`, `elapsed_ms`, `element` |
 | `desktop.read` | Locator (or `ref` in `da session`), optional `timeout_ms` | `role`, `name`, `value` (`null` when `is_password`), `automation_id`, `class_name`, `bounds`, `enabled`, `is_password` |
-| `desktop.screenshot` | `path`; optional `mask_inputs` (default `true`), `timeout_ms` | `path`, `width`, `height`, `masked_inputs`, `masked_count` |
+| `desktop.screenshot` | `path`; optional `mask_inputs` (default `false`), `timeout_ms` | `path`, `width`, `height`, `masked_inputs`, `masked_count` |
 
 - **Locators**: match controls by `automation_id` (Windows `AutomationId`,
   Linux AT-SPI2 `AccessibleId` / `id`, macOS `AXIdentifier`), `role` (`Button`,
