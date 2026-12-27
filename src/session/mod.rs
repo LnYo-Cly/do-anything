@@ -252,6 +252,10 @@ impl CaptureMaskPolicy {
 
 fn with_capture_mask_policy<T>(
     sessions: &mut Sessions,
+    #[cfg_attr(
+        not(any(feature = "desktop", feature = "browser")),
+        allow(unused_variables)
+    )]
     policy: CaptureMaskPolicy,
     capture: impl FnOnce(&mut Sessions) -> Result<T, String>,
 ) -> Result<T, String> {
