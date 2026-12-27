@@ -108,10 +108,6 @@ fn default_list_windows_limit() -> usize {
     DEFAULT_LIST_WINDOWS_LIMIT
 }
 
-fn default_true() -> bool {
-    true
-}
-
 /// Canonical accessibility control role supported across `desktop.*` steps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DesktopRole {
@@ -469,8 +465,8 @@ pub struct AttachArgs {
     /// Attach to the full desktop root screen instead of binding to a single window PID. Defaults to false.
     #[serde(default)]
     pub screen: bool,
-    /// Whether viewport captures mask `Edit` and `IsPassword` inputs. Defaults to true.
-    #[serde(default = "default_true")]
+    /// Whether viewport captures mask `Edit` and `IsPassword` inputs. Defaults to false.
+    #[serde(default)]
     pub mask_inputs: bool,
     /// How long to wait for a matching window in milliseconds. Defaults to 10000.
     #[schemars(extend("minimum" = 1))]
@@ -1000,8 +996,8 @@ struct ScreenshotArgs {
     /// Destination PNG path; relative paths resolve against the case directory.
     #[schemars(extend("minLength" = 1))]
     path: String,
-    /// Whether to mask all `Edit` and `IsPassword` rectangles in solid black. Defaults to true.
-    #[serde(default = "default_true")]
+    /// Whether to mask all `Edit` and `IsPassword` rectangles in solid black. Defaults to false.
+    #[serde(default)]
     mask_inputs: bool,
     #[schemars(extend("minimum" = 1))]
     #[serde(default = "default_step_timeout_ms")]
@@ -1089,7 +1085,7 @@ impl DesktopSession {
         Self {
             backend: None,
             override_target_bounds: None,
-            mask_inputs: true,
+            mask_inputs: false,
             cancel: None,
         }
     }
@@ -1106,15 +1102,15 @@ impl DesktopSession {
 
     /// Returns whether viewport captures on this session mask `Edit` and `IsPassword` rectangles.
     ///
-    /// Defaults to `true`.
+    /// Defaults to `false`.
     pub fn mask_inputs(&self) -> bool {
         self.mask_inputs
     }
 
     /// Sets whether viewport captures mask `Edit` and `IsPassword` rectangles.
     ///
-    /// Callers in isolated sandboxes may explicitly opt into `false`; failure
-    /// evidence captures always remain masked.
+    /// Defaults to `false`; callers may explicitly opt into `true` for privacy-sensitive
+    /// captures. Failure evidence captures always remain masked.
     pub fn set_mask_inputs(&mut self, mask_inputs: bool) {
         self.mask_inputs = mask_inputs;
         if let Some(inner) = self.backend.as_mut() {
@@ -4010,10 +4006,6 @@ pub(super) mod shared {
         pub fragile: bool,
     }
 
-    fn shared_default_true() -> bool {
-        true
-    }
-
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub(super) struct PersistedHandle {
         pub pid: u32,
@@ -4024,7 +4016,7 @@ pub(super) mod shared {
         pub owned_pid: Option<u32>,
         #[serde(default)]
         pub screen_mode: bool,
-        #[serde(default = "shared_default_true")]
+        #[serde(default)]
         pub mask_inputs: bool,
         #[serde(default)]
         pub process_start_token: Option<String>,
@@ -5702,14 +5694,14 @@ mod shared_tests {
         use super::DesktopSession;
 
         let mut session = DesktopSession::empty();
-        assert!(session.mask_inputs(), "default mask_inputs must be true");
-        session.set_mask_inputs(false);
-        assert!(
-            !session.mask_inputs(),
-            "explicit opt-in must disable viewport input masking"
-        );
+        assert!(!session.mask_inputs(), "default mask_inputs must be false");
         session.set_mask_inputs(true);
-        assert!(session.mask_inputs());
+        assert!(
+            session.mask_inputs(),
+            "explicit opt-in must enable viewport input masking"
+        );
+        session.set_mask_inputs(false);
+        assert!(!session.mask_inputs());
         assert!(
             session.viewport_capture(false).is_err(),
             "empty session must return explicit error before attach/launch"

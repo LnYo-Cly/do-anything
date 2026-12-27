@@ -1978,10 +1978,11 @@ exit /b 0
         ),
     );
 
-    // 1. `android.screenshot` defaults to `mask_passwords: true` and paints [10,10][16,16] solid black.
+    // 1. `android.screenshot` defaults to `mask_passwords: false` (unmasked), while
+    //    opt-in `mask_passwords: true` paints [10,10][16,16] solid black.
     let shot_case = work.write(
         "shot.yaml",
-        "name: Masked screenshot\nsteps:\n  - android.screenshot:\n      path: masked.png\n    expect:\n      - path: $.masked_regions\n        equals: 1\n      - path: $.masked_from_tree\n        equals: true\n",
+        "name: Unmasked default and opt-in masked screenshot\nsteps:\n  - android.screenshot:\n      path: unmasked.png\n    expect:\n      - path: $.masked_regions\n        equals: 0\n      - path: $.masked_from_tree\n        equals: false\n  - android.screenshot:\n      path: masked.png\n      mask_passwords: true\n    expect:\n      - path: $.masked_regions\n        equals: 1\n      - path: $.masked_from_tree\n        equals: true\n",
     );
     let shot_out = run_da_with_env(
         work.path(),
@@ -1997,15 +1998,22 @@ exit /b 0
     assert_eq!(
         exit_code(&shot_out),
         Some(0),
-        "masked screenshot must pass:\n{}\n{}",
+        "screenshot case must pass:\n{}\n{}",
         stdout(&shot_out),
         stderr(&shot_out)
+    );
+    let unmasked_bytes =
+        std::fs::read(work.path().join("unmasked.png")).expect("unmasked.png must exist");
+    assert_eq!(
+        decode_rgba_pixel(&unmasked_bytes, 12, 12),
+        [255, 255, 255, 255],
+        "default screenshot must leave password pixels unmasked"
     );
     let shot_bytes = std::fs::read(work.path().join("masked.png")).expect("masked.png must exist");
     assert_eq!(
         decode_rgba_pixel(&shot_bytes, 12, 12),
         [0, 0, 0, 255],
-        "password node pixels must be painted solid #000000"
+        "opt-in mask_passwords: true must paint password node pixels solid #000000"
     );
     assert_eq!(
         decode_rgba_pixel(&shot_bytes, 2, 2),

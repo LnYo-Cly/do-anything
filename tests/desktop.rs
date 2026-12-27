@@ -886,9 +886,9 @@ steps:
       pw_bounds: $.bounds
   - desktop.screenshot:
       path: shot-masked.png
+      mask_inputs: true
   - desktop.screenshot:
       path: shot-unmasked.png
-      mask_inputs: false
   - desktop.wait:
       automation_id: statusLabel
       text: NEVER-APPEARS
@@ -2277,9 +2277,9 @@ steps:
       pw_bounds: $.bounds
   - desktop.screenshot:
       path: shot-masked.png
+      mask_inputs: true
   - desktop.screenshot:
       path: shot-unmasked.png
-      mask_inputs: false
   - desktop.wait:
       role: Text
       text: NEVER-APPEARS
@@ -3176,9 +3176,9 @@ steps:
       pw_bounds: $.bounds
   - desktop.screenshot:
       path: shot-masked.png
+      mask_inputs: true
   - desktop.screenshot:
       path: shot-unmasked.png
-      mask_inputs: false
   - desktop.wait:
       automation_id: statusLabel
       text: NEVER-APPEARS

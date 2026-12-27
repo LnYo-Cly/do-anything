@@ -1778,7 +1778,15 @@ steps:
       css: "#name"
       text: "must-not-appear-in-pixels"
   - browser.screenshot:
+      path: shots/unmasked.png
+  - browser.read:
+      css: "#mask-report"
+    expect:
+      - path: $.text
+        equals: "not recorded"
+  - browser.screenshot:
       path: shots/masked.png
+      mask_inputs: true
   - browser.read:
       css: "#mask-report"
     expect:
@@ -1810,7 +1818,7 @@ steps:
             .starts_with(b"\x89PNG\r\n\x1a\n"),
         "the screenshot step must write a PNG"
     );
-    let result = &value["cases"][0]["steps"][2]["result"];
+    let result = &value["cases"][0]["steps"][4]["result"];
     assert_eq!(
         result["bytes"],
         json!(
@@ -6750,6 +6758,7 @@ steps:
         css: "#mask-frame"
   - browser.screenshot:
       path: shots/iframe-masked.png
+      mask_inputs: true
   - browser.read:
       css: "#mask-report"
     expect:
@@ -6895,6 +6904,7 @@ steps:
         equals: nested-clicked
   - browser.screenshot:
       path: shots/scaled-masked.png
+      mask_inputs: true
   - browser.open:
       url: "{unscaled_overlay_url}"
   - browser.click:
@@ -7060,6 +7070,7 @@ steps:
     optional: true
   - browser.screenshot:
       path: shots/should-not-exist.png
+      mask_inputs: true
     optional: true
   - browser.open:
       url: "{skew_url}"
@@ -7097,6 +7108,7 @@ steps:
       url: "{no_inputs_url}"
   - browser.screenshot:
       path: shots/no-inputs-ok.png
+      mask_inputs: true
 "##
         ),
     );
@@ -10968,6 +10980,7 @@ steps:
       text: "${{env:DA_TOP_LAYER_SECRET}}"
   - browser.screenshot:
       path: shots/top-layer.png
+      mask_inputs: true
   - browser.wait:
       css: "#modal-dlg:modal"
   - browser.wait:

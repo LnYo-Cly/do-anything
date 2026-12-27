@@ -401,6 +401,7 @@ steps:
       url: "{url}"
   - browser.screenshot:
       path: shots/shadow-masked.png
+      mask_inputs: true
   - browser.read:
       css: "#mask-report"
     expect:

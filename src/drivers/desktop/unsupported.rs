@@ -55,7 +55,7 @@ impl DesktopBackend {
     }
 
     pub fn mask_inputs(&self) -> bool {
-        true
+        false
     }
 
     pub fn set_mask_inputs(&mut self, _mask_inputs: bool) {}

@@ -621,13 +621,14 @@ fn act_definition() -> Value {
             "goal": {"type": "string", "description": "Autonomous goal description (redacted via `Secrets`)."},
             "max_steps": {"type": "integer", "minimum": 1, "maximum": MAX_ACT_MAX_STEPS, "description": "Maximum autonomous steps before stopping (1..=500; default 8)."},
             "evidence": {"description": "Optional extra JSON context made available to every iteration."},
-            "screenshot": {"type": "boolean", "description": "Capture and attach an input-masked PNG screenshot on every iteration (default false)."},
-            "som": {"type": "boolean", "description": "Draw Set-of-Mark (SoM) badges on each iteration's masked screenshot (implies `screenshot: true`)."},
+            "screenshot": {"type": "boolean", "description": "Capture and attach a PNG screenshot on every iteration (default false; unmasked unless `mask_inputs: true`)."},
+            "som": {"type": "boolean", "description": "Draw Set-of-Mark (SoM) badges on each iteration's screenshot (implies `screenshot: true`)."},
             "coord_mode": {"type": "string", "enum": VALID_COORD_MODES, "description": "Coordinate adapter override for visual actions (`auto`, `pixels`, `norm1000`, `norm1`, `bbox-pixels`, `bbox-1000`)."},
             "hybrid": {"type": "boolean", "description": "Expose all registered automation drivers together (`desktop.*`, `browser.*`, `cli.run`, `shell.*`, `proc.*`, `db.query`, `http.request`) with hybrid routing guidance (default false)."},
             "constraints": {"type": "array", "items": {"type": "string"}, "description": "Pinned constraints carried verbatim in every `act_step` iteration so long-horizon runs never drop requirements."},
             "verify_before_done": {"type": "boolean", "description": "Require at least one deterministic read-only verification step since the last mutating action before accepting `status: \"done\"` (bounded to 1 interception; default false)."},
-            "allow_unmasked": {"type": "boolean", "description": "Opt-in sandbox flag allowing unmasked screenshot capture policy (`mask_inputs: false`; input masking remains enabled by default)."},
+            "mask_inputs": {"type": "boolean", "description": "Opt-in flag masking editable inputs in solid black on captured screenshots (`mask_inputs: true`; default false)."},
+            "allow_unmasked": {"type": "boolean", "description": "Backwards-compatible flag explicitly requesting unmasked screenshots (`mask_inputs: false`, which is now the default)."},
             "roi_zoom": {"type": "boolean", "description": "Enable opt-in two-stage ROI PNG crop refinement for small or zoom-requested visual targets (default false)."},
         }),
         "Per-iteration model/hook timeout in milliseconds (default 30000).",
@@ -1227,6 +1228,7 @@ fn act(context: &Context, arguments: &Map<String, Value>) -> ToolOutcome {
             "hybrid",
             "constraints",
             "verify_before_done",
+            "mask_inputs",
             "allow_unmasked",
             "roi_zoom",
             "hook",
@@ -1260,22 +1262,26 @@ fn act(context: &Context, arguments: &Map<String, Value>) -> ToolOutcome {
         Err(message) => return ToolOutcome::failed(refusal(message)),
     };
     let evidence = arguments.get("evidence").filter(|v| !v.is_null()).cloned();
-    let screenshot = match optional_flag(arguments, "screenshot") {
-        Ok(flag) => flag.unwrap_or(false),
-        Err(message) => return ToolOutcome::failed(refusal(message)),
-    };
-    let som = match optional_flag(arguments, "som") {
-        Ok(flag) => flag.unwrap_or(false),
-        Err(message) => return ToolOutcome::failed(refusal(message)),
-    };
+    let flag = |key| optional_flag(arguments, key).map(|v| v.unwrap_or(false));
+    let (screenshot, som, hybrid, verify_before_done, mask_inputs, allow_unmasked, roi_zoom) =
+        match (|| -> Result<_, String> {
+            Ok((
+                flag("screenshot")?,
+                flag("som")?,
+                flag("hybrid")?,
+                flag("verify_before_done")?,
+                flag("mask_inputs")?,
+                flag("allow_unmasked")?,
+                flag("roi_zoom")?,
+            ))
+        })() {
+            Ok(flags) => flags,
+            Err(message) => return ToolOutcome::failed(refusal(message)),
+        };
     let coord_mode = match optional_text(arguments, "coord_mode")
         .and_then(|opt| opt.as_deref().map(CoordMode::parse).transpose())
     {
         Ok(mode) => mode,
-        Err(message) => return ToolOutcome::failed(refusal(message)),
-    };
-    let hybrid = match optional_flag(arguments, "hybrid") {
-        Ok(flag) => flag.unwrap_or(false),
         Err(message) => return ToolOutcome::failed(refusal(message)),
     };
     let constraints = match arguments.get("constraints") {
@@ -1297,18 +1303,6 @@ fn act(context: &Context, arguments: &Map<String, Value>) -> ToolOutcome {
                 "`constraints` must be an array of non-empty strings".to_string(),
             ));
         }
-    };
-    let verify_before_done = match optional_flag(arguments, "verify_before_done") {
-        Ok(flag) => flag.unwrap_or(false),
-        Err(message) => return ToolOutcome::failed(refusal(message)),
-    };
-    let allow_unmasked = match optional_flag(arguments, "allow_unmasked") {
-        Ok(flag) => flag.unwrap_or(false),
-        Err(message) => return ToolOutcome::failed(refusal(message)),
-    };
-    let roi_zoom = match optional_flag(arguments, "roi_zoom") {
-        Ok(flag) => flag.unwrap_or(false),
-        Err(message) => return ToolOutcome::failed(refusal(message)),
     };
     let resolved_models = match resolve_call_models(arguments, &CALL_MODEL_KEYS) {
         Ok(models) => models,
@@ -1339,6 +1333,7 @@ fn act(context: &Context, arguments: &Map<String, Value>) -> ToolOutcome {
             hybrid,
             constraints,
             verify_before_done,
+            mask_inputs,
             allow_unmasked,
             roi_zoom,
         }),
@@ -2390,7 +2385,13 @@ mod tests {
             .as_object()
             .expect("act properties");
         assert_eq!(props["max_steps"]["maximum"], json!(500));
-        for flag in ["hybrid", "verify_before_done", "allow_unmasked", "roi_zoom"] {
+        for flag in [
+            "hybrid",
+            "verify_before_done",
+            "mask_inputs",
+            "allow_unmasked",
+            "roi_zoom",
+        ] {
             assert_eq!(
                 props[flag]["type"],
                 json!("boolean"),
@@ -2423,7 +2424,13 @@ mod tests {
         assert!(high_out.is_error);
         assert_eq!(high_out.payload["error"]["kind"], "invalid_arguments");
 
-        for flag in ["hybrid", "verify_before_done", "allow_unmasked", "roi_zoom"] {
+        for flag in [
+            "hybrid",
+            "verify_before_done",
+            "mask_inputs",
+            "allow_unmasked",
+            "roi_zoom",
+        ] {
             let mut bad_flag = Map::new();
             bad_flag.insert("session_id".to_string(), json!("s-1"));
             bad_flag.insert("goal".to_string(), json!("do work"));

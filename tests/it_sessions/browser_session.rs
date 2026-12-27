@@ -3237,6 +3237,8 @@ fn browser_model_hooks_select_ref_locate_masked_pixels_canvas_fallback_and_repla
         "width=1280",
         "--arg",
         "height=720",
+        "--arg",
+        "mask_inputs=true",
     ]));
     assert_eq!(open["ok"], true, "{open}");
     let wait_frames = json_stdout(&run_env(&[
@@ -3841,6 +3843,8 @@ fn browser_locate_masks_top_layer_modals_popovers_and_frames() {
             "width=1280",
             "--arg",
             "height=720",
+            "--arg",
+            "mask_inputs=true",
         ],
     ));
     assert_eq!(open["ok"], true, "{open}");

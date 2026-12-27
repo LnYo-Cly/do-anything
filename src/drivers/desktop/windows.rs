@@ -306,10 +306,6 @@ struct StoredRef {
     fragile: bool,
 }
 
-fn win_default_true() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedHandle {
     pid: u32,
@@ -322,8 +318,8 @@ struct PersistedHandle {
     /// Full-screen desktop mode enabled via `desktop.attach { screen: true }`.
     #[serde(default)]
     screen_mode: bool,
-    /// Opt-in input masking setting; defaults to `true`.
-    #[serde(default = "win_default_true")]
+    /// Opt-in input masking setting; defaults to `false`.
+    #[serde(default)]
     mask_inputs: bool,
     /// Kernel creation timestamp in 100ns UTC `FILETIME` ticks (`StartTime.ToFileTimeUtc()`).
     /// Required (`Some(> 0)`) when `owned_launch` is `true` so `reattach`, `close`, and
@@ -544,7 +540,7 @@ impl DesktopBackend {
                         owned_launch: final_owned,
                         owned_pid: final_owned.then_some(win.pid),
                         screen_mode: false,
-                        mask_inputs: true,
+                        mask_inputs: false,
                         process_start_filetime: final_start_filetime,
                         close_window_only,
                         detached: false,
@@ -1794,7 +1790,7 @@ impl DesktopBackend {
             owned_launch: false,
             owned_pid: None,
             screen_mode: false,
-            mask_inputs: true,
+            mask_inputs: false,
             process_start_filetime: None,
             close_window_only: false,
             detached: false,

@@ -150,7 +150,7 @@ impl DesktopBackend {
                         owned_launch: true,
                         owned_pid: Some(win.pid),
                         screen_mode: false,
-                        mask_inputs: true,
+                        mask_inputs: false,
                         process_start_token: start_token,
                         local_only_reason: None,
                         title: win.title,
@@ -1186,7 +1186,7 @@ impl DesktopBackend {
             owned_launch: false,
             owned_pid: None,
             screen_mode: false,
-            mask_inputs: true,
+            mask_inputs: false,
             process_start_token: None,
             local_only_reason: Some(format!(
                 "desktop.focus_window connected to existing window \"{}\" (PID {}); pre-existing local desktop state is not managed by `da`",

@@ -481,7 +481,9 @@ pub struct ActStepExtras<'a> {
     pub compacted_steps_count: usize,
     /// Whether the verify-before-done completion gate is enabled.
     pub verify_before_done: bool,
-    /// Whether opt-in unmasked sandbox capture policy is enabled (`mask_inputs: false`).
+    /// Whether opt-in input masking is enabled (`mask_inputs: true`).
+    pub mask_inputs: bool,
+    /// Whether legacy explicit unmasked sandbox capture flag is active (`mask_inputs: false`).
     pub allow_unmasked: bool,
     /// Whether opt-in two-stage ROI zoom-in grounding refinement is enabled.
     pub roi_zoom: bool,
@@ -847,27 +849,24 @@ pub(crate) fn build_act_step_payload_with_extras(
         map.insert("constraints".to_string(), json!(extras.constraints));
     }
     if extras.compacted_steps_count > 0 {
-        map.insert(
-            "compacted_steps_count".to_string(),
-            json!(extras.compacted_steps_count),
-        );
-        if let Some(summary) = extras.compacted_summary {
+        let count = json!(extras.compacted_steps_count);
+        map.insert("compacted_steps_count".to_string(), count);
+        if let Some(s) = extras.compacted_summary {
             map.insert(
                 "compacted_summary".to_string(),
-                Value::String(summary.to_string()),
+                Value::String(s.to_string()),
             );
         }
     }
     if extras.verify_before_done {
         map.insert("verify_before_done".to_string(), Value::Bool(true));
     }
-    if extras.allow_unmasked {
+    if extras.mask_inputs {
+        map.insert("capture_policy".to_string(), json!({ "mask_inputs": true }));
+    } else if extras.allow_unmasked {
         map.insert(
             "capture_policy".to_string(),
-            json!({
-                "mask_inputs": false,
-                "allow_unmasked": true,
-            }),
+            json!({ "mask_inputs": false, "allow_unmasked": true }),
         );
     }
     if extras.roi_zoom {
@@ -3215,6 +3214,7 @@ mod tests {
             compacted_summary: Some("Compacted 13 turns with secret-token-77"),
             compacted_steps_count: 13,
             verify_before_done: true,
+            mask_inputs: false,
             allow_unmasked: true,
             roi_zoom: true,
         };
