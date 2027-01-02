@@ -1116,17 +1116,24 @@ pub(crate) fn decode_locate_response(
     method: &str,
     secrets: &Secrets,
 ) -> Result<DecodedLocate, HookError> {
+    decode_location(obj, Some((width, height)), mode, som_marks, method, secrets)
+}
+
+fn decode_location(
+    obj: &Map<String, Value>,
+    viewport: Option<(u32, u32)>,
+    mode: CoordMode,
+    som_marks: Option<&[MaskedSomMark]>,
+    method: &str,
+    secrets: &Secrets,
+) -> Result<DecodedLocate, HookError> {
     match obj.get("found") {
         Some(Value::Bool(false)) => {
             let reason = match obj.get("reason") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(raw)) => {
                     let trimmed = raw.trim();
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(secrets.redact(trimmed))
-                    }
+                    (!trimmed.is_empty()).then(|| secrets.redact(trimmed))
                 }
                 Some(_) => {
                     return Err(HookError::invalid_output(format!(
@@ -1144,6 +1151,37 @@ pub(crate) fn decode_locate_response(
         }
     }
 
+    let Some((width, height)) = viewport else {
+        if obj.get("som_id").is_some_and(|v| !v.is_null())
+            || obj.get("bbox").is_some_and(|v| !v.is_null())
+        {
+            return Err(HookError::invalid_output(format!(
+                "model `{method}` returned `bbox` or `som_id` without an active screenshot viewport; re-run with `--screenshot` or `--som`"
+            )));
+        }
+        if matches!(
+            mode,
+            CoordMode::Bbox1000 | CoordMode::Norm1000 | CoordMode::Norm1
+        ) {
+            return Err(HookError::invalid_output(format!(
+                "model `{method}` coordinate mode `{}` requires an active screenshot viewport; re-run with `--screenshot`",
+                mode.as_str()
+            )));
+        }
+        let x = required_finite_f64(obj, "x", method)?;
+        let y = required_finite_f64(obj, "y", method)?;
+        if x < 0.0 || y < 0.0 {
+            return Err(HookError::invalid_output(format!(
+                "model `{method}` coordinates ({x}, {y}) must be non-negative"
+            )));
+        }
+        return Ok(DecodedLocate::Found(LocatedPoint {
+            x,
+            y,
+            bbox: None,
+            som_id: None,
+        }));
+    };
     let w = f64::from(width);
     let h = f64::from(height);
     let max_x = (w - 0.001).max(0.0);
@@ -1992,61 +2030,21 @@ fn parse_visual_modifiers(action_obj: &Map<String, Value>) -> Result<Vec<String>
 
 #[allow(clippy::too_many_arguments)]
 fn decode_visual_point_obj(
-    point_obj: &Map<String, Value>,
+    obj: &Map<String, Value>,
     viewport: Option<(u32, u32)>,
-    coord_mode: CoordMode,
+    mode: CoordMode,
     som_marks: Option<&[MaskedSomMark]>,
     kind: &str,
     secrets: &Secrets,
 ) -> Result<LocatedPoint, HookError> {
-    if let Some((w, h)) = viewport {
-        match decode_locate_response(
-            point_obj,
-            w,
-            h,
-            coord_mode,
-            som_marks,
-            METHOD_ACT_STEP,
-            secrets,
-        )? {
-            DecodedLocate::Found(pt) => Ok(pt),
-            DecodedLocate::NotFound { reason } => {
-                let detail = reason.unwrap_or_else(|| "target absent".to_string());
-                Err(HookError::invalid_output(format!(
-                    "model `{METHOD_ACT_STEP}` `{kind}` action cannot set `found: false` ({detail}); return `status: \"failed\"` or choose another step"
-                )))
-            }
+    match decode_location(obj, viewport, mode, som_marks, METHOD_ACT_STEP, secrets)? {
+        DecodedLocate::Found(pt) => Ok(pt),
+        DecodedLocate::NotFound { reason } => {
+            let detail = reason.unwrap_or_else(|| "target absent".to_string());
+            Err(HookError::invalid_output(format!(
+                "model `{METHOD_ACT_STEP}` `{kind}` action cannot set `found: false` ({detail}); return `status: \"failed\"` or choose another step"
+            )))
         }
-    } else {
-        if point_obj.get("som_id").is_some_and(|v| !v.is_null())
-            || point_obj.get("bbox").is_some_and(|v| !v.is_null())
-        {
-            return Err(HookError::invalid_output(format!(
-                "model `{METHOD_ACT_STEP}` returned `bbox` or `som_id` without an active screenshot viewport; re-run with `--screenshot` or `--som`"
-            )));
-        }
-        if matches!(
-            coord_mode,
-            CoordMode::Bbox1000 | CoordMode::Norm1000 | CoordMode::Norm1
-        ) {
-            return Err(HookError::invalid_output(format!(
-                "model `{METHOD_ACT_STEP}` coordinate mode `{}` requires an active screenshot viewport; re-run with `--screenshot`",
-                coord_mode.as_str()
-            )));
-        }
-        let x = required_finite_f64(point_obj, "x", METHOD_ACT_STEP)?;
-        let y = required_finite_f64(point_obj, "y", METHOD_ACT_STEP)?;
-        if x < 0.0 || y < 0.0 {
-            return Err(HookError::invalid_output(format!(
-                "model `{METHOD_ACT_STEP}` coordinates ({x}, {y}) must be non-negative"
-            )));
-        }
-        Ok(LocatedPoint {
-            x,
-            y,
-            bbox: None,
-            som_id: None,
-        })
     }
 }
 
@@ -2959,6 +2957,45 @@ mod tests {
                 modifiers: Vec::new(),
             })
         );
+    }
+
+    #[test]
+    fn pixel_click_rejects_refusal_with_valid_coordinates() {
+        check_pixel_action_found(json!({ "kind": "locate_click", "x": 80, "y": 60 }));
+    }
+
+    #[test]
+    fn pixel_type_rejects_refusal_with_valid_coordinates() {
+        check_pixel_action_found(json!({ "kind": "locate_type", "x": 80, "y": 60, "text": "x" }));
+    }
+
+    fn check_pixel_action_found(action: Value) {
+        let secrets = Secrets::new();
+        for viewport in [Some((100, 100)), None] {
+            let mut step = json!({ "status": "continue", "summary": "act", "action": action });
+            let decode = |step: &Value| {
+                validate_act_step_fields(step.as_object().unwrap(), viewport, &secrets)
+            };
+            let (_, _, _, legacy) = decode(&step).expect("omitted found");
+            assert!(legacy.is_some());
+            step["action"]["found"] = json!(true);
+            assert_eq!(decode(&step).expect("found true").3, legacy);
+
+            for found in [
+                json!(false),
+                json!("false"),
+                json!(0),
+                Value::Null,
+                json!([]),
+                json!({}),
+            ] {
+                step["action"]["found"] = found;
+                assert!(
+                    matches!(decode(&step), Err(HookError::InvalidOutput { .. })),
+                    "must reject {step} with viewport {viewport:?}"
+                );
+            }
+        }
     }
 
     #[test]
